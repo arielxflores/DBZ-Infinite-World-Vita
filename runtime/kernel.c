@@ -977,11 +977,11 @@ static void perf_report_fn(void) {
         if (kernel_irq_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
         {
-            extern volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal;
-            static uint32_t cr0, cf0, cs0;
-            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s, SIGNAL %.0f/s; IMR %04x", (g_csr_reads - cr0) / s,
-                   (g_csr_finish - cf0) / s, (g_csr_signal - cs0) / s, (unsigned)kernel_gs_imr());
-            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal;
+            extern volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal, g_drop_events;
+            static uint32_t cr0, cf0, cs0, cd0;
+            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s, SIGNAL %.0f/s (%.1f/s from transfers dropped); IMR %04x", (g_csr_reads - cr0) / s,
+                   (g_csr_finish - cf0) / s, (g_csr_signal - cs0) / s, (g_drop_events - cd0) / s, (unsigned)kernel_gs_imr());
+            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal; cd0 = g_drop_events;
         }
         if (s_main_gp) {   /* the game's flip (its vertical blank handler, 0x142800): every reload + 1 blanks at most */
             uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);

@@ -147,6 +147,89 @@ void dma_kick(int ch) {
    again and again on a picture that is not redrawn, a half-transparent overlay would pile up, and a cleared buffer
    copied would show black; the GS sees the drawn steps and their flips only */
 volatile int g_dec_drop;
+/* A dropped transfer's SIGNAL / FINISH register writes still happen: the game may wait for them (a fight on the
+   Plains stage sends a packet ending in FINISH and loops on CSR till it comes, 0x128b90). Its GIF packets (the GIF
+   channel's data, VIF1's DIRECT / DIRECTHL) are scanned for A+D writes to 0x60 / 0x61. (Packets a VU1 program
+   would kick are not seen; none such found.) */
+volatile uint32_t g_drop_events;   /* (the perf report) */
+static uint32_t gif_scan_events(const uint8_t *p, uint32_t bytes) {
+    uint32_t ev = 0, o = 0;
+    while (o + 16 <= bytes) {
+        uint64_t lo, hi;
+        memcpy(&lo, p + o, 8);
+        memcpy(&hi, p + o + 8, 8);
+        o += 16;
+        uint32_t nloop = (uint32_t)lo & 0x7FFF, flg = (uint32_t)(lo >> 58) & 3, nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        if (flg == 0) {
+            for (uint32_t i = 0; i < nloop; i++)
+                for (uint32_t r = 0; r < nreg; r++) {
+                    if (o + 16 > bytes) return ev;
+                    if (((hi >> (4 * r)) & 15) == 0xE) {
+                        uint8_t a = p[o + 8];
+                        if (a == 0x60) ev |= 1;
+                        else if (a == 0x61) ev |= 2;
+                    }
+                    o += 16;
+                }
+        } else if (flg == 1) {
+            o += ((nloop * nreg + 1) & ~1u) * 8;
+        } else {
+            o += nloop * 16;
+        }
+    }
+    return ev;
+}
+static struct { uint32_t cmd, left, cl, wl; } s_dvif;   /* (a dropped VIF1 stream's state across its tags) */
+static uint32_t vif_scan_events(const uint8_t *p, uint32_t bytes) {
+    uint32_t ev = 0, o = 0;
+    if (s_dvif.left) {   /* (the rest of a command's data from the last piece) */
+        uint32_t n = s_dvif.left < bytes ? s_dvif.left : bytes;
+        if (s_dvif.cmd == 0x50 || s_dvif.cmd == 0x51) ev |= gif_scan_events(p, n);
+        s_dvif.left -= n;
+        o = n;
+    }
+    while (o + 4 <= bytes) {
+        uint32_t code;
+        memcpy(&code, p + o, 4);
+        o += 4;
+        uint32_t cmd = (code >> 24) & 0x7F, imm = code & 0xFFFF, num = (code >> 16) & 0xFF, len = 0;
+        if (cmd == 0x01) { s_dvif.cl = imm & 0xFF; s_dvif.wl = (imm >> 8) & 0xFF; }
+        else if (cmd == 0x20) len = 4;
+        else if (cmd == 0x30 || cmd == 0x31) len = 16;
+        else if (cmd == 0x4A) len = (num ? num : 256) * 8;
+        else if (cmd == 0x50 || cmd == 0x51) len = (imm ? imm : 65536) * 16;
+        else if (cmd >= 0x60) {
+            uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, cl = s_dvif.cl, wl = s_dvif.wl;
+            if (wl > cl && cl) n = n / wl * cl + (n % wl < cl ? n % wl : cl);
+            uint32_t bits = (vn == 3 && vl == 3) ? 16 : (32u >> vl) * (vn + 1);
+            len = (n * bits + 31) / 32 * 4;
+        }
+        if (!len) continue;
+        uint32_t have = bytes - o < len ? bytes - o : len;
+        if (cmd == 0x50 || cmd == 0x51) ev |= gif_scan_events(p + o, have);
+        o += have;
+        if (have < len) { s_dvif.cmd = cmd; s_dvif.left = len - have; }
+    }
+    return ev;
+}
+static void drop_scan(int ch, const uint8_t *p, uint32_t qwc) {
+    if (!p || !qwc) return;
+    uint32_t ev = ch == 2 ? gif_scan_events(p, qwc * 16) : vif_scan_events(p, qwc * 16);
+    if (ev) {
+        void gs_csr_event(uint32_t bits);
+        g_drop_events++;
+        gs_csr_event(ev);
+    }
+}
+static void drop_scan_tte(const uint32_t *w) {   /* (a tag's two VIF codes) */
+    uint8_t b[8];
+    memcpy(b, w, 8);
+    if (!s_dvif.left) {
+        uint32_t ev = vif_scan_events(b, 8);
+        if (ev) { void gs_csr_event(uint32_t bits); g_drop_events++; gs_csr_event(ev); }
+    }
+}
 static void dma_kick_body(int ch) {
     uint32_t base = s_dma_base[ch];
     uint32_t chcr = REG(base + D_CHCR);
@@ -198,6 +281,10 @@ static void dma_kick_body(int ch) {
             gs_vif1_mix_tag(NULL, p, qwc * 16);
         else if (p && !drop)
             dma_to(ch, p, qwc);
+        else if (p && drop) {
+            s_dvif.left = 0;
+            drop_scan(ch, p, qwc);
+        }
         REG(base + D_MADR) = madr + qwc * 16;
         REG(base + D_QWC) = 0;
     } else if (mode == 1) {   /* source chain */
@@ -207,6 +294,10 @@ static void dma_kick_body(int ch) {
         uint32_t asr[2] = {REG(base + D_ASR0), REG(base + D_ASR1)};
         int sp = (chcr >> 4) & 3;
         /* a QWC left from before the chain started (refe ...): send it first */
+        if (drop)
+            s_dvif.left = 0;
+        if (qwc && drop)
+            drop_scan(ch, dma_ptr(madr, qwc), qwc);
         if (qwc && !drop) {
             const uint8_t *p = dma_ptr(madr, qwc);
             if (p && mix)
@@ -233,6 +324,11 @@ static void dma_kick_body(int ch) {
             int irq = (tag >> 31) & 1;
             uint32_t mtte[2];
             int has_mtte = 0;
+            if (tte && ch == 1 && drop) {
+                uint32_t w[2];
+                memcpy(w, tp + 8, 8);
+                drop_scan_tte(w);
+            }
             if (tte && (ch == 0 || ch == 1) && !drop) {
                 /* the tag's upper 64 bits go to the VIF as two VIF codes */
                 uint32_t w[4];
@@ -272,6 +368,8 @@ static void dma_kick_body(int ch) {
                 break;
             case 7: data_addr = tadr + 16; end = 1; break;                  /* end */
             }
+            if (tqwc && drop)
+                drop_scan(ch, dma_ptr(data_addr, tqwc), tqwc);
             if (tqwc && !drop) {
                 const uint8_t *p = dma_ptr(data_addr, tqwc);
                 {

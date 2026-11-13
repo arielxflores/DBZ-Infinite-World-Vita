@@ -443,6 +443,15 @@ void tasks_report(double secs) {
                      (g_task_steps - steps0) / secs, (g_dec_drawn - dd0) / secs, (g_dec_undrawn - du0) / secs, all * 8 / secs / 1000.0);
     dd0 = g_dec_drawn;
     du0 = g_dec_undrawn;
+    {
+        extern volatile uint64_t g_skin_us;
+        extern volatile uint32_t g_skin_calls;
+        static uint64_t sk0;
+        static uint32_t skc0;
+        o += snprintf(buf + o, sizeof buf - o, " (the skinning %.1f ms/s, %.0f calls/s)", (g_skin_us - sk0) / secs / 1000.0, (g_skin_calls - skc0) / secs);
+        sk0 = g_skin_us;
+        skc0 = g_skin_calls;
+    }
     if (s_lat_n || s_why_busy || s_why_behind) {
         extern volatile uint64_t g_sh_bytes;
         extern volatile uint32_t g_sh_count;

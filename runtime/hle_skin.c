@@ -298,6 +298,8 @@ static void chain(uint8_t *m, uint32_t a0, uint32_t *s0, Mat *M, uint32_t gp) {
     }
 }
 
+volatile uint64_t g_skin_us;   /* (the perf report's tasks line: the skinning's time and calls) */
+volatile uint32_t g_skin_calls;
 static int s_orig = 0;   /* (IW_SKIN_CHECK: the recompiled code's run, its recursive calls included) */
 void F_00139150(CPU *restrict c, uint8_t *restrict m);
 
@@ -368,6 +370,9 @@ void hle_skin_tree(CPU *restrict c, uint8_t *restrict m) {
         return;
     }
 #endif
+    uint64_t t0 = rt_now_us();
     native(c, m);
+    g_skin_us += rt_now_us() - t0;
+    g_skin_calls++;
     IW_FN_LEAVE(c);
 }

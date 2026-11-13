@@ -33,18 +33,24 @@ static void done(CPU *c, int cmd, int result) {
     set_ret(c, 0);
 }
 
+/* the card's folder under the data folder: mc0, or IW_MC's (a test run with a card of its own, e.g. empty) */
+static const char *mc_dir(void) {
+    const char *e = getenv("IW_MC");
+    return e && *e ? e : "mc0";
+}
+
 static void host_path(char *out, size_t n, const char *name) {
     char p[256];
     if (name[0] == '/')
         snprintf(p, sizeof p, "%s", name);
     else
         snprintf(p, sizeof p, "%s%s%s", s_cwd, s_cwd[strlen(s_cwd) - 1] == '/' ? "" : "/", name);
-    snprintf(out, n, "%s/mc0%s", plat_data_dir(), p);
+    snprintf(out, n, "%s/%s%s", plat_data_dir(), mc_dir(), p);
 }
 
 static void ensure_root(void) {
     char p[512];
-    snprintf(p, sizeof p, "%s/mc0", plat_data_dir());
+    snprintf(p, sizeof p, "%s/%s", plat_data_dir(), mc_dir());
     mkdir(p, 0777);
 }
 
