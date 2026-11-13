@@ -2368,16 +2368,26 @@ int GsVu1_Report(char *buf, int n, double secs) {
        four at a time loop), for the comparison in one run */
     extern volatile uint32_t g_ab_mask;
     static int ab_bit = -1;
+    static uint32_t ab_bit2;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
         static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync", "dearly", "dshadow", "dmix"};
         ab_bit = 0;
-        for (int k = 0; e && k < 13; k++)
+        for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap"};   /* (g_ab_mask2) */
+        for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
+            if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }
-    uint32_t ab_was = g_ab_mask;
+    extern volatile uint32_t g_ab_mask2;
+    extern void plat_ab_apply(uint32_t mask2);
+    uint32_t ab_was = g_ab_mask, ab_was2 = g_ab_mask2;
     if (ab_bit)
         g_ab_mask ^= (uint32_t)ab_bit;
+    if (ab_bit2) {
+        g_ab_mask2 ^= ab_bit2;
+        plat_ab_apply(g_ab_mask2);
+    }
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;
     if (sHfpMode == 2)

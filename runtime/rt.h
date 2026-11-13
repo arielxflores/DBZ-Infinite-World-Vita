@@ -125,6 +125,7 @@ typedef struct PlatThread PlatThread;
 typedef struct PlatMutex PlatMutex;
 typedef struct PlatCond PlatCond;
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core);
+void plat_ab_apply(uint32_t mask2);   /* (IW_AB=gs0 / gsalone: the threads' cores as g_ab_mask2 says, Vita) */
 void plat_thread_pin(const char *role);   /* the calling thread onto the core for its role (Vita) */
 PlatMutex *plat_mutex_create(void);
 void plat_mutex_lock(PlatMutex *m);

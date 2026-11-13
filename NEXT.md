@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 night, build 136.
+Updated 2026-10-29 night, build 140.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,37 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Builds 137-140, r138a, r139a/b (2026-10-29 night)
+
+- Build 137: the sampled EE place kept per guest thread across a switch (r136a's "system calls 76%" was a resumed
+  thread running on with the blocked one's place).
+- Build 138: no catch-up blank while the game's main thread runs (it sets its flip flag before its frame's last
+  scratchpad transfers; a blank taken before their end handlers did not flip: 13-16 ms sleeps in r136a's traces).
+  r138a Plains IW_AB=vbdmac (both waits on / off): drawn 23.3 / 19.8 (r131a, the DMA-end wait alone: 20.8 / 18.3).
+- Build 139: the scratchpad's whole loads / saves lazy (hw.c g_spr_lazy_src): a fight's step swaps all 16 KB of it
+  out and in twice through two save areas (0x18b7d0 / 0x18b860: 0x4b64c0 / 0x4ba4c0, ch8 out, ch9 in) and nothing
+  else touches it (host: no CPU access to it in a fight, IW_SPR_CHECK=1 found no difference across a fight and its
+  menus). ch8 / ch9 went from 12-14 ms/s each to 0.5 on the Vita. The ee line has per-channel KB/s, a timed sample
+  of the safe points, and the slow memory path's accesses by region (none to the scratchpad; ~100k/s uncached RAM,
+  ~50k/s hardware registers).
+- r139a Plains IW_AB=vbdmac: 22.2 / 20.6; r139b Mountains IW_AB=vbdmac: 21.3 / 19.3 (r132b: 19.2 / 18.2). In
+  both the GS thread is now the limit: it waits 8-9% (sampled), the draw thread waits for it 18%. Yet its run
+  time (cpu line) is 52% of the time: ~40% of it runnable or blocked somewhere not marked. Core 3 is the system's
+  too (our threads there add up to ~69%): build 140's IW_AB=gs0 / gsswap / gsalone move it (or the sound / timer
+  threads) at run time.
+- Safe points on the Vita (r139a): the kernel's lock ~0.4 us, the delivery ~2 us of machinery plus ~1 us per guest
+  handler (1.5 a delivery), the reschedule ~0.3 us; ~6000 a second. Build 140: the DMA queue's two DMAC handlers
+  (0x13ba90, 0x13bc50) natively (kernel.c hle_dmah, IW_HLE_DMAH=0 / IW_AB=dmah; host IW_DMAH_CHECK=1: 524k
+  compared, none differ), and the handler scan only over the slots in use.
+- PAUSED here (21:30, the user asked to stop for the usage limit). Build 140's sources are committed but NOT built
+  for the Vita yet (iwcpu.h changed: the whole gen-usa rebuilds, ~30 min on this container's 2 cores). Next:
+  make vita (nofn), save build/elfs/iw-140.elf, upload as iw-vita-140.vpk (unique staged name, check the md5),
+  then queue Plains rounds: r140a IW_AB=gs0, r140b IW_AB=gsswap, r140c IW_AB=gsalone, r140d IW_AB=dmah
+  (queue/r123b.env.txt's pad sequence, secs 360). queue/r138b.hold is stale (build 138): leave it.
+- POST EXEC (2270e0, ~2 ms a step, every step) inclusive (host build/host-stk, -DIW_FN_STACK, IW_FNPROF_TASK):
+  AllAnimations_ 52%, Char_UpdateFootIK 15% (the IK solver 9%), stage collision 9%; the self time is flat (the
+  sine / cosine table lookup 0x127a10 7%, the VU0 math routines 0x136000-0x13d000 2-4% each).
 
 ## r131a, r132a/b, build 133 (2026-10-29 night)
 

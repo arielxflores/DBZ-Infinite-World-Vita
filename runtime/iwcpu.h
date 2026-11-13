@@ -58,6 +58,9 @@ typedef struct CPU {
     uint32_t depth;
     void *rt;           /* runtime per-thread data */
     uint32_t fn;        /* the recompiled function running now (IW_FNPROF: the game thread's profile, kernel.c) */
+#ifdef IW_FN_STACK
+    uint32_t fnsp, fnstk[64];   /* (host tests: the calls' stack, for the sampler's inclusive profile) */
+#endif
 } CPU;
 
 /* Where the game's time goes, on the Vita too: each function notes itself in c->fn on the way in and puts its
@@ -67,8 +70,14 @@ typedef struct CPU {
 #endif
 #ifdef IW_FNPROF
 /* (volatile: else GCC drops a leaf function's two stores, the second putting back what was there) */
+#ifdef IW_FN_STACK
+#define IW_FN_ENTER(c, a) uint32_t fnsave_ = (c)->fn; *(volatile uint32_t *)&(c)->fn = (a); \
+    do { uint32_t sp_ = (c)->fnsp; if (sp_ < 64) ((volatile uint32_t *)(c)->fnstk)[sp_] = (a); *(volatile uint32_t *)&(c)->fnsp = sp_ + 1; } while (0)
+#define IW_FN_LEAVE(c) (*(volatile uint32_t *)&(c)->fn = fnsave_, *(volatile uint32_t *)&(c)->fnsp = (c)->fnsp - 1)
+#else
 #define IW_FN_ENTER(c, a) uint32_t fnsave_ = (c)->fn; *(volatile uint32_t *)&(c)->fn = (a)
 #define IW_FN_LEAVE(c) (*(volatile uint32_t *)&(c)->fn = fnsave_)
+#endif
 #else
 #define IW_FN_ENTER(c, a) ((void)0)
 #define IW_FN_LEAVE(c) ((void)0)

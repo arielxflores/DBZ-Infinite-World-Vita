@@ -1835,6 +1835,7 @@ static void gq_flush(void) {
    asked for (for writing) a kilobyte ahead. IW_GQ_PREFETCH=0: not. */
 static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines are asked for up to */
 volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this period) */
+volatile uint32_t g_ab_mask2;  /* (the same, the names past the first 32) */
 static int s_gq_pfon = -1;
 static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */
     if (s_gq_pfon < 0)

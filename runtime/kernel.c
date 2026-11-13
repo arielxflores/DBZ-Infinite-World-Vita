@@ -264,16 +264,144 @@ static int block_current(void) {
 
 /* ------------------------------------------------------------------------------------------------ interrupts */
 
+/* ---- the game's DMA queue's two DMAC handlers natively (IW_HLE_DMAH=0: off; IW_AB=dmah). Every transfer of
+   channels 1, 2, 8 and 9 ends in an interrupt that runs both (~6000 a second in a fight, 1.5 us of guest code and
+   the kernel's lock twice around each on the Vita): 0x13ba90 (the queue's next transfer onto the channel that
+   ended, 0x13b920 starting it) and 0x13bc50 (the channel's pending owner made its owner). Done here, instruction for
+   instruction in effect; 0x13b920 is still the guest's when its checks (done here first, no side effects) say it
+   will start a transfer. ---- */
+static int s_hle_dmah = -1;
+static int s_nhandlers = 1;   /* (one past the highest handler slot used: the scan's end) */
+void F_0013b920(CPU *restrict c, uint8_t *restrict m);
+static int dmaq_can_start(uint32_t gp, uint32_t q, uint32_t ch) {   /* 0x13b920's checks before it starts one */
+    uint8_t *m = g_ram;
+    uint32_t qs = 0x4ac8c0u + 76u * q;
+    if ((int32_t)LH(m, qs + 4) <= 0) return 0;                        /* nothing queued */
+    if ((int32_t)LW(m, gp - 0x7520u + 4u * q) >= 0) return 0;          /* the queue's transfer still going */
+    uint32_t item = LW(m, gp - 0x76c0u + 4u * q) + LH(m, qs + 6) * 24u;
+    if (LW(m, item) != ch) return 0;                                   /* the next one is for another channel */
+    if ((int32_t)LB(m, 0x4ac850u + ch) != -1) return 0;                /* the channel spoken for */
+    return 1;
+}
+static uint32_t dmaq_start_locked(uint32_t gp, uint32_t q, uint32_t ch) {   /* 0x13b920(q, ch): ch, or -1 */
+    if (!dmaq_can_start(gp, q, ch))
+        return 0xffffffffu;
+    CPU *c = &s_irq_cpu;
+    c->r[4].w[0] = q; c->r[4].w[1] = 0;
+    c->r[5].w[0] = ch; c->r[5].w[1] = 0;
+    c->r[28].w[0] = gp; c->r[28].w[1] = 0;
+    c->r[29].w[0] = s_irq_stack_top; c->r[29].w[1] = 0;
+    plat_mutex_unlock(K);
+    EEW_PUSH(EEW_GUEST);
+    F_0013b920(c, g_ram);
+    EEW_POP();
+    plat_mutex_lock(K);
+    return c->r[2].w[0];
+}
+static void hle_dmah_ba90(uint32_t ch, uint32_t q, uint32_t gp) {
+    uint8_t *m = g_ram;
+    if ((int32_t)LW(m, gp - 0x7520u + 4u * q) < 0) {   /* the queue idle: its next one onto this channel */
+        if (dmaq_start_locked(gp, q, ch) != 0xffffffffu)
+            SB(m, 0x4ac850u + ch, q);
+    } else if ((int32_t)LB(m, 0x4ac840u + ch) == (int32_t)q) {   /* the queue's transfer on this channel ended */
+        SW(m, gp - 0x7520u + 4u * q, 0xffffffffu);
+        SB(m, 0x4ac840u + ch, 0xffu);
+        if (dmaq_start_locked(gp, q, ch) != 0xffffffffu)
+            SB(m, 0x4ac850u + ch, q);
+        else {
+            uint32_t qs = 0x4ac8c0u + 76u * q;
+            if ((int32_t)LH(m, qs + 4) > 0) {   /* the next one is for another channel: there if it is free */
+                uint32_t item = LW(m, gp - 0x76c0u + 4u * q) + LH(m, qs + 6) * 24u;
+                uint32_t ch2 = LW(m, item);
+                if ((int32_t)LB(m, 0x4ac840u + ch2) == -1 && dmaq_start_locked(gp, q, ch2) != 0xffffffffu)
+                    SB(m, 0x4ac840u + ch2, q);
+            }
+        }
+    }
+    s_int_enabled = 1;   /* (its ei) */
+}
+static void hle_dmah_bc50(uint32_t ch) {
+    uint8_t *m = g_ram;
+    SB(m, 0x4ac840u + ch, LB(m, 0x4ac850u + ch));
+    SB(m, 0x4ac850u + ch, 0xffu);
+    s_int_enabled = 1;
+}
+#ifndef PLATFORM_VITA
+/* (IW_DMAH_CHECK=1: where neither would start a transfer, the native one's writes against the guest's, from the same
+   state: the owner / pending bytes and the queues' current transfers) */
+static int s_dmah_check = -1;
+static uint32_t s_dmah_checked, s_dmah_bad;
+static void dmah_snap(uint32_t gp, uint8_t *b) {
+    memcpy(b, g_ram + 0x4ac840u, 32);
+    memcpy(b + 32, g_ram + ((gp - 0x7520u) & (IW_RAM_SIZE - 1u)), 64);
+}
+static void dmah_put(uint32_t gp, const uint8_t *b) {
+    memcpy(g_ram + 0x4ac840u, b, 32);
+    memcpy(g_ram + ((gp - 0x7520u) & (IW_RAM_SIZE - 1u)), b + 32, 64);
+}
+#endif
+static int hle_dmah(const Handler *h, int cause, uint32_t gp) {   /* 1: done natively */
+    if (s_hle_dmah < 0) {
+        s_hle_dmah = !(getenv("IW_HLE_DMAH") && atoi(getenv("IW_HLE_DMAH")) == 0);
+#ifndef PLATFORM_VITA
+        s_dmah_check = getenv("IW_DMAH_CHECK") && atoi(getenv("IW_DMAH_CHECK"));
+#endif
+    }
+    extern volatile uint32_t g_ab_mask2;
+    if (!s_hle_dmah || (g_ab_mask2 & 1u) || (h->func != 0x13ba90u && h->func != 0x13bc50u))
+        return 0;
+    uint32_t ch = (uint32_t)cause;
+#ifndef PLATFORM_VITA
+    if (s_dmah_check && h->func == 0x13ba90u) {
+        uint32_t q = h->arg, qs = 0x4ac8c0u + 76u * q;
+        int start = dmaq_can_start(gp, q, ch);
+        if (!start && (int32_t)LH(g_ram, qs + 4) > 0) {   /* (the other channel's case) */
+            uint32_t item = LW(g_ram, gp - 0x76c0u + 4u * q) + LH(g_ram, qs + 6) * 24u;
+            start = dmaq_can_start(gp, q, LW(g_ram, item)) || 1;   /* (not checked: it might start one) */
+        }
+        if (!start) {
+            uint8_t s0[96], sn[96], sg[96];
+            dmah_snap(gp, s0);
+            hle_dmah_ba90(ch, q, gp);
+            dmah_snap(gp, sn);
+            dmah_put(gp, s0);
+            uint32_t args[3] = {ch, q, 0};
+            s_irq_cpu.r[28].w[0] = gp; s_irq_cpu.r[28].w[1] = 0;
+            s_irq_cpu.r[29].w[0] = s_irq_stack_top; s_irq_cpu.r[29].w[1] = 0;
+            plat_mutex_unlock(K);
+            guest_call(&s_irq_cpu, h->func, 3, args);
+            plat_mutex_lock(K);
+            dmah_snap(gp, sg);
+            s_dmah_checked++;
+            if (memcmp(sn, sg, 96) && s_dmah_bad++ < 20)
+                rt_log("native DMA handler 13ba90(%u, %u) differs from the guest's", ch, q);
+            if ((s_dmah_checked & 0xFFFF) == 0)
+                rt_log("native DMA handlers: %u checked, %u differ", s_dmah_checked, s_dmah_bad);
+            return 1;
+        }
+    }
+#endif
+    if (h->func == 0x13bc50u)
+        hle_dmah_bc50(ch);
+    else
+        hle_dmah_ba90(ch, h->arg, gp);
+    return 1;
+}
+
 /* (the perf report: one safe point in 32 timed (the clock is a system call on the Vita, 0.7 us a read): the wait for
    the kernel's lock, the delivery, the guest handlers in it, the reschedule; those that switched threads apart) */
 static int s_irq_timed;
 volatile uint64_t g_irq_t[4];
 volatile uint32_t g_irq_tn, g_irq_th, g_irq_tsw;
 static void run_handlers_locked(int kind, int cause) {
-    for (int i = 0; i < MAX_HANDLERS; i++) {
+    for (int i = 0; i < s_nhandlers; i++) {
         Handler *h = &s_handlers[i];
         if (!h->used || !h->enabled || h->kind != kind || h->cause != cause)
             continue;
+        if (kind == 1 && hle_dmah(h, cause, h->gp ? h->gp : s_main_gp)) {
+            if (s_irq_timed) g_irq_th++;
+            continue;
+        }
         uint32_t args[3] = {(uint32_t)cause, h->arg, 0};
         s_irq_cpu.r[28].w[0] = h->gp ? h->gp : s_main_gp;
         s_irq_cpu.r[28].w[1] = 0;
@@ -1362,6 +1490,9 @@ static void thread_host(void *p) {
         c->r[28].w[0] = t->gp;
         c->r[29].w[0] = (t->stack + t->stack_size - 0x40) & ~15u;
         c->thread = (uint32_t)id;
+#ifdef IW_FN_STACK
+        c->fnsp = 0;
+#endif
         c->vf[0].f[3] = 1.0f;
         plat_mutex_unlock(K);
         g_ee_where = EEW_GUEST;
@@ -1406,6 +1537,7 @@ static int add_handler(int kind, int cause, uint32_t func, int next, uint32_t ar
     for (int i = 1; i < MAX_HANDLERS; i++) {
         if (!s_handlers[i].used) {
             s_handlers[i] = (Handler){1, kind, cause, func, arg, s_main_gp, 1};
+            if (i + 1 > s_nhandlers) s_nhandlers = i + 1;
             return i;
         }
     }
@@ -2159,6 +2291,26 @@ void kernel_init(void) {
 #if 1   /* (the GS / draw threads' places sampled with it: kept without IW_FNPROF too, the function part left out) */
 #define FNP_N 8192
 static uint32_t s_fnp_addr[FNP_N], s_fnp_cnt[FNP_N];
+#ifdef IW_FN_STACK
+static uint32_t s_fni_addr[FNP_N], s_fni_cnt[FNP_N], s_fni_total;
+static void fnprof_incl_report(void) {
+    if (!s_fni_total) return;
+    char buf[1800];
+    int o = snprintf(buf, sizeof buf, "inclusive profile: %u samples:", s_fni_total);
+    for (int r = 0; r < 60; r++) {
+        int best = -1;
+        for (int i = 0; i < FNP_N; i++)
+            if (s_fni_cnt[i] && (best < 0 || s_fni_cnt[i] > s_fni_cnt[best])) best = i;
+        if (best < 0 || o > (int)sizeof buf - 64) break;
+        o += snprintf(buf + o, sizeof buf - o, " %.1f%% %06x", s_fni_cnt[best] * 100.0 / s_fni_total, s_fni_addr[best]);
+        s_fni_cnt[best] = 0;
+    }
+    memset(s_fni_cnt, 0, sizeof s_fni_cnt);
+    memset(s_fni_addr, 0, sizeof s_fni_addr);
+    s_fni_total = 0;
+    rt_log("%s", buf);
+}
+#endif
 static void fnprof_report(uint32_t total, uint32_t other) {
     static const char *fn[2048];
     static uint32_t fc[2048];
@@ -2302,6 +2454,25 @@ static void fnprof_thread(void *arg) {
         if (0) {
 #endif
             uint32_t a = s_threads[cur].cpu.fn;
+#ifdef IW_FN_STACK
+            {   /* (inclusive: each function on the calls' stack once) */
+                CPU *sc = &s_threads[cur].cpu;
+                uint32_t sp = sc->fnsp, seen[64];
+                int ns = 0;
+                if (sp > 64) sp = 64;
+                for (uint32_t i = 0; i < sp; i++) {
+                    uint32_t f = sc->fnstk[i];
+                    int dup = 0;
+                    for (int k = 0; k < ns; k++) if (seen[k] == f) { dup = 1; break; }
+                    if (dup) continue;
+                    seen[ns++] = f;
+                    uint32_t hh = (f * 2654435761u) >> 19;
+                    for (int k = 0; k < 32; k++, hh = (hh + 1) & (FNP_N - 1))
+                        if (s_fni_addr[hh] == f || s_fni_cnt[hh] == 0) { s_fni_addr[hh] = f; s_fni_cnt[hh]++; break; }
+                }
+                s_fni_total++;
+            }
+#endif
             uint32_t h = (a * 2654435761u) >> 19;
             for (int k = 0; k < 32; k++, h = (h + 1) & (FNP_N - 1)) {
                 if (s_fnp_addr[h] == a || s_fnp_cnt[h] == 0) {
@@ -2314,6 +2485,9 @@ static void fnprof_thread(void *arg) {
         uint64_t now = rt_now_us();
         if (now - last >= 10000000) {
             fnprof_report(total, 0);
+#ifdef IW_FN_STACK
+            fnprof_incl_report();
+#endif
             where_report();
             total = 0;
             last = now;

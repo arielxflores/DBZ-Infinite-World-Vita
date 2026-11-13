@@ -117,6 +117,31 @@ int plat_cpu_report(char *buf, int n, uint64_t wall_us) {
     return k;
 }
 
+/* (IW_AB=gs0: the GS thread on core 0, beside the render thread, every other period; IW_AB=gsalone: the sound,
+   timer and screen threads there instead. The fourth core is the system's too: in r139a the GS thread ran 52% of
+   the time, waited 8%, and core 3's threads of ours added up to 69%) */
+static void set_core(const char *name, int mask) {
+    for (int i = 0; i < s_nthr; i++)
+        if (!strcmp(s_thr[i].name, name))
+            sceKernelChangeThreadCpuAffinityMask(s_thr[i].id, mask);
+}
+void plat_ab_apply(uint32_t mask2) {
+    static uint32_t last;
+    uint32_t ch = mask2 ^ last;
+    last = mask2;
+    if (ch & 2u)
+        set_core("gs", (mask2 & 2u) ? SCE_KERNEL_CPU_MASK_USER_0 : role_mask("gs"));
+    if ((ch & 8u) && core3_ok()) {   /* (IW_AB=gsswap: the GS thread on core 0, the render thread on the fourth) */
+        set_core("gs", (mask2 & 8u) ? SCE_KERNEL_CPU_MASK_USER_0 : role_mask("gs"));
+        set_core("render", (mask2 & 8u) ? CPU_MASK_USER_3 : role_mask("render"));
+    }
+    if (ch & 4u) {
+        static const char *const nm[] = {"audio", "mvaudio", "vsync", "ipu", "timer", "screen", "prof"};
+        for (int i = 0; i < (int)(sizeof nm / sizeof nm[0]); i++)
+            set_core(nm[i], (mask2 & 4u) ? SCE_KERNEL_CPU_MASK_USER_0 : role_mask(nm[i]));
+    }
+}
+
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core) {
     PlatThread *t = calloc(1, sizeof *t);
     t->fn = fn;
