@@ -96,7 +96,10 @@ int gs_ref_vif1(const uint32_t *w, uint32_t n) {
         return 0;
     ref_frame_check();
     s_ref_drawn = 1;
+    int was = g_perf_where;
+    g_perf_where = PERF_GS;
     GsRef_Vif1(w, n);
+    g_perf_where = was;
     return 1;
 }
 #else
@@ -118,7 +121,10 @@ void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path) {
     if (s_ref) {
         ref_frame_check();
         s_ref_drawn = 1;
+        int was = g_perf_where;
+        g_perf_where = PERF_GS;
         GsRef_Gif(data, qwc);
+        g_perf_where = was;
     }
 #endif
     uint32_t i = 0;

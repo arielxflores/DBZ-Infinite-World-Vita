@@ -45,6 +45,11 @@ void kernel_raise_dmac(int ch);
 void kernel_queue_cb(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2);   /* run a guest function in interrupt context */
 CPU *kernel_current(void);
 uint64_t rt_now_us(void);
+/* performance sampling: what the EE (guest) thread is doing, sampled by the timer thread; GPU-side counts */
+enum { PERF_GAME, PERF_GS, PERF_VU1, PERF_GPUWAIT, PERF_N };
+extern volatile int g_perf_where;
+extern volatile uint32_t g_perf_pictures, g_perf_lists;
+extern volatile uint64_t g_perf_render_us;
 void kernel_idle_wait_us(uint32_t us);
 extern uint32_t g_frame_count;
 

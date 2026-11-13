@@ -304,10 +304,45 @@ void kernel_vblank(int start) {
     kernel_raise_intc(start ? 2 : 3);
 }
 
-/* the timer thread: VBLANK start / end at the PAL rate, alarms; runs handlers when the EE is idle */
+volatile int g_perf_where;
+volatile uint32_t g_perf_pictures, g_perf_lists;
+volatile uint64_t g_perf_render_us;
+
+/* every 5 seconds: what the EE thread did (sampled each time the timer thread wakes) and what the GPU side did */
+static void perf_sample(void) {
+    static uint32_t n[PERF_N + 1], vbl0, pic0, lists0;
+    static uint64_t t0, r0;
+    n[s_current ? g_perf_where & 3 : PERF_N]++;
+    uint64_t now = rt_now_us();
+    if (!t0) {
+        t0 = now;
+        vbl0 = g_frame_count;
+        return;
+    }
+    if (now - t0 < 5000000)
+        return;
+    double s = (double)(now - t0) / 1e6;
+    uint32_t tot = 0;
+    for (int i = 0; i <= PERF_N; i++)
+        tot += n[i];
+    if (!tot)
+        tot = 1;
+    rt_log("perf: %.1f vblanks/s, %.1f pictures/s, %.1f lists/s | EE thread: game %u%%, GS %u%%, VU1 %u%%, waiting for the GPU %u%%, idle %u%% | render thread busy %u%%",
+           (g_frame_count - vbl0) / s, (g_perf_pictures - pic0) / s, (g_perf_lists - lists0) / s,
+           n[PERF_GAME] * 100 / tot, n[PERF_GS] * 100 / tot, n[PERF_VU1] * 100 / tot, n[PERF_GPUWAIT] * 100 / tot,
+           n[PERF_N] * 100 / tot, (unsigned)((g_perf_render_us - r0) / 10000 / s));
+    memset(n, 0, sizeof n);
+    t0 = now;
+    vbl0 = g_frame_count;
+    pic0 = g_perf_pictures;
+    lists0 = g_perf_lists;
+    r0 = g_perf_render_us;
+}
+
+/* the timer thread: VBLANK start / end at the video rate (59.94 Hz NTSC, 50 Hz PAL), alarms; runs handlers when the EE is idle */
 static void timer_thread(void *arg) {
     (void)arg;
-    const uint64_t period = 20000;   /* 50 Hz */
+    const uint64_t period = IW_NTSC ? 16683 : 20000;
     uint64_t next = rt_now_us() + period;
     int phase = 0;
     for (;;) {
@@ -328,6 +363,7 @@ static void timer_thread(void *arg) {
             if (rt_now_us() > next + 100000)
                 next = rt_now_us() + 1000;   /* we were stopped (debugger): do not catch up */
         }
+        perf_sample();
         plat_mutex_lock(K);
         if (alarm_due())
             iw_pending = 1;

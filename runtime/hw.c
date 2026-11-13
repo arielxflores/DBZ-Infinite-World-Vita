@@ -5,6 +5,7 @@
  */
 #include <string.h>
 #include "rt.h"
+#include "target.h"
 
 uint32_t g_intc_stat, g_intc_mask;
 
@@ -28,7 +29,7 @@ static uint32_t timer_count(int n) {
     case 0: ticks = us * 147456ull / 1000ull; break;           /* BUSCLK 147.456 MHz */
     case 1: ticks = us * 147456ull / 16000ull; break;
     case 2: ticks = us * 147456ull / 256000ull; break;
-    default: ticks = us * 15625ull / 1000000ull; break;        /* HBLANK, PAL */
+    default: ticks = us * (IW_NTSC ? 15734ull : 15625ull) / 1000000ull; break;   /* HBLANK */
     }
     if (!(mode & 0x80))
         ticks = 0;   /* not counting */

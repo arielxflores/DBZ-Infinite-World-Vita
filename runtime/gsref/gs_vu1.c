@@ -822,7 +822,13 @@ void GsVu1_Call(int addr) {
             return;
         }
     }
-    run(addr < 0 ? vu.pc : (uint32_t)addr);
+    {
+        extern volatile int g_perf_where;
+        int was = g_perf_where;
+        g_perf_where = 2;   /* PERF_VU1 */
+        run(addr < 0 ? vu.pc : (uint32_t)addr);
+        g_perf_where = was;
+    }
 }
 
 void GsVu1_FrameEnd(void) {

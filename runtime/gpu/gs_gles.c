@@ -27,6 +27,9 @@
 #endif
 
 void rt_log(const char *fmt, ...);
+uint64_t rt_now_us(void);
+extern volatile uint32_t g_perf_pictures, g_perf_lists;
+extern volatile uint64_t g_perf_render_us;
 extern uint32_t gs_priv_read32(uint32_t a);
 void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32_t *out);
 int plat_gl_init(void);                     /* the GL context, current on the calling thread */
@@ -75,6 +78,7 @@ typedef struct List {
     uint32_t nop, cap_op;
     uint32_t disp_fbp, disp_fbw, disp_w, disp_h, disp_dbx, disp_dby;
     int has_display;
+    int present;             /* show the display buffer after this list (it was drawn into) */
 } List;
 
 static List s_lists[2];
@@ -751,33 +755,62 @@ static void draw_list(List *L) {
     }
 }
 
-/* the frame buffer on screen: 4:3 in the middle of the screen, upside down (GS row 0 is at the bottom of the target) */
+/* The frame buffer on screen: 4:3 in the middle of the screen, upside down (GS row 0 is at the bottom of the
+   target). The picture of the last list that completed one is kept (s_shown) and shown again after lists that did
+   not: the display is swapped after every list (vitaGL frees a frame's buffers at the swap). */
+static GLuint s_shown_tex, s_shown_fbo;
+static int s_shown_ok;
+static uint32_t s_shown_h = 448;
+
+static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1) {
+    float q[] = {x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1};
+    glUseProgram(s_blit_prog);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glDisableVertexAttribArray(2);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 static void present(List *L) {
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, s_screen_w, s_screen_h);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
-    RTgt *t = L->has_display ? rtarget(L->disp_fbp, 0, 0) : NULL;
+    if (!s_shown_tex) {
+        glGenTextures(1, &s_shown_tex);
+        glBindTexture(GL_TEXTURE_2D, s_shown_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 640, 512, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &s_shown_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_shown_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_shown_tex, 0);
+    }
+    RTgt *t = L->has_display && L->present ? rtarget(L->disp_fbp, 0, 0) : NULL;
     if (t) {
-        float dw = (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
+        /* the new picture into s_shown, the same way up as the target */
+        glBindFramebuffer(GL_FRAMEBUFFER, s_shown_fbo);
+        glViewport(0, 0, 640, 512);
         float u0 = (float)L->disp_dbx / (float)t->w, u1 = (float)(L->disp_dbx + L->disp_w) / (float)t->w;
         float v0 = (float)L->disp_dby / (float)t->h, v1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
-        float q[] = {-dw, 1, u0, v0, dw, 1, u1, v0, -dw, -1, u0, v1, dw, -1, u1, v1};
-        glUseProgram(s_blit_prog);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glBindTexture(GL_TEXTURE_2D, t->tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glDisableVertexAttribArray(2);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
-        glEnableVertexAttribArray(0);
-        glEnableVertexAttribArray(1);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        float h = (float)L->disp_h / 512.0f * 2.0f - 1.0f;
+        blit(t->tex, -1, 1, -1, h, u0, u1, v0, v1);
+        s_shown_ok = 1;
+        s_shown_h = L->disp_h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, s_screen_w, s_screen_h);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (s_shown_ok) {
+        float dw = (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
+        blit(s_shown_tex, -dw, dw, 1, -1, 0, 1, 0, (float)s_shown_h / 512.0f);
     }
     plat_gl_present(s_screen_w, s_screen_h);
 }
@@ -841,6 +874,7 @@ static void *render_thread(void *arg) {
         s_busy = 1;
         pthread_mutex_unlock(&s_mx);
         List *L = &s_lists[idx];
+        uint64_t t0 = rt_now_us();
         to_clip(L);
         draw_list(L);
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
@@ -868,6 +902,10 @@ static void *render_thread(void *arg) {
                        L->v[i].s, L->v[i].t, L->v[i].q, L->v[i].r, L->v[i].g, L->v[i].b, L->v[i].a);
         }
         present(L);
+        g_perf_render_us += rt_now_us() - t0;
+        g_perf_lists++;
+        if (L->present && L->has_display)
+            g_perf_pictures++;
         for (uint32_t i = 0; i < L->nop; i++)
             free(L->op[i].pixels);
         L->nv = L->nst = L->nop = 0;
@@ -892,6 +930,8 @@ int GsGpu_Init(void) {
     return 1;
 }
 
+static uint32_t s_last_disp_fbp = ~0u;
+
 /* the end of a frame on the game thread: hand the list over (waiting for the previous one to be drawn) */
 void GsGpu_FrameEnd(void) {
     if (!s_ready)
@@ -910,10 +950,24 @@ void GsGpu_FrameEnd(void) {
     L->disp_h = (uint32_t)(((display >> 44) & 0x7FF) + 1) / magv;
     if (L->disp_w == 0 || L->disp_w > 640) L->disp_w = 640;
     if (L->disp_h == 0 || L->disp_h > 512) L->disp_h = 448;
+    /* The picture goes up only when this list drew into the displayed buffer (the game ends its frame by copying
+       its picture there, or flips DISPFB to a buffer it drew). A list cut at a vertical blank in the middle of a
+       frame (the game is slower than the display) leaves the screen as it was, so half-drawn frames never show. */
+    int drew = L->disp_fbp != s_last_disp_fbp;
+    for (uint32_t i = 0; i < L->nst && !drew; i++)
+        drew = L->st[i].fbp == L->disp_fbp;
+    for (uint32_t i = 0; i < L->nop && !drew; i++)
+        drew = L->op[i].kind == OP_COPY_TO_TARGET && (uint32_t)L->op[i].slot == L->disp_fbp;
+    s_last_disp_fbp = L->disp_fbp;
     L->has_display = target_find(L->disp_fbp) >= 0;
+    L->present = drew;
+    extern volatile int g_perf_where;
+    int was = g_perf_where;
+    g_perf_where = 3;   /* PERF_GPUWAIT */
     pthread_mutex_lock(&s_mx);
     while (s_pending >= 0)
         pthread_cond_wait(&s_cv, &s_mx);
+    g_perf_where = was;
     s_pending = s_fill;
     s_fill ^= 1;
     pthread_cond_broadcast(&s_cv);
