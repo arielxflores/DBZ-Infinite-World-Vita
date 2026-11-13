@@ -63,6 +63,21 @@ void plat_sleep_us(uint32_t us);
 extern volatile uint32_t g_perf_pictures, g_perf_lists;
 extern volatile uint64_t g_perf_render_us;
 extern uint32_t gs_priv_read32(uint32_t a);
+extern uint32_t g_frame_count;
+extern volatile uint32_t g_task_steps;
+static uint32_t area_clock(void) {   /* (IW_GPU_AREA_VB's clock: IW_CLOCK_STEPS=1, the game's logic steps) */
+    static int steps = -1;
+    if (steps < 0) steps = getenv("IW_CLOCK_STEPS") != NULL;
+    return steps ? g_task_steps : g_frame_count;
+}
+static int s_area_every = -2, s_area_vlo, s_area_vhi;   /* IW_GPU_AREA=n, IW_GPU_AREA_VB=lo-hi: only lists drawn then */
+static int area_every(void) {
+    if (s_area_every == -2) {
+        s_area_every = getenv("IW_GPU_AREA") ? atoi(getenv("IW_GPU_AREA")) : 0;
+        if (getenv("IW_GPU_AREA_VB")) sscanf(getenv("IW_GPU_AREA_VB"), "%d-%d", &s_area_vlo, &s_area_vhi);
+    }
+    return s_area_every;
+}
 void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32_t *out);
 int plat_gl_init(void);                     /* the GL context, current on the calling thread */
 void plat_gl_present(int w, int h);         /* the default framebuffer (w x h) is complete */
@@ -444,6 +459,8 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->slot = free_slot;
     o->w = tw;
     o->h = th;
+    o->x = tbp | (psm << 16);   /* (IW_GPU_AREA's log) */
+    o->y = cbp;
     o->pixels = malloc((size_t)tw * th * 4);
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
     gGpuTexDecodes++;
@@ -2394,8 +2411,7 @@ static void prof_presented(void) {
    layer at alpha 0 (blended by its alpha) was still drawn over the whole screen, six of its twenty-odd layers at
    times. Left out when nothing else could tell: no alpha test; its alpha (which the GPU writes into the target) read
    by nothing after it in the list (no blend by the destination's alpha on that target, no draw from it with the
-   texture's alpha); its depth (if it writes depth) passed by every later depth-tested draw on that target anyway.
-   IW_NOOP_DRAWS=0: drawn. ---- */
+   texture's alpha); no depth written. IW_NOOP_DRAWS=0: drawn. ---- */
 volatile uint32_t g_rt_noop;
 static int noop_draw(const List *L, uint32_t i) {
     static int on = -1;
@@ -2408,7 +2424,6 @@ static int noop_draw(const List *L, uint32_t i) {
     if (!d->abe || d->ate || d->bd != 1)
         return 0;
     uint32_t n = o->indexed ? o->icount : o->count;
-    float zmax = -1e30f;
     if (d->ba != d->bb) {   /* (A - B) * C + Cd: C must be 0 */
         if (d->bc == 2) {
             if (d->fix != 0)
@@ -2423,10 +2438,15 @@ static int noop_draw(const List *L, uint32_t i) {
         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
         if (d->ba != d->bb && d->bc == 0 && v->a != 0)
             return 0;
-        if (v->z > zmax)
-            zmax = v->z;
     }
     int writes_z = !d->zmsk, writes_a = !d->mask_a;
+    /* one that writes depth is drawn: the game clears depth with such a draw (the whole screen at depth 0, ALWAYS:
+       character select's, which lets the wheels drawn after it pass where a sky band had left its depth; stage
+       select's, between its layers). Left out, the later draws are tested against the old depth, and a draw in a
+       later list cannot be looked at from here (a frame cut in two at a vertical blank: stage select's ring and
+       pictures gone for a picture after each change of stage, as the new stage's pictures were decoded). */
+    if (writes_z)
+        return 0;
     int tgt = -2 - (int)d->fbp;
     for (uint32_t j = i + 1; j < L->nop; j++) {
         const Op *oj = &L->op[j];
@@ -2441,19 +2461,6 @@ static int noop_draw(const List *L, uint32_t i) {
             continue;
         if (writes_a && dj->abe && dj->bc == 1)
             return 0;   /* (its alpha read by a blend) */
-        if (writes_z && dj->ztst != 1) {
-            if (oj->hv)
-                return 0;
-            uint32_t nj = oj->indexed ? oj->icount : oj->count;
-            float zmin = 1e30f;
-            for (uint32_t k = 0; k < nj; k++) {
-                const V *v = oj->indexed ? &L->v[L->ix[oj->ifirst + k]] : &L->v[oj->first + k];
-                if (v->z < zmin)
-                    zmin = v->z;
-            }
-            if (!((dj->ztst == 2 && zmin >= zmax) || (dj->ztst == 3 && zmin > zmax)))
-                return 0;
-        }
     }
     return 1;
 }
@@ -2506,6 +2513,14 @@ static void draw_list(List *L) {
             }
             gc_tex((GLuint)s_slot_tex[o->slot]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
+#ifndef PLATFORM_VITA
+            if (area_every() > 0 && s_area_vhi && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi) {
+                uint32_t a0 = 0, hh = 2166136261u;
+                for (uint32_t k = 0; k < o->w * o->h; k++) { a0 += (o->pixels[k] >> 24) == 0; hh = (hh ^ o->pixels[k]) * 16777619u; }
+                rt_log("area: list %u op %u: upload slot %d %ux%u tbp %04x psm %02x cbp %04x, %u pixels alpha 0, hash %08x",
+                       s_rframe, i, o->slot, o->w, o->h, o->x & 0xffff, o->x >> 16, o->y, a0, hh);
+            }
+#endif
             cur_state = ~0u;
             g_rt_opx_us += rt_now_us() - tx0;
             continue;
@@ -2763,10 +2778,19 @@ static void draw_list(List *L) {
         DRAW_OP();
         prof_op_done(i);
         {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
-            static int every = -2;
-            if (every == -2)
-                every = getenv("IW_GPU_AREA") ? atoi(getenv("IW_GPU_AREA")) : 0;
-            if (every > 0 && s_rframe % (unsigned)every == 0 && !o->hv) {
+            int every = area_every(), vlo = s_area_vlo, vhi = s_area_vhi;
+            if (every > 0 && s_rframe % (unsigned)every == 0 && o->hv && vhi &&
+                (int)area_clock() >= vlo && (int)area_clock() <= vhi)
+                rt_log("area: list %u op %u: hv%u fbp %03x tex %d count %u icount %u%s abe %u (%u%u%u%u) z %u/%u ate %u/%u/%u/%u tcc %u tfx %u cull %u zs %.6f",
+                       s_rframe, i, o->hv, d->fbp, d->tex, o->count, o->icount, o->indexed ? " indexed" : "", d->abe, d->ba, d->bb, d->bc,
+                       d->bd, d->ztst, d->zmsk, d->ate, d->atst, d->aref, d->afail, d->tcc, d->tfx, o->cull, o->zs);
+            if (every > 0 && s_rframe % (unsigned)every == 0 && !o->hv &&
+                (!vhi || ((int)area_clock() >= vlo && (int)area_clock() <= vhi))) {
+                static unsigned said = ~0u;
+                if (said != s_rframe) {
+                    said = s_rframe;
+                    rt_log("area: list %u at vb %u step %u, %u ops", s_rframe, g_frame_count, g_task_steps, L->nop);
+                }
                 float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e30f, z1 = -1e30f;
                 uint32_t n = o->indexed ? o->icount : o->count, a1 = 0;
                 for (uint32_t k = 0; k < n; k++) {

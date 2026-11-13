@@ -140,8 +140,23 @@ uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
     gs_drain();   /* the GS must have done everything queued before */
     gs_stage_drain();
     g_gs_readbacks++;
-    g_gs_drain_us += rt_now_us() - t0;
+    uint64_t t1 = rt_now_us();
+    g_gs_drain_us += t1 - t0;
     uint32_t n = GsRef_ReadImage(dst, bytes);
+#ifndef PLATFORM_VITA
+    {   /* IW_RB_LOG=1 (PC): each read back that waited: what it read, the waits, the task running */
+        static int lg = -1;
+        if (lg < 0) lg = getenv("IW_RB_LOG") != NULL;
+        if (lg) {
+            extern volatile uint32_t g_task_steps;
+            extern uint32_t g_cur_task;
+            RbTrx *t = &g_rb_trx;
+            rt_log("readback: %u bytes, bitbltbuf %llx trxpos %llx trxreg %llx (seq %u active %u), drain %llu us read %llu us, step %u task %06x dec %d",
+                   bytes, (unsigned long long)t->bitbltbuf, (unsigned long long)t->trxpos, (unsigned long long)t->trxreg, t->seq,
+                   t->active, (unsigned long long)(t1 - t0), (unsigned long long)(rt_now_us() - t1), g_task_steps, g_cur_task, g_dec_active);
+        }
+    }
+#endif
 #else
     uint32_t n = 0;
 #endif

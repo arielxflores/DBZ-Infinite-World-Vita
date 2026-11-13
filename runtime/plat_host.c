@@ -302,8 +302,13 @@ void plat_gl_present(int w, int h) {
             vlo = 0; vhi = 0;
             if (e) sscanf(e, "%d-%d", &vlo, &vhi);
         }
-        if (vhi > 0)
-            dump = every > 0 && count % every == 0 && (int)g_frame_count >= vlo && (int)g_frame_count <= vhi;
+        if (vhi > 0) {   /* (IW_CLOCK_STEPS=1: by the game's logic steps instead, the same from run to run) */
+            extern volatile uint32_t g_task_steps;
+            static int steps = -1;
+            if (steps < 0) steps = getenv("IW_CLOCK_STEPS") != NULL;
+            int clk = steps ? (int)g_task_steps : (int)g_frame_count;
+            dump = every > 0 && count % every == 0 && clk >= vlo && clk <= vhi;
+        }
     }
     count++;
     if (latest && count % 10 == 0)
@@ -329,7 +334,7 @@ void plat_gl_present(int w, int h) {
     if (dump == 2)
         snprintf(name, sizeof name, "shots/latest.tmp");
     else
-        snprintf(name, sizeof name, "shots/gpu_%05u.ppm", g_frame_count);
+        snprintf(name, sizeof name, "shots/gpu_%05u.ppm", getenv("IW_CLOCK_STEPS") ? ({ extern volatile uint32_t g_task_steps; g_task_steps; }) : g_frame_count);
     FILE *f = fopen(name, "wb");
     if (f) {
         fprintf(f, "P6\n%d %d\n255\n", w, h);
