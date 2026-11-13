@@ -15,6 +15,7 @@
  * frequency and returns them as it goes, and the DTX answers carry the returned chunks back.
  */
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "rt.h"
 
@@ -300,12 +301,106 @@ static int16_t sj_next(int s, const uint8_t *io) {
     return v;
 }
 
+/* (the source at the output rate, primed, its phase 0: each output frame takes one sample of each channel and plays
+   the one before it (prev), as the general loop does with these values (prev + (cur - prev) * 0 is prev exactly).
+   Runs inside the channels' current chunks without sj_has / sj_next for each sample; the chunks' ends through them.
+   The host's audio thread spent a third of the GS thread's instructions mixing, and on the Vita the two share a
+   core. Returns the frames done (the rest, from an underrun on, as the general loop would) */
+static int cri_mix_unit(Rna *r, int32_t *acc, int frames, const uint8_t *io, const float *gl, const float *gr) {
+    int nch = r->active, f = 0;
+    while (f < frames) {
+        int run = frames - f;
+        for (int c = 0; c < nch; c++) {
+            if (!sj_has(r->sj[c]))
+                return f;   /* (the general loop's underrun: from this frame) */
+            IopSj *q = &s_sj[r->sj[c]];
+            Chunk *ck = &q->q[q->head];
+            int left = ck->len > ck->pos ? (int)((ck->len - ck->pos) / 2u) : 1;
+            if (left < 1) left = 1;
+            if (left < run) run = left;
+        }
+        int n = run - 1;   /* (frames whose samples lie inside every channel's chunk, short of its last one) */
+        if (n > 0) {
+            for (int c = 0; c < nch; c++) {
+                IopSj *q = &s_sj[r->sj[c]];
+                Chunk *ck = &q->q[q->head];
+                const uint8_t *src = io + ck->addr + ck->pos;
+                int16_t prev = r->cur[c], last = r->prev[c];
+                float g0 = gl[c], g1 = gr[c];
+                int32_t *a = acc + f * 2;
+                for (int k = 0; k < n; k++) {
+                    int16_t v;
+                    memcpy(&v, src + 2 * k, 2);
+                    float sm = (float)prev;
+                    a[2 * k] += (int32_t)(sm * g0);
+                    a[2 * k + 1] += (int32_t)(sm * g1);
+                    last = prev;
+                    prev = v;
+                }
+                ck->pos += 2u * (uint32_t)n;
+                r->prev[c] = last;
+                r->cur[c] = prev;
+            }
+            f += n;
+        }
+        /* one frame as the general loop does it (a chunk may end with it) */
+        for (int c = 0; c < nch; c++) {
+            r->prev[c] = r->cur[c];
+            r->cur[c] = sj_next(r->sj[c], io);
+        }
+        for (int c = 0; c < nch; c++) {
+            float sm = (float)r->prev[c];
+            acc[f * 2] += (int32_t)(sm * gl[c]);
+            acc[f * 2 + 1] += (int32_t)(sm * gr[c]);
+        }
+        f++;
+    }
+    return f;
+}
+
 /* adds `frames` stereo frames at the output rate to acc */
+static int s_cri_fast = -1;
+static uint64_t s_fast_frames;   /* (the check's log: frames mixed the fast way) */
+static void cri_mix_locked(int32_t *acc, int frames, int fast);
 void cri_mix(int32_t *acc, int frames) {
     if (!s_lock)
         return;
-    const uint8_t *io = iop_ram();
+    if (s_cri_fast < 0)
+        s_cri_fast = !(getenv("IW_CRI_FAST") && atoi(getenv("IW_CRI_FAST")) == 0);
     plat_mutex_lock(s_lock);
+#ifndef PLATFORM_VITA
+    static int chk = -1;
+    if (chk < 0) chk = getenv("IW_CRI_CHECK") != NULL;
+    if (chk && s_cri_fast && frames <= 4096) {   /* (PC: both ways from the same state, compared) */
+        static IopSj sj0[32], sj1[32];
+        static Rna rn0[16], rn1[16];
+        static Ret rt0[1024], rt1[1024];
+        static int32_t a0[8192], a1[8192];
+        static uint64_t n_, bad;
+        int nr0 = s_nret, nr1;
+        memcpy(sj0, s_sj, sizeof s_sj); memcpy(rn0, s_rna, sizeof s_rna); memcpy(rt0, s_ret, sizeof s_ret);
+        memcpy(a0, acc, (size_t)frames * 8);
+        cri_mix_locked(a0, frames, 0);
+        memcpy(sj1, s_sj, sizeof s_sj); memcpy(rn1, s_rna, sizeof s_rna); memcpy(rt1, s_ret, sizeof s_ret); nr1 = s_nret;
+        memcpy(s_sj, sj0, sizeof s_sj); memcpy(s_rna, rn0, sizeof s_rna); memcpy(s_ret, rt0, sizeof s_ret); s_nret = nr0;
+        memcpy(a1, acc, (size_t)frames * 8);
+        cri_mix_locked(acc, frames, 1);
+        n_++;
+        if (memcmp(acc, a0, (size_t)frames * 8) || memcmp(s_sj, sj1, sizeof s_sj) || memcmp(s_rna, rn1, sizeof s_rna) || s_nret != nr1 ||
+            memcmp(s_ret, rt1, sizeof s_ret)) {
+            if (bad++ < 20) rt_log("cri mix check: the fast mix differs (call %llu, %d frames)", (unsigned long long)n_, frames);
+        }
+        if ((n_ & 4095) == 0) rt_log("cri mix check: %llu calls, %llu differ, %llu frames the fast way", (unsigned long long)n_, (unsigned long long)bad,
+                                     (unsigned long long)s_fast_frames);
+        plat_mutex_unlock(s_lock);
+        return;
+    }
+#endif
+    cri_mix_locked(acc, frames, s_cri_fast);
+    plat_mutex_unlock(s_lock);
+}
+static void cri_mix_locked(int32_t *acc, int frames, int fast) {
+    const uint8_t *io = iop_ram();
     for (int i = 0; i < 16; i++) {
         Rna *r = &s_rna[i];
         if (!r->used || !r->play || r->pause || r->active < 1)
@@ -321,7 +416,17 @@ void cri_mix(int32_t *acc, int frames) {
             gr[c] = sinf(ang) * g;
             if (nch == 1) { gl[c] = gr[c] = g; }
         }
-        for (int f = 0; f < frames; f++) {
+        int f0 = 0;
+        if (fast && r->primed && r->phase == 1.0f && step == 1.0f && nch <= 2) {
+            /* (at the output rate: the loop below leaves phase at 1.0 after each frame) */
+            f0 = cri_mix_unit(r, acc, frames, io, gl, gr);
+            s_fast_frames += (uint64_t)f0;
+            r->phase = 1.0f;
+            if (f0 < frames)
+                goto underrun;
+            continue;
+        }
+        for (int f = f0; f < frames; f++) {
             while (!r->primed || r->phase >= 1.0f) {
                 int ok = 1;
                 for (int c = 0; c < nch; c++)
@@ -353,7 +458,6 @@ underrun:
         r->underruns++;
     }
     s_frames_played += (uint64_t)frames;
-    plat_mutex_unlock(s_lock);
 }
 
 void cri_set_out_rate(uint32_t rate) { s_out_rate = rate; }
