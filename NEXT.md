@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 188.
+Updated 2026-11-13, build 189.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,28 @@ Updated 2026-11-13, build 188.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 189 (2026-11-13): "Controls" everywhere it said "Controller"; the GS thread below the shell
+
+iw-vita-189c.vpk (md5 721d2718), iw-vita-189p.vpk (IW_PLAY, md5 492c91b3), iw-vita-189m.vpk (+ 4x multisampling, md5
+a43cf9ec), APP_VER 01.89.
+Rounds r189a-k = r188a-k on 189c (r188 superseded).
+
+- The user (188n): the quick menu and the LiveArea worked in a fight, again and again; but the fight's music stopped
+  and started now and then: with the fourth core left to the system the sound's disc reads (cdio) shared core 0
+  with the render and GS threads. So the fourth core stays ours, the GS thread on it at priority 191, the lowest
+  (188q's way, now the default; IW_GS_PRIO=n for tests): the shell's threads there take the core when they have
+  work. 188n / 188q not built again.
+- The user: "Controls" also in the Options' list, the Controller page's header and Pan's Config. Type A / Type B
+  lines ("Set the controls / configuration to Type A." / "B."). tools/replace/controls.py makes them all now
+  (word_s: the list (8-bit 208 x 200, left-aligned), the header (4-bit 216 x 104: a black outline of 3, no halo,
+  its shadow), the panel title as before; help_s: the Config lines have no lower-case "s" of their own, so one is
+  drawn in Liberation Sans Regular fitted to the help lettering's "s" of "Adjust" (size 23, squeezed to 0.66,
+  heavier by 1.8 eighths, by least squares over its alphas: the fit is of our drawing; nothing of the game's is
+  kept), each pixel the palette entry of nearest alpha; line 1 centred again). The runtime's Edit takes 8-bit and
+  4-bit pictures. Host IW_REPLACE_CHECK=1 on the Options screen and the Controller page (Type A and B): all ten
+  replaced pictures "as made", each made once (the replaced pictures kept eight at a time now: the Controller page
+  cycles more than four).
 
 ## Build 188 (2026-11-13): "Controls" in the Options; the quick menu in fights
 

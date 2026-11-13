@@ -23,13 +23,13 @@ typedef struct { uint64_t hash; uint32_t len; uint64_t new_hash; uint16_t w, y0,
 #include "upload_replace_paint.h"
 /* 8-bit pictures drawn over whole (tools/replace/vitapad.py: the Options' controller picture as a PS Vita) */
 #include "upload_replace_pad.h"
-/* 8-bit pictures with a rectangle of ours and rows moved across (tools/replace/controls.py: the Options' title
-   "Controller" as "Controls"), and more of the 4-bit cuts (its help line) */
+/* pictures with a rectangle of ours and rows moved across, 8-bit or 4-bit (tools/replace/controls.py: "Controller" as
+   "Controls" in the Options and on the Controller page), and more of the 4-bit cuts (the Options' help line) */
 typedef struct {
-    uint64_t hash; uint32_t len; uint16_t w, h; uint64_t new_hash;
-    uint16_t px0, py0, pw, ph; const uint8_t *pix;   /* (ours: pw x ph indices at px0, py0) */
+    uint64_t hash; uint32_t len; uint16_t w, h, bits; uint64_t new_hash;
+    uint16_t px0, py0, pw, ph; const uint8_t *pix;   /* (ours: pw x ph indices at px0, py0, an index a byte) */
     uint16_t sy0, sy1, shift; uint8_t fill;          /* (then rows sy0..sy1 moved right by shift, fill from the left) */
-} Edit8;
+} Edit;
 #include "upload_replace_ctl.h"
 
 static inline int px_get(const uint8_t *b, uint32_t i) { return (b[i >> 1] >> ((i & 1) * 4)) & 15; }
@@ -120,21 +120,21 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
     }
     if (off)
         return NULL;
-    /* (the last four pictures changed, again: menus upload their help lines every picture, ~60 times a second, and
-       the Options' panel uploads its help line, its title and its buttons by turns: one remembered was made anew
-       each time. Each kept in a copy of its own: the makers' buffers are shared.) */
-    static struct { uint64_t in, out; uint32_t len, cap; uint8_t *buf; } kept[4];
+    /* (the last eight pictures changed, again: menus upload their help lines every picture, ~60 times a second, and
+       the Options' panel and the Controller page upload their help line, title, header and buttons by turns: one
+       remembered was made anew each time. Each kept in a copy of its own: the makers' buffers are shared.) */
+    static struct { uint64_t in, out; uint32_t len, cap; uint8_t *buf; } kept[8];
     static unsigned next;
     const int pad = is_pad8(h);   /* (the Vita picture: its version may change) */
     if (!pad)
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < 8; k++)
             if (kept[k].buf && kept[k].in == h && kept[k].len == len) {
                 *new_hash = kept[k].out;
                 return kept[k].buf;
             }
     const uint8_t *res = upload_replacement_make(h, src, len, new_hash);
     if (res && !pad) {
-        unsigned k = next++ & 3;
+        unsigned k = next++ & 7;
         if (kept[k].cap < len) {
             free(kept[k].buf);
             kept[k].buf = malloc(len);
@@ -201,10 +201,10 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         *new_hash = r->new_hash;
         return pbuf;
     }
-    for (unsigned i = 0; k_edit8[i].len; i++) {
-        const Edit8 *e = &k_edit8[i];
-        if (e->hash != h || e->len != len || (uint32_t)e->w * e->h != len || e->px0 + e->pw > e->w || e->py0 + e->ph > e->h ||
-            e->sy1 > e->h || e->shift >= e->w)
+    for (unsigned i = 0; k_edit[i].len; i++) {
+        const Edit *e = &k_edit[i];
+        if (e->hash != h || e->len != len || (e->bits != 8 && e->bits != 4) || (uint32_t)e->w * e->h * e->bits / 8u != len ||
+            e->px0 + e->pw > e->w || e->py0 + e->ph > e->h || e->sy1 > e->h || e->shift >= e->w)
             continue;
         static uint8_t *ebuf;
         static uint32_t ecap;
@@ -216,12 +216,25 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         if (!ebuf)
             return NULL;
         memcpy(ebuf, src, len);
-        for (uint32_t y = 0; y < e->ph; y++)
-            memcpy(ebuf + (uint32_t)(e->py0 + y) * e->w + e->px0, e->pix + y * e->pw, e->pw);
-        for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
-            uint8_t *row = ebuf + y * e->w;
-            memmove(row + e->shift, row, (size_t)(e->w - e->shift));
-            memset(row, e->fill, e->shift);
+        const uint32_t w = e->w;
+        if (e->bits == 8) {
+            for (uint32_t y = 0; y < e->ph; y++)
+                memcpy(ebuf + (e->py0 + y) * w + e->px0, e->pix + y * e->pw, e->pw);
+            for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
+                uint8_t *row = ebuf + y * w;
+                memmove(row + e->shift, row, (size_t)(w - e->shift));
+                memset(row, e->fill, e->shift);
+            }
+        } else {
+            for (uint32_t y = 0; y < e->ph; y++)
+                for (uint32_t x = 0; x < e->pw; x++)
+                    px_set(ebuf, (e->py0 + y) * w + e->px0 + x, e->pix[y * e->pw + x]);
+            for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
+                for (uint32_t x = w - 1; x >= e->shift; x--)
+                    px_set(ebuf, y * w + x, px_get(ebuf, y * w + x - e->shift));
+                for (uint32_t x = 0; x < e->shift; x++)
+                    px_set(ebuf, y * w + x, e->fill);
+            }
         }
         *new_hash = e->new_hash;
 #ifndef PLATFORM_VITA

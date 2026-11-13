@@ -121,157 +121,245 @@ out.append('static const RepCut k_ctl_cuts_help[] = {%s};   /* "controller" -> "
            % ', '.join('{%d, %d, %d, %d, %d}' % c for c in cuts))
 rep_line = '    {0x%016xull, %d, %d, %d, 0, 0x%016xull, %d, k_ctl_cuts_help},' % (gshash(hsrc), len(hsrc), HW, HH, gshash(hnb), len(cuts))
 
-# ---------------------------------------------------------------- the title (8-bit, 232 x 200)
-TW, TH = 232, 200
-tsrc = open(os.path.join(IN, 'title.bin'), 'rb').read()
-assert len(tsrc) == TW * TH
-tpx = np.frombuffer(tsrc, dtype=np.uint8).reshape(TH, TW).copy()
-pal = np.frombuffer(open(os.path.join(IN, 'title.clut'), 'rb').read(), dtype=np.uint8).reshape(-1, 4)[:256].astype(np.float64)
-pal[:, 3] = np.minimum(pal[:, 3] / 128.0, 1.0)
-B0, B1 = 41, 80            # the "Controller" band
-rgba = pal[tpx]
-band = rgba[B0:B1]
-fillm = (band[..., 3] >= 0.999) & (band[..., 0] > 200) & (band[..., 1] < 170)   # the letters' red fill
-outm = (band[..., 3] >= 0.999) & (band[..., :3].sum(-1) < 60)                    # their black outline
-assert runs(fillm.any(0))[-4:-2] == [(143, 148), (150, 155)], runs(fillm.any(0))   # (the two "l"s)
-CUT = 150                  # ours from the second "l"'s fill on (148-149: the first "l"'s right outline, the game's)
-L1C = (143, 148)
-FROW0, FROW1 = 53 - B0, 67 - B0   # the lower-case letters' fill rows (53-66)
-# each row's fill colour, the game's (median over the row's fill pixels)
-rowfill = {}
-for y in range(band.shape[0]):
-    m = fillm[y]
-    if m.sum() >= 3:
-        rowfill[y] = np.median(band[y][m][:, :3], 0)
-# the halo: light pixels at alpha 0.6-0.95 one or two out from the outline; its colour by row
-dist_out = ndimage.distance_transform_edt(~(fillm | outm))
-halom = (band[..., 3] > 0.55) & (band[..., 3] < 0.97) & (band[..., :3].mean(-1) > 170) & (dist_out <= 2.5)
-rowhalo = {}
-for y in range(band.shape[0]):
-    m = halom[y]
-    if m.sum() >= 2:
-        rowhalo[y] = np.median(band[y][m], 0)
-hy = sorted(rowhalo)
-def halo_at(y):
-    if y in rowhalo:
-        return rowhalo[y]
-    near = min(hy, key=lambda k: abs(k - y))
-    return rowhalo[near]
-def fill_at(y):
-    ks = sorted(rowfill)
-    if y in rowfill:
-        return rowfill[y]
-    near = min(ks, key=lambda k: abs(k - y))
-    return rowfill[near]
-# the shadow: under the halo, fading over four rows; its alpha by rows below the halo's bottom, as the game's has it
-# under the first "l" (the median over its fill's columns), then softened a little across
-shadm = (band[..., 3] > 0.0) & (band[..., 3] < 0.5) & (band[..., :3].mean(-1) < 160)
-lcols = range(L1C[0], L1C[1])
-prof = []
-for k in range(1, 5):
-    vals = []
-    for x in lcols:
-        col = band[:, x]
-        hb = max(y for y in range(band.shape[0]) if col[y, 3] > 0.5)   # (the halo's last row there)
-        vals.append(col[hb + k, 3] if hb + k < band.shape[0] else 0.0)
-    prof.append(float(np.median(vals)))
-shadow_col = np.median(band[shadm][:, :3], 0)
-print('title: shadow under the halo %s, colour %s' % ([round(v, 3) for v in prof], shadow_col.round()))
-# the "s", at 8x: its fill rows 53-66, its left edge at column CUT
-f = ImageFont.truetype(FONT, 400)
-bb = f.getbbox('s')
-xh = (FROW1 - FROW0) * S
-f = ImageFont.truetype(FONT, int(round(400 * xh / (bb[3] - bb[1]))))
-bb = f.getbbox('s')
-bh, bwid = band.shape[0] * S, TW * S
-big = Image.new('L', (bwid, bh), 0)
-ImageDraw.Draw(big).text((CUT * S - bb[0], FROW0 * S - bb[1]), 's', font=f, fill=255)
-sfill = np.asarray(big) > 127
-# the first "l"'s fill, from the game's picture (only for where its halo and shadow fall right of it)
-lfill = np.zeros_like(sfill)
-lsmall = fillm.copy()
-lsmall[:, :L1C[0]] = False
-lsmall[:, L1C[1]:] = False
-lfill = np.kron(lsmall, np.ones((S, S), dtype=bool))
-F = sfill | lfill
-d = ndimage.distance_transform_edt(~F) / S             # (outside the fill, in the picture's pixels)
-O = (d > 0) & (d <= 2.0)
-H = (d > 2.0) & (d <= 4.0)
-yy = (np.arange(bh) // S)[:, None] * np.ones((1, bwid), dtype=int)
-img = np.zeros((bh, bwid, 4))
-for y in range(band.shape[0]):
-    rs = slice(y * S, (y + 1) * S)
-    fc, hc = fill_at(y), halo_at(y)
-    img[rs][F[rs]] = [fc[0], fc[1], fc[2], 1.0]
-    img[rs][O[rs]] = [0, 0, 0, 1.0]
-    img[rs][H[rs]] = [hc[0], hc[1], hc[2], hc[3]]
-bodyS = (d <= 4.0)
-cov = bodyS.reshape(band.shape[0], S, TW, S).mean((1, 3))     # (the halo's coverage, at 1x)
-sh = np.zeros_like(cov)
-for x in range(TW):
-    ys = np.where(cov[:, x] > 0.5)[0]
-    if len(ys):
-        hb = ys.max()
-        for k, v in enumerate(prof):
-            if hb + 1 + k < sh.shape[0]:
-                sh[hb + 1 + k, x] = v
-sh = ndimage.gaussian_filter1d(sh, 0.6, axis=1)
-shS = np.kron(sh, np.ones((S, S)))
-free = ~bodyS
-img[free, :3] = shadow_col
-img[free, 3] = np.clip(shS[free], 0, 1)
-# taken down (premultiplied), the nearest palette entry (premultiplied too)
-pm = img.copy()
-pm[..., :3] *= pm[..., 3:4]
-pm = pm.reshape(band.shape[0], S, TW, S, 4).mean((1, 3))
-pp = pal.copy()
-pp[:, :3] *= pp[:, 3:4]
-# (clear pixels: the clear entry nearest to the halo's light colour, as the game's clear pixels round its words)
-clear = [i for i in range(256) if pal[i, 3] == 0.0]
-light = np.array([247.0, 245.0, 226.0])
-clear_i = min(clear, key=lambda i: ((pal[i, :3] - light) ** 2).sum())
-dd = ((pm[:, :, None, :3] - pp[None, None, :, :3]) ** 2).sum(-1) + (255.0 * (pm[:, :, None, 3] - pp[None, None, :, 3])) ** 2
-newband = dd.argmin(-1).astype(np.uint8)
-newband[pm[..., 3] < 0.5 / 128] = clear_i
-tnew = tpx.copy()
-tnew[B0:B1, CUT:] = newband[:, CUT:]
-# centred again: the word's columns as drawn
-wc = runs((pal[tnew[B0:B1]][..., 3] > 0).any(0))
-wx0, wx1 = wc[0][0], wc[-1][1]
-ox = runs((band[..., 3] > 0).any(0))
-k3 = ((TW - wx1) - wx0) // 2
-print('title: the word %d-%d (was %d-%d), moved %d' % (wx0, wx1, ox[0][0], ox[-1][1], k3))
-final = tnew.copy()
-final[B0:B1] = clear_i
-final[B0:B1, k3:] = tnew[B0:B1, :TW - k3]
-tnb = final.tobytes()
-pix = tnew[B0:B1, CUT:]
-out.append('static const uint8_t k_ctl_title_pix[] = {   /* the title\'s "Controls": columns %d-%d of rows %d-%d, ours */' % (CUT, TW - 1, B0, B1 - 1))
-flat = pix.reshape(-1)
-for i in range(0, len(flat), 24):
-    out.append('    ' + ', '.join('0x%02x' % v for v in flat[i:i + 24]) + ',')
-out.append('};')
-edit_line = '    {0x%016xull, %d, %d, %d, 0x%016xull, %d, %d, %d, %d, k_ctl_title_pix, %d, %d, %d, %d},' % (
-    gshash(tsrc), len(tsrc), TW, TH, gshash(tnb), CUT, B0, TW - CUT, B1 - B0, B0, B1, k3, clear_i)
-print('title: %016x -> %016x' % (gshash(tsrc), gshash(tnb)))
+# ---------------------------------------------------------------- words in the menus' red lettering, with an "s" of ours
+def load(name, w, h, bits):
+    src = open(os.path.join(IN, name + '.bin'), 'rb').read()
+    assert len(src) == w * h * bits // 8, (name, len(src))
+    px = np.frombuffer(src, dtype=np.uint8).reshape(h, w).copy() if bits == 8 else unpack4(src, w, h)
+    pal = np.frombuffer(open(os.path.join(IN, name + '.clut'), 'rb').read(), dtype=np.uint8).reshape(-1, 4)[:256].astype(np.float64)
+    pal[:, 3] = np.minimum(pal[:, 3] / 128.0, 1.0)
+    if bits == 4:
+        pal = pal[:16]
+    return src, px, pal
+
+def nearest(pm, pal):
+    pp = pal.copy()
+    pp[:, :3] *= pp[:, 3:4]
+    dd = ((pm[:, :, None, :3] - pp[None, None, :, :3]) ** 2).sum(-1) + (255.0 * (pm[:, :, None, 3] - pp[None, None, :, 3])) ** 2
+    return dd.argmin(-1).astype(np.uint8)
+
+edits = []   # (what, src, result, w, h, bits, px0, py0, pix, sy0, sy1, shift, fill)
+
+def word_s(what, name, w, h, bits, band, l1, l2, outline, halo, align):
+    """band: the word's rows; l1 / l2: the two "l"s' fill columns; outline / halo: their widths in pixels (halo 0:
+    none); align: 'centre' (the word centred again in its picture) or 'left' (it stays where it starts)"""
+    src, px, pal = load(name, w, h, bits)
+    B0, B1 = band
+    rgba = pal[px]
+    bd = rgba[B0:B1]
+    lum = bd[..., :3].mean(-1)
+    fillm = (bd[..., 3] >= 0.999) & (bd[..., 0] > 140) & (bd[..., 0] > bd[..., 1] + 60)   # (the red fill)
+    outm = (bd[..., 3] >= 0.999) & (bd[..., :3].sum(-1) < 60)
+    fr = runs(fillm.any(0))
+    assert (l1 in fr) and (l2 in fr), (what, fr)
+    CUT = l2[0]
+    # the fill rows: the first "l"'s (cap) and the lower-case letters' (the "o" after the "r": the run before l1)
+    orow = runs(fillm[:, fr[fr.index(l1) - 1][0]:fr[fr.index(l1) - 1][1]].any(1))
+    xr0, xr1 = orow[0][0], orow[-1][1]
+    rowfill = {y: np.median(bd[y][fillm[y]][:, :3], 0) for y in range(B1 - B0) if fillm[y].sum() >= 3}
+    def at(tab, y):
+        if y in tab:
+            return tab[y]
+        return tab[min(tab, key=lambda k: abs(k - y))]
+    dist_out = ndimage.distance_transform_edt(~(fillm | outm))
+    rowhalo = {}
+    if halo:
+        halom = (bd[..., 3] > 0.55) & (bd[..., 3] < 0.97) & (lum > 170) & (dist_out <= halo + 0.5)
+        rowhalo = {y: np.median(bd[y][halom[y]], 0) for y in range(B1 - B0) if halom[y].sum() >= 2}
+    # the shadow under the word: its alpha by rows below the body (fill, outline, halo) under the first "l"
+    body1 = bd[..., 3] > 0.5
+    shadm = (bd[..., 3] > 0.0) & (bd[..., 3] <= 0.85) & (lum < 160) & ~fillm
+    prof = []
+    for k in range(1, 7):
+        vals = []
+        for x in range(l1[0], l1[1]):
+            ys = np.where(body1[:, x])[0]
+            yb = ys.max() + k
+            vals.append(bd[yb, x, 3] if yb < bd.shape[0] and shadm[yb, x] else 0.0)
+        prof.append(float(np.median(vals)))
+    while prof and prof[-1] == 0.0:
+        prof.pop()
+    shadow_col = np.median(bd[shadm][:, :3], 0) if shadm.any() else np.zeros(3)
+    # the "s" at 8x: Nunito Black at the lower-case fill's height, its left edge where the second "l"'s was
+    f = ImageFont.truetype(FONT, 400)
+    bb = f.getbbox('s')
+    f = ImageFont.truetype(FONT, int(round(400 * (xr1 - xr0) * S / (bb[3] - bb[1]))))
+    bb = f.getbbox('s')
+    bh, bw = (B1 - B0) * S, w * S
+    big = Image.new('L', (bw, bh), 0)
+    ImageDraw.Draw(big).text((CUT * S - bb[0], xr0 * S - bb[1]), 's', font=f, fill=255)
+    sfill = np.asarray(big) > 127
+    lsmall = fillm.copy()
+    lsmall[:, :l1[0]] = False
+    lsmall[:, l1[1]:] = False
+    F = sfill | np.kron(lsmall, np.ones((S, S), dtype=bool))
+    d = ndimage.distance_transform_edt(~F) / S
+    O = (d > 0) & (d <= outline)
+    H = (d > outline) & (d <= outline + halo)
+    img = np.zeros((bh, bw, 4))
+    for y in range(B1 - B0):
+        rs = slice(y * S, (y + 1) * S)
+        fc = at(rowfill, y)
+        img[rs][F[rs]] = [fc[0], fc[1], fc[2], 1.0]
+        img[rs][O[rs]] = [0, 0, 0, 1.0]
+        if halo:
+            hc = at(rowhalo, y)
+            img[rs][H[rs]] = [hc[0], hc[1], hc[2], hc[3]]
+    bodyS = d <= outline + halo
+    cov = bodyS.reshape(B1 - B0, S, w, S).mean((1, 3))
+    sh = np.zeros_like(cov)
+    for x in range(w):
+        ys = np.where(cov[:, x] > 0.5)[0]
+        if len(ys):
+            for k, v in enumerate(prof):
+                if ys.max() + 1 + k < sh.shape[0]:
+                    sh[ys.max() + 1 + k, x] = v
+    sh = ndimage.gaussian_filter1d(sh, 0.6, axis=1)
+    free = ~bodyS
+    img[free, :3] = shadow_col
+    img[free, 3] = np.clip(np.kron(sh, np.ones((S, S)))[free], 0, 1)
+    pm = img.copy()
+    pm[..., :3] *= pm[..., 3:4]
+    pm = pm.reshape(B1 - B0, S, w, S, 4).mean((1, 3))
+    clear = [i for i in range(len(pal)) if pal[i, 3] == 0.0]
+    # (clear pixels: the clear entry the game's word is ringed with, else the first)
+    ring = (bd[..., 3] == 0.0) & (dist_out <= outline + halo + 3)
+    ci = np.bincount(px[B0:B1][ring].astype(int), minlength=len(pal)) if ring.any() else np.zeros(len(pal))
+    clear_i = int(max(clear, key=lambda i: ci[i]))
+    nb = nearest(pm, pal)
+    nb[pm[..., 3] < 0.5 / 128] = clear_i
+    new = px.copy()
+    new[B0:B1, CUT:] = nb[:, CUT:]
+    wc = runs((pal[new[B0:B1]][..., 3] > 0).any(0))
+    oc = runs((bd[..., 3] > 0).any(0))
+    if align == 'centre':
+        k = (((w - wc[-1][1]) - wc[0][0]) // 2) if align == 'centre' else 0
+        k = max(k, 0)
+    else:
+        k = 0
+    final = new.copy()
+    if k:
+        final[B0:B1] = clear_i
+        final[B0:B1, k:] = new[B0:B1, :w - k]
+    res = final.tobytes() if bits == 8 else pack4(final)
+    print('%s: lower-case rows %d-%d, shadow %s, the word %d-%d (was %d-%d), moved %d: %016x -> %016x' % (
+        what, xr0 + B0, xr1 + B0 - 1, [round(v, 3) for v in prof], wc[0][0], wc[-1][1], oc[0][0], oc[-1][1], k, gshash(src), gshash(res)))
+    edits.append((what, src, res, w, h, bits, CUT, B0, new[B0:B1, CUT:], B0, B1, k, clear_i))
+    if PREV:
+        def show(p):
+            c = pal[p]
+            bg = np.array([60.0, 120.0, 60.0])
+            return (c[..., :3] * c[..., 3:4] + bg * (1 - c[..., 3:4])).clip(0, 255).astype(np.uint8)
+        im = np.concatenate([show(px[max(B0 - 2, 0):B1 + 2]), show(final[max(B0 - 2, 0):B1 + 2])], 0)
+        Image.fromarray(im).resize((im.shape[1] * 5, im.shape[0] * 5), Image.NEAREST).save(os.path.join(PREV, name + '.png'))
+
+# the Options' panel title (232 x 200, 8-bit): "Controller" in rows 41-80
+word_s('the panel title', 'title', 232, 200, 8, (41, 80), (143, 148), (150, 155), 2.0, 2.0, 'centre')
+# the Options' list (208 x 200, 8-bit): "Controller" in rows 47-77, the words left-aligned
+word_s('the list', 'list', 208, 200, 8, (45, 80), (92, 97), (98, 103), 2.0, 2.0, 'left')
+# the Controller page's header (216 x 104, 4-bit): black outline of 3, no halo, a shadow
+word_s('the page header', 'header', 216, 104, 4, (34, 74), (145, 152), (154, 161), 3.0, 0.0, 'centre')
+
+# ---------------------------------------------------------------- the Config help lines: an "s" of ours in the game's help lettering
+# The Config lines ("Set the controller / configuration to Type A." / "B.") have no lower-case "s" of their own: one is
+# drawn in Liberation Sans Regular (SIL Open Font License), its size, squeeze, weight and place fitted to the shape
+# of the help lettering's "s" ("Adjust": the fit is of our drawing's parameters; nothing of the game's is kept),
+# each pixel the entry of the line's palette whose alpha is nearest.
+_, hp, hpal = load('help', 164, 52, 4)
+ref = hpal[hp[0:27, 40:48]][..., 3]            # (the help lettering's "s", as alphas: the target of the fit)
+def draw_s(size, sq, bold, ox, oy, W=8, H=27):
+    f = ImageFont.truetype(HELP_FONT, int(round(size * S)))
+    big = Image.new('L', (int(W * S / sq) + 8 * S, H * S), 0)
+    bb = f.getbbox('s')
+    ImageDraw.Draw(big).text((4 * S - bb[0] + ox * S / sq, oy * S - bb[1]), 's', font=f, fill=255)
+    a = np.asarray(big).astype(np.float64) / 255.0
+    if bold > 0:
+        a = ndimage.grey_dilation(a, size=(1, int(round(bold * S)) + 1))
+    nw = int(round(a.shape[1] * sq))
+    a = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize((nw, a.shape[0]), Image.BILINEAR)).astype(np.float64) / 255
+    a = a[:, 4 * S:4 * S + W * S]
+    if a.shape[1] < W * S:
+        a = np.pad(a, ((0, 0), (0, W * S - a.shape[1])))
+    return a.reshape(H, S, W, S).mean((1, 3))
+HELP_FONT = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+best = None
+ry = np.where(ref.max(1) > 0)[0]
+for size in (22.0, 23.0, 24.0):
+    for sq in (0.66, 0.69, 0.72, 0.75, 0.78):
+        for bold in (0.6, 0.9, 1.2, 1.5, 1.8):
+            for ox in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
+                for oy in (ry[0] - 1.0, ry[0] - 0.5, ry[0] * 1.0, ry[0] + 0.5):
+                    a = draw_s(size, sq, bold, ox, oy)
+                    e = ((a - ref) ** 2).sum()
+                    if best is None or e < best[0]:
+                        best = (e, size, sq, bold, ox, oy)
+e, *SP = best
+s_alpha = draw_s(*SP)
+print('help "s": fitted size %.1f squeeze %.2f bold %.1f at %+.2f, %+.2f (squared error %.2f over %d pixels)' % (*SP, e, ref.size))
+if PREV:
+    im = np.concatenate([ref, np.full((27, 2), 0.5), s_alpha], 1)
+    Image.fromarray((255 - im * 255).astype(np.uint8)).resize((im.shape[1] * 16, 27 * 16), Image.NEAREST).save(os.path.join(PREV, 's_fit.png'))
+def help_s(what, name):
+    src, px, pal = load(name, 180, 52, 4)
+    ink = px != 0
+    r1 = runs(ink[0:27].any(0))
+    assert r1[-4:-2] == [(132, 134), (136, 138)], (what, r1)
+    foot = r1[-4][1] + 1                                # (two columns after the first "l", as in "Adjust the controls")
+    # (the same rows as the help line's "s": the lines' letters stand on the same rows; checked by the "o" of "co")
+    o_this = runs(ink[0:27, r1[-7][0]:r1[-7][1]].any(1))
+    o_ref = runs((hp[0:27, 95:105] != 0).any(1))
+    dy = o_this[0][0] - o_ref[0][0]
+    alphas = pal[:, 3]
+    pix = np.zeros((27, 180 - foot), dtype=np.uint8)
+    for y in range(27):
+        for x in range(8):
+            yy = y - dy
+            if 0 <= yy < 27 and foot + x < 180:
+                a = s_alpha[yy, x]
+                pix[y, x] = 0 if a < 0.5 * alphas[1:].min() else int(np.argmin(np.abs(alphas - a)))
+    new = px.copy()
+    new[0:27, foot:] = pix
+    e1 = runs((new[0:27] != 0).any(0))
+    k = ((180 - e1[-1][1]) - e1[0][0]) // 2
+    final = new.copy()
+    final[0:27] = 0
+    final[0:27, k:] = new[0:27, :180 - k]
+    res = pack4(final)
+    print('%s: "s" from column %d, line 1 moved %d: %016x -> %016x' % (what, foot, k, gshash(src), gshash(res)))
+    edits.append((what, src, res, 180, 52, 4, foot, 0, pix, 0, 27, k, 0))
+    if PREV:
+        im = np.concatenate([np.where(px == 0, 255, 255 - (alphas[px] * 255)).astype(np.uint8), np.full((3, 180), 128, np.uint8),
+                             np.where(final == 0, 255, 255 - (alphas[final] * 255)).astype(np.uint8)], 0)
+        Image.fromarray(im).resize((180 * 4, im.shape[0] * 4), Image.NEAREST).save(os.path.join(PREV, name + '.png'))
+help_s('Config. Type A help', 'cfgA')
+help_s('Config. Type B help', 'cfgB')
+
+for n, e in enumerate(edits):
+    what, src, res, w, h, bits, px0, py0, pix, sy0, sy1, k, fill = e
+    out.append('static const uint8_t k_ctl_pix_%d[] = {   /* %s: columns %d-%d of rows %d-%d, ours (an index a byte) */' % (
+        n, what, px0, px0 + pix.shape[1] - 1, py0, py0 + pix.shape[0] - 1))
+    flat = pix.reshape(-1)
+    for i in range(0, len(flat), 24):
+        out.append('    ' + ', '.join('0x%02x' % v for v in flat[i:i + 24]) + ',')
+    out.append('};')
+edit_lines = []
+for n, e in enumerate(edits):
+    what, src, res, w, h, bits, px0, py0, pix, sy0, sy1, k, fill = e
+    edit_lines.append('    {0x%016xull, %d, %d, %d, %d, 0x%016xull, %d, %d, %d, %d, k_ctl_pix_%d, %d, %d, %d, %d},   /* %s */' % (
+        gshash(src), len(src), w, h, bits, gshash(res), px0, py0, pix.shape[1], pix.shape[0], n, sy0, sy1, k, fill, what))
 
 if PREV:
-    def show8(p):
-        c = pal[p]
-        bg = np.array([60.0, 120.0, 60.0])
-        return (c[..., :3] * c[..., 3:4] + bg * (1 - c[..., 3:4])).clip(0, 255).astype(np.uint8)
-    im = np.concatenate([show8(tpx[B0 - 2:B1 + 2]), show8(final[B0 - 2:B1 + 2])], 0)
-    Image.fromarray(im).resize((im.shape[1] * 5, im.shape[0] * 5), Image.NEAREST).save(os.path.join(PREV, 'title.png'))
     def show4(p):
         a = np.where(p == 0, 0, 255).astype(np.uint8)
         return 255 - a
     im = np.concatenate([show4(hpx), np.full((4, HW), 128, np.uint8), show4(hnew)], 0)
     Image.fromarray(im).resize((HW * 4, im.shape[0] * 4), Image.NEAREST).save(os.path.join(PREV, 'help.png'))
 
-hdr = ['/* made by tools/replace/controls.py: do not edit. The Options\' "Controller" as "Controls": the help line\'s',
-       '   cuts (the game\'s own lettering moved) and the title\'s columns from the second "l" on (ours: an "s" in the',
-       '   title\'s lettering), with the rows to centre again. By the hash of the game\'s upload. */'] + out
+hdr = ['/* made by tools/replace/controls.py: do not edit. "Controller" as "Controls" in the Options and on the Controller',
+       '   page: the Options help line\'s cuts (the game\'s own lettering moved); for the panel title, the list, the page\'s',
+       '   header and its Config help lines the columns from the second "l" on (ours: an "s" in their lettering) and the',
+       '   rows to move across. By the hash of the game\'s upload. */'] + out
 hdr += ['static const Rep k_rep_ctl[] = {', rep_line, '    {0, 0, 0, 0, 0, 0, 0, 0}};',
-        'static const Edit8 k_edit8[] = {', edit_line, '    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};']
+        'static const Edit k_edit[] = {'] + edit_lines + ['    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};']
 open(os.path.join(ROOT, 'runtime', 'upload_replace_ctl.h'), 'w').write('\n'.join(hdr) + '\n')
 print('runtime/upload_replace_ctl.h written')
