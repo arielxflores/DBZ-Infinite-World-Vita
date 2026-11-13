@@ -116,6 +116,7 @@ static inline __attribute__((always_inline)) void qcopy_pf(uint8_t *d, const uin
 #ifndef PLATFORM_VITA
 static void poison_scan_k(const uint8_t *p, uint32_t len);   /* (IW_VU_POISON, below) */
 #endif
+static uint32_t sUpMemoN;   /* (GsVu1_Program's memo of the uploads, below) */
 
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
 void GsVu1_StateKeep(int restore) {
@@ -128,6 +129,7 @@ void GsVu1_StateKeep(int restore) {
         memcpy(kept, &vu, sizeof(vu));
     } else if (kept != NULL) {
         memcpy(&vu, kept, sizeof(vu));
+        sUpMemoN = 0;   /* (micro memory as it was: what was remembered of it may not hold) */
     }
 }
 
@@ -436,15 +438,58 @@ static int rec_call(uint32_t pc) {
     return 0;
 }
 
-static unsigned sUploads, sUploadsSame;
+static unsigned sUploads, sUploadsSame, sUploadsMemo;
+/* the uploads whose words come from the game's own image (its programs where the ELF put them, which nothing writes:
+   below the heap, 0x5d9700) and are in micro memory as they were sent: the same place, the same length, sent again
+   needs neither the compare nor the copy (a fight sends some 300 a picture, 1.5 KB each, from memory the caches do
+   not have: the compare waited for each line). Any upload over one of them forgets it. IW_UPMEMO=0: not. */
+#define UPM_N 64
+static struct { uint32_t off, lo, hi; } sUpMemo[UPM_N];   /* (source offset in main memory; micro memory bytes) */
+static uint32_t sUpMemoN, sUpMemoNext;
+static int sUpMemoOn = -1;
+static void upmemo_forget(uint32_t lo, uint32_t hi) {
+    for (uint32_t k = 0; k < sUpMemoN; k++)
+        if (sUpMemo[k].lo < hi && lo < sUpMemo[k].hi)
+            sUpMemo[k].hi = sUpMemo[k].lo = 0;
+}
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t i;
     vu_wk_drain();   /* (as the VIF's MPG waits for the program to end) */
     /* (the same words as micro memory has already, as the game sends its programs again and again: nothing to
        look up again) */
     sUploads++;
-    sCmpBytes[0] += count * 4;
-    if ((addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4)) {
+    extern uint8_t *g_ram;
+    uint32_t off = (uint32_t)((uintptr_t)words - (uintptr_t)g_ram), lo = addr * 8, hi = addr * 8 + count * 4;
+    if (sUpMemoOn < 0) {
+        sUpMemoOn = !(getenv("IW_UPMEMO") && atoi(getenv("IW_UPMEMO")) == 0);
+        rt_log("VU1: program uploads from the game's image remembered %s", sUpMemoOn ? "(IW_UPMEMO=0: not)" : "off (IW_UPMEMO=0)");
+    }
+    int fixed = sUpMemoOn && (uintptr_t)words >= (uintptr_t)g_ram && off + count * 4 <= 0x5d9700u && hi <= sizeof(vu.micro);
+    int known = 0;
+    if (fixed)
+        for (uint32_t k = 0; k < sUpMemoN; k++)
+            if (sUpMemo[k].off == off && sUpMemo[k].lo == lo && sUpMemo[k].hi == hi) { known = 1; break; }
+#ifndef PLATFORM_VITA
+    if (known) {   /* IW_UPMEMO_CHECK=1 (PC): what the memo said, compared */
+        static int chk = -1;
+        static unsigned bad, n_;
+        if (chk < 0) chk = getenv("IW_UPMEMO_CHECK") != NULL;
+        if (chk) {
+            n_++;
+            if (!bytes_equal(&vu.micro[lo], words, count * 4)) {
+                bad++;
+                known = 0;
+                rt_log_once("upmemo_bad", "VU1 upload memo: wrong at %u (%u words from %08x)", lo, count, off);
+            }
+            if (n_ % 20000 == 0)
+                rt_log("VU1 upload memo check: %u hits, %u wrong", n_, bad);
+        }
+    }
+#endif
+    if (known) {
+        sUploadsSame++;
+        sUploadsMemo++;
+    } else if (sCmpBytes[0] += count * 4, (addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4)) {
         sUploadsSame++;
     } else {
         sRecDirty = 1;
@@ -462,11 +507,21 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     }
     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
+    if (known)
+        return;   /* (micro memory has these words from there already) */
+    if (sUpMemoOn)
+        upmemo_forget(lo, hi);
     if ((addr * 8) + count * 4 <= sizeof(vu.micro))
         memcpy(&vu.micro[addr * 8], words, count * 4);
     else
         for (i = 0; i < count; i++)
             memcpy(&vu.micro[((addr * 8) + i * 4) & 0x3FFC], &words[i], 4);
+    if (fixed) {
+        uint32_t k = sUpMemoN < UPM_N ? sUpMemoN++ : (sUpMemoNext++ % UPM_N);
+        sUpMemo[k].off = off;
+        sUpMemo[k].lo = lo;
+        sUpMemo[k].hi = hi;
+    }
 }
 
 /* Words of data an UNPACK command with these parameters is followed by. */
@@ -565,11 +620,11 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
         }
     }
 #endif
-    if ((n++ & 15) == 0) {
+    if ((n++ & 63) == 0) {
         uint64_t rt_now_us(void);
         uint64_t t0 = rt_now_us();
         unpack_body(cmd, num, imm, data);
-        sUnpackUs += (rt_now_us() - t0) * 16;
+        sUnpackUs += (rt_now_us() - t0) * 64;
         return;
     }
     unpack_body(cmd, num, imm, data);
@@ -753,7 +808,7 @@ static void kick_body(uint32_t addr) {
     extern volatile uint64_t g_perf_kick_us;
     uint64_t rt_now_us(void);
     static unsigned ks;
-    int timed = (ks++ & 15) == 0;   /* (one in 16 timed: reading the clock is not free on the Vita) */
+    int timed = (ks++ & 63) == 0;   /* (one in 64 timed: reading the clock is not free on the Vita, 0.7 us) */
     uint64_t k0 = timed ? rt_now_us() : 0;
 
     sStatKicks++;
@@ -819,7 +874,7 @@ static void kick_body(uint32_t addr) {
         }
     }
     if (timed)
-        g_perf_kick_us += (rt_now_us() - k0) * 16;
+        g_perf_kick_us += (rt_now_us() - k0) * 64;
 }
 
 /* a packet collected by the checker, to the GS */
@@ -1821,7 +1876,9 @@ static int nat_call(uint32_t pc) {
     static unsigned hfp_took[256];
 #endif
     if (np->hfn && hfp_on()) {
-        int p = np->kfn && (!gpu_arena_direct() || vu_wk_copies()) ? hfp_post(np) : 0;
+        extern int g_vu_wk_mode;
+        extern volatile int g_vu_wk_active;
+        int p = np->kfn && g_vu_wk_mode && g_vu_wk_active && (!gpu_arena_direct() || vu_wk_copies()) ? hfp_post(np) : 0;
         if (p > 0) {
             sNatCalls++;
 #ifndef PLATFORM_VITA
@@ -1998,13 +2055,13 @@ void GsVu1_Call(int addr) {
         if (!g_gs_threaded)
             g_perf_where = 2;   /* PERF_VU1 */
         extern volatile uint32_t g_perf_vu1_calls;
-        int timed = (g_perf_vu1_calls++ & 15) == 0;   /* (one in 16 timed) */
+        int timed = (g_perf_vu1_calls++ & 63) == 0;   /* (one in 64 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;
         sVsCur = VSTAT_N - 1;
         if (nat_call(addr < 0 ? vu.pc : (uint32_t)addr)) {
             sVsCalls[VSTAT_N - 3]++;
             if (timed) {
-                uint64_t dt = (rt_now_us() - t0) * 16;
+                uint64_t dt = (rt_now_us() - t0) * 64;
                 g_perf_vu1_us += dt;
                 sVsUs[VSTAT_N - 3] += dt;
             }
@@ -2023,7 +2080,7 @@ void GsVu1_Call(int addr) {
         }
         sVsCalls[sVsCur]++;
         if (timed) {
-            uint64_t dt = (rt_now_us() - t0) * 16;
+            uint64_t dt = (rt_now_us() - t0) * 64;
             g_perf_vu1_us += dt;
             sVsUs[sVsCur] += dt;
         }
@@ -2065,9 +2122,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static int ab_bit = -1;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
-        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf"};
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb"};
         ab_bit = 0;
-        for (int k = 0; e && k < 11; k++)
+        for (int k = 0; e && k < 12; k++)
             if (!strcmp(e, names[k])) ab_bit = 1 << k;
     }
     uint32_t ab_was = g_ab_mask;

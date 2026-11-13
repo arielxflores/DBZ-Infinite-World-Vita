@@ -619,16 +619,59 @@ static void prof_sample(void) {
 }
 
 /* every 5 seconds: what the EE thread did (sampled each time the timer thread wakes) and what the GPU side did */
+/* (the perf report on a thread of its own, IW_PERF=0: none: written on the timer thread, its 30-odd log lines held up
+   the vertical blanks and interrupts ~110-140 ms every 5 s (r85e's timeline: no blank for that long at each report,
+   then a burst), a stall of the game seven pictures long) */
+static uint32_t s_perf_n[PERF_N + 1];
+static volatile int s_perf_due;
+static PlatMutex *s_perf_mx;
+static PlatCond *s_perf_cv;
+static int s_perf_on = -1;
+static void perf_report_fn(void);
+static void perf_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_mutex_lock(s_perf_mx);
+        while (!s_perf_due)
+            plat_cond_timedwait_us(s_perf_cv, s_perf_mx, 1000000);
+        s_perf_due = 0;
+        plat_mutex_unlock(s_perf_mx);
+        perf_report_fn();
+    }
+}
 static void perf_sample(void) {
-    static uint32_t n[PERF_N + 1], vbl0, pic0, lists0;
+    s_perf_n[s_current ? g_perf_where & 3 : PERF_N]++;
+    prof_sample();
+    tr_tick();
+    if (s_perf_on < 0) {
+        const char *e = getenv("IW_PERF");
+        s_perf_on = e ? atoi(e) != 0 : 1;
+        if (s_perf_on) {
+            s_perf_mx = plat_mutex_create();
+            s_perf_cv = plat_cond_create();
+            plat_thread_create("perf", perf_thread, NULL, 128, 0);
+        }
+    }
+    if (!s_perf_on)
+        return;
+    static uint64_t last;
+    uint64_t now = rt_now_us();
+    if (now - last < 250000)
+        return;
+    last = now;
+    plat_mutex_lock(s_perf_mx);
+    s_perf_due = 1;
+    plat_cond_signal(s_perf_cv);
+    plat_mutex_unlock(s_perf_mx);
+}
+static void perf_report_fn(void) {
+    uint32_t *const n = s_perf_n;
+    static uint32_t vbl0, pic0, lists0;
     static uint64_t t0, r0, vu0, d0, ku0, g0, qb0, rb0, ib0;
     extern volatile uint64_t g_perf_queued_bytes;
     extern volatile uint64_t g_perf_gs_us;
     static uint32_t vc0, sk0, dr0, st0, ve0;
     extern volatile uint32_t g_perf_skipped;
-    n[s_current ? g_perf_where & 3 : PERF_N]++;
-    prof_sample();
-    tr_tick();
     uint64_t now = rt_now_us();
     if (!t0) {
         t0 = now;
@@ -897,8 +940,11 @@ static void perf_sample(void) {
             memcpy(&reload, g_ram + g - 0x761c, 4);
             memcpy(&count, g_ram + g - 0x7618, 4);
             memcpy(&mask, g_ram + g - 0x75f8, 4);
-            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u)", reload + 1, count, mask,
-                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)));
+            extern volatile uint32_t g_evb_count;
+            static uint32_t evb0;
+            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u); early blanks %.1f/s", reload + 1, count, mask,
+                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)), (g_evb_count - evb0) / s);
+            evb0 = g_evb_count;
         }
         int kernel_idle_report(char *buf, int n, uint64_t wall_us);
         if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)
@@ -916,7 +962,7 @@ static void perf_sample(void) {
     uw0 = gGsUploadsWritten;
     dec0 = gGpuTexDecodes;
     hit0 = gGpuTexHits;
-    memset(n, 0, sizeof n);
+    memset(s_perf_n, 0, sizeof s_perf_n);
     t0 = now;
     vbl0 = g_frame_count;
     pic0 = g_perf_pictures;
@@ -936,6 +982,45 @@ static void perf_sample(void) {
     d0 = g_perf_draw_us;
 }
 
+/* ---- the early vertical blank (IW_EARLY_VBLANK, 1: on; IW_AB=evb: off every other period). The game flips (its
+   vertical blank handler, 0x142800) at the first blank where its picture's DMA is done, and begins the next picture
+   only then: a picture the draw thread finished just after a blank waited most of a refresh for the next one (r85e's
+   timeline: the draw thread done ~51 ms into a picture, the next picture begun at 56-67 ms, 3.4-4 refreshes each).
+   When a blank came while the game wanted to flip and its DMA was not done (the blank missed), the blank is given
+   again as soon as the DMA is done, and the blanks go on a whole period from there: never more than the video rate,
+   the game's pictures no longer rounded up to whole refreshes. Pictures on time are not touched. ---- */
+static int s_evb = -1;
+static int s_evb_missed;
+static uint64_t s_last_vb;
+volatile uint32_t g_evb_count;
+static int evb_want_flip(void) {   /* the game has a picture to flip, and its flip interval has run out */
+    if (!s_main_gp)
+        return 0;
+    uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);
+    int32_t count;
+    memcpy(&count, g_ram + g - 0x7618, 4);
+    return g_ram[g - 0x75ec] != 0 && count <= 0;
+}
+static int evb_dma_idle(void) {    /* the game's DMA queues empty (what its handler checks before it flips) */
+    uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);
+    uint16_t a, b;
+    int32_t c1, c2;
+    memcpy(&a, g_ram + 0x4ac8c4, 2);
+    memcpy(&b, g_ram + 0x4ac910, 2);
+    memcpy(&c1, g_ram + g - 0x7520, 4);
+    memcpy(&c2, g_ram + g - 0x751c, 4);
+    return !a && !b && c1 < 0 && c2 < 0;
+}
+static int evb_on(void) {
+    if (s_evb < 0) {
+        const char *e = getenv("IW_EARLY_VBLANK");
+        s_evb = e ? atoi(e) != 0 : 1;
+        rt_log("EE: early vertical blanks %s", s_evb ? "on (a blank the game missed comes again once its DMA is done)" : "off (IW_EARLY_VBLANK=0)");
+    }
+    extern volatile uint32_t g_ab_mask;
+    return s_evb && !(g_ab_mask & 2048u);
+}
+
 /* the timer thread: VBLANK start / end at the video rate (59.94 Hz NTSC, 50 Hz PAL), alarms; runs handlers when the EE is idle */
 static void timer_thread(void *arg) {
     (void)arg;
@@ -944,7 +1029,16 @@ static void timer_thread(void *arg) {
     int phase = 0;
     for (;;) {
         uint64_t now = rt_now_us();
-        if (now < next) {
+        if (phase == 0 && s_evb_missed && now - s_last_vb >= 2000 && next > now + 1500 && evb_on() &&
+            evb_want_flip() && evb_dma_idle()) {
+            /* (the missed blank again, now; the next one a whole period on) */
+            s_evb_missed = 0;
+            s_last_vb = now;
+            g_evb_count++;
+            kernel_vblank(1);
+            next = now + 1400;
+            phase = 1;
+        } else if (now < next) {
             /* until the next blank, or until an interrupt comes while the EE is idle (kernel_raise_*: the DMA
                ends the draw thread signals must reach a waiting game at once, not at the next tick) */
             uint64_t d = next - now;
@@ -954,6 +1048,9 @@ static void timer_thread(void *arg) {
             plat_mutex_unlock(K);
         } else {
             if (phase == 0) {
+                /* (a blank the game will miss: it wants to flip and its DMA is not done) */
+                s_evb_missed = evb_on() && evb_want_flip() && !evb_dma_idle();
+                s_last_vb = now;
                 kernel_vblank(1);
                 next += 1400;     /* vertical blank lasts ~1.4 ms */
                 phase = 1;
@@ -1747,7 +1844,8 @@ static void where_report(void) {
                                "waiting for the VU worker"};
     static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 calls (the rest)", "program uploads", "GIF copies",
                                "waiting for the GS thread", "VU1 fast-path loops", "VU1 programs (compiled)",
-                               "programs recognised", "GIF kicks"};
+                               "programs recognised", "GIF kicks", "VIF commands", "transfer tails copied",
+                               "GS queue handed on"};
     char buf[600];
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;

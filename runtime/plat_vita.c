@@ -71,7 +71,7 @@ static int role_mask(const char *name) {
     /* (IW_GS_CORE0=1, for profiles: psp2prof samples cores 0-2 only, so the GS thread moved to the render thread's) */
     if (!strcmp(name, "gs") && getenv("IW_GS_CORE0"))
         return SCE_KERNEL_CPU_MASK_USER_0;
-    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier"))
+    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier") || !strcmp(name, "perf"))
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
@@ -116,7 +116,7 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
        (a smaller number) than the guest threads (160, as the main thread) */
     /* (the VU worker above the render thread on their core: render mostly waits for the GPU, and a batch the
        worker has started holds up the GS thread until it is done) */
-    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") ? 190 : 160;
+    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") || !strcmp(name, "perf") ? 190 : 160;
     if (!strcmp(name, "vu") && getenv("IW_VU_PRIO"))   /* (tests: the VU worker's priority, 64-191) */
         prio = atoi(getenv("IW_VU_PRIO"));
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);

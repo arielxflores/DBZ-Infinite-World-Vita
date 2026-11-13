@@ -2109,7 +2109,7 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 extern volatile uint32_t g_gs_packed_verts;
                 extern uint64_t rt_now_us(void);
                 static unsigned pk;
-                int timed = (pk++ & 15) == 0;
+                int timed = (pk++ & 63) == 0;
                 uint64_t pt0 = timed ? rt_now_us() : 0;
                 extern volatile uint64_t g_gs_packed_calls;
                 g_gs_packed_calls++;
@@ -2117,7 +2117,7 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 int used = GsGpu_Packed(q, loops, nr ? nr : 16, tag_hi, qwc);
                 g_gs_where = GSW_GIF;
                 if (timed)
-                    g_gs_packed_us += (rt_now_us() - pt0) * 16;
+                    g_gs_packed_us += (rt_now_us() - pt0) * 64;
                 if (used > 0)
                     g_gs_packed_verts += loops;
                 if (used > 0) {
@@ -2220,7 +2220,7 @@ static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, u
 }
 extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture skip) */
 int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n);
-static void vif(const uint32_t *w, uint32_t count) {
+static void vif_body(const uint32_t *w, uint32_t count) {
     static uint32_t direct;                    /* quadwords of GIF data still to come */
     static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
     static int part;                           /* its data unpacked piece by piece (GsVu1_UnpackPart), not collected */
@@ -2260,8 +2260,8 @@ static void vif(const uint32_t *w, uint32_t count) {
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
-            else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, need); g_draw_where = DRW_VIF; }
-            else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_VIF; }
+            else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, need); g_draw_where = DRW_PARSE; }
+            else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_PARSE; }
             i += need;
             need = 0;
             continue;
@@ -2317,8 +2317,8 @@ static void vif(const uint32_t *w, uint32_t count) {
                     if (c == 0x20) { GsVu1_SetMask(buf[0]); }
                     else if (c == 0x30) { GsVu1_SetRow(buf); }
                     else if (c == 0x31) { GsVu1_SetCol(buf); }
-                    else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, buf, need); g_draw_where = DRW_VIF; }
-                    else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); g_draw_where = DRW_VIF; }
+                    else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, buf, need); g_draw_where = DRW_PARSE; }
+                    else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); g_draw_where = DRW_PARSE; }
                 }
                 need = have = 0;
             }
@@ -2345,10 +2345,10 @@ static void vif(const uint32_t *w, uint32_t count) {
         case 0x05: GsVu1_SetMode(imm); break;
         case 0x14: case 0x15:
             if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);   /* (the next batch's data, while this one's program runs) */
-            g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_VIF; break;
+            g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_PARSE; break;
         case 0x17:
             if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);
-            g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_VIF; break;
+            g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_PARSE; break;
         case 0x20: need = 1; break;
         case 0x30: case 0x31: need = 4; break;
         case 0x4A: need = (num ? num : 256) * 2; break;
@@ -2360,6 +2360,14 @@ static void vif(const uint32_t *w, uint32_t count) {
             break;
         }
     }
+}
+
+/* (the draw thread's sampled place: its VIF commands told from the rest of a queue entry's handling) */
+static void vif(const uint32_t *w, uint32_t count) {
+    uint8_t was = g_draw_where;
+    g_draw_where = DRW_PARSE;
+    vif_body(w, count);
+    g_draw_where = was;
 }
 
 /* ------------------------------------------------------------------------------------------------ DMA and frames */

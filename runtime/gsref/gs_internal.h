@@ -110,7 +110,7 @@ const char *Port_GetEnv(const char *name);
 
 /* where the GS and draw threads are, as one-byte stores the profiler thread samples (kernel.c's fnprof_thread) */
 enum { GSW_IDLE, GSW_GIF, GSW_HV, GSW_PACKED, GSW_STATE, GSW_TEX, GSW_UPLOAD, GSW_PEND, GSW_LIST, GSW_VUWAIT, GSW_N };
-enum { DRW_IDLE, DRW_VIF, DRW_UNPACK, DRW_VU, DRW_PROG, DRW_STAGE, DRW_WAIT, DRW_HFP, DRW_VUFN, DRW_MATCH, DRW_KICK, DRW_N };
+enum { DRW_IDLE, DRW_VIF, DRW_UNPACK, DRW_VU, DRW_PROG, DRW_STAGE, DRW_WAIT, DRW_HFP, DRW_VUFN, DRW_MATCH, DRW_KICK, DRW_PARSE, DRW_DTAIL, DRW_GQF, DRW_N };
 extern volatile uint8_t g_gs_where, g_draw_where;
 
 #endif

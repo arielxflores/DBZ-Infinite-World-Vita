@@ -7,6 +7,35 @@
 #include <string.h>
 #include "rt.h"
 #include "trace.h"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
+/* quadwords copied with the source read ahead (256 bytes): the game's DMA data is out of the caches, and a plain copy
+   waited for each line in turn (the startup benchmark: 98 MB/s that way from memory, 267 read ahead) */
+static inline void qcopy_ahead(uint8_t *d, const uint8_t *s, uint32_t bytes) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    uint32_t n = bytes >> 6;
+    __builtin_prefetch(s + 224);
+    for (; n; n--, d += 64, s += 64) {
+        __builtin_prefetch(s + 256);
+        __builtin_prefetch(s + 288);
+        uint32x4_t a = vld1q_u32((const uint32_t *)s), b = vld1q_u32((const uint32_t *)(s + 16));
+        uint32x4_t c = vld1q_u32((const uint32_t *)(s + 32)), e = vld1q_u32((const uint32_t *)(s + 48));
+        vst1q_u32((uint32_t *)d, a);
+        vst1q_u32((uint32_t *)(d + 16), b);
+        vst1q_u32((uint32_t *)(d + 32), c);
+        vst1q_u32((uint32_t *)(d + 48), e);
+    }
+    bytes &= 63;
+    for (; bytes >= 16; bytes -= 16, d += 16, s += 16)
+        vst1q_u32((uint32_t *)d, vld1q_u32((const uint32_t *)s));
+    if (bytes)
+        memcpy(d, s, bytes);
+#else
+    memcpy(d, s, bytes);
+#endif
+}
 
 static uint64_t s_priv[0x2000 / 8];
 static uint64_t s_disp[0x100 / 8];   /* the display registers as they were when the frame being finished was queued */
@@ -445,7 +474,7 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
 static void gq_flush(void);
 extern volatile uint8_t g_gs_where, g_draw_where;
 enum { GSW_IDLE_, GSW_GIF_ };          /* (gs_internal.h's GSW_IDLE, GSW_GIF) */
-enum { DRW_IDLE_, DRW_VIF_, DRW_UNPACK_, DRW_VU_, DRW_PROG_, DRW_STAGE_, DRW_WAIT_ };   /* (and its DRW_*) */
+enum { DRW_IDLE_, DRW_VIF_, DRW_UNPACK_, DRW_VU_, DRW_PROG_, DRW_STAGE_, DRW_WAIT_, DRW_HFP_, DRW_VUFN_, DRW_MATCH_, DRW_KICK_, DRW_PARSE_, DRW_DTAIL_, DRW_GQF_ };   /* (and its DRW_*) */
 /* ---- a VIF1 transfer's end signalled before its last bytes are worked (IW_DMA_TAIL_KB, 16; 0: off; IW_AB=dtail:
    off every other perf period). The game's DMA queue runs its transfers one after another from its DMA handler, so at
    each transfer's end the draw thread waited for the game's side: the end reaching the handler, the handler kicking
@@ -539,7 +568,7 @@ static void dtail_copy_and_end(uint32_t t) {   /* (at the tail's first reference
         }
         if (h->kind == Q_VIF1REF && s_dtail_n < DTAIL_N) {
             const DmaRef *r = (const DmaRef *)(h + 1);
-            memcpy(s_dtail_buf + off, g_ram + r->off, r->bytes);
+            qcopy_ahead(s_dtail_buf + off, g_ram + r->off, r->bytes);
             s_dtail_rpos[s_dtail_n] = pos;
             s_dtail_roff[s_dtail_n] = off;
             s_dtail_n++;
@@ -554,7 +583,17 @@ static void dtail_copy_and_end(uint32_t t) {   /* (at the tail's first reference
     g_dtail_early++;
 }
 /* the entry at ring position t: worked here (1) or by ref_process (0) */
+static int dtail_entry_(const QHead *h, uint32_t t);
 static int dtail_entry(const QHead *h, uint32_t t) {
+    if (s_dtail_state == 0 && h->kind != Q_VIF1REF && h->kind != Q_DMADONE)
+        return 0;   /* (nothing to plan) */
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_DTAIL_;
+    int r = dtail_entry_(h, t);
+    g_draw_where = w;
+    return r;
+}
+static int dtail_entry_(const QHead *h, uint32_t t) {
     if (s_dtail_state == 0) {
         if (h->kind == Q_DMADONE || (s_dtail_scanning && (int32_t)(s_dtail_scan - t) < 0))
             s_dtail_scanning = 0;   /* (a transfer ended unplanned, or the look fell behind: start again) */
@@ -615,12 +654,12 @@ static void draw_thread(void *arg) {
         g_draw_where = DRW_VIF_;
         dq_peek_prefetch(h);
         static unsigned n;
-        int timed = (n++ & 15) == 0;   /* (one entry in 16 timed: thousands a frame, and the clock is a system call) */
+        int timed = (n++ & 63) == 0;   /* (one entry in 64 timed: thousands a frame, and the clock is a system call) */
         uint64_t t0 = timed ? rt_now_us() : 0;
         if (!dtail_entry(h, s_dq.tail))
             ref_process(h->kind, (const uint8_t *)(h + 1), h->bytes);
         if (timed)
-            g_perf_draw_us += (rt_now_us() - t0) * 16;
+            g_perf_draw_us += (rt_now_us() - t0) * 64;
         /* nothing more to do after this: the GS thread gets the packets gathered so far (before this entry is
            marked done, which is when a game draining the queues goes on to the GS thread's) */
         if (__atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE) == s_dq.tail + 16 + ((h->bytes + 15) & ~15u))
@@ -1554,7 +1593,7 @@ static void gs_thread(void *arg) {
         const QHead *h = ring_next(&s_gq);
         g_gs_where = GSW_GIF_;
         static unsigned n;
-        int timed = (n++ & 15) == 0 || h->kind != G_GIF;   /* (packets: one in 16 timed) */
+        int timed = (n++ & 63) == 0 || h->kind != G_GIF;   /* (packets: one in 64 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;
         if (h->kind == G_GIF) {
             Gs_Gif((const uint8_t *)(h + 1), h->bytes / 16);
@@ -1574,7 +1613,7 @@ static void gs_thread(void *arg) {
                 GsRef_FrameEndGs();
         }
         if (timed)
-            g_perf_gs_us += (rt_now_us() - t0) * (h->kind == G_GIF ? 16 : 1);
+            g_perf_gs_us += (rt_now_us() - t0) * (h->kind == G_GIF ? 64 : 1);
         ring_done(&s_gq, h, h->kind == G_FRAME);
     }
 }

@@ -1254,7 +1254,7 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
     /* (the time in draw_begin, for the perf report's gs line: one call in 16 timed, as the caller times the whole) */
     extern volatile uint64_t g_gs_begin_us;
     static unsigned tb_n;
-    int tb = (tb_n++ & 15) == 0;
+    int tb = (tb_n++ & 63) == 0;
     uint64_t tb0 = tb ? rt_now_us() : 0;
     /* textured and drawn bigger: indexed (shared vertices) only when the packet is 3D (a q other than 1); a 2D
        one's triangles each keep their own box, through the general path */
@@ -1272,7 +1272,7 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
     }
     int ib = draw_begin(3, ctx, want, &dc);
     if (tb)
-        g_gs_begin_us += (rt_now_us() - tb0) * 16;
+        g_gs_begin_us += (rt_now_us() - tb0) * 64;
     if (!ib)
         return 0;   /* (not gouraud after all) */
     float xo = (float)(gGs.xyoffset[ctx] & 0xFFFF), yo = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF);

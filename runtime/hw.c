@@ -116,10 +116,14 @@ static void dma_kick_body(int ch);
 volatile uint64_t g_dma_kick_us[10];   /* (the perf report: the game's thread's time in its DMA kicks, by channel) */
 volatile uint32_t g_dma_kicks[10];
 void dma_kick(int ch) {
-    uint64_t t0 = rt_now_us();
+    /* (one kick in 8 timed: the clock is a system call, 0.7 us, and a fight kicks ~2500 a second) */
+    static unsigned n;
+    int timed = (n++ & 7) == 0;
+    uint64_t t0 = timed ? rt_now_us() : 0;
     dma_kick_body(ch);
     if (ch >= 0 && ch < 10) {
-        g_dma_kick_us[ch] += rt_now_us() - t0;
+        if (timed)
+            g_dma_kick_us[ch] += (rt_now_us() - t0) * 8;
         g_dma_kicks[ch]++;
     }
 }
