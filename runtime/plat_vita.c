@@ -252,9 +252,16 @@ static char *s_logring;
 static volatile uint32_t s_log_head, s_log_tail;   /* (bytes, counting on) */
 static volatile int s_log_lock;
 static int s_log_async = -1;
+/* (a short spin, then the CPU given up: the log thread (priority 190) shares core 0 with the render thread (160);
+   holding this lock when render preempted it and logged, it never ran again while render spun here: everything
+   stopped, the log too (r120a, frozen on the Bandai Namco screen)) */
 static void log_lock(void) {
-    while (__atomic_exchange_n(&s_log_lock, 1, __ATOMIC_ACQUIRE))
-        __asm__ volatile("yield");
+    for (int spin = 0; __atomic_exchange_n(&s_log_lock, 1, __ATOMIC_ACQUIRE); spin++) {
+        if (spin < 200)
+            __asm__ volatile("yield");
+        else
+            sceKernelDelayThread(100);
+    }
 }
 static void log_unlock(void) { __atomic_store_n(&s_log_lock, 0, __ATOMIC_RELEASE); }
 static void log_drain_locked(void) {   /* (the caller holds the lock) */
@@ -266,6 +273,31 @@ static void log_drain_locked(void) {   /* (the caller holds the lock) */
         t += run;
     }
     s_log_tail = t;
+}
+/* (a freeze's diagnosis: when neither a picture nor a game step has come for 4 s, where each thread is, written
+   straight to the log file, not through the ring or the log's lock, again every 30 s while it lasts) */
+volatile uint8_t g_render_where;   /* (gs_gles.c's render thread: 0 waiting for a list, 1 drawing, 2 the movie, 3 showing) */
+static void watch_thread(void *arg) {
+    (void)arg;
+    extern volatile uint32_t g_present_frame, g_task_steps, g_cur_task;
+    extern volatile uint8_t g_gs_where, g_draw_where;
+    uint32_t lp = g_present_frame, ls = g_task_steps, still = 0, told = 0;
+    for (;;) {
+        sceKernelDelayThread(500000);
+        uint32_t p = g_present_frame, st = g_task_steps;
+        if (p != lp || st != ls) { lp = p; ls = st; still = 0; told = 0; continue; }
+        still++;
+        if (still < 8 || (told && still - told < 60))
+            continue;
+        told = still;
+        CPU *c = kernel_current();
+        char b[400];
+        int n = snprintf(b, sizeof b, "WATCH: nothing for %u s: picture %u, step %u, task %08x, blank %u; game thread %s "
+                         "fn %08x pc %08x (where %d); draw thread at %u, GS thread at %u, render thread at %u\n",
+                         still / 2, p, st, (unsigned)g_cur_task, (unsigned)g_frame_count, c ? "in" : "idle",
+                         c ? c->fn : 0, c ? c->pc : 0, g_perf_where, g_draw_where, g_gs_where, g_render_where);
+        if (s_logfd >= 0 && n > 0) sceIoWrite(s_logfd, b, (SceSize)(n < (int)sizeof b ? n : (int)sizeof b - 1));
+    }
 }
 static void log_thread(void *arg) {
     (void)arg;
@@ -296,8 +328,10 @@ void plat_log_write(const char *s, size_t n) {
         s_log_async = !(getenv("IW_LOG_SYNC") && atoi(getenv("IW_LOG_SYNC")) != 0);
         if (s_log_async) {
             s_logring = malloc(LOGRING);
-            if (s_logring)
+            if (s_logring) {
                 plat_thread_create("log", log_thread, NULL, 64, 0);
+                plat_thread_create("watch", watch_thread, NULL, 64, 0);
+            }
             else
                 s_log_async = 0;
         }
@@ -848,44 +882,8 @@ void plat_init(void) {
                      "Vita: memcpy %.0f MB/s, NEON copy %.0f MB/s, DMA copy %.0f MB/s, reading %.0f MB/s\n", 32.0 / ((double)(t1 - t0) / 1e6),
                      32.0 / ((double)(t4 - t3) / 1e6), 32.0 / ((double)(t5 - t4) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6 + 1e-9));
         }
-        {   /* the TLB: a read a 4 KB page over 32 MB in scrambled order (a TLB miss and a cache miss each) against a
-               read a line (a cache miss each, a TLB miss in 64), in the heap (memalign, as the PS2's memory) and in
-               memory blocks of the kinds the kernel may map with bigger pages; ns a read */
-            static const struct { const char *name; SceKernelMemBlockType type; } kinds[] = {
-                {"heap", 0}, {"user rw block", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW},
-                {"phycont block", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW}};
-            char out[400];
-            int o = snprintf(out, sizeof out, "Vita: ns a read, a page apart (scrambled) / a line apart:");
-            for (int k = 0; k < 3; k++) {
-                const uint32_t size = kinds[k].type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW ? 8u << 20 : 32u << 20;
-                uint8_t *m = NULL;
-                SceUID uid = -1;
-                if (!kinds[k].type)
-                    m = memalign(4096, size);
-                else {
-                    uid = sceKernelAllocMemBlock("iwtlb", kinds[k].type, size, NULL);
-                    if (uid >= 0) sceKernelGetMemBlockBase(uid, (void **)&m);
-                }
-                if (!m) { o += snprintf(out + o, sizeof out - o, " %s -", kinds[k].name); continue; }
-                for (uint32_t a = 0; a < size; a += 4096) m[a] = 1;   /* (mapped and touched) */
-                volatile uint32_t sum = 0;
-                const uint32_t pages = size >> 12, n = 3 * 8192;
-                uint64_t t0 = sceKernelGetProcessTimeWide();
-                for (uint32_t i = 0, pg = 0; i < n; i++) {   /* (page order scrambled: no stride the caches could follow) */
-                    pg = (pg + 2731u) % pages;
-                    sum += m[(pg << 12) + ((i * 64u) & 4095u)];
-                }
-                uint64_t t1 = sceKernelGetProcessTimeWide();
-                for (uint32_t i = 0; i < n; i++)   /* (line after line: a cache miss each, a TLB miss in 64) */
-                    sum += m[(i * 64u) % size];
-                uint64_t t2 = sceKernelGetProcessTimeWide();
-                o += snprintf(out + o, sizeof out - o, " %s %.0f / %.0f", kinds[k].name, (double)(t1 - t0) * 1000.0 / n,
-                              (double)(t2 - t1) * 1000.0 / n);
-                if (!kinds[k].type) free(m);
-                else sceKernelFreeMemBlock(uid);
-            }
-            startup_log("%s", out);
-        }
+        /* (build 120's TLB benchmark, r120a: a read a page apart over 32 MB 337 ns in the heap, 352 in a user block, 328
+           in a physically contiguous one, against 142-173 a line apart: no bigger pages to be had; taken out) */
         {   /* the clock's own cost (the draw thread reads it for its timings) */
             uint64_t c0 = sceKernelGetProcessTimeWide(), c1 = c0;
             for (int k = 0; k < 10000; k++)

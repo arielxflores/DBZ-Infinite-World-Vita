@@ -2990,6 +2990,7 @@ static void present(List *L) {
 }
 
 /* vertex positions to clip space, per draw, with the size of its target (on the render thread) */
+extern volatile uint8_t g_render_where;   /* (plat_*.c: a freeze's diagnosis) */
 static void render_thread(void *arg) {
     (void)arg;
     s_init_stage = "starting the GL";
@@ -3174,6 +3175,7 @@ static void render_thread(void *arg) {
         s_busy = 1;
         plat_mutex_unlock(s_mx);
         List *L = &s_lists[idx];
+        g_render_where = 1;
         uint64_t t0 = rt_now_us();
         tr_ev('L', (uint8_t)(L->present && L->has_display), 0);
         static int null_gpu = -1;
@@ -3220,6 +3222,7 @@ static void render_thread(void *arg) {
         }
         if (L->present && L->has_display)
             g_perf_pictures++;
+        g_render_where = 2;
         movie_render_end(L->frame);
         arena_fence(L);
         /* the list goes back to the game side before the picture is shown: GL has taken everything it needs (vitaGL
@@ -3243,6 +3246,7 @@ static void render_thread(void *arg) {
         static int unswapped;
         if (!no_shaders && ((shown.present && shown.has_display) || ++unswapped >= 6)) {
             uint64_t p0 = rt_now_us();
+            g_render_where = 3;
             present(&shown);
 #ifndef PLATFORM_VITA
             host_scene_end();
@@ -3258,6 +3262,7 @@ static void render_thread(void *arg) {
         tr_ev('l', 0, 0);
         tr_ev('l', 0, 0);
         g_perf_render_us += rt_now_us() - t0;
+        g_render_where = 0;
         plat_mutex_lock(s_mx);
     }
 }
