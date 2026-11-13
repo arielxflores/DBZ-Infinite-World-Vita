@@ -60,7 +60,7 @@ static int role_mask(const char *name) {
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
-    if (!strcmp(name, "audio") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs"))
+    if (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs"))
         return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
 }
@@ -99,7 +99,7 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : role_mask(name);
     /* the timer must get the CPU even while guest code spins in a polling loop: it runs at a higher priority
        (a smaller number) than the guest threads (160, as the main thread) */
-    int prio = !strcmp(name, "audio") ? 64 : !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
+    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);
@@ -156,6 +156,18 @@ void plat_cond_broadcast(PlatCond *c) {
 }
 
 uint64_t plat_time_us(void) { return sceKernelGetProcessTimeWide(); }
+
+/* the display's vertical blanks, as they happen (plat_time_us): the PS2's are kept in step with them (kernel.c),
+   so that the game finishes a frame once per refresh, in time for it */
+#include <psp2/display.h>
+volatile uint64_t g_plat_vblank_us;
+static void vsync_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        sceDisplayWaitVblankStart();
+        g_plat_vblank_us = sceKernelGetProcessTimeWide();
+    }
+}
 void plat_sleep_us(uint32_t us) { sceKernelDelayThread(us); }
 const char *plat_data_dir(void) { return "ux0:data/iw"; }
 
@@ -233,13 +245,18 @@ static void screen_thread(void *arg) {
 
 /* ------------------------------------------------------------------ GL (vitaGL), on the render thread */
 #include <vitaGL.h>
+#ifndef SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE
+#define SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE 0x8C6000   /* (vitaGL's mem_utils.h) */
+#endif
 int plat_gl_init(void) {
     s_gl_active = 1;
     sceKernelDelayThread(250000);   /* let the text screen thread finish its last frame */
     vglSetupRuntimeShaderCompiler(SHARK_OPT_DEFAULT, GL_TRUE, GL_FALSE, GL_FALSE);
     /* (this vitaGL's init returns whether it had to lower the resolution, not whether it worked: GL_FALSE is the
        normal outcome) */
-    GLboolean r = vglInitExtended(0, 960, 544, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+    /* (as vglInitExtended, but leaving 16 MB of physically contiguous memory to the movie player's pictures) */
+    GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 16 * 1024 * 1024,
+                                             SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, SCE_GXM_MULTISAMPLE_NONE);
     /* shaders compiled in glCompileShader (in pairs, as the back end does), so that a failure shows there with its
        log instead of inside glLinkProgram (the default, postponed mode, crashes linking a shader that failed) */
     vglSetSemanticBindingMode(VGL_MODE_SHADER_PAIR);
@@ -261,6 +278,7 @@ void plat_init(void) {
     psvDebugScreenInit();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
+    plat_thread_create("vsync", vsync_thread, NULL, 64, 0);
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
     /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */

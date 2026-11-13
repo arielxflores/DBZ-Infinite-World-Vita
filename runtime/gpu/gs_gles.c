@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../gsref/gs_internal.h"
+#include "../movie.h"
 
 #ifdef PLATFORM_VITA
 #include <vitaGL.h>
@@ -47,7 +48,7 @@ typedef struct V {
 
 typedef struct DState {
     uint32_t fbp, fbw;
-    int tex;                 /* -1 none, >= 0 texture slot, <= -2: render target with fbp = -2 - tex */
+    int tex;                 /* -1 none, >= 0 texture slot, <= -2: render target with fbp = -2 - tex, TEX_MOVIE */
     float tsu, tsv, tov;     /* texture coordinate scale (render-target textures) and v offset */
     uint8_t tfx, tcc, linear, wrap_s, wrap_t;
     uint8_t ate, atst, aref, afail;
@@ -59,6 +60,7 @@ typedef struct DState {
 } DState;
 
 enum { OP_DRAW, OP_UPLOAD, OP_COPY_TO_TARGET };
+#define TEX_MOVIE (-100000)      /* the movie player's picture (movie.h) */
 
 typedef struct Op {
     uint8_t kind;
@@ -85,6 +87,7 @@ typedef struct List {
     uint32_t disp_fbp, disp_fbw, disp_w, disp_h, disp_dbx, disp_dby;
     int has_display;
     int present;             /* show the display buffer after this list (it was drawn into) */
+    unsigned frame;          /* the game frame it holds */
 } List;
 
 static List s_lists[2];
@@ -320,6 +323,15 @@ static void state_for(int ctx, DState *d) {
     if ((prim >> 4) & 1) {   /* TME */
         uint32_t tbp = tex0 & 0x3FFF;
         int t = -1;
+        /* the movie's frame: the player's picture stands in for it (the game uploads none) */
+        if (tbp == g_movie_tbp && Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) >= 24) {
+            uint32_t tw = 1u << ((tex0 >> 26) & 15), th = 1u << ((tex0 >> 30) & 15);
+            t = 0;
+            d->tex = TEX_MOVIE;
+            d->tsu = (float)tw / (float)g_movie_w;
+            d->tsv = (float)th / (float)g_movie_h;
+            d->tov = 0;
+        }
         /* a render target as texture: its base exactly, else whole page rows inside one */
         for (int i = 0; i < TARGETS && t < 0; i++) {
             if (s_tgt[i].used && s_tgt[i].fbp * 32 == tbp && Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) >= 16) {
@@ -348,7 +360,7 @@ static void state_for(int ctx, DState *d) {
         if (t < 0)
             d->tex = texture_slot(tex0, gGs.texa);
         d->tfx = (uint8_t)((tex0 >> 35) & 3);
-        d->tcc = (uint8_t)((tex0 >> 34) & 1);
+        d->tcc = d->tex == TEX_MOVIE ? 0 : (uint8_t)((tex0 >> 34) & 1);   /* (the picture's alpha: the vertices') */
         d->linear = (uint8_t)(((tex1 >> 5) & 1) | ((tex1 >> 6) & 1));
         d->wrap_s = (uint8_t)(clamp & 3);
         d->wrap_t = (uint8_t)((clamp >> 2) & 3);
@@ -803,7 +815,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_prog, s_vbo, s_ibo, s_white, s_blit_prog;
+static GLuint s_prog, s_vbo, s_ibo, s_white, s_black, s_blit_prog;
 static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog, u_xy;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
@@ -1231,6 +1243,13 @@ static void draw_list(List *L) {
                     tex = (GLuint)s_slot_tex[d->tex];
                     param = &s_slot_param[d->tex];
                     want = 1u << 31 | d->linear | (uint32_t)d->wrap_s << 1 | (uint32_t)d->wrap_t << 3;
+                } else if (d->tex == TEX_MOVIE) {
+                    tex = movie_gl_texture();
+                    if (!tex)
+                        tex = s_black;
+                    want = 0;
+                    su = d->tsu;
+                    sv = d->tsv;
                 } else {
                     RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
                     tex = src ? src->tex : s_white;
@@ -1241,7 +1260,12 @@ static void draw_list(List *L) {
                     ov = d->tov;
                 }
                 gc_tex(tex);
-                if (!param || *param != want) {
+                if (d->tex == TEX_MOVIE) {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                } else if (!param || *param != want) {
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, d->tex >= 0 ? wrap_mode(d->wrap_s) : GL_CLAMP_TO_EDGE);
@@ -1373,6 +1397,10 @@ static void render_thread(void *arg) {
     glGenTextures(1, &s_white);
     glBindTexture(GL_TEXTURE_2D, s_white);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    uint32_t black = 0xFF000000u;
+    glGenTextures(1, &s_black);
+    glBindTexture(GL_TEXTURE_2D, s_black);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &black);
     s_init_stage = "ready";
     rt_log("GPU: render thread ready");
     plat_mutex_lock(s_mx);
@@ -1389,6 +1417,7 @@ static void render_thread(void *arg) {
         static int null_gpu = -1;
         if (null_gpu < 0)
             null_gpu = getenv("IW_GPU_NULL") != NULL || no_shaders;   /* host tests: the CPU side alone (nothing is drawn) */
+        movie_render_begin();
         if (!null_gpu)
             draw_list(L);
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
@@ -1415,9 +1444,6 @@ static void render_thread(void *arg) {
                 rt_log("  v%u: %.3f %.3f z %.5f st %.3f %.3f %.3f rgba %u %u %u %u", i, L->v[i].x, L->v[i].y, L->v[i].z,
                        L->v[i].s, L->v[i].t, L->v[i].q, L->v[i].r, L->v[i].g, L->v[i].b, L->v[i].a);
         }
-        if (!no_shaders)
-            present(L);
-        g_perf_render_us += rt_now_us() - t0;
         g_perf_lists++;
         {
             extern volatile uint32_t g_perf_draws, g_perf_verts, g_perf_states;
@@ -1430,6 +1456,11 @@ static void render_thread(void *arg) {
         }
         if (L->present && L->has_display)
             g_perf_pictures++;
+        movie_render_end(L->frame);
+        /* the list goes back to the game side before the picture is shown: GL has taken everything it needs (vitaGL
+           copies vertices and pixels when called), and showing waits for the display's vertical blank, which the
+           next frame's GS work need not wait for */
+        List shown = *L;
         for (uint32_t i = 0; i < L->nop; i++)
             free(L->op[i].pixels);
         L->nv = L->nst = L->nop = L->nix = 0;
@@ -1437,6 +1468,18 @@ static void render_thread(void *arg) {
         s_pending = -1;
         s_busy = 0;
         plat_cond_broadcast(s_cv);
+        plat_mutex_unlock(s_mx);
+        /* The display is swapped only for a list with a new picture (and at least every few lists, for vitaGL's
+           per-frame memory): the swap waits for the display's vertical blank, and a game slower than the display
+           makes several lists per picture (one per PS2 vertical blank); waiting a refresh for each of those held
+           every stage behind it, down to the game's thread, for most of each refresh (the game nearly stopped) */
+        static int unswapped;
+        if (!no_shaders && ((shown.present && shown.has_display) || ++unswapped >= 6)) {
+            present(&shown);
+            unswapped = 0;
+        }
+        g_perf_render_us += rt_now_us() - t0;
+        plat_mutex_lock(s_mx);
     }
 }
 
@@ -1485,6 +1528,7 @@ void GsGpu_FrameEnd(void) {
     s_last_disp_fbp = L->disp_fbp;
     L->has_display = target_find(L->disp_fbp) >= 0;
     L->present = drew;
+    L->frame = s_frame;
     extern volatile int g_perf_where;
     int was = g_perf_where;
     if (!g_gs_threaded)
@@ -1501,6 +1545,9 @@ void GsGpu_FrameEnd(void) {
     s_have_cur = 0;
     s_frame++;
 }
+
+unsigned GsGpu_Frame(void) { return s_frame; }
+int GsGpu_Ready(void) { return s_ready; }
 
 /* the rest of the back-end interface the front end knows */
 void GsGpu_DrawVu0(int layer, int ctx, const float *v, uint32_t n, const float *k) { (void)layer; (void)ctx; (void)v; (void)n; (void)k; }

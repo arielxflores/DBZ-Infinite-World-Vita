@@ -59,6 +59,7 @@ int plat_cond_timedwait_us(PlatCond *c, PlatMutex *m, uint32_t us) {
 void plat_cond_signal(PlatCond *c) { pthread_cond_signal(&c->c); }
 void plat_cond_broadcast(PlatCond *c) { pthread_cond_broadcast(&c->c); }
 
+volatile uint64_t g_plat_vblank_us;   /* (no display to follow on the PC: 0) */
 uint64_t plat_time_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

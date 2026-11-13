@@ -542,6 +542,16 @@ static void timer_thread(void *arg) {
             } else {
                 kernel_vblank(0);
                 next += period - 1400;
+                /* in step with the display's own blanks when it has them (the Vita): the game's frames then come
+                   once per refresh instead of drifting against it (two in one refresh make the second wait) */
+                extern volatile uint64_t g_plat_vblank_us;
+                uint64_t lr = g_plat_vblank_us, pt = plat_time_us();
+                if (lr && pt - lr < 100000) {
+                    uint64_t n2 = lr;
+                    while (n2 < pt + 2000)
+                        n2 += period;
+                    next = n2 - s_start_us;
+                }
                 phase = 0;
             }
             if (rt_now_us() > next + 100000)

@@ -22,6 +22,8 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/gxm.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/dmac.h>
 #include <vitaGL.h>
 #else
 #include <GLES2/gl2.h>
@@ -32,7 +34,10 @@ static uint64_t s_open_us;        /* when the current player was opened */
 
 #ifdef PLATFORM_VITA
 /* ------------------------------------------------------------------------------------------------ Vita */
-#define FRAMES 5                  /* pictures in flight: the GPU may still read the last few */
+#define FRAMES 5                  /* the player's picture buffers */
+#define COPIES 4                  /* our copies of its pictures (the GPU may still read the last few) */
+static uint8_t *s_copy[COPIES];
+static uint32_t s_copy_size;
 #define PHY_ALIGN (1024 * 1024)
 
 static SceAvPlayerHandle s_pl;
@@ -45,11 +50,20 @@ static int s_frames_seen;
 static volatile int s_audio_run, s_audio_busy;
 static int s_audio_vol = -1;
 
-static void *mem_alloc(void *p, uint32_t align, uint32_t size) { (void)p; return memalign(align < 16 ? 16 : align, size); }
+/* (diagnostics: the player's allocations, to see how it lays its pictures out) */
+static struct { uintptr_t base; uint32_t size; } s_blk[32];
+static int s_nblk, s_nlog;
+static void *mem_alloc(void *p, uint32_t align, uint32_t size) {
+    (void)p;
+    void *r = memalign(align < 16 ? 16 : align, size);
+    if (size >= 65536 && s_nlog++ < 24)
+        rt_log("movie: player memory %u bytes (alignment %u) at %p", size, align, r);
+    return r;
+}
 static void mem_free(void *p, void *ptr) { (void)p; free(ptr); }
 static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     (void)p;
-    (void)align;
+    uint32_t req = size;
     size = (size + PHY_ALIGN - 1) & ~(uint32_t)(PHY_ALIGN - 1);
     SceUID blk = sceKernelAllocMemBlock("iw_movie", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, NULL);
     if (blk < 0) {
@@ -59,6 +73,13 @@ static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     void *res = NULL;
     sceKernelGetMemBlockBase(blk, &res);
     sceGxmMapMemory(res, size, SCE_GXM_MEMORY_ATTRIB_RW);
+    if (s_nlog++ < 24)
+        rt_log("movie: player picture memory %u bytes asked (alignment %u), %u given at %p", req, align, size, res);
+    if (s_nblk < 32) {
+        s_blk[s_nblk].base = (uintptr_t)res;
+        s_blk[s_nblk].size = size;
+        s_nblk++;
+    }
     return res;
 }
 static void gpu_free(void *p, void *addr) {
@@ -67,6 +88,9 @@ static void gpu_free(void *p, void *addr) {
     SceUID blk = sceKernelFindMemBlockByAddr(addr, 0);
     sceGxmUnmapMemory(addr);
     sceKernelFreeMemBlock(blk);
+    for (int i = 0; i < s_nblk; i++)
+        if (s_blk[i].base == (uintptr_t)addr)
+            s_blk[i] = s_blk[--s_nblk];
 }
 
 static void audio_thread(void *arg) {
@@ -184,14 +208,45 @@ void movie_render_begin(void) {
         SceAvPlayerFrameInfo fi;
         memset(&fi, 0, sizeof fi);
         if (sceAvPlayerGetVideoData(s_pl, &fi) && fi.pData) {
-            int k = (s_idx + 1) % FRAMES;
+            int k = (s_idx + 1) % COPIES;
             int w = (int)fi.details.video.width, h = (int)fi.details.video.height;
-            sceGxmTextureInitLinear(s_gxm[k], fi.pData, SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, (unsigned)w, (unsigned)h, 0);
+            uint32_t size = (uint32_t)w * (uint32_t)h * 3u / 2u;
+            /* The picture is copied out of the player's buffer: the player decodes ahead into a buffer as soon as
+               the next picture has been fetched, while the GPU (a frame or two behind the render thread) may still
+               be drawing from it, which mixed the colours of later pictures into this one. The copies go round
+               COPIES buffers of our own, one picture each, and only a new picture takes one. */
+            if (size > s_copy_size) {
+                if (s_copy_size) {
+                    glFinish();
+                    for (int i = 0; i < COPIES; i++)
+                        vglFree(s_copy[i]);
+                }
+                s_copy_size = 0;
+                int ok = 1;
+                for (int i = 0; i < COPIES && ok; i++) {
+                    s_copy[i] = vglAlloc(size, VGL_MEM_VRAM);
+                    if (!s_copy[i])
+                        s_copy[i] = vglAlloc(size, VGL_MEM_RAM);
+                    ok = s_copy[i] != NULL;
+                }
+                if (ok)
+                    s_copy_size = size;
+                else
+                    rt_log("movie: no memory for the picture copies (%u bytes each)", size);
+            }
+            const void *pic = fi.pData;
+            if (s_copy_size >= size) {
+                if (sceDmacMemcpy(s_copy[k], fi.pData, size) < 0)
+                    memcpy(s_copy[k], fi.pData, size);
+                pic = s_copy[k];
+            }
+            sceGxmTextureInitLinear(s_gxm[k], pic, SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, (unsigned)w, (unsigned)h, 0);
             sceGxmTextureSetMinFilter(s_gxm[k], SCE_GXM_TEXTURE_FILTER_LINEAR);
             sceGxmTextureSetMagFilter(s_gxm[k], SCE_GXM_TEXTURE_FILTER_LINEAR);
             s_idx = k;
             if (!s_frames_seen++)
-                rt_log("movie: first picture %dx%d after %u ms", w, h, (unsigned)((rt_now_us() - s_open_us) / 1000));
+                rt_log("movie: first picture %dx%d after %u ms (%s)", w, h, (unsigned)((rt_now_us() - s_open_us) / 1000),
+                       pic == fi.pData ? "drawn from the player's buffer" : "copied");
             g_movie.w = w;
             g_movie.h = h;
             g_movie.time_ms = (uint32_t)fi.timeStamp;
