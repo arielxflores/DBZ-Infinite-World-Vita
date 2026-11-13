@@ -26,6 +26,7 @@
 #endif
 
 void rt_log(const char *fmt, ...);
+void rt_log_once(const char *key, const char *fmt, ...);
 uint64_t rt_now_us(void);
 extern volatile uint32_t g_perf_pictures, g_perf_lists;
 extern volatile uint64_t g_perf_render_us;
@@ -120,8 +121,9 @@ typedef struct Slot {
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
-unsigned gGpuTexDecodes, gGpuTexHits;
+unsigned gGpuTexDecodes, gGpuTexHits, gGpuTexById, gGpuTexHashed;
 uint64_t Gs_PagesHash(uint32_t p, uint32_t n);
+uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa);
 
 static uint32_t tex_pages(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, uint32_t *first) {
     int bits = Gs_PsmBits(psm);
@@ -152,44 +154,50 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     uint64_t key = t0 & 0x07FFFFFFFFFFFFFFull & ~(3ull << 34);   /* without TCC / TFX (shader state) */
     int bits = Gs_PsmBits(psm);
     uint64_t ktexa = (bits == 24 || bits == 16 || (bits <= 8 && ((t0 >> 51) & 15) != 0)) ? texa : 0;
-    uint32_t h = (uint32_t)(key ^ (key >> 29) ^ ktexa) % SLOTS;
-    int same_key = -1;
-    for (int k = 0; k < 16; k++) {   /* nothing written to GS memory since this one was checked */
-        Slot *s = &s_slots[(h + (uint32_t)k) % SLOTS];
-        if (s->used && s->upseq == gGsUploadSeq && s->key_tex0 == key && s->key_texa == ktexa) {
+    /* nothing written to GS memory since this TEX0 was last looked up: the same slot */
+    static struct { uint64_t key, texa; unsigned upseq; int slot; } memo[256];
+    uint32_t mh = (uint32_t)((key ^ (key >> 29) ^ ktexa) * 0x9E3779B97F4A7C15ull >> 56);
+    if (memo[mh].upseq == gGsUploadSeq && memo[mh].key == key && memo[mh].texa == ktexa) {
+        Slot *s = &s_slots[memo[mh].slot];
+        if (s->used && s->key_tex0 == key && s->key_texa == ktexa) {
             s->last_frame = s_frame;
             gGpuTexHits++;
-            return (int)((h + (uint32_t)k) % SLOTS);
+            return memo[mh].slot;
         }
     }
-    uint32_t gen = page_gen_sum(tbp, tbw, psm, th, cbp);
-    for (int k = 0; k < 16; k++) {
-        Slot *s = &s_slots[(h + (uint32_t)k) % SLOTS];
-        if (s->used && s->key_tex0 == key && s->key_texa == ktexa && s->gen == gen) {
-            s->last_frame = s_frame;
-            s->upseq = gGsUploadSeq;
-            gGpuTexHits++;
-            return (int)((h + (uint32_t)k) % SLOTS);
+    /* what the texture is: the uploads that made it, else the content of its GS memory pages */
+    uint64_t ch = Gs_TextureIdentity(t0, texa);
+    if (ch) {
+        gGpuTexById++;
+    } else {
+        gGpuTexHashed++;
+        if (getenv("IW_TEX_DEBUG")) {
+            char k[48];
+            snprintf(k, sizeof k, "texmem_%llx", (unsigned long long)(key & 0xFFFFFFFFFFFFull));
+            static int shown;
+            if (shown++ < 12) {
+                extern void Gs_IdentityExplain(uint64_t t0);
+                rt_log("GPU: texture by memory: tbp %04x tbw %u psm %02x %ux%u cbp %04x cpsm %u", tbp, tbw, psm, tw, th, cbp,
+                       (unsigned)((t0 >> 51) & 15));
+                Gs_IdentityExplain(t0);
+            }
         }
+        uint32_t first, n = tex_pages(tbp, tbw, psm, th, &first);
+        ch = Gs_PagesHash(first, n);
+        if (bits <= 8)
+            ch = (ch ^ Gs_PagesHash(cbp / 32, 1)) * 1099511628211ull;
+        ch |= 1;   /* (never equal to an identity: those are even) */
     }
-    /* GS memory changed: by content */
-    uint32_t first, n = tex_pages(tbp, tbw, psm, th, &first);
-    uint64_t ch = Gs_PagesHash(first, n);
-    if (bits <= 8)
-        ch = (ch ^ Gs_PagesHash(cbp / 32, 1)) * 1099511628211ull;
+    uint32_t h = (uint32_t)((key ^ (key >> 29) ^ ktexa ^ ch) * 0x9E3779B97F4A7C15ull >> 40) % SLOTS;
     int free_slot = -1, oldest = -1;
-    for (int k = 0; k < 16; k++) {
+    for (int k = 0; k < 8; k++) {
         int i = (int)((h + (uint32_t)k) % SLOTS);
         Slot *s = &s_slots[i];
-        if (s->used && s->key_tex0 == key && s->key_texa == ktexa) {
-            if (s->chash == ch) {
-                s->gen = gen;
-                s->upseq = gGsUploadSeq;
-                s->last_frame = s_frame;
-                gGpuTexHits++;
-                return i;
-            }
-            same_key = i;
+        if (s->used && s->key_tex0 == key && s->key_texa == ktexa && s->chash == ch) {
+            s->last_frame = s_frame;
+            gGpuTexHits++;
+            memo[mh].key = key; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = i;
+            return i;
         }
         if (!s->used && free_slot < 0)
             free_slot = i;
@@ -197,17 +205,16 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
             oldest = i;
     }
     if (free_slot < 0)
-        free_slot = (oldest >= 0 && s_slots[oldest].last_frame != s_frame) ? oldest : (same_key >= 0 ? same_key : oldest);
+        free_slot = oldest;
     Slot *s = &s_slots[free_slot];
     s->used = 1;
     s->key_tex0 = key;
     s->key_texa = ktexa;
-    s->gen = gen;
-    s->upseq = gGsUploadSeq;
     s->chash = ch;
     s->w = tw;
     s->h = th;
     s->last_frame = s_frame;
+    memo[mh].key = key; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = free_slot;
     List *L = &s_lists[s_fill];
     GROW(L->op, L->nop, L->cap_op, Op);
     Op *o = &L->op[L->nop++];
@@ -267,6 +274,14 @@ static int target_note(uint32_t fbp, uint32_t fbw) {
     s_tgt[i].last_frame = s_frame;
     gGsStateSerial++;   /* textures at this address now come from the target */
     return i;
+}
+
+/* a render target lives at this GS memory block address (uploads there go to the GPU's copy) */
+int GsGpu_TargetAt(uint32_t dbp) {
+    for (int i = 0; i < TARGETS; i++)
+        if (s_tgt[i].used && s_tgt[i].fbp * 32 == dbp)
+            return 1;
+    return 0;
 }
 
 static int target_width(uint32_t fbw) { return (int)(fbw ? fbw : 10) * 64; }
@@ -1052,8 +1067,13 @@ static void render_thread(void *arg) {
         plat_mutex_unlock(s_mx);
         List *L = &s_lists[idx];
         uint64_t t0 = rt_now_us();
-        to_clip(L);
-        draw_list(L);
+        static int null_gpu = -1;
+        if (null_gpu < 0)
+            null_gpu = getenv("IW_GPU_NULL") != NULL;   /* host tests: the CPU side alone (nothing is drawn) */
+        if (!null_gpu) {
+            to_clip(L);
+            draw_list(L);
+        }
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
             uint32_t draws = 0, verts = 0, ups = 0;
             for (uint32_t i = 0; i < L->nop; i++) {

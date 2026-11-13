@@ -26,6 +26,7 @@
 #include <time.h>
 #include "gs_internal.h"
 #include "port_addr.h"
+void rt_log(const char *fmt, ...);
 
 #define SURF_W 1024
 #define SURF_H 1024
@@ -42,6 +43,15 @@ GsState gGs;
 uint32_t gGsPageGen[512];
 unsigned gGsStateSerial = 1; /* bumped when anything the GPU back end's draw state reads changes */
 unsigned gGsUploadSeq = 1;   /* bumped when GS memory is written (uploads, palette paints) */
+static uint32_t sBlockWriter[16384]; /* the upload that last wrote each 256-byte block (see upload_record) */
+static uint64_t sBlockId[16384];
+static void pend_need_pages(uint32_t first, uint32_t n);
+static void pend_need_all(void);
+static inline void block_owner(uint32_t blk, uint32_t seq);
+typedef struct Pend Pend;
+static void pend_need_rect(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t y, uint32_t h);
+static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t hash,
+                         const Pend *pend);
 unsigned gGsFbUploads; /* bit 0 / 1: pixels were uploaded into display buffer 0 / 0x70 since the back end last looked */
 unsigned gGsFrame;
 #define gs gGs
@@ -364,6 +374,12 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t cbp = (t0 >> 37) & 0x3FFF, cpsm = (t0 >> 51) & 15;
     int bits = Gs_PsmBits(psm);
+    {   /* deferred uploads under the texture and its palette into GS memory first */
+        uint32_t rowbytes = (tbw ? tbw : 1) * 64 * (uint32_t)bits / 8, n = (h * rowbytes + 8191) / 8192 + 1;
+        pend_need_pages(tbp / 32, n > 64 ? 64 : n);
+        if (bits <= 8)
+            pend_need_pages(cbp / 32, 2);
+    }
     uint32_t clut[256];
     gs.texa = texa;
     if (bits == 8) {   /* (8H too) */
@@ -434,6 +450,7 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
 /* a hash of n 8 KB pages of GS memory from page p (texture caching by content) */
 uint64_t Gs_PagesHash(uint32_t p, uint32_t n) {
     uint64_t h = 1469598103934665603ull;
+    pend_need_pages(p, n);
     for (uint32_t k = 0; k < n; k++) {
         const uint64_t *w = (const uint64_t *)&sVram[((p + k) & 511) * 2048];
         uint64_t a = 0, b = 0, c = 0, d = 0;
@@ -776,9 +793,13 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick, uint32_t f) {
                see-through pass. That has to happen in GS memory, where the GPU back end reads palettes from. */
             uint32_t fb = (uint32_t)(gs.frame[ctx] & 0x1FF);
             if (kick && sGpu && ((gs.frame[ctx] >> 16) & 0x3F) == 1 && gGsPageGen[fb] != 0) {
+                pend_need_pages(fb, 2);
                 draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]);
                 gGsPageGen[fb]++;
                 gGsPageGen[(fb + 1) & 511]++;
+                for (int b = 0; b < 64; b++)
+                    block_owner(((fb & 511) * 32 + (uint32_t)b) & 0x3FFF, 0);
+                memset(&sBlockId[(fb & 511) * 32], 0, 64 * sizeof(uint64_t));
                 gGsStateSerial++;
                 gGsUploadSeq++;
             } else if (kick) {
@@ -799,6 +820,7 @@ void gs_csr_event(uint32_t bits);   /* gs.c */
 static struct { int active; uint32_t sbp, sbw, spsm, sx, sy, w, h, pos; } sRead;
 
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
+    pend_need_all();   /* deferred uploads into GS memory first */
     uint32_t n = 0;
     int bits = Gs_PsmBits(sRead.spsm);
     while (sRead.active && n + 4 <= bytes) {
@@ -815,6 +837,11 @@ uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
     return n;
 }
 
+static void transfer_write(const uint8_t *p, uint32_t bytes);
+static void transfer_stage_begin(void);
+static uint8_t *sStage;
+static uint32_t sStageLen;
+static int sStaging;
 static void transfer_begin(void) {
     if ((gs.trxdir & 3) == 1) {
         sRead.active = 1;
@@ -840,19 +867,28 @@ static void transfer_begin(void) {
                 (unsigned)((gs.trxpos >> 32) & 0x7FF), (unsigned)((gs.trxpos >> 48) & 0x7FF), (unsigned)(gs.trxreg & 0xFFF),
                 (unsigned)((gs.trxreg >> 32) & 0xFFF));
     }
+    if (sStaging && sStageLen) {
+        /* the last upload did not finish: what came of it, as it is */
+        pend_need_rect((gs.bitbltbuf >> 32) & 0x3FFF, (gs.bitbltbuf >> 48) & 0x3F, (gs.bitbltbuf >> 56) & 0x3F, gs.ty, gs.th);
+        transfer_write(sStage, sStageLen);
+        upload_record((gs.bitbltbuf >> 32) & 0x3FFF, (gs.bitbltbuf >> 48) & 0x3F, (gs.bitbltbuf >> 56) & 0x3F, gs.tx, gs.ty,
+                      gs.tw, gs.th, 0, NULL);
+    }
+    sStaging = 0;
     gs.transfer = (gs.trxdir & 3) == 0; /* only host -> GS */
     gs.tx = (gs.trxpos >> 32) & 0x7FF;
     gs.ty = (gs.trxpos >> 48) & 0x7FF;
     gs.tw = gs.trxreg & 0xFFF;
     gs.th = (gs.trxreg >> 32) & 0xFFF;
     gs.tpos = 0;
+    transfer_stage_begin();
     if (DUMPING) {
         fprintf(stderr, "  upload dbp %04x dbw %u psm %02x at %u,%u size %ux%u\n", (unsigned)((gs.bitbltbuf >> 32) & 0x3FFF),
                 (unsigned)((gs.bitbltbuf >> 48) & 0x3F), (unsigned)((gs.bitbltbuf >> 56) & 0x3F), gs.tx, gs.ty, gs.tw, gs.th);
     }
 }
 
-static void transfer_data(const uint8_t *p, uint32_t bytes) {
+static void transfer_write(const uint8_t *p, uint32_t bytes) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
     uint32_t bits, total, i;
 
@@ -941,6 +977,371 @@ static void transfer_data(const uint8_t *p, uint32_t bytes) {
         gGsStateSerial++;
         gGsUploadSeq++;
     }
+}
+
+/* ---- Uploads the game repeats: it sends many textures again in every frame. An upload is collected whole, and
+   when it brings the same bytes to the same place as last time and nothing has written there since (the pages'
+   generations are what they were after that upload), GS memory already holds them: nothing is written, nothing
+   changes, and the GPU back end keeps its decoded textures. ---- */
+static uint32_t sStageCap, sStageTotal;
+static struct { uint64_t key, hash; uint32_t gens; } sUpSeen[512];
+unsigned gGsUploadsSkipped, gGsUploadsWritten;
+uint64_t gGsUploadBytes;
+extern int GsGpu_TargetAt(uint32_t dbp);
+
+static uint64_t bytes_hash(const uint8_t *p, uint32_t n) {
+    uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full, c = 0x165667B19E3779F9ull, d = 0x27D4EB2F165667C5ull;
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w[4];
+        memcpy(w, p + i, 32);
+        a = (a ^ w[0]) * 0x9E3779B97F4A7C15ull;
+        b = (b ^ w[1]) * 0xC2B2AE3D27D4EB4Full;
+        c = (c ^ w[2]) * 0x165667B19E3779F9ull;
+        d = (d ^ w[3]) * 0x27D4EB2F165667C5ull;
+    }
+    for (; i < n; i++)
+        a = (a ^ p[i]) * 1099511628211ull;
+    return a ^ (b << 1) ^ (c << 2) ^ (d << 3) ^ n;
+}
+
+static uint32_t upload_gens(uint32_t dbp, uint32_t dbw, uint32_t bits, uint32_t ty, uint32_t th) {
+    uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (ty * rowbytes) / 8192;
+    uint32_t last = dbp / 32 + ((ty + th) * rowbytes + 8191) / 8192, sum = 0;
+    for (uint32_t i = first; i <= last; i++)
+        sum = sum * 31 + gGsPageGen[i & 511];
+    return sum;
+}
+
+/* ---- Which upload each 256-byte block of GS memory last came from, so that a texture can be known by the
+   upload that made it (its bytes' hash) instead of by decoding or hashing GS memory: the game sends many textures
+   again every frame, several into the same place in turn. ---- */
+/* ---- Deferred uploads. Textures are known by what the uploads put into their blocks (sBlockId), so GS memory
+   itself is only read when a texture is new (decoded) or not known that way (hashed), and for palettes. An upload
+   of a format the block tables follow is therefore kept in a pool and written into GS memory only when something
+   reads one of its blocks; one that later uploads cover completely is never written at all. Each block is written
+   from the upload that owns it now (sBlockWriter), so the order they are written in does not matter. ---- */
+struct Pend { uint32_t seq, off, len, dbp, dbw, dpsm, tx, ty, tw, th, owned; uint8_t pending; };
+#define PEND_N 4096
+static Pend sPend[PEND_N];
+#define POOL_BYTES (8u << 20)
+static uint8_t *sPool;
+static uint32_t sPoolHead, sPoolTail;   /* bytes allocated / freed, counting on */
+static uint32_t sPendLo = 1;            /* the oldest upload whose pool bytes may still be needed */
+static uint32_t sUpSeqN = 1;
+unsigned gGsUploadsDeferred, gGsUploadsMaterialized;
+
+static Pend *pend_of(uint32_t seq) {
+    Pend *e = &sPend[seq % PEND_N];
+    return (seq && e->seq == seq && e->pending) ? e : NULL;
+}
+
+/* the upload's pixels in the blocks it still owns, into GS memory */
+static void pend_write(Pend *e) {
+    const uint8_t *p = sPool + (e->off % POOL_BYTES);
+    uint8_t *vram8 = (uint8_t *)sVram;
+    uint32_t bw = e->dbw ? e->dbw : 1, seq = e->seq;
+    for (uint32_t r = 0; r < e->th; r++) {
+        uint32_t y = e->ty + r;
+        if (e->dpsm == 0x13) {
+            const uint16_t *in = sIn8[y & 63];
+            uint32_t base = (e->dbp + (y >> 6) * 32 * (bw >> 1)) << 8;
+            const uint8_t *src = p + r * e->tw;
+            for (uint32_t c = 0; c < e->tw; c++) {
+                uint32_t x = e->tx + c, a = (base + ((x >> 7) << 13) + in[x & 127]) & 0x3FFFFF;
+                if (sBlockWriter[a >> 8] == seq) vram8[a] = src[c];
+            }
+        } else if (e->dpsm == 0x14) {
+            const uint16_t *in = sIn4[y & 127];
+            uint32_t base = (e->dbp + (y >> 7) * 32 * (bw >> 1)) << 9;
+            for (uint32_t c = 0; c < e->tw; c++) {
+                uint32_t x = e->tx + c, a = base + ((x >> 7) << 14) + in[x & 127], k = r * e->tw + c;
+                uint32_t byte = (a >> 1) & 0x3FFFFF;
+                if (sBlockWriter[byte >> 8] != seq) continue;
+                uint8_t *b = &vram8[byte];
+                uint32_t v = (p[k >> 1] >> ((k & 1) * 4)) & 15;
+                *b = (a & 1) ? (uint8_t)((*b & 0x0F) | v << 4) : (uint8_t)((*b & 0xF0) | v);
+            }
+        } else {   /* 0x00 */
+            const uint16_t *in = sIn32[y & 31];
+            uint32_t base = (e->dbp + (y >> 5) * 32 * bw) << 6;
+            const uint8_t *src = p + r * e->tw * 4;
+            for (uint32_t c = 0; c < e->tw; c++) {
+                uint32_t x = e->tx + c, wi = (base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF;
+                if (sBlockWriter[wi >> 6] == seq) memcpy(&sVram[wi], src + c * 4, 4);
+            }
+        }
+    }
+    e->pending = 0;
+    e->owned = 0;
+    gGsUploadsMaterialized++;
+}
+
+/* GS memory in these pages is about to be read (or written by something else): the uploads that own blocks there */
+static void pend_need_pages(uint32_t first, uint32_t n) {
+    if (n > 512) n = 512;
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t *w = &sBlockWriter[((first + k) & 511) * 32];
+        for (int b = 0; b < 32; b++) {
+            Pend *e = pend_of(w[b]);
+            if (e) pend_write(e);
+        }
+    }
+}
+static void pend_need_all(void) {
+    for (uint32_t seq = sPendLo; seq <= sUpSeqN; seq++) {
+        Pend *e = pend_of(seq);
+        if (e) {
+            if (e->owned) pend_write(e);
+            else e->pending = 0;
+        }
+    }
+}
+static void pend_need_rect(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t y, uint32_t h) {
+    uint32_t bits = (uint32_t)Gs_PsmBits(dpsm), rowbytes = (dbw ? dbw : 1) * 64 * bits / 8;
+    uint32_t first = dbp / 32 + (y * rowbytes) / 8192, last = dbp / 32 + ((y + h) * rowbytes + 8191) / 8192;
+    pend_need_pages(first, last - first + 1);
+}
+
+/* a block changes hands: the upload that owned it owns one fewer */
+static inline void block_owner(uint32_t blk, uint32_t seq) {
+    uint32_t old = sBlockWriter[blk];
+    if (old != seq) {
+        Pend *o = pend_of(old);
+        if (o && o->owned && --o->owned == 0)
+            o->pending = 0;   /* covered completely by later uploads: never written */
+        Pend *n = pend_of(seq);
+        if (n)
+            n->owned++;
+    }
+    sBlockWriter[blk] = seq;
+}
+
+/* room in the pool: the oldest uploads give theirs back (written first when they still own blocks) */
+static int pool_alloc(uint32_t len, uint32_t *off) {
+    if (!sPool) {
+        sPool = malloc(POOL_BYTES);
+        if (!sPool) return 0;
+    }
+    if (len > POOL_BYTES / 4) return 0;
+    uint32_t pos = sPoolHead % POOL_BYTES, pad = pos + len > POOL_BYTES ? POOL_BYTES - pos : 0;
+    while (sPoolHead + pad + len - sPoolTail > POOL_BYTES) {
+        if (sPendLo > sUpSeqN) { sPoolTail = sPoolHead; break; }
+        Pend *e = &sPend[sPendLo % PEND_N];
+        if (e->seq == sPendLo) {
+            if (e->pending && e->owned) pend_write(e);
+            e->pending = 0;
+            if (e->len && e->off + e->len - sPoolTail <= POOL_BYTES * 2u)
+                sPoolTail = e->off + e->len;
+        }
+        sPendLo++;
+    }
+    sPoolHead += pad;
+    *off = sPoolHead;
+    sPoolHead += len;
+    return 1;
+}
+
+typedef struct { uint32_t seq, dbp, dbw, dpsm, x, y, w, h; uint64_t hash; } UpRec;
+#define UPLOG 2048
+static UpRec sUpLog[UPLOG];
+/* sBlockId: what each block holds: (upload bytes' hash, upload geometry); 0: unknown */
+
+uint32_t gGsIdFailX, gGsIdFailY, gGsIdFailBlk;   /* (debugging: where a texture stopped being known) */
+/* the blocks a rectangle of a buffer covers (32-bit layouts, 8-bit, 4-bit): marked with an id, or the ids folded */
+static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                       uint32_t seq, uint64_t mark, uint64_t *fold) {
+    uint32_t bwpx, bhpx;
+    if (psm == 0x00 || psm == 0x01 || psm == 0x1B || psm == 0x24 || psm == 0x2C) { bwpx = 8; bhpx = 8; psm = 0x00; }
+    else if (psm == 0x13) { bwpx = 16; bhpx = 16; }
+    else if (psm == 0x14) { bwpx = 32; bhpx = 16; }
+    else return 0;
+    if (w == 0 || h == 0) return 0;
+    const uint8_t *base = (const uint8_t *)sVram;
+    uint64_t f = 0, last = 0;
+    for (uint32_t y = y0 & ~(bhpx - 1); y < y0 + h; y += bhpx)
+        for (uint32_t x = x0 & ~(bwpx - 1); x < x0 + w; x += bwpx) {
+            uint32_t blk = (uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF;
+            if (fold) {
+                uint64_t id = sBlockId[blk];
+                if (!id) { gGsIdFailX = x; gGsIdFailY = y; gGsIdFailBlk = blk; return 0; }
+                if (id != last) { f = (f ^ id) * 0x9E3779B97F4A7C15ull; last = id; }
+            } else {
+                block_owner(blk, seq);
+                sBlockId[blk] = mark;
+            }
+        }
+    if (fold) *fold = f;
+    return 1;
+}
+
+/* an upload went into GS memory (or into the pool: pend): its blocks are now its (hash 0: not known). 1: tracked */
+static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t hash,
+                         const Pend *pend) {
+    uint32_t seq = ++sUpSeqN;
+    Pend *slot = &sPend[seq % PEND_N];
+    if (slot->pending && slot->owned)
+        pend_write(slot);   /* (an upload from 4096 uploads ago, still not written) */
+    if (pend) {
+        *slot = *pend;
+        slot->seq = seq;
+        slot->owned = 0;
+        slot->pending = 1;
+    } else {
+        memset(slot, 0, sizeof *slot);
+        slot->seq = seq;
+        slot->off = sPoolHead;
+    }
+    uint64_t id = 0;
+    if (hash) {
+        id = (hash ^ ((uint64_t)dbp | (uint64_t)dbw << 14 | (uint64_t)dpsm << 20 | (uint64_t)x << 26 | (uint64_t)y << 37)) *
+             0xC2B2AE3D27D4EB4Full;
+        id ^= ((uint64_t)w << 32 | h) * 0x165667B19E3779F9ull;
+        if (!id) id = 1;
+    }
+    if (!id || !rect_blocks(dbp, dbw, dpsm, x, y, w, h, seq, id, NULL)) {
+        /* not known, or a format this does not follow: the pages it touched are unknown */
+        slot->pending = 0;
+        uint32_t bits = (uint32_t)Gs_PsmBits(dpsm), rowbytes = (dbw ? dbw : 1) * 64 * bits / 8;
+        uint32_t first = dbp / 32 + (y * rowbytes) / 8192, last = dbp / 32 + ((y + h) * rowbytes + 8191) / 8192;
+        for (uint32_t pg = first; pg <= last; pg++) {
+            for (int b = 0; b < 32; b++)
+                block_owner((pg & 511) * 32 + (uint32_t)b, 0);
+            memset(&sBlockId[(pg & 511) * 32], 0, 32 * sizeof(uint64_t));
+        }
+        return 0;
+    }
+    UpRec *r = &sUpLog[seq % UPLOG];
+    r->seq = seq; r->dbp = dbp; r->dbw = dbw; r->dpsm = dpsm; r->x = x; r->y = y; r->w = w; r->h = h; r->hash = hash;
+    return 1;
+}
+
+/* the texture TEX0 describes, known by what the uploads put into its blocks (and its palette's): 0 when a block
+   it reads holds something not known that way */
+void Gs_IdentityExplain(uint64_t t0) {
+    uint32_t tbp = t0 & 0x3FFF;
+    uint32_t seq = sBlockWriter[tbp & 0x3FFF];
+    const UpRec *r = &sUpLog[seq % UPLOG];
+    rt_log("  identity: failed at %u,%u (block %04x, owner %u); first block owner %u%s: dbp %04x dbw %u psm %02x at %u,%u %ux%u",
+           gGsIdFailX, gGsIdFailY, gGsIdFailBlk, sBlockWriter[gGsIdFailBlk], seq, r->seq == seq ? "" : " (gone)", r->dbp, r->dbw,
+           r->dpsm, r->x, r->y, r->w, r->h);
+}
+uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
+    uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
+    uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF, cpsm = (t0 >> 51) & 15;
+    if (tw > 1024) tw = 1024;
+    if (th > 1024) th = 1024;
+    /* a texture larger than the picture uploaded into it (powers of two): only the picture's part is read */
+    uint32_t seq = sBlockWriter[tbp & 0x3FFF];
+    const UpRec *r = &sUpLog[seq % UPLOG];
+    uint32_t w = tw, h = th;
+    if (seq && r->seq == seq && r->dbp == tbp && r->dbw == tbw && r->dpsm == psm && r->x == 0 && r->y == 0) {
+        if (r->w < w) w = r->w;
+        if (r->h < h) h = r->h;
+    }
+    uint64_t id;
+    if (!rect_blocks(tbp, tbw, psm, 0, 0, w, h, 0, 0, &id)) return 0;
+    id = (id ^ ((uint64_t)w << 32 | h)) * 0x9E3779B97F4A7C15ull;
+    if (Gs_PsmBits(psm) <= 8) {
+        uint32_t cw = Gs_PsmBits(psm) == 8 ? 16 : 8, ch = Gs_PsmBits(psm) == 8 ? 16 : 2;
+        uint64_t cid;
+        if (cpsm != 0 || !rect_blocks(cbp, 1, 0x00, 0, 0, cw, ch, 0, 0, &cid)) return 0;
+        id = (id ^ cid) * 1099511628211ull;
+    }
+    (void)texa;
+    id <<= 1;   /* even: never the same as the GPU back end's hash of GS memory (odd) */
+    return id ? id : 2;
+}
+
+static void transfer_finish(void) {
+    uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
+    uint32_t bits = (uint32_t)Gs_PsmBits(dpsm);
+    sStaging = 0;
+    gGsUploadBytes += sStageLen;
+    if (sStageLen < sStageTotal || !sGpu || (GsGpu_TargetAt(dbp) && bits >= 16) || (dbp == 0 && dbw == 8)) {
+        /* partial, or a picture into a render target / display buffer (the GPU's copy takes it): written as it comes
+           (palette textures uploaded where a target also lives are only ever read as textures) */
+        pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
+        transfer_write(sStage, sStageLen);
+        gGsUploadsWritten++;
+        upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, 0, NULL);
+        return;
+    }
+    uint64_t h = bytes_hash(sStage, sStageLen);
+    if (!h) h = 1;
+    Pend pe;
+    uint32_t off;
+    static int defer = -1;
+    if (defer < 0) {
+        defer = !(getenv("IW_GS_DEFER") && atoi(getenv("IW_GS_DEFER")) == 0);
+    }
+    if (defer && (dpsm == 0x00 || dpsm == 0x13 || dpsm == 0x14) && pool_alloc(sStageLen, &off)) {
+        memcpy(sPool + (off % POOL_BYTES), sStage, sStageLen);
+        memset(&pe, 0, sizeof pe);
+        pe.off = off; pe.len = sStageLen; pe.dbp = dbp; pe.dbw = dbw; pe.dpsm = dpsm;
+        pe.tx = gs.tx; pe.ty = gs.ty; pe.tw = gs.tw; pe.th = gs.th;
+        if (upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, &pe)) {
+            gs.tpos = gs.tw * gs.th;
+            gGsUploadsDeferred++;
+            /* the pages changed (as transfer_write's end) */
+            uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (gs.ty * rowbytes) / 8192;
+            uint32_t last = dbp / 32 + ((gs.ty + gs.th) * rowbytes + 8191) / 8192;
+            for (uint32_t i = first; i <= last; i++)
+                gGsPageGen[i & 511]++;
+            gGsStateSerial++;
+            gGsUploadSeq++;
+            return;
+        }
+        /* not tracked after all: written now (upload_record already made its pages unknown) */
+    }
+    pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
+    transfer_write(sStage, sStageLen);
+    gGsUploadsWritten++;
+    upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, NULL);
+}
+
+static void transfer_data(const uint8_t *p, uint32_t bytes) {
+    if (!gs.transfer || gs.tw == 0) {
+        return;
+    }
+    if (!sStaging) {
+        if (gs.tpos == 0)
+            pend_need_rect((gs.bitbltbuf >> 32) & 0x3FFF, (gs.bitbltbuf >> 48) & 0x3F, (gs.bitbltbuf >> 56) & 0x3F, gs.ty, gs.th);
+        transfer_write(p, bytes);
+        if (gs.tpos >= gs.tw * gs.th)
+            upload_record((gs.bitbltbuf >> 32) & 0x3FFF, (gs.bitbltbuf >> 48) & 0x3F, (gs.bitbltbuf >> 56) & 0x3F,
+                          gs.tx, gs.ty, gs.tw, gs.th, 0, NULL);
+        return;
+    }
+    uint32_t n = bytes;
+    if (sStageLen + n > sStageTotal) {
+        n = sStageTotal - sStageLen;
+    }
+    memcpy(sStage + sStageLen, p, n);
+    sStageLen += n;
+    if (sStageLen >= sStageTotal) {
+        transfer_finish();
+    }
+}
+
+/* a transfer starts: host -> GS uploads are collected whole (up to 4 MB) */
+static void transfer_stage_begin(void) {
+    if (!gs.transfer || gs.tw == 0 || !sGpu) {
+        return;
+    }
+    uint32_t dpsm = (gs.bitbltbuf >> 56) & 0x3F, bits = (uint32_t)Gs_PsmBits(dpsm);
+    uint64_t total = ((uint64_t)gs.tw * gs.th * bits + 7) / 8;
+    if (total == 0 || total > (4u << 20)) {
+        return;
+    }
+    if (sStageCap < total) {
+        free(sStage);
+        sStageCap = (uint32_t)total;
+        sStage = malloc(sStageCap);
+    }
+    sStageTotal = (uint32_t)total;
+    sStageLen = 0;
+    sStaging = 1;
 }
 
 /* PRMODECONT.AC = 1: the attributes (shading, texturing, fogging, blending, ...) are PRIM's own; AC = 0: they come
