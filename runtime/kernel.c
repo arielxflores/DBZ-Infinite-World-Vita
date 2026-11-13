@@ -142,6 +142,29 @@ extern volatile uint64_t g_ee_wait_pipe_us;   /* (gs.c's picture skip) */
 extern int gs_pipe_busy(void);
 static uint64_t s_idle_t0;
 static int s_idle_pipe;
+/* the EE's idle time by what it waited for (the perf report's "ee idle:" line): the thread that blocked last before
+   it (its wait, and the recompiled function it called the system from) and what ended the idle (the interrupt line, DMA
+   channel, alarm or IOP callback whose handler made a thread ready) */
+#define IDLE_N 24
+typedef struct { uint32_t ra; uint8_t tid, wt, wid, wake; } IdleKey;
+static struct { IdleKey k; uint64_t us; uint32_t n; } s_idle_tab[IDLE_N];
+static uint64_t s_idle_other_us;
+static IdleKey s_block_key, s_idle_key;   /* the last block's; the current idle's */
+static uint8_t s_wake;                    /* 0 not known, 1 + line: INTC, 32 + ch: DMAC, 64 alarm, 65 callback */
+static void idle_account(uint64_t dt) {
+    IdleKey k = s_idle_key;
+    k.wake = s_wake;
+    for (int i = 0; i < IDLE_N; i++) {
+        if (s_idle_tab[i].n == 0) {
+            s_idle_tab[i].k = k;
+        } else if (memcmp(&s_idle_tab[i].k, &k, sizeof k) != 0)
+            continue;
+        s_idle_tab[i].us += dt;
+        s_idle_tab[i].n++;
+        return;
+    }
+    s_idle_other_us += dt;
+}
 static void reschedule(int self) {
     if (s_in_irq && self)
         return;                  /* inside an interrupt handler: after it */
@@ -159,6 +182,7 @@ static void reschedule(int self) {
             uint64_t dt = rt_now_us() - s_idle_t0;
             if (s_idle_pipe)
                 g_ee_wait_pipe_us += dt;
+            idle_account(dt);
             s_idle_t0 = 0;
         }
         s_current = next;
@@ -169,6 +193,8 @@ static void reschedule(int self) {
         if (s_current != 0 || !s_idle_t0) {
             s_idle_t0 = rt_now_us();
             s_idle_pipe = gs_pipe_busy();
+            s_idle_key = s_block_key;
+            s_wake = 0;
         }
         s_current = 0;
         plat_cond_broadcast(s_idle_cond);
@@ -184,6 +210,10 @@ static void reschedule(int self) {
 /* block the current thread (status already set to TS_WAIT) */
 static int block_current(void) {
     int self = cur_id();
+    s_block_key.ra = s_threads[self].cpu.fn;   /* (the recompiled function the call came from: ra is not kept) */
+    s_block_key.tid = (uint8_t)self;
+    s_block_key.wt = (uint8_t)s_threads[self].wait_type;
+    s_block_key.wid = (uint8_t)s_threads[self].wait_id;
     reschedule(self);
     return s_threads[self].wait_result;
 }
@@ -264,6 +294,39 @@ static int alarm_due(void) {
     return 0;
 }
 
+/* "ee idle: 61% thread 1 sleep 0 in 0012abcd, woken by intc2 (59/s) | ...": the EE's idle time (of the period) by
+   the wait before it and what ended it, the biggest first */
+int kernel_idle_report(char *buf, int n, uint64_t wall_us) {
+    plat_mutex_lock(K);
+    static const char *wt[] = {"", "sleep", "sema", "join"};
+    int k = snprintf(buf, n, "ee idle:");
+    double secs = (double)wall_us / 1e6;
+    for (int pass = 0; pass < 5 && k < n - 96; pass++) {
+        int best = -1;
+        for (int i = 0; i < IDLE_N; i++)
+            if (s_idle_tab[i].n && (best < 0 || s_idle_tab[i].us > s_idle_tab[best].us))
+                best = i;
+        if (best < 0 || s_idle_tab[best].us * 100 < wall_us)
+            break;
+        IdleKey *q = &s_idle_tab[best].k;
+        char wake[16];
+        if (q->wake == 0) snprintf(wake, sizeof wake, "?");
+        else if (q->wake <= 15) snprintf(wake, sizeof wake, "intc%d", q->wake - 1);
+        else if (q->wake < 64) snprintf(wake, sizeof wake, "dmac%d", q->wake - 32);
+        else snprintf(wake, sizeof wake, q->wake == 64 ? "alarm" : "callback");
+        k += snprintf(buf + k, n - k, "%s %.0f%% thread %u (from %08x) %s %u in %08x, woken by %s (%.0f/s)", pass ? " |" : "",
+                      (double)s_idle_tab[best].us * 100.0 / (double)wall_us, q->tid, s_threads[q->tid].entry,
+                      wt[q->wt < 4 ? q->wt : 0], q->wid, q->ra, wake, s_idle_tab[best].n / secs);
+        s_idle_tab[best].us = 0;   /* (taken: the next pass finds the next) */
+    }
+    if (s_idle_other_us * 100 >= wall_us)
+        k += snprintf(buf + k, n - k, " | %.0f%% other", (double)s_idle_other_us * 100.0 / (double)wall_us);
+    memset(s_idle_tab, 0, sizeof s_idle_tab);
+    s_idle_other_us = 0;
+    plat_mutex_unlock(K);
+    return k;
+}
+
 /* for the log ("irq:" line): interrupts delivered by INTC line and DMA channel, and safe points that took them */
 static uint32_t s_n_intc[15], s_n_dmac[16], s_n_safe;
 int kernel_irq_report(char *buf, int n) {
@@ -292,19 +355,29 @@ static void deliver_locked(void) {
             break;
         s_irq_bits &= ~intc;
         s_dmac_bits = 0;
+        /* (s_wake: the first of these whose handler made a thread ready while the EE was idle) */
+#define WAKE_NOTE(w) do { if (!s_current && !s_wake && pick_next()) s_wake = (uint8_t)(w); } while (0)
         for (int line = 0; line < 15; line++)
             if (intc & (1u << line)) {
                 s_n_intc[line]++;
                 run_handlers_locked(0, line);
+                WAKE_NOTE(1 + line);
             }
         for (int ch = 0; ch < 16; ch++)
             if (dmac & (1u << ch)) {
                 s_n_dmac[ch]++;
                 run_handlers_locked(1, ch);
+                WAKE_NOTE(32 + ch);
             }
-        if (alarms)
+        if (alarms) {
             run_alarms_locked();
-        run_cbs_locked();
+            WAKE_NOTE(64);
+        }
+        if (s_ncbs) {
+            run_cbs_locked();
+            WAKE_NOTE(65);
+        }
+#undef WAKE_NOTE
     }
     s_in_irq = 0;
     iw_pending = 0;
@@ -613,11 +686,19 @@ static void perf_sample(void) {
                (gGsUploadsDeferred - de1) / s, (gGsUploadsShared - sh0) / s, (double)(gGsUploadCopied - cp0) / 1024.0 / s,
                (double)(gGsXferUs - xu0) / 1000.0 / s);
         {   /* the copier thread (IW_DMA_COPY=6) */
-            extern volatile uint64_t g_cq_bytes;
-            static uint64_t cb0;
+            extern volatile uint64_t g_cq_bytes, g_cq_fwd_bytes, g_cq_pool_bytes, g_cq_pool_wait_us;
+            extern volatile uint32_t g_cq_fwd_n, g_cq_ends, g_cq_fwd_ends;
+            static uint64_t cb0, fb0, pb0, pw0;
+            static uint32_t fn0, ce0, fe0;
             if (g_cq_bytes != cb0)
-                rt_log("copier: %.0f KB/s copied for the draw thread", (double)(g_cq_bytes - cb0) / 1024.0 / s);
-            cb0 = g_cq_bytes;
+                rt_log("copier: %.0f KB/s copied for the draw thread (%.0f KB/s of it into its pool, waiting for room %.1f ms/s), "
+                       "%.0f transfers/s ended by it; %.0f refs/s (%.0f KB/s) passed on by reference, %.0f transfers/s ended by "
+                       "the draw thread for them",
+                       (double)(g_cq_bytes + g_cq_pool_bytes - cb0 - pb0) / 1024.0 / s, (double)(g_cq_pool_bytes - pb0) / 1024.0 / s,
+                       (double)(g_cq_pool_wait_us - pw0) / 1000.0 / s, (g_cq_ends - ce0) / s, (g_cq_fwd_n - fn0) / s,
+                       (double)(g_cq_fwd_bytes - fb0) / 1024.0 / s, (g_cq_fwd_ends - fe0) / s);
+            cb0 = g_cq_bytes; fb0 = g_cq_fwd_bytes; fn0 = g_cq_fwd_n; ce0 = g_cq_ends; fe0 = g_cq_fwd_ends;
+            pb0 = g_cq_pool_bytes; pw0 = g_cq_pool_wait_us;
         }
         {   /* the upload tokens (gs.c, gs_core.c) */
             extern volatile uint32_t g_tok_n, g_tok_full;
@@ -712,6 +793,9 @@ static void perf_sample(void) {
             rt_log("%s", tb);
         int kernel_irq_report(char *buf, int n);
         if (kernel_irq_report(tb, sizeof tb) > 0)
+            rt_log("%s", tb);
+        int kernel_idle_report(char *buf, int n, uint64_t wall_us);
+        if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)
             rt_log("%s", tb);
     }
     de0 = gGsUploadsDeferred;

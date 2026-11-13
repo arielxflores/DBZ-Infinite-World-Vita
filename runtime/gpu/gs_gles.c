@@ -283,15 +283,17 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff);
 /* (the draw thread) IW_HV_DIRECT: whether its fast path puts the vertices into the arena (once the render thread
    has made it) */
 int gpu_arena_direct(void) {
-    static int logged;
+    /* (the draw thread, every fast-path batch: the answer kept once the arena is there; the acquire load's barrier
+       at every batch waited for the batch before's vertex stores to drain, 1.5% of the draw thread in a fight) */
+    static int known = -1;
+    if (__builtin_expect(known >= 0, 1))
+        return known;
     if (!__atomic_load_n(&s_arena, __ATOMIC_ACQUIRE))
         return 0;
-    if (!logged) {
-        logged = 1;
-        rt_log("GPU: the fast path's vertices %s", direct_on() ? "put into the arena by the draw thread (IW_HV_DIRECT)" :
-               "put into the arena by the GS thread");
-    }
-    return direct_on();
+    rt_log("GPU: the fast path's vertices %s", direct_on() ? "put into the arena by the draw thread (IW_HV_DIRECT)" :
+           "put into the arena by the GS thread");
+    known = direct_on();
+    return known;
 }
 /* n records for the draw thread (their index; the records handed out after them in *end), or NULL: its frame has
    used half the arena (the vertices go through the GS thread's stream then, as without the arena) */
@@ -2023,7 +2025,12 @@ static Prog *prog_for(int key) {
     if (uber)
         return &s_uber;
     if (s_fs_half < 0) {
-        s_fs_half = getenv("IW_FS_HALF") ? atoi(getenv("IW_FS_HALF")) != 0 : 1;   /* (r65c: the start screen's draws 5% quicker) */
+        s_fs_half = getenv("IW_FS_HALF") ? atoi(getenv("IW_FS_HALF")) != 0 :
+#ifdef PLATFORM_VITA
+            1;
+#else
+            0;   /* half4 is vitaGL's; desktop GLSL has none */
+#endif   /* (r65c: the start screen's draws 5% quicker) */
         s_fs_box = getenv("IW_FS_BOX") ? atoi(getenv("IW_FS_BOX")) != 0 : 1;
         rt_log("GPU: fragment programs: colours in %s precision, %s", s_fs_half ? "half" : "full",
                s_fs_box ? "2D draws' coordinates clamped without a division, 3D draws' divided without a clamp" : "every draw's coordinates divided and clamped");
