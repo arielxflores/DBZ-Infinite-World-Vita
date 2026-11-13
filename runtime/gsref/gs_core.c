@@ -706,7 +706,45 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick) {
 
 /* ------------------------------------------------------------------------------------------------ registers */
 
+void gs_csr_event(uint32_t bits);   /* gs.c */
+
+/* a GS -> EE transfer (TRXDIR 1): the pixels read out through VIF1 (gs_readback) */
+static struct { int active; uint32_t sbp, sbw, spsm, sx, sy, w, h, pos; } sRead;
+
+uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
+    uint32_t n = 0;
+    int bits = Gs_PsmBits(sRead.spsm);
+    while (sRead.active && n + 4 <= bytes) {
+        uint32_t total = sRead.w * sRead.h;
+        if (sRead.pos >= total) { sRead.active = 0; break; }
+        uint32_t x = sRead.sx + sRead.pos % sRead.w, y = sRead.sy + sRead.pos / sRead.w;
+        uint32_t c = vram_rw(sRead.sbp, sRead.sbw, sRead.spsm, x, y, 0, 0);
+        if (bits == 32) { memcpy(dst + n, &c, 4); n += 4; }
+        else if (bits == 24) { memcpy(dst + n, &c, 3); n += 3; }
+        else if (bits == 16) { uint16_t h = (uint16_t)c; memcpy(dst + n, &h, 2); n += 2; }
+        else { dst[n++] = (uint8_t)c; }
+        sRead.pos++;
+    }
+    return n;
+}
+
 static void transfer_begin(void) {
+    if ((gs.trxdir & 3) == 1) {
+        sRead.active = 1;
+        sRead.sbp = gs.bitbltbuf & 0x3FFF;
+        sRead.sbw = (gs.bitbltbuf >> 16) & 0x3F;
+        sRead.spsm = (gs.bitbltbuf >> 24) & 0x3F;
+        sRead.sx = gs.trxpos & 0x7FF;
+        sRead.sy = (gs.trxpos >> 16) & 0x7FF;
+        sRead.w = gs.trxreg & 0xFFF;
+        sRead.h = (gs.trxreg >> 32) & 0xFFF;
+        sRead.pos = 0;
+        if (sGpu) {
+            extern void rt_log_once(const char *key, const char *fmt, ...);
+            rt_log_once("gsread", "GS: picture read back from GS memory (%ux%u at page %04x): the GPU's copy is not read",
+                        sRead.w, sRead.h, sRead.sbp);
+        }
+    }
     if (sDumpFrame == (int)sFrame && (gs.trxdir & 3) != 0) {
         fprintf(stderr, "  transfer dir %u: sbp %04x sbw %u spsm %02x -> dbp %04x dbw %u dpsm %02x, from %u,%u to %u,%u size %ux%u\n",
                 (unsigned)(gs.trxdir & 3), (unsigned)(gs.bitbltbuf & 0x3FFF), (unsigned)((gs.bitbltbuf >> 16) & 0x3F),
@@ -855,6 +893,8 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x51: gs.trxpos = d; break;
     case 0x52: gs.trxreg = d; break;
     case 0x53: gs.trxdir = d; transfer_begin(); break;
+    case 0x60: gs_csr_event(1); break;   /* SIGNAL (the ID / mask part is not modelled) */
+    case 0x61: gs_csr_event(2); break;   /* FINISH */
     case 0x7F: if (sGpu) { GsGpu_Native((int)d); } break; /* not a GS register: the port's marker (gs_marker.c) */
     default: break;
     }

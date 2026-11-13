@@ -91,6 +91,7 @@ static uint64_t s_start_us;
 
 uint64_t rt_now_us(void) { return plat_time_us() - s_start_us; }
 
+uint32_t kernel_gs_imr(void) { return s_gs_imr; }
 CPU *kernel_current(void) { return s_current ? &s_threads[s_current].cpu : NULL; }
 
 static int cur_id(void) { return s_current; }

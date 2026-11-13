@@ -123,6 +123,14 @@ void dma_kick(int ch) {
         REG(base + D_MADR) = madr + qwc * 16;
         REG(base + D_SADR) = sadr;
         REG(base + D_QWC) = 0;
+    } else if (ch == 1 && !(chcr & 1)) {   /* VIF1 towards memory: a GS -> EE picture transfer */
+        uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
+        uint32_t madr = REG(base + D_MADR);
+        uint8_t *p = dma_ptr(madr, qwc);
+        if (p)
+            gs_readback(p, qwc * 16);
+        REG(base + D_MADR) = madr + qwc * 16;
+        REG(base + D_QWC) = 0;
     } else if (mode == 0 || ch == 3 || ch == 5) {   /* normal */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
         uint32_t madr = REG(base + D_MADR);
@@ -355,6 +363,10 @@ void hw_write128(uint32_t a, const Q *v) {
 void hw_read128(uint32_t a, Q *out) {
     if (a == 0x10007000) {
         ipu_fifo_read(out);
+        return;
+    }
+    if (a == 0x10005000) {   /* VIF1 FIFO read: GS -> EE */
+        gs_readback((uint8_t *)out, 16);
         return;
     }
     out->d[0] = hw_read64(a);

@@ -65,6 +65,7 @@ void gs_init(void);
 void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path);
 void gs_vblank(void);
 void gs_set_crt(int interlace, int mode, int field);
+uint32_t gs_readback(uint8_t *dst, uint32_t bytes);
 
 /* IPU (ipu.c) */
 void ipu_init(void);

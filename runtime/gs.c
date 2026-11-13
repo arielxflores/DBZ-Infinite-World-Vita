@@ -36,6 +36,28 @@ void gs_priv_write64(uint32_t a, uint64_t v) {
     s_priv[a >> 3] = v;
 }
 
+/* SIGNAL / FINISH register writes: the CSR event bits, and the GS interrupt when IMR lets it through */
+uint32_t kernel_gs_imr(void);
+void gs_csr_event(uint32_t bits) {
+    s_csr |= bits;
+    uint32_t imr = kernel_gs_imr();
+    if ((bits & 1 && !(imr & 0x100)) || (bits & 2 && !(imr & 0x200)))
+        kernel_raise_intc(0);
+}
+
+uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes);
+/* GS -> EE: the pixels of the current local -> host transfer (VIF1 FIFO reads, DMA channel 1 towards memory) */
+uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
+#ifdef IW_GSREF
+    uint32_t n = GsRef_ReadImage(dst, bytes);
+#else
+    uint32_t n = 0;
+#endif
+    if (n < bytes)
+        memset(dst + n, 0, bytes - n);
+    return bytes;
+}
+
 void gs_set_crt(int interlace, int mode, int field) {
     rt_log("SetGsCrt(interlace %d, mode %d, field %d)", interlace, mode, field);
 }
