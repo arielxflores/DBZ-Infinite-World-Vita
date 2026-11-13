@@ -970,7 +970,7 @@ static void perf_report_fn(void) {
         extern volatile uint64_t g_dma_bytes[10];
         static uint64_t ku0[10], kb0[10];
         static uint32_t kn0[10], sc0[128];
-        char b[700];
+        char b[900];
         int o = 0;
         for (int ch = 0; ch < 10; ch++)
             if (g_dma_kicks[ch] - kn0[ch])
@@ -1004,6 +1004,16 @@ static void perf_report_fn(void) {
             static uint32_t sk0, sm0;
             o += snprintf(b + o, sizeof b - o, " | scratchpad copies not made %.0f/s, its image made real %.0f/s", (g_spr_skips - sk0) / s, (g_spr_mats - sm0) / s);
             sk0 = g_spr_skips; sm0 = g_spr_mats;
+        }
+        {   /* (hle_libc.c: the game's memset / memcpy natively, and those left to the recompiled ones) */
+            extern volatile uint32_t g_hle_mem_calls[2], g_hle_mem_real[2];
+            extern volatile uint64_t g_hle_mem_bytes[2];
+            static uint32_t mc0[2], mr0[2];
+            static uint64_t mb0[2];
+            o += snprintf(b + o, sizeof b - o, " | memset %.0f/s (%.0f KB/s, %.0f/s recompiled), memcpy %.0f/s (%.0f KB/s, %.0f/s recompiled)",
+                          (g_hle_mem_calls[0] - mc0[0]) / s, (double)(g_hle_mem_bytes[0] - mb0[0]) / 1024.0 / s, (g_hle_mem_real[0] - mr0[0]) / s,
+                          (g_hle_mem_calls[1] - mc0[1]) / s, (double)(g_hle_mem_bytes[1] - mb0[1]) / 1024.0 / s, (g_hle_mem_real[1] - mr0[1]) / s);
+            for (int k = 0; k < 2; k++) { mc0[k] = g_hle_mem_calls[k]; mr0[k] = g_hle_mem_real[k]; mb0[k] = g_hle_mem_bytes[k]; }
         }
         rt_log("ee: DMA kicks%s", b);
         for (int ch = 0; ch < 10; ch++) { ku0[ch] = g_dma_kick_us[ch]; kn0[ch] = g_dma_kicks[ch]; kb0[ch] = g_dma_bytes[ch]; }

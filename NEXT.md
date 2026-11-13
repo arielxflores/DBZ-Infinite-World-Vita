@@ -1,13 +1,13 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 162.
+Updated 2026-11-04, build 163.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 
-Builds 155-162 are in iw-results (iw-vita-155..162.vpk, 160c / 162c the clang PGO ThinLTO builds), none tested on the
-Vita yet. Queue files for 162 in the scratchpad (queue162/, copy to iw-results/queue in order): r162a 162c's fight
-(r146e's Plains sequence, 360 s, IW_AB=gssig), r162b 162's (gcc) the same with IW_AB=vlazy: gcc against clang PGO by
-their drawn a second (r152a: 19-21); r162c 162c character select (r158a's sequence, IW_AB=mdec); r162d / r162e 162c's
+Builds 155-163 are in iw-results (iw-vita-155..163.vpk, 160c / 162c / 163c the clang PGO ThinLTO builds), none tested
+on the Vita yet. Queue files for 163 in the scratchpad (queue163/, copy to iw-results/queue in order): r163a 163c's fight
+(r146e's Plains sequence, 360 s, IW_AB=gssig), r163b 163's (gcc) the same with IW_AB=vlazy: gcc against clang PGO by
+their drawn a second (r152a: 19-21); r163c 163c character select (r158a's sequence, IW_AB=mdec); r163d / r163e 163c's
 fight with psp2prof on core 1 (the draw thread) / core 2 (the game thread), "prof 170 20 0x2" / "0x4" (never 0xF).
 Then look at the per-function profile of the draw thread: per batch (~15.8 us in r152a: loops 5, VIF commands 3.2,
 unpacks 2.4, uploads 1.4) the next step depends on where the VIF commands' and loops' time goes.
@@ -78,6 +78,18 @@ profile host with them out (IW_PGO_GEN), and take the profile again.
   GS thread; host perf draw_begin 22% of it, a quarter of that on the key's hash). IW_GS_SIG=0: not; IW_AB=gssig;
   IW_GS_SIG_CHECK=1 (PC): each state found also worked out: 9.2M, none different. Host fight: ~44-52k of ~50k states a
   second found by the signature. The gs line counts them.
+- iw-vita-162.vpk (gcc, md5 c0687cbb) and iw-vita-162c.vpk (clang + PGO + ThinLTO, md5 d2cbb891; the profile taken
+  again on 162's sources, pgo/iw.profdata; build/vita-pgo's objects deleted first: make does not see a new profile)
+  in iw-results.
+- Build 163: the game's memset (0x11def8, mislabelled ExecuteScript_MMI2 in the old map) and memcpy (0x11dd40) natively
+  (hle_libc.c, the linker's --wrap: Makefile; IW_HLE_MEM=0: the recompiled ones): host perf of a fight's game thread
+  (scratchpad perfgame.sh; very flat otherwise) had memset first at 3%, ~11000 calls a second (1.7 MB/s), memcpy ~1800
+  (230 KB/s). The range mapped once (main memory or its uncached mirrors) and set / copied by the C library; the
+  scratchpad, registers, ranges leaving main memory, overlapping copies and counts over 32 bits go to the recompiled
+  ones (none in a fight); the registers left as the loops leave them. IW_HLE_MEM_CHECK=1 (PC): each call also run
+  recompiled from the same state and compared: 2.98M calls, none different (an earlier run's 2 were another thread's
+  writes into the range between the two runs). The ee line counts them. iw-vita-163.vpk md5 82dac4b2, 163c 30f60bd9
+  (the PGO profile of 162).
 - Host A/B (scratchpad abshots.sh): menus the same to the pixel; fights with the decimation on diverge between runs
   (the AI: which steps are drawn changes what the game's random numbers are used for), so the picture check is with
   IW_DECIMATE=0 (ab162d).
