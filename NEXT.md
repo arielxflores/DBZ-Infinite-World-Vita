@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29, build 122.
+Updated 2026-10-29 evening, build 125.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,33 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Builds 123-125 (2026-10-29 evening): the heavy stages' stalls were the game's reads back
+
+- r122b (Archipelago) / r123a (Mountains): periods at 43-55 steps/s, "BG PRE DRAW" (1e0da0) 180-340 ms/s in them
+  against ~3 normally. Host IW_DMA_SLOW_US / IW_RB_LOG: the game reads GS memory back (0x128b90, a StoreImage): the
+  lens flare, 8x8 of the depth buffer (page 1c00, PSMZ32) at the sun's place, from BG PRE DRAW, a few a second; the
+  fight's end blur (Battle_FinishBlurEffectUpdate_, 1ddea0), the whole second picture (page 0e00, 512x448). Before
+  each, a packet ending in FINISH and a loop on CSR till it comes: till the draw and GS threads had worked through
+  everything queued, up to a picture's worth (host Mountains: 1e0da0 800 ms/s, 39 steps/s). What it reads is the GS
+  thread's GS memory, which the GPU's drawing never reaches: every read was zeros.
+- Build 125 (IW_RB_FAST, on with the GPU back end): hw.c scans each VIF1 / GIF transfer as it is kicked (the VIF
+  codes, DIRECT's GIF tags, A+D quadwords; data skipped): a FINISH is signalled then (the GS thread does not again:
+  g_finish_early), and BITBLTBUF / TRXPOS / TRXREG / TRXDIR are noted; gs_readback answers zeros at once when the
+  pages read hold nothing (no upload owns a block there, every word 0: GsRef_RectEmpty), else waits and reads as
+  before. Host Mountains: all reads at once, FINISH at the kick or from dropped transfers, BG PRE DRAW ~2 ms/s.
+  "gs csr: FINISH n/s (n/s at the kick)", "waits: n readbacks/s (n of them at once; ...)". IW_AB=rbfast to compare.
+- Build 124: a slow read writes only the deferred uploads in the pages it reads (IW_RB_ALL=1 / IW_AB=rbrect: all,
+  as before); the reads' times in the waits line ("writing uploads", "reading").
+- IW_DMA_SLOW_US=n (now on the Vita too): each kick longer than n us logged (channel, tags, bytes, task, drawn).
+- r123a (vsig A/B) / r123b (upc A/B): the draw thread per drawn picture 37.6 / 35.9 ms (vsig on / off) and 34.5 /
+  34.9 (upc): noise-level either way; both stay on.
+- Where Plains' drawn pictures go now (r123b): undrawn mostly "behind the clock" (165 against 53 busy): the game's
+  thread. A drawn step 30.6 ms (24.9 tasks, 3.2 idle, 2.8 other threads), an undrawn one 11.3 (6.9 tasks, 2.4
+  idle, 1.2 other): 30.6 D + 11.3 (60 - D) = 1000 gives D = 16.7, as measured. Each ms off the undrawn step is worth
+  ~3 drawn a second, off the drawn one ~1. r125b traces Plains (IW_TRACE_AT 150,210,270) for the undrawn steps'
+  2.4 ms of idle (the catch-up blank's way back to the game's main thread), and A/Bs IW_DEC_SHADOW_FRAC 500 / 250
+  (IW_AB=dfrac: the next picture begun when the draw thread is a quarter into the last, not half).
 
 ## Builds 120-122 (2026-10-29 afternoon)
 
