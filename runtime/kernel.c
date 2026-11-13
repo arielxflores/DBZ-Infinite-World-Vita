@@ -917,6 +917,19 @@ static void perf_report_fn(void) {
         rs0 = g_rt_switches; rt0 = g_rt_tgtsamples; ru0 = g_rt_uploads; rc0 = g_rt_copies; rq0 = g_rt_prog_switches;
         rz0 = g_rt_nodepth; rf0 = g_rt_deflicker; rn0 = g_rt_noop;
     }
+    {   /* the disc image's reads (cdimage.c) */
+        extern volatile uint32_t g_cd_reads, g_cd_sectors;
+        extern volatile uint64_t g_cd_us, g_cd_max_us;
+        static uint32_t cr0, cs0;
+        static uint64_t cu0;
+        if (g_cd_reads != cr0) {
+            uint32_t nr = g_cd_reads - cr0;
+            rt_log("disc reads: %u in the period (%.1f KB each, %.0f KB/s), %.1f ms/s in them, the longest %.1f ms",
+                   nr, (g_cd_sectors - cs0) * 2.0 / nr, (g_cd_sectors - cs0) * 2.0 / s, (double)(g_cd_us - cu0) / 1000.0 / s,
+                   (double)g_cd_max_us / 1000.0);
+        }
+        cr0 = g_cd_reads; cs0 = g_cd_sectors; cu0 = g_cd_us; g_cd_max_us = 0;
+    }
     {   /* where the game's thread waited for the draw / GS threads */
         extern volatile uint64_t g_gs_wait_room_us, g_gs_wait_frames_us, g_gs_drain_us;
         extern volatile uint32_t g_gs_readbacks;

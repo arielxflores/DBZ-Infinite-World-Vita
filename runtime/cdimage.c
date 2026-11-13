@@ -8,11 +8,19 @@ static void *s_iso;
 static PlatMutex *s_lock;
 static uint32_t s_root_lsn, s_root_size;
 
+volatile uint32_t g_cd_reads, g_cd_sectors;   /* (the perf report's disc line) */
+volatile uint64_t g_cd_us, g_cd_max_us;
 int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst) {
     if (!s_iso)
         return -1;
     plat_mutex_lock(s_lock);
+    uint64_t t0 = rt_now_us();
     int ok = plat_file_pread(s_iso, dst, (size_t)count * 2048, (uint64_t)lsn * 2048) == (long)count * 2048;
+    uint64_t dt = rt_now_us() - t0;
+    g_cd_reads++;
+    g_cd_sectors += count;
+    g_cd_us += dt;
+    if (dt > g_cd_max_us) g_cd_max_us = dt;
     plat_mutex_unlock(s_lock);
     if (!ok) {
         rt_log("disc: read of %u sectors at %u failed", count, lsn);
