@@ -446,7 +446,8 @@ static void pace_display_cb(void *framebuf) {
     static int on = -1, dmax, decay;
     static uint64_t prev_nom, prev_show;
     if (on < 0) {
-        on = getenv("IW_PACE") ? atoi(getenv("IW_PACE")) != 0 : 0;
+        /* (on by default: r117d, uneven by 0.19-0.25 refreshes a picture against 0.44-1.20, the pictures drawn as many) */
+        on = getenv("IW_PACE") ? atoi(getenv("IW_PACE")) != 0 : 1;
         dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 120) * 1000;
         decay = getenv("IW_PACE_DECAY_US") ? atoi(getenv("IW_PACE_DECAY_US")) : 300;
     }

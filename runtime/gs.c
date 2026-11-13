@@ -1808,8 +1808,10 @@ static void gq_size_frame(void) {   /* (the draw thread, at a frame's end, nothi
         s_gq_full = s_gq.size;
         const char *e = getenv("IW_GQ_KB"), *ab = getenv("IW_GQ_AB");
 #ifdef PLATFORM_VITA
-        uint32_t kb = e ? (uint32_t)atoi(e) : 128;   /* (r73b: 128 KB drew a fight's pictures 15% faster than 512 KB: the
-                                                        draw thread's stores into the queue hit the L2) */
+        uint32_t kb = e ? (uint32_t)atoi(e) : 256;   /* (r73b: 128 KB drew a fight's pictures 15% faster than 512 KB: the
+                                                        draw thread's stores into the queue hit the L2; r117b: 256 against
+                                                        128 by turns, drawn 20.2 against 18.9 a period, the draw thread
+                                                        waiting for the GS thread 29-153 ms/s against 89-165) */
         s_gq_ab = ab ? atoi(ab) : 0;   /* (test 51: 1 MB and 8 MB the same; the small one kept) */
 #else
         uint32_t kb = e ? (uint32_t)atoi(e) : 0;
