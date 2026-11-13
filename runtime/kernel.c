@@ -477,11 +477,12 @@ static void perf_sample(void) {
     {   /* the GS thread: the VU programs' vertices into the GPU's list, the draw states it worked out */
         extern volatile uint64_t g_gs_packed_us;
         extern volatile uint32_t g_gs_packed_verts, g_gs_state_builds;
+        extern unsigned g_gs_state_hits;
         static uint64_t pu0;
-        static uint32_t pv0, sb0;
-        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s), %.0f draw states worked out/s", (g_gs_packed_verts - pv0) / 1000.0 / s,
-               (double)(g_gs_packed_us - pu0) / 1000.0 / s, (g_gs_state_builds - sb0) / s);
-        pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds;
+        static uint32_t pv0, sb0, sh0;
+        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s), %.0f draw states worked out/s (%.0f more found worked out before)", (g_gs_packed_verts - pv0) / 1000.0 / s,
+               (double)(g_gs_packed_us - pu0) / 1000.0 / s, (g_gs_state_builds - sb0) / s, (g_gs_state_hits - sh0) / s);
+        pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds; sh0 = g_gs_state_hits;
     }
     {   /* the render thread: per list */
         extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
@@ -502,10 +503,14 @@ static void perf_sample(void) {
         extern volatile uint32_t g_gs_readbacks;
         static uint64_t wr0, wf0, dr1;
         static uint32_t rb1;
-        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room, %.1f readbacks/s (%.1f ms/s draining)",
+        extern volatile uint64_t g_draw_wait_gs_us, g_gs_wait_render_us;
+        static uint64_t dw0, gw0;
+        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room, %.1f readbacks/s (%.1f ms/s draining) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
                (double)(g_gs_wait_frames_us - wf0) / 1000.0 / s, (double)(g_gs_wait_room_us - wr0) / 1000.0 / s,
-               (g_gs_readbacks - rb1) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s);
+               (g_gs_readbacks - rb1) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s,
+               (double)(g_draw_wait_gs_us - dw0) / 1000.0 / s, (double)(g_gs_wait_render_us - gw0) / 1000.0 / s);
         wf0 = g_gs_wait_frames_us; wr0 = g_gs_wait_room_us; dr1 = g_gs_drain_us; rb1 = g_gs_readbacks;
+        dw0 = g_draw_wait_gs_us; gw0 = g_gs_wait_render_us;
     }
     {
         int GsVu1_Report(char *buf, int n, double secs);
@@ -1324,6 +1329,74 @@ void kernel_init(void) {
     g_intc_mask = 0;
 }
 
+/* The game thread's profile (IW_FNPROF, iwcpu.h): every millisecond or so (an irregular period, not in step with
+   the frames) the recompiled function the running guest thread is in, when it runs game code; every 30 seconds
+   the functions with most samples, logged. */
+#ifdef IW_FNPROF
+#define FNP_N 8192
+static uint32_t s_fnp_addr[FNP_N], s_fnp_cnt[FNP_N];
+static void fnprof_report(uint32_t total, uint32_t other) {
+    static const char *fn[2048];
+    static uint32_t fc[2048];
+    int nf = 0;
+    uint32_t sum = 0;
+    for (int i = 0; i < FNP_N; i++) {
+        if (!s_fnp_cnt[i])
+            continue;
+        const char *name = guest_fn_name(s_fnp_addr[i]);
+        int k;
+        for (k = 0; k < nf && fn[k] != name; k++) {}
+        if (k == nf && nf < 2048) { fn[nf] = name; fc[nf] = 0; nf++; }
+        if (k < 2048) fc[k] += s_fnp_cnt[i];
+        sum += s_fnp_cnt[i];
+        s_fnp_cnt[i] = 0;
+        s_fnp_addr[i] = 0;
+    }
+    if (!sum)
+        return;
+    char buf[1400];
+    int o = snprintf(buf, sizeof buf, "profile: %u samples in game code (%u%% of the time sampled):", sum, total ? (unsigned)((uint64_t)sum * 100 / total) : 0);
+    for (int r = 0; r < 30; r++) {
+        int best = -1;
+        for (int k = 0; k < nf; k++)
+            if (fc[k] && (best < 0 || fc[k] > fc[best])) best = k;
+        if (best < 0 || o > (int)sizeof buf - 64) break;
+        o += snprintf(buf + o, sizeof buf - o, " %.1f%% %s", fc[best] * 100.0 / sum, fn[best]);
+        fc[best] = 0;
+    }
+    rt_log("%s", buf);
+    (void)other;
+}
+static void fnprof_thread(void *arg) {
+    (void)arg;
+    uint32_t seed = 12345, total = 0;
+    uint64_t last = rt_now_us();
+    for (;;) {
+        seed = seed * 1103515245u + 12345u;
+        plat_sleep_us(700 + ((seed >> 16) & 511));
+        total++;
+        int cur = s_current;
+        if (cur && g_perf_where == PERF_GAME) {
+            uint32_t a = s_threads[cur].cpu.fn;
+            uint32_t h = (a * 2654435761u) >> 19;
+            for (int k = 0; k < 32; k++, h = (h + 1) & (FNP_N - 1)) {
+                if (s_fnp_addr[h] == a || s_fnp_cnt[h] == 0) {
+                    s_fnp_addr[h] = a;
+                    s_fnp_cnt[h]++;
+                    break;
+                }
+            }
+        }
+        uint64_t now = rt_now_us();
+        if (now - last >= 30000000) {
+            fnprof_report(total, 0);
+            total = 0;
+            last = now;
+        }
+    }
+}
+#endif
+
 void kernel_start_main(uint32_t entry) {
     GThread *t = &s_threads[1];
     t->status = TS_RUN;
@@ -1334,6 +1407,9 @@ void kernel_start_main(uint32_t entry) {
     t->cpu.vf[0].f[3] = 1.0f;
     s_current = 1;
     plat_thread_create("timer", timer_thread, NULL, 64, 0);
+#ifdef IW_FNPROF
+    plat_thread_create("prof", fnprof_thread, NULL, 64, 0);
+#endif
     GuestFn f = guest_fn(entry);
     if (!f)
         rt_fatal("no recompiled code at the entry point %08x", entry);

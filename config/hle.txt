@@ -94,3 +94,20 @@
 # messages
 0011f100 hle_printf
 00159b38 hle_cri_error
+# movies: Sofdec's player stood in for by the platform's (runtime/movie.c) when the movie has an MP4 copy
+0018abd8 hle_mwPlyStartFname
+0018fac0 hle_mwPlyStartFnameLp
+0018b290 hle_mwPlyStartAfs
+0018fd30 hle_mwPlyStartAfsLp
+0018b050 hle_mwSfdStop
+00187840 hle_mwPlyDestroy
+0018ce58 hle_mwPlyGetStatEx
+0018cec8 hle_mwPlyGetStat
+001884e0 hle_mwPlyGetCurFrm
+0018d410 hle_mwPlyGetTime
+0018bc50 hle_mwPlySubtitle
+0018d540 hle_mwPlySetOutVol
+0018c950 hle_mwPlySetAudioCh
+# the game's quadword copy loops (runtime/hle_libc.c)
+00127eb0 hle_qcopy
+00127f20 hle_qcopy64

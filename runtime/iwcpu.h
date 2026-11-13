@@ -22,6 +22,9 @@
 
 #define IW_LIKELY(x) __builtin_expect(!!(x), 1)
 #define IW_UNLIKELY(x) __builtin_expect(!!(x), 0)
+/* (the helpers below are a few instructions each on their fast paths: always inlined, whatever GCC thinks of the
+   size of their slow paths) */
+#define IW_INLINE static inline __attribute__((always_inline))
 
 typedef union Q {
     uint64_t d[2];
@@ -54,7 +57,20 @@ typedef struct CPU {
     volatile uint32_t *irq; /* points at the shared "interrupt pending" word */
     uint32_t depth;
     void *rt;           /* runtime per-thread data */
+    uint32_t fn;        /* the recompiled function running now (IW_FNPROF: the game thread's profile, kernel.c) */
 } CPU;
+
+/* Where the game's time goes, on the Vita too: each function notes itself in c->fn on the way in and puts its
+   caller's back on the way out (a load and two stores a call); a sampling thread reads it (kernel.c). */
+#define IW_FNPROF 1
+#ifdef IW_FNPROF
+/* (volatile: else GCC drops a leaf function's two stores, the second putting back what was there) */
+#define IW_FN_ENTER(c, a) uint32_t fnsave_ = (c)->fn; *(volatile uint32_t *)&(c)->fn = (a)
+#define IW_FN_LEAVE(c) (*(volatile uint32_t *)&(c)->fn = fnsave_)
+#else
+#define IW_FN_ENTER(c, a) ((void)0)
+#define IW_FN_LEAVE(c) ((void)0)
+#endif
 
 typedef void (*GuestFn)(CPU *restrict c, uint8_t *restrict m);
 
@@ -84,74 +100,98 @@ void io_w128(uint32_t a, const Q *v);
 #define RAMOK(a) IW_LIKELY((a) < IW_RAM_SIZE)
 /* (anything else goes to the io_* functions, runtime/hw.c; those look at the uncached RAM mirrors first) */
 
-static inline uint32_t LB(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)(int8_t)m[a] : (uint32_t)(int32_t)(int8_t)io_r8(a); }
-static inline uint32_t LBU(uint8_t *m, uint32_t a) { return RAMOK(a) ? m[a] : (io_r8(a) & 0xFF); }
-static inline uint32_t LH(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)*(int16_t *)(m + a) : (uint32_t)(int32_t)(int16_t)io_r16(a); }
-static inline uint32_t LHU(uint8_t *m, uint32_t a) { return RAMOK(a) ? *(uint16_t *)(m + a) : (io_r16(a) & 0xFFFF); }
-static inline uint32_t LW(uint8_t *m, uint32_t a) { return RAMOK(a) ? *(uint32_t *)(m + a) : io_r32(a); }
-static inline uint64_t LD(uint8_t *m, uint32_t a) {
+IW_INLINE uint32_t LB(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)(int8_t)m[a] : (uint32_t)(int32_t)(int8_t)io_r8(a); }
+IW_INLINE uint32_t LBU(uint8_t *m, uint32_t a) { return RAMOK(a) ? m[a] : (io_r8(a) & 0xFF); }
+IW_INLINE uint32_t LH(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)*(int16_t *)(m + a) : (uint32_t)(int32_t)(int16_t)io_r16(a); }
+IW_INLINE uint32_t LHU(uint8_t *m, uint32_t a) { return RAMOK(a) ? *(uint16_t *)(m + a) : (io_r16(a) & 0xFFFF); }
+/* main memory through its uncached mirrors (0x20000000 / 0x30000000): the game writes its DMA packets there,
+   hundreds of thousands of times a second in a fight; mapped here rather than in a call to the io_ functions
+   (a call is also, to GCC, something that may have changed every value it holds from memory) */
+#define IW_UCAB(a) (((a) & 0xEFFFFFFFu) ^ 0x20000000u)
+/* u = where a is in main memory, else the io_ function (a statement inside the helpers) */
+#define IW_MAPW(u, a, slow) uint32_t u = (a); if (IW_UNLIKELY(u >= IW_RAM_SIZE)) { u = IW_UCAB(u); if (IW_UNLIKELY(u >= IW_RAM_SIZE)) { slow; return; } }
+IW_INLINE uint32_t LW(uint8_t *m, uint32_t a) { return RAMOK(a) ? *(uint32_t *)(m + a) : io_r32(a); }
+IW_INLINE uint64_t LD(uint8_t *m, uint32_t a) {
     if (RAMOK(a)) { uint64_t v; memcpy(&v, m + a, 8); return v; }
     return io_r64(a);
 }
-static inline void LQ(uint8_t *m, uint32_t a, Q *out) {
+#if defined(IW_NEON)
+/* (quadwords as one NEON load and store: main memory and Q are 16-byte aligned; as the VF registers type, so GCC
+   forwards an lqc2 to the arithmetic that reads it) */
+IW_INLINE void LQ(uint8_t *m, uint32_t a, Q *out) {
+    a &= ~15u;
+    if (RAMOK(a)) *(float32x4_t *)(void *)out = *(const float32x4_t *)(const void *)(m + a); else io_r128(a, out);
+}
+#else
+IW_INLINE void LQ(uint8_t *m, uint32_t a, Q *out) {
     a &= ~15u;
     if (RAMOK(a)) memcpy(out, m + a, 16); else io_r128(a, out);
 }
-static inline void SB(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) m[a] = (uint8_t)v; else io_w8(a, v); }
-static inline void SH(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint16_t *)(m + a) = (uint16_t)v; else io_w16(a, v); }
-static inline void SW(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint32_t *)(m + a) = v; else io_w32(a, v); }
-static inline void SD(uint8_t *m, uint32_t a, uint64_t v) { if (RAMOK(a)) memcpy(m + a, &v, 8); else io_w64(a, v); }
-static inline void SQ(uint8_t *m, uint32_t a, const Q *v) {
-    a &= ~15u;
-    if (RAMOK(a)) memcpy(m + a, v, 16); else io_w128(a, v);
+#endif
+IW_INLINE void SB(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) m[a] = (uint8_t)v; else io_w8(a, v); }
+IW_INLINE void SH(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint16_t *)(m + a) = (uint16_t)v; else io_w16(a, v); }
+IW_INLINE void SW(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint32_t *)(m + a) = v; else io_w32(a, v); }
+IW_INLINE void SD(uint8_t *m, uint32_t a, uint64_t v) { if (RAMOK(a)) memcpy(m + a, &v, 8); else io_w64(a, v); }
+/* sq: the game's DMA packets go out through the uncached mirror (0x30000000), hundreds of thousands of quadwords a
+   second in a fight: mapped here, not in a call (to GCC a call may also have changed every VF register in c) */
+#if defined(IW_NEON)
+IW_INLINE void SQ(uint8_t *m, uint32_t a, const Q *v) {
+    IW_MAPW(u, a & ~15u, io_w128(a & ~15u, v));
+    *(float32x4_t *)(void *)(m + u) = *(const float32x4_t *)(const void *)v;
 }
+#else
+IW_INLINE void SQ(uint8_t *m, uint32_t a, const Q *v) {
+    IW_MAPW(u, a & ~15u, io_w128(a & ~15u, v));
+    memcpy(m + u, v, 16);
+}
+#endif
 /* the same for addresses known to be in main memory (stack, small data) */
 #define LWr(m, a) (*(uint32_t *)((m) + (a)))
 #define SWr(m, a, v) (*(uint32_t *)((m) + (a)) = (v))
 
-static inline float LWC1(uint8_t *m, uint32_t a) { uint32_t w = LW(m, a); float f; memcpy(&f, &w, 4); return f; }
-static inline void SWC1(uint8_t *m, uint32_t a, float f) { uint32_t w; memcpy(&w, &f, 4); SW(m, a, w); }
+IW_INLINE float LWC1(uint8_t *m, uint32_t a) { uint32_t w = LW(m, a); float f; memcpy(&f, &w, 4); return f; }
+IW_INLINE void SWC1(uint8_t *m, uint32_t a, float f) { uint32_t w; memcpy(&w, &f, 4); SW(m, a, w); }
 
 /* unaligned word / doubleword pieces (lwl lwr swl swr ldl ldr sdl sdr), little-endian */
-static inline uint32_t LWL(uint8_t *m, uint32_t a, uint32_t rt) {
+IW_INLINE uint32_t LWL(uint8_t *m, uint32_t a, uint32_t rt) {
     uint32_t sh = (a & 3) * 8, w = LW(m, a & ~3u);
     uint32_t mask = 0x00FFFFFFu >> sh;
     return (rt & mask) | (w << (24 - sh));
 }
-static inline uint32_t LWR(uint8_t *m, uint32_t a, uint32_t rt) {
+IW_INLINE uint32_t LWR(uint8_t *m, uint32_t a, uint32_t rt) {
     uint32_t sh = (a & 3) * 8, w = LW(m, a & ~3u);
     uint32_t mask = sh ? (0xFFFFFF00u << (24 - sh)) : 0;
     return (rt & mask) | (w >> sh);
 }
-static inline void SWL(uint8_t *m, uint32_t a, uint32_t rt) {
+IW_INLINE void SWL(uint8_t *m, uint32_t a, uint32_t rt) {
     uint32_t sh = (a & 3) * 8, w = LW(m, a & ~3u);
     uint32_t mask = sh == 24 ? 0 : (0xFFFFFFFFu << (sh + 8));
     SW(m, a & ~3u, (w & mask) | (rt >> (24 - sh)));
 }
-static inline void SWR(uint8_t *m, uint32_t a, uint32_t rt) {
+IW_INLINE void SWR(uint8_t *m, uint32_t a, uint32_t rt) {
     uint32_t sh = (a & 3) * 8, w = LW(m, a & ~3u);
     uint32_t mask = sh ? (0xFFFFFFFFu >> (32 - sh)) : 0;
     SW(m, a & ~3u, (w & mask) | (rt << sh));
 }
-static inline uint64_t LDL(uint8_t *m, uint32_t a, uint64_t rt) {
+IW_INLINE uint64_t LDL(uint8_t *m, uint32_t a, uint64_t rt) {
     uint32_t sh = (a & 7) * 8;
     uint64_t d = LD(m, a & ~7u);
     uint64_t mask = 0x00FFFFFFFFFFFFFFull >> sh;
     return (rt & mask) | (d << (56 - sh));
 }
-static inline uint64_t LDR(uint8_t *m, uint32_t a, uint64_t rt) {
+IW_INLINE uint64_t LDR(uint8_t *m, uint32_t a, uint64_t rt) {
     uint32_t sh = (a & 7) * 8;
     uint64_t d = LD(m, a & ~7u);
     uint64_t mask = sh ? (0xFFFFFFFFFFFFFF00ull << (56 - sh)) : 0;
     return (rt & mask) | (d >> sh);
 }
-static inline void SDL(uint8_t *m, uint32_t a, uint64_t rt) {
+IW_INLINE void SDL(uint8_t *m, uint32_t a, uint64_t rt) {
     uint32_t sh = (a & 7) * 8;
     uint64_t d = LD(m, a & ~7u);
     uint64_t mask = sh == 56 ? 0 : (0xFFFFFFFFFFFFFFFFull << (sh + 8));
     SD(m, a & ~7u, (d & mask) | (rt >> (56 - sh)));
 }
-static inline void SDR(uint8_t *m, uint32_t a, uint64_t rt) {
+IW_INLINE void SDR(uint8_t *m, uint32_t a, uint64_t rt) {
     uint32_t sh = (a & 7) * 8;
     uint64_t d = LD(m, a & ~7u);
     uint64_t mask = sh ? (0xFFFFFFFFFFFFFFFFull >> (64 - sh)) : 0;
@@ -165,39 +205,53 @@ static inline void SDR(uint8_t *m, uint32_t a, uint64_t rt) {
 #if defined(IW_NEON)
 typedef float32x4_t VV;
 typedef uint32x4_t VM;
-#define VLD(p) vld1q_f32((const float *)(p))
-#define VST(p, v) vst1q_f32((float *)(p), (v))
-#define VHALF_(b, n) ((n) < 2 ? vget_low_f32(b) : vget_high_f32(b))
-#define VBC(b, n) vdupq_lane_f32(VHALF_(b, n), (n) & 1)
-#define VSPL(x) vdupq_n_f32(x)
-#define VADD(a, b) vaddq_f32((a), (b))
-#define VSUB(a, b) vsubq_f32((a), (b))
-#define VMUL(a, b) vmulq_f32((a), (b))
-#define VMADD(acc, a, b) vmlaq_f32((acc), (a), (b))
-#define VMSUB(acc, a, b) vmlsq_f32((acc), (a), (b))
-#define VMULB(a, b, n) vmulq_lane_f32((a), VHALF_(b, n), (n) & 1)
-#define VMADDB(acc, a, b, n) vmlaq_lane_f32((acc), (a), VHALF_(b, n), (n) & 1)
-#define VMSUBB(acc, a, b, n) vmlsq_lane_f32((acc), (a), VHALF_(b, n), (n) & 1)
-#define VMULS(a, x) vmulq_n_f32((a), (x))
-#define VMADDS(acc, a, x) vmlaq_n_f32((acc), (a), (x))
-#define VMSUBS(acc, a, x) vmlsq_n_f32((acc), (a), (x))
-#define VMAX(a, b) vmaxq_f32((a), (b))
-#define VMIN(a, b) vminq_f32((a), (b))
-#define VABS(a) vabsq_f32(a)
-#define VMR32(a) vextq_f32((a), (a), 1)
-#define VSEL(m, a, b) vbslq_f32((m), (a), (b))
+/* The arithmetic as inline assembly, not the arm_neon.h intrinsics: GCC's ARM NEON builtins are calls that may
+   write memory as far as its optimizers know, so every VF register in c was loaded again after each operation
+   and every result stored (a NEON load right after a store to the same place stalls the Cortex-A9). Plain loads
+   and stores of c's registers around side-effect-free asm let GCC keep them in NEON registers and store only
+   what is live at the end. The same instructions as the intrinsics: the same results. */
+#define VLD(p) (*(const VV *)(const void *)(p))
+#define VST(p, v) (*(VV *)(void *)(p) = (v))
+#define VHC_0 "e"
+#define VHC_1 "e"
+#define VHC_2 "f"
+#define VHC_3 "f"
+#define VLC_0 "0"
+#define VLC_1 "1"
+#define VLC_2 "0"
+#define VLC_3 "1"
+#define VOP2_(ins, a, b) ({ VV r_; __asm__(ins " %q0, %q1, %q2" : "=w"(r_) : "w"(a), "w"(b)); r_; })
+#define VOP3_(ins, acc, a, b) ({ VV r_ = (acc); __asm__(ins " %q0, %q1, %q2" : "+w"(r_) : "w"(a), "w"(b)); r_; })
+#define VBC(b, n) ({ VV r_; __asm__("vdup.32 %q0, %" VHC_##n "1[" VLC_##n "]" : "=w"(r_) : "w"(b)); r_; })
+#define VSPL(x) ((VV){(x), (x), (x), (x)})
+#define VADD(a, b) VOP2_("vadd.f32", (a), (b))
+#define VSUB(a, b) VOP2_("vsub.f32", (a), (b))
+#define VMUL(a, b) VOP2_("vmul.f32", (a), (b))
+#define VMADD(acc, a, b) VOP3_("vmla.f32", (acc), (a), (b))
+#define VMSUB(acc, a, b) VOP3_("vmls.f32", (acc), (a), (b))
+#define VMULB(a, b, n) ({ VV r_; __asm__("vmul.f32 %q0, %q1, %" VHC_##n "2[" VLC_##n "]" : "=w"(r_) : "w"(a), "t"(b)); r_; })
+#define VMADDB(acc, a, b, n) ({ VV r_ = (acc); __asm__("vmla.f32 %q0, %q1, %" VHC_##n "2[" VLC_##n "]" : "+w"(r_) : "w"(a), "t"(b)); r_; })
+#define VMSUBB(acc, a, b, n) ({ VV r_ = (acc); __asm__("vmls.f32 %q0, %q1, %" VHC_##n "2[" VLC_##n "]" : "+w"(r_) : "w"(a), "t"(b)); r_; })
+#define VMULS(a, x) ({ VV r_; float x_ = (x); __asm__("vmul.f32 %q0, %q1, %y2" : "=w"(r_) : "w"(a), "t"(x_)); r_; })
+#define VMADDS(acc, a, x) ({ VV r_ = (acc); float x_ = (x); __asm__("vmla.f32 %q0, %q1, %y2" : "+w"(r_) : "w"(a), "t"(x_)); r_; })
+#define VMSUBS(acc, a, x) ({ VV r_ = (acc); float x_ = (x); __asm__("vmls.f32 %q0, %q1, %y2" : "+w"(r_) : "w"(a), "t"(x_)); r_; })
+#define VMAX(a, b) VOP2_("vmax.f32", (a), (b))
+#define VMIN(a, b) VOP2_("vmin.f32", (a), (b))
+#define VABS(a) ({ VV r_; __asm__("vabs.f32 %q0, %q1" : "=w"(r_) : "w"(a)); r_; })
+#define VMR32(a) __builtin_shuffle((a), (VM){1, 2, 3, 0})
+#define VSEL(m, a, b) ({ VM m_ = (m); __asm__("vbsl %q0, %q1, %q2" : "+w"(m_) : "w"(a), "w"(b)); (VV)m_; })
 #define VMASK(x, y, z, w) ((VM){(x) ? ~0u : 0u, (y) ? ~0u : 0u, (z) ? ~0u : 0u, (w) ? ~0u : 0u})
-#define VITOF0(a) vcvtq_f32_s32(vreinterpretq_s32_f32(a))
-#define VITOF(a, n) vcvtq_n_f32_s32(vreinterpretq_s32_f32(a), n)
-#define VFTOI0(a) vreinterpretq_f32_s32(vcvtq_s32_f32(a))
-#define VFTOI(a, n) vreinterpretq_f32_s32(vcvtq_n_s32_f32((a), n))
+#define VITOF0(a) ({ VV r_; __asm__("vcvt.f32.s32 %q0, %q1" : "=w"(r_) : "w"(a)); r_; })
+#define VITOF(a, n) ({ VV r_; __asm__("vcvt.f32.s32 %q0, %q1, #" #n : "=w"(r_) : "w"(a)); r_; })
+#define VFTOI0(a) ({ VV r_; __asm__("vcvt.s32.f32 %q0, %q1" : "=w"(r_) : "w"(a)); r_; })
+#define VFTOI(a, n) ({ VV r_; __asm__("vcvt.s32.f32 %q0, %q1, #" #n : "=w"(r_) : "w"(a)); r_; })
 #define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
 #define VLANE(v, n) vgetq_lane_f32((v), (n))
 #else
 typedef float VV __attribute__((vector_size(16)));
 typedef uint32_t VM __attribute__((vector_size(16)));
-static inline VV VLD(const void *p) { VV v; memcpy(&v, p, 16); return v; }
-static inline void VST(void *p, VV v) { memcpy(p, &v, 16); }
+IW_INLINE VV VLD(const void *p) { VV v; memcpy(&v, p, 16); return v; }
+IW_INLINE void VST(void *p, VV v) { memcpy(p, &v, 16); }
 #define VBC(b, n) __builtin_shuffle((b), (VM){n, n, n, n})
 #define VSPL(x) ((VV){(x), (x), (x), (x)})
 #define VADD(a, b) ((a) + (b))
@@ -211,17 +265,17 @@ static inline void VST(void *p, VV v) { memcpy(p, &v, 16); }
 #define VMULS(a, x) ((a) * VSPL(x))
 #define VMADDS(acc, a, x) ((acc) + (a) * VSPL(x))
 #define VMSUBS(acc, a, x) ((acc) - (a) * VSPL(x))
-static inline VV VMAX(VV a, VV b) { VM m = (VM)(a > b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
-static inline VV VMIN(VV a, VV b) { VM m = (VM)(a < b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
-static inline VV VABS(VV a) { return (VV)((VM)a & 0x7FFFFFFFu); }
+IW_INLINE VV VMAX(VV a, VV b) { VM m = (VM)(a > b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
+IW_INLINE VV VMIN(VV a, VV b) { VM m = (VM)(a < b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
+IW_INLINE VV VABS(VV a) { return (VV)((VM)a & 0x7FFFFFFFu); }
 #define VMR32(a) __builtin_shuffle((a), (VM){1, 2, 3, 0})
 #define VSEL(m, a, b) ((VV)(((VM)(a) & (m)) | ((VM)(b) & ~(m))))
 #define VMASK(x, y, z, w) ((VM){(x) ? ~0u : 0u, (y) ? ~0u : 0u, (z) ? ~0u : 0u, (w) ? ~0u : 0u})
 typedef int32_t VI_ __attribute__((vector_size(16)));
 #define VITOF0(a) (__builtin_convertvector((VI_)(a), VV))
 #define VITOF(a, n) (__builtin_convertvector((VI_)(a), VV) * (1.0f / (float)(1 << (n))))
-static inline uint32_t CVTWS(float f);
-static inline VV VFTOI_(VV a, float k) {
+IW_INLINE uint32_t CVTWS(float f);
+IW_INLINE VV VFTOI_(VV a, float k) {
     VM r;
     for (int i = 0; i < 4; i++) r[i] = CVTWS(a[i] * k);
     return (VV)r;
@@ -237,30 +291,30 @@ static inline VV VFTOI_(VV a, float k) {
 #define SX(x) ((uint32_t)((int32_t)(x) >> 31))          /* the high word of a sign-extended 32-bit value */
 #define U64(lo, hi) (((uint64_t)(hi) << 32) | (uint32_t)(lo))
 
-static inline float I2F(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
-static inline uint32_t F2I(float f) { uint32_t w; memcpy(&w, &f, 4); return w; }
+IW_INLINE float I2F(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
+IW_INLINE uint32_t F2I(float f) { uint32_t w; memcpy(&w, &f, 4); return w; }
 
 /* cvt.w.s: truncation, saturating like the EE */
-static inline uint32_t CVTWS(float f) {
+IW_INLINE uint32_t CVTWS(float f) {
     uint32_t w = F2I(f);
     if ((w & 0x7F800000u) >= 0x4F000000u) return (w & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu;
     return (uint32_t)(int32_t)f;
 }
 /* the EE has no infinities: a division by zero gives the largest float with the right sign */
-static inline float FDIV(float a, float b) {
+IW_INLINE float FDIV(float a, float b) {
     if (IW_UNLIKELY(b == 0.0f)) {
         uint32_t s = (F2I(a) ^ F2I(b)) & 0x80000000u;
         return I2F(s | 0x7F7FFFFFu);
     }
     return a / b;
 }
-static inline float FSQRT(float a) { return sqrtf(fabsf(a)); }
-static inline float FRSQRT(float a, float b) {
+IW_INLINE float FSQRT(float a) { return sqrtf(fabsf(a)); }
+IW_INLINE float FRSQRT(float a, float b) {
     float s = sqrtf(fabsf(b));
     return FDIV(a, s);
 }
-static inline float FMAX(float a, float b) { return a > b ? a : b; }
-static inline float FMIN(float a, float b) { return a < b ? a : b; }
+IW_INLINE float FMAX(float a, float b) { return a > b ? a : b; }
+IW_INLINE float FMIN(float a, float b) { return a < b ? a : b; }
 
 /* ------------------------------------------------------------------------------------------------ runtime entry points used by recompiled code */
 

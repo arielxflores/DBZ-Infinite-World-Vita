@@ -90,7 +90,8 @@ typedef struct List {
     unsigned frame;          /* the game frame it holds */
 } List;
 
-static List s_lists[2];
+#define NLISTS 3                 /* lists: one being filled, up to two handed to the render thread */
+static List s_lists[NLISTS];
 static int s_fill;               /* the list the game thread is filling */
 /* the platform's threads and locks (rt.h): on the Vita kernel lightweight mutexes and conditions, which do not
    lose wake-ups as pthread-embedded's conditions can; the waits re-check on a timeout anyway */
@@ -108,7 +109,10 @@ uint32_t gs_disp_read32(uint32_t a);
 extern int g_gs_threaded;
 static PlatMutex *s_mx;
 static PlatCond *s_cv;
-static int s_pending = -1;        /* list handed to the render thread, -1 none */
+/* the lists handed to the render thread and not drawn yet, oldest first (the first is the one being drawn): the GS
+   thread can finish a list while the render thread still draws the one before the last (it waited for each list
+   to be drawn before going on with the next) */
+static int s_q[NLISTS], s_qh, s_qn;
 static int s_busy;
 static int s_ready;
 
@@ -164,12 +168,17 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     uint64_t key = t0 & ~0x3FFFull & ~(0x3FFFull << 37) & ~(0x1FFull << 56) & ~(3ull << 34);
     int bits = Gs_PsmBits(psm);
     uint64_t ktexa = (bits == 24 || bits == 16 || (bits <= 8 && ((t0 >> 51) & 15) != 0)) ? texa : 0;
-    /* nothing written to GS memory since this TEX0 was last looked up: the same slot */
-    static struct { uint64_t key, texa; unsigned upseq; int slot; } memo[256];
+    /* nothing written to the texture's GS memory pages (or its palette's) since this TEX0 was last looked up: the
+       same slot (the game uploads other textures between draws all the time: a check of the pages, not of every
+       upload, saves working out the texture's identity again block by block) */
+    static struct { uint64_t key, texa, ch; uint32_t gen; int slot; } memo[256];
     uint32_t mh = (uint32_t)((mkey ^ (mkey >> 29) ^ ktexa) * 0x9E3779B97F4A7C15ull >> 56);
-    if (memo[mh].upseq == gGsUploadSeq && memo[mh].key == mkey && memo[mh].texa == ktexa) {
+    uint32_t pgen = page_gen_sum(tbp, tbw, psm, th, cbp) ^ 0x80000000u;
+    static int nomemo = -1;
+    if (nomemo < 0) nomemo = getenv("IW_NO_TMEMO") != NULL;
+    if (!nomemo && memo[mh].gen == pgen && memo[mh].key == mkey && memo[mh].texa == ktexa) {
         Slot *s = &s_slots[memo[mh].slot];
-        if (s->used && s->key_tex0 == key && s->key_texa == ktexa) {
+        if (s->used && s->key_tex0 == key && s->key_texa == ktexa && s->chash == memo[mh].ch) {   /* (not since taken by another) */
             s->last_frame = s_frame;
             gGpuTexHits++;
             return memo[mh].slot;
@@ -207,7 +216,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
         if (s->used && s->key_tex0 == key && s->key_texa == ktexa && s->chash == ch) {
             s->last_frame = s_frame;
             gGpuTexHits++;
-            memo[mh].key = mkey; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = i;
+            memo[mh].key = mkey; memo[mh].texa = ktexa; memo[mh].gen = pgen; memo[mh].ch = ch; memo[mh].slot = i;
             return i;
         }
         if (!s->used && free_slot < 0)
@@ -225,7 +234,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     s->w = tw;
     s->h = th;
     s->last_frame = s_frame;
-    memo[mh].key = mkey; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = free_slot;
+    memo[mh].key = mkey; memo[mh].texa = ktexa; memo[mh].gen = pgen; memo[mh].ch = ch; memo[mh].slot = free_slot;
     List *L = &s_lists[s_fill];
     GROW(L->op, L->nop, L->cap_op, Op);
     Op *o = &L->op[L->nop++];
@@ -268,12 +277,14 @@ static int target_find(uint32_t fbp) {
     return -1;
 }
 
+static uint32_t s_tgt_gen;   /* bumped when the render targets change (what textures may come from them) */
 static int target_note(uint32_t fbp, uint32_t fbw) {
     int i = target_find(fbp);
     if (i >= 0) {
         if (fbw > s_tgt[i].fbw) {
             s_tgt[i].fbw = fbw;
             gGsStateSerial++;
+            s_tgt_gen++;
         }
         s_tgt[i].last_frame = s_frame;
         return i;
@@ -293,6 +304,7 @@ static int target_note(uint32_t fbp, uint32_t fbw) {
     s_tgt[i].last_frame = s_frame;
     s_tgt[i].drawn_h = 0;
     gGsStateSerial++;   /* textures at this address now come from the target */
+    s_tgt_gen++;
     return i;
 }
 
@@ -410,6 +422,40 @@ static void state_for(int ctx, DState *d) {
     d->sy1 = (uint16_t)((sc >> 48) & 0x7FF);
 }
 
+/* The draw states worked out before, by the registers they come from: the VU1 programs switch between a few
+   states thousands of times a frame (an object, its outline, its shadow ...). The texture slot is looked up again
+   on a hit (texture_slot's own memo: the texture's GS memory pages unchanged), render targets as textures through
+   their generation. */
+typedef struct SKey { uint64_t prim, frame, zbuf, test, alpha, tex0, tex1, clamp, sc, texa, fogcol; uint32_t ctx, tgen, mtbp, mw, mh, pad; } SKey;
+static struct { SKey k; DState d; int valid; } s_scache[256];
+unsigned g_gs_state_hits;
+static void state_for_cached(int ctx, DState *d) {
+    SKey k;
+    memset(&k, 0, sizeof k);
+    k.prim = gGs.prim; k.frame = gGs.frame[ctx]; k.zbuf = gGs.zbuf[ctx]; k.test = gGs.test[ctx]; k.alpha = gGs.alpha[ctx];
+    k.tex0 = gGs.tex0[ctx]; k.tex1 = gGs.tex1[ctx]; k.clamp = gGs.clamp[ctx]; k.sc = gGs.scissor[ctx];
+    k.texa = gGs.texa; k.fogcol = gGs.fogcol; k.ctx = (uint32_t)ctx; k.tgen = s_tgt_gen;
+    k.mtbp = (uint32_t)g_movie_tbp; k.mw = (uint32_t)g_movie_w; k.mh = (uint32_t)g_movie_h;
+    uint64_t h = k.prim * 0x9E3779B97F4A7C15ull;
+    const uint64_t *w = (const uint64_t *)&k;
+    for (unsigned i = 1; i < sizeof k / 8; i++)
+        h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
+    unsigned idx = (unsigned)(h >> 56);
+    static int off = -1;
+    if (off < 0) off = getenv("IW_NO_SCACHE") != NULL;
+    if (!off && s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0) {
+        *d = s_scache[idx].d;
+        if (d->tex >= 0)
+            d->tex = texture_slot(k.tex0, k.texa);
+        g_gs_state_hits++;
+        return;
+    }
+    state_for(ctx, d);
+    s_scache[idx].k = k;
+    s_scache[idx].d = *d;
+    s_scache[idx].valid = 1;
+}
+
 static void put(List *L, const GsVertex *g, const GsVertex *col, float tw, float th, int fst, float zscale, int ti, float x, float y) {
     GROW(L->v, L->nv, L->cap_v, V);
     V *v = &L->v[L->nv++];
@@ -456,7 +502,7 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
         d = s_cached[cx];
     } else {
         unsigned before = gGsStateSerial;
-        state_for(ctx, &d);
+        state_for_cached(ctx, &d);
         uint64_t tex0 = gGs.tex0[ctx];
         uint32_t zpsm = (uint32_t)((gGs.zbuf[ctx] >> 24) & 15);
         s_c_tw[cx] = (float)(1u << ((tex0 >> 26) & 15));
@@ -469,6 +515,7 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
             if (dh > s_tgt[ti].drawn_h) {
                 s_tgt[ti].drawn_h = dh;
                 gGsStateSerial++;   /* textures below the old extent may now come from the target */
+                s_tgt_gen++;
             }
         }
         if (ti < 0 || before != gGsStateSerial) {
@@ -1443,9 +1490,9 @@ static void render_thread(void *arg) {
     s_ready = 1;
     plat_cond_broadcast(s_cv);
     for (;;) {
-        while (s_pending < 0)
+        while (s_qn == 0)
             plat_cond_timedwait_us(s_cv, s_mx, 100000);
-        int idx = s_pending;
+        int idx = s_q[s_qh];
         s_busy = 1;
         plat_mutex_unlock(s_mx);
         List *L = &s_lists[idx];
@@ -1502,7 +1549,8 @@ static void render_thread(void *arg) {
             free(L->op[i].pixels);
         L->nv = L->nst = L->nop = L->nix = 0;
         plat_mutex_lock(s_mx);
-        s_pending = -1;
+        s_qh = (s_qh + 1) % NLISTS;
+        s_qn--;
         s_busy = 0;
         plat_cond_broadcast(s_cv);
         plat_mutex_unlock(s_mx);
@@ -1537,6 +1585,7 @@ int GsGpu_Init(void) {
 }
 
 static uint32_t s_last_disp_fbp = ~0u;
+volatile uint64_t g_gs_wait_render_us;   /* the GS thread waiting for the render thread to take the last list */
 
 /* the end of a frame on the game thread: hand the list over (waiting for the previous one to be drawn) */
 void GsGpu_FrameEnd(void) {
@@ -1573,12 +1622,19 @@ void GsGpu_FrameEnd(void) {
     if (!g_gs_threaded)
         g_perf_where = 3;   /* PERF_GPUWAIT */
     plat_mutex_lock(s_mx);
-    while (s_pending >= 0)
-        plat_cond_timedwait_us(s_cv, s_mx, 100000);
+    static int maxq = -1;
+    if (maxq < 0) maxq = getenv("IW_LISTS2") ? 1 : NLISTS - 1;
+    if (s_qn >= maxq) {   /* (the next list to fill must be drawn already) */
+        uint64_t w0 = rt_now_us();
+        while (s_qn >= maxq)
+            plat_cond_timedwait_us(s_cv, s_mx, 100000);
+        g_gs_wait_render_us += rt_now_us() - w0;
+    }
     if (!g_gs_threaded)
         g_perf_where = was;
-    s_pending = s_fill;
-    s_fill ^= 1;
+    s_q[(s_qh + s_qn) % NLISTS] = s_fill;
+    s_qn++;
+    s_fill = (s_fill + 1) % NLISTS;
     plat_cond_broadcast(s_cv);
     plat_mutex_unlock(s_mx);
     s_have_cur = 0;

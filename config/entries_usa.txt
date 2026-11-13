@@ -1,5 +1,8 @@
 # addresses the game reaches through a pointer that are not the start of a function in the map
 00173398
+001d6250
+001d62b8
+001d6300
 # functions reached only through pointers (tools/port/fnptrs.py)
 0010bdc0
 00111110

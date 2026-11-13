@@ -12,6 +12,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/dmac.h>
+#include <psp2/kernel/clib.h>
 #include <psp2/power.h>
 #include <malloc.h>
 #include <stdlib.h>
@@ -62,7 +63,7 @@ static int role_mask(const char *name) {
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
-    if (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs"))
+    if (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs") || !strcmp(name, "prof"))
         return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
 }
@@ -101,7 +102,7 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : role_mask(name);
     /* the timer must get the CPU even while guest code spins in a polling loop: it runs at a higher priority
        (a smaller number) than the guest threads (160, as the main thread) */
-    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
+    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : 160;
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);
@@ -291,7 +292,100 @@ void plat_gl_present(int w, int h) {
     vglSwapBuffers(GL_FALSE);
 }
 
-static char s_startup[512];   /* (what plat_init measured, logged again after the run's first line) */
+static char s_startup[1024];
+
+/* ---- plat_copy: the DMA engine for the bigger copies, if it copies right (cache lines around the ends included:
+   the queues' entries sit next to each other) and is faster than memcpy at that size, both measured here ---- */
+static uint32_t s_dmac_min;   /* the smallest copy that goes to the DMA engine (0: none) */
+static int s_clib;            /* the system's memcpy (sceClibMemcpy) measured faster than newlib's */
+void plat_copy(void *dst, const void *src, size_t n) {
+    if (s_dmac_min && n >= s_dmac_min)
+        sceDmacMemcpy(dst, src, n);
+    else if (s_clib)
+        sceClibMemcpy(dst, src, n);
+    else
+        memcpy(dst, src, n);
+}
+static void plat_copy_init(void) {
+    const uint32_t N = 2u << 20;
+    uint8_t *src = memalign(64, N), *dst = memalign(64, N + 4096);
+    if (!src || !dst) {
+        free(src);
+        free(dst);
+        return;
+    }
+    for (uint32_t i = 0; i < N; i++)
+        src[i] = (uint8_t)(i * 7 + (i >> 11));
+    memset(dst, 0x5A, N + 4096);
+    /* right? copies at odd places, with the bytes just around them written by the CPU (still in its cache) */
+    int ok = 1;
+    static const uint32_t offs[][3] = {{0, 0, 4096}, {16, 48, 4128}, {48, 16, 16400}, {32, 1008, 65552}, {112, 80, 2048}};
+    for (unsigned t = 0; t < sizeof offs / sizeof offs[0] && ok; t++) {
+        uint32_t d = 1024 + offs[t][0], so = offs[t][1], n = offs[t][2];
+        for (uint32_t k = 1; k <= 64; k++) {
+            dst[d - k] = (uint8_t)(0xA0 + k);
+            dst[d + n + k - 1] = (uint8_t)(0xC0 + k);
+        }
+        sceDmacMemcpy(dst + d, src + so, n);
+        if (memcmp(dst + d, src + so, n) != 0)
+            ok = 0;
+        for (uint32_t k = 1; k <= 64 && ok; k++)
+            if (dst[d - k] != (uint8_t)(0xA0 + k) || dst[d + n + k - 1] != (uint8_t)(0xC0 + k))
+                ok = 0;
+        /* and again after the CPU has read the destination (lines in its cache that the engine must not leave
+           stale) */
+        for (uint32_t i = 0; i < n; i++)
+            src[so + i] ^= 0xFF;
+        sceDmacMemcpy(dst + d, src + so, n);
+        if (memcmp(dst + d, src + so, n) != 0)
+            ok = 0;
+    }
+    /* faster? the 2 MB in pieces of each size, both ways */
+    static const uint32_t sizes[] = {2048, 4096, 8192, 16384, 65536};
+    double mc[5], dm[5], cl[5];
+    for (int z = 0; z < 5; z++) {
+        uint32_t sz = sizes[z];
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        for (uint32_t o = 0; o + sz <= N; o += sz)
+            memcpy(dst + o, src + o, sz);
+        uint64_t t1 = sceKernelGetProcessTimeWide();
+        for (uint32_t o = 0; o + sz <= N; o += sz)
+            sceDmacMemcpy(dst + o, src + o, sz);
+        uint64_t t2 = sceKernelGetProcessTimeWide();
+        for (uint32_t o = 0; o + sz <= N; o += sz)
+            sceClibMemcpy(dst + o, src + o, sz);
+        uint64_t t3 = sceKernelGetProcessTimeWide();
+        mc[z] = 2.0 / ((double)(t1 - t0) / 1e6 + 1e-9);
+        dm[z] = 2.0 / ((double)(t2 - t1) / 1e6 + 1e-9);
+        cl[z] = 2.0 / ((double)(t3 - t2) / 1e6 + 1e-9);
+    }
+    /* sceClibMemcpy right too? */
+    int clib_ok = 1;
+    for (uint32_t t = 0; t < 64 && clib_ok; t++) {
+        uint32_t d = 1024 + t * 4, so = t * 12, n = 100 + t * 997;
+        sceClibMemcpy(dst + d, src + so, n);
+        clib_ok = memcmp(dst + d, src + so, n) == 0;
+    }
+    s_clib = clib_ok && cl[1] + cl[3] > (mc[1] + mc[3]) * 1.1;
+    double bc[5];   /* the CPU copy plat_copy uses below the threshold */
+    for (int z = 0; z < 5; z++)
+        bc[z] = s_clib ? cl[z] : mc[z];
+    s_dmac_min = 0;
+    if (ok && !(getenv("IW_DMAC") && atoi(getenv("IW_DMAC")) == 0)) {
+        for (int z = 4; z >= 0 && dm[z] > bc[z] * 1.25; z--)
+            s_dmac_min = sizes[z];
+    }
+    char line[640];
+    snprintf(line, sizeof line, "Vita: DMA engine copies %s; MB/s memcpy / sceClibMemcpy / DMA by size: 2K %.0f/%.0f/%.0f 4K %.0f/%.0f/%.0f 8K %.0f/%.0f/%.0f 16K %.0f/%.0f/%.0f 64K %.0f/%.0f/%.0f; %s; copies of %u bytes or more go to the DMA engine",
+             ok ? "right" : "WRONG", mc[0], cl[0], dm[0], mc[1], cl[1], dm[1], mc[2], cl[2], dm[2], mc[3], cl[3], dm[3], mc[4], cl[4], dm[4],
+             s_clib ? "sceClibMemcpy for the others" : "memcpy for the others", (unsigned)s_dmac_min);
+    rt_log("%s", line);
+    snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "%s\n", line);
+    free(src);
+    free(dst);
+}
+
+/* (what plat_init measured, logged again after the run's first line) */
 void plat_startup_report(void) {
     char *p = s_startup;
     while (*p) {
@@ -380,6 +474,7 @@ void plat_init(void) {
         free(a);
         free(b);
     }
+    plat_copy_init();
 }
 
 /* ------------------------------------------------------------------ buttons (SCE_PAD constants, pressed = 1) */

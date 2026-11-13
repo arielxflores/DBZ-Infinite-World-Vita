@@ -236,12 +236,22 @@ def R(n):
     return '0u' if n == 0 else 'r%d' % n
 
 
+# The registers known to hold sign-extended 32-bit values where the code being emitted reads them (Emitter.cur_sx):
+# their high words are read as SX(r) rather than from h, which leaves the h locals of most registers dead (GCC drops
+# them: half the registers live in a function, far fewer spilled)
+_SX = frozenset()
+
+
 def H(n):
-    return '0u' if n == 0 else 'h%d' % n
+    if n == 0:
+        return '0u'
+    return ('SX(r%d)' % n) if n in _SX else 'h%d' % n
 
 
 def V64(n):
-    return '0ull' if n == 0 else 'U64(r%d, h%d)' % (n, n)
+    if n == 0:
+        return '0ull'
+    return ('(uint64_t)(int64_t)(int32_t)r%d' % n) if n in _SX else 'U64(r%d, h%d)' % (n, n)
 
 
 def F(n):
@@ -295,6 +305,15 @@ class Emitter:
 
     vfl = frozenset()
 
+    @property
+    def cur_sx(self):
+        return _SX
+
+    @cur_sx.setter
+    def cur_sx(self, v):
+        global _SX
+        _SX = frozenset(v)
+
     def sx_after(self, i, sx):
         o, k = i.op, i.kind
         w = regs_of(i)[1]
@@ -347,8 +366,9 @@ class Emitter:
             sx1 = self.sx_after(i, sx0)
             ds = insns.get(a + 4) if has_delay_slot(i) else None
             sx2 = self.sx_after(ds, sx1) if ds is not None and not has_delay_slot(ds) else sx1
-            if i.kind in ('call', 'jalr', 'syscall'):
-                t = i.target if i.kind == 'call' else None
+            if i.kind in ('call', 'jalr', 'syscall') or (i.kind == 'branch' and i.link):
+                # (bltzal / bgezal: a call when taken, the same registers changed after it)
+                t = i.target if i.kind == 'call' else (i.branch_target if i.kind == 'branch' else None)
                 cr = self.call_regs(t) if t is not None else None
                 sx2 = sx2 - (noncs if cr is None else cr[1])
                 if t is not None and t not in self.hle:
@@ -358,6 +378,9 @@ class Emitter:
             sxnot = sx1 if (i.kind == 'branch' and i.likely) else sx2
             for t in succ.get(a, []):
                 if t not in sx_in:
+                    if (t + 4) in sx_in and sx_in[t + 4] != frozenset():
+                        sx_in[t + 4] = frozenset()   # (into another branch's delay slot: nothing known after it)
+                        work.append(t + 4)
                     continue
                 v = sx2 if (i.kind != 'branch' or t == i.branch_target) else sxnot
                 old_ = sx_in[t]
@@ -470,10 +493,10 @@ class Emitter:
                     e('r%d = %s & 0x%xu; h%d = 0;' % (rt, R(rs), i.uimm, rt))
             elif o == 'ori':
                 if rt:
-                    e('r%d = %s | 0x%xu; h%d = %s;' % (rt, R(rs), i.uimm, rt, H(rs)))
+                    e('h%d = %s; r%d = %s | 0x%xu;' % (rt, H(rs), rt, R(rs), i.uimm))
             elif o == 'xori':
                 if rt:
-                    e('r%d = %s ^ 0x%xu; h%d = %s;' % (rt, R(rs), i.uimm, rt, H(rs)))
+                    e('h%d = %s; r%d = %s ^ 0x%xu;' % (rt, H(rs), rt, R(rs), i.uimm))
             elif o in ('addu', 'add'):
                 self.set32(rd, '%s + %s' % (R(rs), R(rt)), out)
             elif o in ('subu', 'sub'):
@@ -483,9 +506,9 @@ class Emitter:
                     return
                 if rt == 0 or rs == 0:
                     s = rs if rt == 0 else rt
-                    e('r%d = %s; h%d = %s;' % (rd, R(s), rd, H(s)))
+                    e('h%d = %s; r%d = %s;' % (rd, H(s), rd, R(s)))
                 elif o == 'or':
-                    e('r%d = %s | %s; h%d = %s | %s;' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+                    e('h%d = %s | %s; r%d = %s | %s;' % (rd, H(rs), H(rt), rd, R(rs), R(rt)))
                 else:
                     self.set64(rd, '%s + %s' % (V64(rs), V64(rt)), out)
             elif o in ('dsubu', 'dsub'):
@@ -495,13 +518,13 @@ class Emitter:
                     self.set64(rd, '%s - %s' % (V64(rs), V64(rt)), out)
             elif o == 'and':
                 if rd:
-                    e('r%d = %s & %s; h%d = %s & %s;' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+                    e('h%d = %s & %s; r%d = %s & %s;' % (rd, H(rs), H(rt), rd, R(rs), R(rt)))
             elif o == 'xor':
                 if rd:
-                    e('r%d = %s ^ %s; h%d = %s ^ %s;' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+                    e('h%d = %s ^ %s; r%d = %s ^ %s;' % (rd, H(rs), H(rt), rd, R(rs), R(rt)))
             elif o == 'nor':
                 if rd:
-                    e('r%d = ~(%s | %s); h%d = ~(%s | %s);' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+                    e('h%d = ~(%s | %s); r%d = ~(%s | %s);' % (rd, H(rs), H(rt), rd, R(rs), R(rt)))
             elif o == 'slt':
                 if rd:
                     if self.isx(rs) and self.isx(rt):
@@ -535,7 +558,7 @@ class Emitter:
                 elif n > 32:
                     e('h%d = %s << %d; r%d = 0;' % (rd, R(rt), n - 32, rd))
                 elif n == 0:
-                    e('r%d = %s; h%d = %s;' % (rd, R(rt), rd, H(rt)))
+                    e('h%d = %s; r%d = %s;' % (rd, H(rt), rd, R(rt)))
                 else:
                     self.set64(rd, '%s << %d' % (V64(rt), n), out)
             elif o in ('dsrl', 'dsrl32'):
@@ -547,7 +570,7 @@ class Emitter:
                 elif n > 32:
                     e('r%d = %s >> %d; h%d = 0;' % (rd, H(rt), n - 32, rd))
                 elif n == 0:
-                    e('r%d = %s; h%d = %s;' % (rd, R(rt), rd, H(rt)))
+                    e('h%d = %s; r%d = %s;' % (rd, H(rt), rd, R(rt)))
                 else:
                     self.set64(rd, '%s >> %d' % (V64(rt), n), out)
             elif o in ('dsra', 'dsra32'):
@@ -559,7 +582,7 @@ class Emitter:
                 elif n > 32:
                     e('r%d = (uint32_t)((int32_t)%s >> %d); h%d = SX(r%d);' % (rd, H(rt), n - 32, rd, rd))
                 elif n == 0:
-                    e('r%d = %s; h%d = %s;' % (rd, R(rt), rd, H(rt)))
+                    e('h%d = %s; r%d = %s;' % (rd, H(rt), rd, R(rt)))
                 else:
                     self.set64(rd, '(uint64_t)((int64_t)%s >> %d)' % (V64(rt), n), out)
             elif o == 'dsllv':
@@ -574,7 +597,7 @@ class Emitter:
                         cond = '%s %s 0' % (R(rt), '==' if o == 'movz' else '!=')
                     else:
                         cond = '(%s | %s) %s 0' % (R(rt), H(rt), '==' if o == 'movz' else '!=')
-                    e('if (%s) { r%d = %s; h%d = %s; }' % (cond, rd, R(rs), rd, H(rs)))
+                    e('if (%s) { h%d = %s; r%d = %s; }' % (cond, rd, H(rs), rd, R(rs)))
             elif o in ('mult', 'multu'):
                 if o == 'mult':
                     e('{ int64_t p_ = (int64_t)(int32_t)%s * (int32_t)%s; lo = (uint32_t)p_; hi = (uint32_t)((uint64_t)p_ >> 32); }' % (R(rs), R(rt)))
@@ -677,7 +700,7 @@ class Emitter:
                 if rt == 0:
                     e('{ static const Q z_; SQ(m, %s, &z_); }' % a)
                 else:
-                    e('{ Q q_; q_.w[0] = r%d; q_.w[1] = h%d; q_.d[1] = c->r[%d].d[1]; SQ(m, %s, &q_); }' % (rt, rt, rt, a))
+                    e('{ Q q_; q_.w[0] = r%d; q_.w[1] = %s; q_.d[1] = c->r[%d].d[1]; SQ(m, %s, &q_); }' % (rt, H(rt), rt, a))
             elif o == 'swl':
                 e('SWL(m, %s, %s);' % (a, R(rt)))
             elif o == 'swr':
@@ -844,7 +867,7 @@ class Emitter:
         elif o == 'pcpyld':
             # rd.d[1] = rs.d[0], rd.d[0] = rt.d[0]
             if rd:
-                e('{ uint64_t s_ = %s; r%d = %s; h%d = %s; c->r[%d].d[1] = s_; }' % (V64(rs), rd, R(rt), rd, H(rt), rd))
+                e('{ uint64_t s_ = %s; h%d = %s; r%d = %s; c->r[%d].d[1] = s_; }' % (V64(rs), rd, H(rt), rd, R(rt), rd))
         elif o == 'pcpyud':
             # rd.d[0] = rs.d[1], rd.d[1] = rt.d[1]
             if rd:
@@ -857,8 +880,8 @@ class Emitter:
             if rd:
                 op = {'pand': '&', 'por': '|', 'pxor': '^', 'pnor': '|'}[o]
                 neg = '~' if o == 'pnor' else ''
-                e('r%d = %s(%s %s %s); h%d = %s(%s %s %s); c->r[%d].d[1] = %s(c->r[%d].d[1] %s c->r[%d].d[1]);'
-                  % (rd, neg, R(rs), op, R(rt), rd, neg, H(rs), op, H(rt), rd, neg, rs, op, rt))
+                e('h%d = %s(%s %s %s); r%d = %s(%s %s %s); c->r[%d].d[1] = %s(c->r[%d].d[1] %s c->r[%d].d[1]);'
+                  % (rd, neg, H(rs), op, H(rt), rd, neg, R(rs), op, R(rt), rd, neg, rs, op, rt))
         elif o in ('psllh', 'psrlh', 'psrah', 'psllw', 'psrlw', 'psraw'):
             if rd == 0:
                 return
@@ -1430,11 +1453,15 @@ class Emitter:
             if dirty_in[a] is None:
                 dirty_in[a] = alld
 
-        def store(regs):
+        def store(regs, sx=frozenset()):
+            """the registers back into c; sx: those known sign-extended there (their high words made from r)"""
             parts = [self.vf_spill()] if self.vfl else []
             for x in sorted(regs):
                 if 0 < x < 32:
-                    parts.append('c->r[%d].w[0] = r%d; c->r[%d].w[1] = h%d;' % (x, x, x, x))
+                    if x in sx:
+                        parts.append('c->r[%d].w[0] = r%d; c->r[%d].w[1] = SX(r%d);' % (x, x, x, x))
+                    else:
+                        parts.append('c->r[%d].w[0] = r%d; c->r[%d].w[1] = h%d;' % (x, x, x, x))
                 elif x == LO:
                     parts.append('c->lo.w[0] = lo; c->lo.w[1] = loh;')
                 elif x == HI:
@@ -1504,16 +1531,19 @@ class Emitter:
             e('  uint32_t fcond = c->fcond;')
         if self.vfl:
             e('  VV ' + ', '.join('v%d = VLD(&c->vf[%d])' % (r, r) for r in sorted(self.vfl)) + ', vacc_ = VLD(&c->vacc);')
+        e('  IW_FN_ENTER(c, 0x%xu);' % start)
 
         def body(i, sink):
             self.insn(i, sink, fn)
 
+        post = [frozenset()]   # (the registers known sign-extended after the current node's branch and delay slot)
+
         def tail_jump(t, dirty, sink):
-            st = store(nocs(dirty) | call_store(t, dirty))
-            sink.append('  { %s %s return; }' % (st, call_target(t)))
+            st = store(nocs(dirty) | call_store(t, dirty), post[0])
+            sink.append('  { %s IW_FN_LEAVE(c); %s return; }' % (st, call_target(t)))
 
         def irq_check(dirty, sink):
-            sink.append('  if (IW_UNLIKELY(iw_pending)) { %s iw_irq(c, m); %s }' % (store({x for x in dirty if x not in CS}), reload()))
+            sink.append('  if (IW_UNLIKELY(iw_pending)) { %s iw_irq(c, m); %s }' % (store({x for x in dirty if x not in CS}, post[0]), reload()))
 
         for a in nodes:
             i = insns[a]
@@ -1529,6 +1559,12 @@ class Emitter:
                     self.cur_sx = self.sx_after(i, sx_in[a])
                     body(ds, ds_lines)
             self.cur_sx = sx_in[a]
+            post[0] = self.sx_after(i, sx_in[a])
+            if ds is not None and not has_delay_slot(ds):
+                post[0] = self.sx_after(ds, post[0])
+            elif ds is not None:
+                post[0] = frozenset()
+            sxp = post[0]
             k = i.kind
             dsw = written(ds) if ds is not None else set()
             if k == 'branch':
@@ -1544,12 +1580,12 @@ class Emitter:
                         e('  if (b_) {')
                         for l in ds_lines:
                             e('    ' + l)
-                        e('    %s %s %s' % (store(call_store(t, d_taken)), call_target(t), call_reload(t)))
+                        e('    %s %s %s' % (store(call_store(t, d_taken), sxp), call_target(t), call_reload(t)))
                         e('  } }')
                     else:
                         for l in ds_lines:
                             e('    ' + l)
-                        e('  if (b_) { %s %s %s } }' % (store(call_store(t, d_taken)), call_target(t), call_reload(t)))
+                        e('  if (b_) { %s %s %s } }' % (store(call_store(t, d_taken), sxp), call_target(t), call_reload(t)))
                     continue
                 if i.likely:
                     e('  if (%s) {' % cond)
@@ -1581,6 +1617,9 @@ class Emitter:
                     # something branches into this delay slot: run it again on that path
                     e('  goto L_%x;' % (a + 8))
                     e('L_%x:;' % (a + 4))
+                    self.cur_sx = frozenset()   # (entered from elsewhere: nothing known)
+                    ds_lines = []
+                    body(ds, ds_lines)
                     for l in ds_lines:
                         e('  ' + l)
                     labels.add(a + 8)
@@ -1602,7 +1641,7 @@ class Emitter:
                 e('  r31 = 0x%xu; h31 = 0;' % (a + 8))
                 for l in ds_lines:
                     e('  ' + l)
-                e('  %s IW_SETPC(c, 0x%xu); %s %s' % (store(call_store(i.target, set(d_in) | dsw | {31})), a,
+                e('  %s IW_SETPC(c, 0x%xu); %s %s' % (store(call_store(i.target, set(d_in) | dsw | {31}), sxp), a,
                                                     call_target(i.target), call_reload(i.target)))
                 continue
             if k == 'jalr':
@@ -1611,14 +1650,14 @@ class Emitter:
                     e('  r%d = 0x%xu; h%d = 0;' % (i.rd, a + 8, i.rd))
                 for l in ds_lines:
                     e('  ' + l)
-                e('  %s iw_call(c, m, t_, 0x%xu); %s }' % (store({x for x in set(d_in) | dsw | ({i.rd} - {0}) if x not in CS}), a, reload()))
+                e('  %s iw_call(c, m, t_, 0x%xu); %s }' % (store({x for x in set(d_in) | dsw | ({i.rd} - {0}) if x not in CS}, sxp), a, reload()))
                 continue
             if k == 'jr':
                 d = set(d_in) | dsw
                 if i.rs == 31:
                     for l in ds_lines:
                         e('  ' + l)
-                    e('  %s return;' % store(nocs(d)))
+                    e('  %s IW_FN_LEAVE(c); return;' % store(nocs(d), sxp))
                     continue
                 e('  { uint32_t t_ = %s;' % R(i.rs))
                 for l in ds_lines:
@@ -1631,13 +1670,13 @@ class Emitter:
                         if start <= t < end:
                             e('    case 0x%xu: goto L_%x;' % (t, t))
                     e('  }')
-                e('  %s iw_call(c, m, t_, 0x%xu); return; }' % (store(set(d) | (CS & gset) - {31}), a))
+                e('  %s IW_FN_LEAVE(c); iw_call(c, m, t_, 0x%xu); return; }' % (store(set(d) | (CS & gset) - {31}, sxp), a))
                 continue
             if k == 'syscall':
-                e('  %s IW_SETPC(c, 0x%xu); iw_syscall(c, m, 0x%xu); %s' % (store({x for x in d_in if x not in CS}), a, a, reload()))
+                e('  %s IW_SETPC(c, 0x%xu); iw_syscall(c, m, 0x%xu); %s' % (store({x for x in d_in if x not in CS}, sxp), a, a, reload()))
                 continue
             if k == 'cop0' and i.op == 'eret':
-                e('  iw_cop0(c, m, 0x%08xu, 0x%08xu); %s return;  /* eret: back to (Error)EPC, here the caller */' % (a, i.word, store(set(d_in))))
+                e('  iw_cop0(c, m, 0x%08xu, 0x%08xu); %s IW_FN_LEAVE(c); return;  /* eret: back to (Error)EPC, here the caller */' % (a, i.word, store(set(d_in))))
                 continue
             body(i, out_lines := [])
             for l in out_lines:
@@ -1654,9 +1693,9 @@ class Emitter:
                 falls = True
             if falls:
                 e('  /* falls through to %08x */' % nxt)
-                e('  { %s %s return; }' % (store(nocs(alld) | call_store(nxt, alld)), call_target(nxt)))
+                e('  { %s IW_FN_LEAVE(c); %s return; }' % (store(nocs(alld) | call_store(nxt, alld)), call_target(nxt)))
         if not nodes:
-            e('  return;')
+            e('  IW_FN_LEAVE(c); return;')
         e('}')
         e('')
 
@@ -1976,17 +2015,24 @@ def main():
         h.write('#include "mmi_ops.h"\n')
         for s in allf:
             h.write('void %s(CPU *restrict c, uint8_t *restrict m);\n' % cname(s))
-        for n in sorted(set(hle.values())):
-            h.write('void %s(CPU *restrict c, uint8_t *restrict m);\n' % n)
         write_if_changed(hdr, h.getvalue())
+    # the runtime functions standing in for library functions are declared where they are called (so that a
+    # change to the list rebuilds only the files calling what changed, not everything through iwfuncs.h)
+    def hle_protos(text):
+        return ['void %s(CPU *restrict c, uint8_t *restrict m);' % n for n in sorted(set(hle.values()))
+                if n + '(c, m)' in text]
     for gi, g in enumerate(groups):
-        lines = ['/* generated by tools/iwrecomp/emit.py */', '#include "iwfuncs.h"', '']
+        lines = []
         for s in g:
             em.function(funcs[s], lines)
-        write_if_changed(os.path.join(outdir, 'code_%03d.c' % gi), '\n'.join(lines))
+        body = '\n'.join(lines)
+        head = ['/* generated by tools/iwrecomp/emit.py */', '#include "iwfuncs.h"'] + hle_protos(body) + ['']
+        write_if_changed(os.path.join(outdir, 'code_%03d.c' % gi), '\n'.join(head) + '\n' + body)
     # the table of entry points, for indirect calls
     with io.StringIO() as f:
         f.write('/* generated by tools/iwrecomp/emit.py */\n#include "iwfuncs.h"\n')
+        for n in sorted(set(hle.values())):
+            f.write('void %s(CPU *restrict c, uint8_t *restrict m);\n' % n)
         f.write('const uint32_t iw_fn_count = %d;\n' % len(allf))
         f.write('const uint32_t iw_fn_addr[] = {\n')
         for s in allf:

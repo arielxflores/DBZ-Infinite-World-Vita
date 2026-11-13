@@ -127,6 +127,9 @@ void plat_present_text(void);                 /* debug screen refresh, if any */
 uint32_t plat_pad_buttons(void);              /* PS2 pad bits, active high (see hle_pad.c) */
 void plat_pad_sticks(uint8_t out[4]);
 void *plat_alloc_ram(size_t size);
+/* a copy of a few KB or more between the queues and main memory: the Vita's DMA engine when it measured faster and
+   copied right at start-up (plat_vita.c), else memcpy */
+void plat_copy(void *dst, const void *src, size_t n);
 void *plat_file_open(const char *path);                       /* read-only, large files */
 /* each entry of a folder (name, size, is a folder): cb returns non-zero to stop; -1 if the folder cannot be read */
 int plat_list_dir(const char *dir, int (*cb)(const char *name, uint64_t size, int is_dir, void *u), void *u);

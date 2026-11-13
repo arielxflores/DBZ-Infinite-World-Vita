@@ -137,6 +137,8 @@ static void ring_init(Ring *r, uint32_t size) {
    the frame ends written are not done */
 volatile uint64_t g_gs_wait_us;   /* time the game's thread waited for room in the draw / GS queues */
 volatile uint64_t g_gs_wait_room_us, g_gs_wait_frames_us, g_gs_drain_us;   /* (the perf report's waits line) */
+volatile uint64_t g_draw_wait_gs_us;   /* the draw thread waiting for the GS thread (its queue's room or frames) */
+static struct Ring s_gq;
 volatile uint32_t g_gs_readbacks;
 static void ring_wait_tail(Ring *r, uint32_t upto) {
     if (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) <= r->size)
@@ -154,7 +156,8 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
         uint64_t dt = rt_now_us() - t0;
         __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_gs_wait_room_us, dt, __ATOMIC_RELAXED);
-    }
+    } else if (r == &s_gq)
+        g_draw_wait_gs_us += rt_now_us() - t0;
 }
 static void ring_wait_frames(Ring *r, uint32_t frames) {
     if (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) < frames)
@@ -172,7 +175,8 @@ static void ring_wait_frames(Ring *r, uint32_t frames) {
         uint64_t dt = rt_now_us() - t0;
         __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_gs_wait_frames_us, dt, __ATOMIC_RELAXED);
-    }
+    } else if (r == &s_gq)
+        g_draw_wait_gs_us += rt_now_us() - t0;
 }
 static void ring_drain(Ring *r) {
     uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
@@ -321,6 +325,7 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     }
 }
 
+static void gq_flush(void);
 static void draw_thread(void *arg) {
     (void)arg;
     for (;;) {
@@ -331,6 +336,10 @@ static void draw_thread(void *arg) {
         ref_process(h->kind, (const uint8_t *)(h + 1), h->bytes);
         if (timed)
             g_perf_draw_us += (rt_now_us() - t0) * 16;
+        /* nothing more to do after this: the GS thread gets the packets gathered so far (before this entry is
+           marked done, which is when a game draining the queues goes on to the GS thread's) */
+        if (__atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE) == s_dq.tail + 16 + ((h->bytes + 15) & ~15u))
+            gq_flush();
         ring_done(&s_dq, h, h->kind == Q_FRAME);
     }
 }
@@ -356,7 +365,7 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
             g_perf_where = PERF_GPUWAIT;
             ring_wait_tail(&s_dq, s_dq.pos + 16 + have + bytes + 16);
             g_perf_where = PERF_GS;
-            memcpy((uint8_t *)(s_open + 1) + have, data, bytes);
+            plat_copy((uint8_t *)(s_open + 1) + have, data, bytes);
             s_open->bytes = have + bytes;
             g_perf_queued_bytes += bytes;
             g_perf_where = was;
@@ -373,7 +382,7 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     g_perf_where = PERF_GS;
     g_perf_queued_bytes += bytes;
     ((QHead *)d - 1)->frame = g_frame_count;
-    memcpy(d, data, bytes);
+    plat_copy(d, data, bytes);
     if (kind == Q_VIF1)
         s_open = (QHead *)d - 1;   /* kept open for the runs that follow */
     else
@@ -466,12 +475,50 @@ int gs_dma_end(int ch) {
 void Gs_Gif(const uint8_t *p, uint32_t qwc);
 void GsRef_FrameEndGs(void);
 enum { G_GIF = 1, G_FRAME, G_SKIP };
-static Ring s_gq;
 volatile uint64_t g_perf_gs_us;
 
+/* The VU1 programs' packets (thousands a frame, a few hundred bytes each) are gathered into one entry, published
+   when it reaches GOPEN_PUBLISH bytes, when the GS thread has nothing left to do, or before anything else goes into
+   the queue: each entry costs both threads their memory barriers. (The GIF keeps its state from one run of data
+   to the next, so packets back to back in one entry are the same to it as one after the other.) */
+static QHead *s_gopen;               /* the entry being filled (not yet published) */
+static uint32_t s_gpend;             /* bytes reserved in it by gs_stage_reserve, not yet committed */
+#define GOPEN_MAX (64u << 10)
+#define GOPEN_PUBLISH (12u << 10)
+static void gq_flush(void) {
+    if (!s_gopen)
+        return;
+    s_gq.need = 16 + ((s_gopen->bytes + 15) & ~15u);
+    s_gopen = NULL;
+    ring_commit(&s_gq);
+}
+
 /* room for `bytes` of a packet (filled by the caller, then gs_stage_commit) */
-uint8_t *gs_stage_reserve(uint32_t bytes) { return ring_reserve(&s_gq, G_GIF, bytes); }
-void gs_stage_commit(void) { ring_commit(&s_gq); }
+uint8_t *gs_stage_reserve(uint32_t bytes) {
+    if (s_gopen) {
+        uint32_t pos = s_gq.pos % s_gq.size, have = s_gopen->bytes;
+        if (have + bytes <= GOPEN_MAX && pos + 16 + have + bytes <= s_gq.size) {
+            ring_wait_tail(&s_gq, s_gq.pos + 16 + have + bytes + 16);
+            s_gpend = bytes;
+            return (uint8_t *)(s_gopen + 1) + have;
+        }
+        gq_flush();
+    }
+    uint8_t *d = ring_reserve(&s_gq, G_GIF, bytes);
+    s_gopen = (QHead *)d - 1;
+    s_gopen->bytes = 0;
+    s_gpend = bytes;
+    return d;
+}
+void gs_stage_commit(void) {
+    s_gopen->bytes += s_gpend;
+    s_gpend = 0;
+    /* published now if big enough, or if the GS thread has done everything published (it would wait for this) */
+    static int nob = -1;
+    if (nob < 0) nob = getenv("IW_NO_GBATCH") != NULL;
+    if (nob || s_gopen->bytes >= GOPEN_PUBLISH || __atomic_load_n(&s_gq.tail, __ATOMIC_ACQUIRE) == s_gq.head)
+        gq_flush();
+}
 
 /* GIF packets for the GS: to the GS thread, or straight to the GS */
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
@@ -479,8 +526,8 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         Gs_Gif(p, qwc);
         return;
     }
-    memcpy(ring_reserve(&s_gq, G_GIF, qwc * 16), p, qwc * 16);
-    ring_commit(&s_gq);
+    plat_copy(gs_stage_reserve(qwc * 16), p, qwc * 16);
+    gs_stage_commit();
 }
 
 /* the GS's part of a frame's end (the picture to the GPU, unless the frame was skipped), with the display
@@ -491,6 +538,7 @@ static void gs_stage_frame(int skipped) {
             GsRef_FrameEndGs();
         return;
     }
+    gq_flush();
     ring_wait_frames(&s_gq, 2);
     s_gq.frames_in++;
     uint8_t *d = ring_reserve(&s_gq, G_FRAME, sizeof s_disp);
@@ -505,6 +553,7 @@ static void gs_stage_skip(int skip) {
         gsSkipFrame = skip;
         return;
     }
+    gq_flush();
     uint8_t *d = ring_reserve(&s_gq, G_SKIP, 0);
     ((QHead *)d - 1)->pad = (uint32_t)skip;
     ring_commit(&s_gq);
@@ -512,8 +561,10 @@ static void gs_stage_skip(int skip) {
 
 /* (the game's thread, before reading what the GS made: the draw thread is drained already) */
 void gs_stage_drain(void) {
-    if (g_gs_split)
+    if (g_gs_split) {
+        gq_flush();   /* (the draw thread is idle: drained, waiting for the game, which is here) */
         ring_drain(&s_gq);
+    }
 }
 
 static void gs_thread(void *arg) {
