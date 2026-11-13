@@ -23,7 +23,7 @@
 
 static PlatMutex *M;
 static PlatCond *C_dec, *C_guest;
-static uint8_t s_in[INQ][16];
+static uint8_t s_in[INQ + 1][16];   /* linear: qword 0 is the oldest; the rest stay zero (bits past the end read 0) */
 static int s_in_head, s_in_n;
 static uint32_t s_bp;                      /* bit position in the first queued qword */
 static uint8_t s_out[OUTQ][16];
@@ -37,8 +37,14 @@ static uint32_t s_th0, s_th1;
 static int s_dcpred[3];
 static jmp_buf s_abort;
 static uint32_t s_complete;                /* DMA channels to signal once M is released */
+/* who waits (a condition variable signalled with nobody waiting still costs a system call on the Vita, and woke the
+   idle decoder thread for nothing at every command, DMA start and FIFO access) */
+static int s_dec_waiting, s_idle_waiting, s_guest_waiting;
+#define wake_dec() do { if (s_dec_waiting || (s_idle_waiting && s_cmd_valid)) plat_cond_broadcast(C_dec); } while (0)
+#define wake_guest() do { if (s_guest_waiting) plat_cond_broadcast(C_guest); } while (0)
 /* for the log: commands run (by kind), qwords in and out, waits for input, guest polls that waited */
 static uint32_t s_n_cmd[16], s_n_in, s_n_out, s_n_starve, s_n_poll, s_n_dma3, s_n_dma4;
+static int s_idct_ref;   /* IW_IPU_IDCT_REF=1 */
 static int s_inline_ok = 1;   /* IW_IPU_THREAD=1: every command on the decoder thread (as before) */
 static uint32_t s_n_inline;
 
@@ -52,7 +58,7 @@ static struct { int active; uint32_t chcr, madr, qwc; } d4;
 static int s_inline;
 static jmp_buf s_inline_jb;
 typedef struct {
-    uint8_t in[INQ][16], out[OUTQ][16];
+    uint8_t in[INQ + 1][16], out[OUTQ][16];
     int in_head, in_n, out_head, out_n, dcpred[3];
     uint32_t bp, data, ecd, scd, cbp, complete;
     typeof(d3) d3s;
@@ -221,7 +227,7 @@ static void d3_fill(void) {
             d3.chcr = (d3.chcr & 0xFFFF) | (uint32_t)(tag >> 16 & 0xFFFF0000u);
             continue;
         }
-        memcpy(s_in[(s_in_head + s_in_n) % INQ], ram_qw(d3.madr), 16);
+        memcpy(s_in[s_in_n], ram_qw(d3.madr), 16);
         s_in_n++;
         s_n_in++;
         d3.madr += 16;
@@ -285,16 +291,16 @@ static void wait_dec(void) {
     if (s_inline)
         longjmp(s_inline_jb, 1);   /* on the guest's thread: undo, the decoder thread takes it */
     uint32_t gen = s_gen;
+    s_dec_waiting = 1;
     plat_cond_wait(C_dec, M);
+    s_dec_waiting = 0;
     if (s_gen != gen)
         longjmp(s_abort, 1);
 }
 
 static inline int avail(void) { return s_in_n * 128 - (int)s_bp; }
 
-static void need(int n) {
-    if (avail() >= n)
-        return;
+static void need_slow(int n) {
     d3_fill();
     while (avail() < n) {
         if (s_inline)
@@ -306,22 +312,24 @@ static void need(int n) {
             flush_complete();
             plat_mutex_lock(M);
         }
-        plat_cond_broadcast(C_guest);
+        wake_guest();
         wait_dec();
         d3_fill();
     }
     s_starved = 0;
 }
 
-static uint32_t peek32_nowait(void) {
-    uint64_t v = 0;
-    int byte = (int)(s_bp >> 3);
-    for (int k = 0; k < 5; k++) {
-        int b = byte + k, q = b >> 4;
-        uint8_t x = q < s_in_n ? s_in[(s_in_head + q) % INQ][b & 15] : 0;
-        v = v << 8 | x;
-    }
-    return (uint32_t)(v >> (8 - (s_bp & 7)));
+/* (the bit reader's common case inline: a call per field was a good part of a movie's decoding) */
+static inline __attribute__((always_inline)) void need(int n) {
+    if (avail() < n)
+        need_slow(n);
+}
+
+static inline uint32_t peek32_nowait(void) {
+    uint64_t v;
+    memcpy(&v, &s_in[0][0] + (s_bp >> 3), 8);   /* (s_bp < 128: within the first two qwords and the zero tail) */
+    v = __builtin_bswap64(v);
+    return (uint32_t)(v >> (32 - (s_bp & 7)));
 }
 
 static inline uint32_t peek(int n) {
@@ -329,15 +337,21 @@ static inline uint32_t peek(int n) {
     return peek32_nowait() >> (32 - n);
 }
 
-static void skip(int n) {
-    need(n);
-    s_bp += (uint32_t)n;
+static void skip_qwords(void) {
     while (s_bp >= 128) {
         s_bp -= 128;
-        s_in_head = (s_in_head + 1) % INQ;
         s_in_n--;
+        memmove(s_in[0], s_in[1], (size_t)s_in_n * 16);
+        memset(s_in[s_in_n], 0, 16);
     }
     d3_fill();
+}
+
+static inline __attribute__((always_inline)) void skip(int n) {
+    need(n);
+    s_bp += (uint32_t)n;
+    if (s_bp >= 128)
+        skip_qwords();
 }
 
 static inline uint32_t getbits(int n) {
@@ -372,7 +386,7 @@ static void out_push(const void *data, int nqw) {
     for (int i = 0; i < nqw; i++) {
         d4_drain();
         while (s_out_n >= OUTQ) {
-            plat_cond_broadcast(C_guest);
+            wake_guest();
             wait_dec();
             d4_drain();
         }
@@ -577,11 +591,66 @@ static void idct_col(int16_t *b) {
     b[8 * 6] = (int16_t)iclp((x3 - x2) >> 14); b[8 * 7] = (int16_t)iclp((x7 - x1) >> 14);
 }
 
+/* The same two passes written over all eight columns at once (no shortcut for blocks with only a DC term: the
+   full formula gives the same numbers there), so that the compiler vectorises them - NEON on the Vita; the row
+   pass runs on the transposed block. Results equal idct_row / idct_col exactly. */
+static inline __attribute__((always_inline)) void idct_rows_t(int16_t *t) {   /* t: the block transposed */
+    for (int c = 0; c < 8; c++) {
+        int x0, x1, x2, x3, x4, x5, x6, x7, x8;
+        x1 = t[8 * 4 + c] << 11; x2 = t[8 * 6 + c]; x3 = t[8 * 2 + c]; x4 = t[8 * 1 + c];
+        x5 = t[8 * 7 + c]; x6 = t[8 * 5 + c]; x7 = t[8 * 3 + c];
+        x0 = (t[c] << 11) + 128;
+        x8 = W7 * (x4 + x5); x4 = x8 + (W1 - W7) * x4; x5 = x8 - (W1 + W7) * x5;
+        x8 = W3 * (x6 + x7); x6 = x8 - (W3 - W5) * x6; x7 = x8 - (W3 + W5) * x7;
+        x8 = x0 + x1; x0 -= x1;
+        x1 = W6 * (x3 + x2); x2 = x1 - (W2 + W6) * x2; x3 = x1 + (W2 - W6) * x3;
+        x1 = x4 + x6; x4 -= x6; x6 = x5 + x7; x5 -= x7;
+        x7 = x8 + x3; x8 -= x3; x3 = x0 + x2; x0 -= x2;
+        x2 = (181 * (x4 + x5) + 128) >> 8; x4 = (181 * (x4 - x5) + 128) >> 8;
+        t[8 * 0 + c] = (int16_t)((x7 + x1) >> 8); t[8 * 1 + c] = (int16_t)((x3 + x2) >> 8);
+        t[8 * 2 + c] = (int16_t)((x0 + x4) >> 8); t[8 * 3 + c] = (int16_t)((x8 + x6) >> 8);
+        t[8 * 4 + c] = (int16_t)((x8 - x6) >> 8); t[8 * 5 + c] = (int16_t)((x0 - x4) >> 8);
+        t[8 * 6 + c] = (int16_t)((x3 - x2) >> 8); t[8 * 7 + c] = (int16_t)((x7 - x1) >> 8);
+    }
+}
+
+static inline __attribute__((always_inline)) void idct_cols(int16_t *b) {
+    for (int c = 0; c < 8; c++) {
+        int x0, x1, x2, x3, x4, x5, x6, x7, x8;
+        x1 = b[8 * 4 + c] << 8; x2 = b[8 * 6 + c]; x3 = b[8 * 2 + c]; x4 = b[8 * 1 + c];
+        x5 = b[8 * 7 + c]; x6 = b[8 * 5 + c]; x7 = b[8 * 3 + c];
+        x0 = (b[c] << 8) + 8192;
+        x8 = W7 * (x4 + x5) + 4; x4 = (x8 + (W1 - W7) * x4) >> 3; x5 = (x8 - (W1 + W7) * x5) >> 3;
+        x8 = W3 * (x6 + x7) + 4; x6 = (x8 - (W3 - W5) * x6) >> 3; x7 = (x8 - (W3 + W5) * x7) >> 3;
+        x8 = x0 + x1; x0 -= x1;
+        x1 = W6 * (x3 + x2) + 4; x2 = (x1 - (W2 + W6) * x2) >> 3; x3 = (x1 + (W2 - W6) * x3) >> 3;
+        x1 = x4 + x6; x4 -= x6; x6 = x5 + x7; x5 -= x7;
+        x7 = x8 + x3; x8 -= x3; x3 = x0 + x2; x0 -= x2;
+        x2 = (181 * (x4 + x5) + 128) >> 8; x4 = (181 * (x4 - x5) + 128) >> 8;
+        int o[8] = {(x7 + x1) >> 14, (x3 + x2) >> 14, (x0 + x4) >> 14, (x8 + x6) >> 14,
+                    (x8 - x6) >> 14, (x0 - x4) >> 14, (x3 - x2) >> 14, (x7 - x1) >> 14};
+        for (int k = 0; k < 8; k++)
+            b[8 * k + c] = (int16_t)(o[k] < -256 ? -256 : o[k] > 255 ? 255 : o[k]);
+    }
+}
+
 static void idct(int16_t *b) {
-    for (int r = 0; r < 8; r++)
-        idct_row(b + r * 8);
-    for (int c = 0; c < 8; c++)
-        idct_col(b + c);
+    if (s_idct_ref) {   /* IW_IPU_IDCT_REF: the scalar reference (for checking) */
+        for (int r = 0; r < 8; r++)
+            idct_row(b + r * 8);
+        for (int c = 0; c < 8; c++)
+            idct_col(b + c);
+        return;
+    }
+    int16_t t[64];
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++)
+            t[j * 8 + i] = b[i * 8 + j];
+    idct_rows_t(t);
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++)
+            b[j * 8 + i] = t[i * 8 + j];
+    idct_cols(b);
 }
 
 /* a macroblock of 6 blocks into raw16 (Y 16x16, Cb 8x8, Cr 8x8); 0 = ok */
@@ -619,29 +688,59 @@ static inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 /* raw8 macroblock (Y 256, Cb 64, Cr 64) -> rgb32 (1024 bytes) or rgb16 (512 bytes) */
 static int csc(const uint8_t *raw, uint8_t *out, int rgb16, int dither) {
-    for (int y = 0; y < 16; y++)
+    const int th0 = (int)s_th0, th1 = (int)s_th1;
+    for (int y = 0; y < 16; y++) {
+        /* a row at a time in simple loops (NEON on the Vita: the compiler vectorises these) */
+        int16_t cb[16], cr[16], R[16], G[16], B[16], A[16];
+        const uint8_t *Y = raw + y * 16, *cbr = raw + 256 + (y >> 1) * 8, *crr = raw + 320 + (y >> 1) * 8;
         for (int x = 0; x < 16; x++) {
-            int Y = raw[y * 16 + x], cb = raw[256 + (y >> 1) * 8 + (x >> 1)] - 128,
-                cr = raw[320 + (y >> 1) * 8 + (x >> 1)] - 128;
-            int l = (Y - 16) * 149;   /* 1.164 * 128 */
-            int r = clamp255((l + 204 * cr + 64) >> 7);
-            int g = clamp255((l - 100 * cr - 50 * cb + 64) >> 7);
-            int b = clamp255((l + 258 * cb + 64) >> 7);
-            int a = (r < (int)s_th0 && g < (int)s_th0 && b < (int)s_th0) ? 0
-                  : (r < (int)s_th1 && g < (int)s_th1 && b < (int)s_th1) ? 0x40 : 0x80;
-            if (!rgb16) {
-                uint8_t *p = out + (y * 16 + x) * 4;
-                p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b; p[3] = (uint8_t)a;
-            } else {
+            cb[x] = (int16_t)(cbr[x >> 1] - 128);
+            cr[x] = (int16_t)(crr[x >> 1] - 128);
+        }
+        for (int x = 0; x < 16; x++) {
+            int l = (Y[x] - 16) * 149;   /* 1.164 * 128 */
+            int r = (l + 204 * cr[x] + 64) >> 7, g = (l - 100 * cr[x] - 50 * cb[x] + 64) >> 7, b = (l + 258 * cb[x] + 64) >> 7;
+            r = r < 0 ? 0 : r > 255 ? 255 : r;
+            g = g < 0 ? 0 : g > 255 ? 255 : g;
+            b = b < 0 ? 0 : b > 255 ? 255 : b;
+            int m = r > g ? r : g;
+            m = m > b ? m : b;   /* all three under a threshold = the largest under it */
+            R[x] = (int16_t)r; G[x] = (int16_t)g; B[x] = (int16_t)b;
+            A[x] = (int16_t)(m < th0 ? 0 : m < th1 ? 0x40 : 0x80);
+        }
+        if (!rgb16) {
+            uint8_t *p = out + y * 64;
+            for (int x = 0; x < 16; x++) {
+                p[x * 4] = (uint8_t)R[x]; p[x * 4 + 1] = (uint8_t)G[x]; p[x * 4 + 2] = (uint8_t)B[x]; p[x * 4 + 3] = (uint8_t)A[x];
+            }
+        } else {
+            for (int x = 0; x < 16; x++) {
+                int r = R[x], g = G[x], b = B[x];
                 if (dither) {
                     int d = s_dither[y & 3][x & 3];
                     r = clamp255(r + d); g = clamp255(g + d); b = clamp255(b + d);
                 }
-                uint16_t v = (uint16_t)((r >> 3) | (g >> 3) << 5 | (b >> 3) << 10 | (a ? 0x8000 : 0));
+                uint16_t v = (uint16_t)((r >> 3) | (g >> 3) << 5 | (b >> 3) << 10 | (A[x] ? 0x8000 : 0));
                 memcpy(out + (y * 16 + x) * 2, &v, 2);
             }
         }
+    }
     return rgb16 ? 32 : 64;
+}
+
+/* n bytes of the bit stream; whole qwords copied at once when the reader is on a qword boundary (CSC takes 384 a
+   macroblock) */
+static void getbytes(uint8_t *dst, int n) {
+    while (n >= 16 && s_bp == 0) {
+        need(128);
+        memcpy(dst, s_in[0], 16);
+        s_bp = 128;
+        skip_qwords();
+        dst += 16;
+        n -= 16;
+    }
+    while (n-- > 0)
+        *dst++ = (uint8_t)getbits(8);
 }
 
 /* ------------------------------------------------------------------------------------------------ commands */
@@ -751,8 +850,7 @@ static void cmd_csc(uint32_t c) {
     int mbc = (int)(c & 0x7FF), dte = (c >> 26) & 1, ofm = (c >> 27) & 1;
     uint8_t raw[384], rgb[1024];
     for (int n = 0; n < mbc; n++) {
-        for (int k = 0; k < 384; k++)
-            raw[k] = (uint8_t)getbits(8);
+        getbytes(raw, 384);
         out_push(rgb, csc(raw, rgb, ofm, dte));
     }
 }
@@ -791,7 +889,7 @@ static void cmd_pack(uint32_t c) {
     }
 }
 
-/* for the log: commands run (by kind), qwords in and out, waits for input, guest polls that waited */
+/* the "ipu:" line of the log, every 5 s */
 int ipu_report(char *buf, int n) {
     static const char *nm[] = {"BCLR", "IDEC", "BDEC", "VDEC", "FDEC", "SETIQ", "SETVQ", "CSC", "PACK", "SETTH"};
     uint32_t tot = 0;
@@ -819,6 +917,7 @@ static void run_command(uint32_t c) {
         if (s_trace) rt_log("ipu: BCLR %u (queue had %d, input DMA %s madr %08x qwc %u)", c & 0x7F, s_in_n,
                             d3.active ? "on" : "off", d3.madr, d3.qwc);
         s_in_n = 0;
+        memset(s_in, 0, sizeof s_in);
         s_bp = c & 0x7F;
         d3_fill();
         break;
@@ -845,8 +944,11 @@ static void ipu_thread(void *arg) {
     (void)arg;
     plat_mutex_lock(M);
     for (;;) {
-        while (!s_cmd_valid)
+        while (!s_cmd_valid) {
+            s_idle_waiting = 1;
             plat_cond_wait(C_dec, M);
+            s_idle_waiting = 0;
+        }
         uint32_t c = s_cmd, gen = s_gen;
         s_cmd_valid = 0;
         if (!setjmp(s_abort))
@@ -854,7 +956,7 @@ static void ipu_thread(void *arg) {
         s_starved = 0;
         if (gen == s_gen)
             s_busy = 0;
-        plat_cond_broadcast(C_guest);
+        wake_guest();
         unlock_flush();
         kernel_raise_intc(8);   /* IPU */
         plat_mutex_lock(M);
@@ -866,6 +968,7 @@ static void ipu_thread(void *arg) {
 void ipu_init(void) {
     s_trace = getenv("IW_IPU_TRACE") != NULL;
     s_inline_ok = getenv("IW_IPU_THREAD") == NULL;
+    s_idct_ref = getenv("IW_IPU_IDCT_REF") != NULL;
     M = plat_mutex_create();
     C_dec = plat_cond_create();
     C_guest = plat_cond_create();
@@ -879,10 +982,11 @@ static void reset_locked(void) {
     s_busy = 0;
     s_in_n = s_out_n = 0;
     s_in_head = s_out_head = 0;
+    memset(s_in, 0, sizeof s_in);
     s_bp = 0;
     s_ecd = s_scd = 0;
     s_starved = 0;
-    plat_cond_broadcast(C_dec);
+    wake_dec();
 }
 
 static uint32_t ctrl_value(void) {
@@ -895,7 +999,9 @@ static uint32_t ctrl_value(void) {
 static void busy_wait(void) {
     if (s_busy && !s_starved) {
         s_n_poll++;
+        s_guest_waiting++;
         plat_cond_timedwait_us(C_guest, M, 200);
+        s_guest_waiting--;
     }
 }
 
@@ -950,7 +1056,7 @@ void ipu_write32(uint32_t a, uint32_t v) {
                 s_busy = 0;
                 s_starved = 0;
                 s_n_inline++;
-                plat_cond_broadcast(C_guest);
+                wake_guest();
                 unlock_flush();
                 kernel_raise_intc(8);   /* IPU */
                 return;
@@ -959,7 +1065,7 @@ void ipu_write32(uint32_t a, uint32_t v) {
             snap_restore(&sn);
         }
         s_cmd_valid = 1;
-        plat_cond_broadcast(C_dec);
+        wake_dec();
         break;
     }
     case 0x10: /* IPU_CTRL */
@@ -977,23 +1083,25 @@ void ipu_write32(uint32_t a, uint32_t v) {
 void ipu_fifo_write(const Q *q) {
     plat_mutex_lock(M);
     if (s_in_n < INQ) {
-        memcpy(s_in[(s_in_head + s_in_n) % INQ], q, 16);
+        memcpy(s_in[s_in_n], q, 16);
         s_in_n++;
     } else
         rt_log_once("ipufifo", "IPU: input FIFO overflow");
-    plat_cond_broadcast(C_dec);
+    wake_dec();
     unlock_flush();
 }
 
 void ipu_fifo_read(Q *q) {
     plat_mutex_lock(M);
     for (int tries = 0; !s_out_n && s_busy && tries < 50; tries++)
+        s_guest_waiting++;
         plat_cond_timedwait_us(C_guest, M, 200);
+        s_guest_waiting--;
     if (s_out_n) {
         memcpy(q, s_out[s_out_head], 16);
         s_out_head = (s_out_head + 1) % OUTQ;
         s_out_n--;
-        plat_cond_broadcast(C_dec);
+        wake_dec();
     } else
         memset(q, 0, 16);
     unlock_flush();
@@ -1026,7 +1134,7 @@ void ipu_dma_start(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t 
             s_complete |= 1u << 4;
         d4_drain();
     }
-    plat_cond_broadcast(C_dec);
+    wake_dec();
     unlock_flush();
 }
 

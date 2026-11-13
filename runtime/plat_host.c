@@ -158,7 +158,62 @@ void plat_file_close(void *f) {
 }
 
 int iw_main(int argc, char **argv);
-int main(int argc, char **argv) { return iw_main(argc, argv); }
+/* IW_PROF=<start>,<seconds>: a sampling profiler (SIGPROF at 2 kHz over all threads) from <start> seconds in, for
+   <seconds>; the sampled addresses (relative to the executable) go to prof.txt in the data folder */
+#include <signal.h>
+#include <sys/time.h>
+#include <ucontext.h>
+extern char __executable_start;
+#define PROF_N (1 << 20)
+static uintptr_t s_prof[PROF_N];
+static volatile int s_prof_n, s_prof_on;
+static void prof_sig(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)si;
+    if (!s_prof_on) return;
+    int i = __atomic_fetch_add(&s_prof_n, 1, __ATOMIC_RELAXED);
+    if (i < PROF_N) s_prof[i] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP] - (uintptr_t)&__executable_start;
+}
+static void *prof_thread(void *arg) {
+    (void)arg;
+    double start = 0, secs = 10;
+    sscanf(getenv("IW_PROF"), "%lf,%lf", &start, &secs);
+    usleep((useconds_t)(start * 1e6));
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = prof_sig;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+    struct itimerval it = {{0, 500}, {0, 500}};
+    s_prof_on = 1;
+    setitimer(ITIMER_PROF, &it, NULL);
+    usleep((useconds_t)(secs * 1e6));
+    s_prof_on = 0;
+    char p[600];
+    snprintf(p, sizeof p, "%s/prof.txt", s_data);
+    FILE *f = fopen(p, "w");
+    int n = s_prof_n < PROF_N ? s_prof_n : PROF_N;
+    for (int i = 0; f && i < n; i++) fprintf(f, "%lx\n", (unsigned long)s_prof[i]);
+    if (f) fclose(f);
+    snprintf(p, sizeof p, "%s/prof_maps.txt", s_data);
+    f = fopen(p, "w");
+    if (f) {
+        fprintf(f, "base %lx\n", (unsigned long)(uintptr_t)&__executable_start);
+        FILE *m = fopen("/proc/self/maps", "r");
+        char line[512];
+        while (m && fgets(line, sizeof line, m)) fputs(line, f);
+        if (m) fclose(m);
+        fclose(f);
+    }
+    rt_log("profile: %d samples to %s", n, p);
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (getenv("IW_PROF")) {
+        pthread_t t;
+        pthread_create(&t, NULL, prof_thread, NULL);
+    }
+    return iw_main(argc, argv);
+}
 
 /* ------------------------------------------------------------------ GL (headless: EGL pbuffer, for the GPU back end's tests) */
 #include <EGL/egl.h>

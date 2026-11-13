@@ -276,5 +276,7 @@ void iw_unimpl(CPU *c, uint8_t *m, uint32_t pc, uint32_t word);
 
 /* MMI helpers (runtime/mmi.c): Q in / Q out */
 void mmi_op(CPU *c, int op, int sa, Q *d, const Q *s, const Q *t);
+#include "mmi_impl.h"
+#define mmi_op mmi_op_inline
 
 #endif
