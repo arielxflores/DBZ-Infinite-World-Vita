@@ -960,7 +960,7 @@ static int hle_program6(void) {
 
 /* a batch continuation (MSCNT) through its native loop: 1 done, 0 not (the compiled program runs it) */
 static unsigned sNatCalls, sNatFall, sNatChecks, sNatBad;
-static int nat_call(void) {
+static int nat_call(uint32_t pc) {
     if (sNatOn < 0) {
         sNatOn = !(getenv("IW_VU_NATIVE") && atoi(getenv("IW_VU_NATIVE")) == 0);
         rt_log("VU1: %d native batch loops%s", gVu1NativeCount, sNatOn ? "" : " (not used: IW_VU_NATIVE=0)");
@@ -971,7 +971,7 @@ static int nat_call(void) {
         if (sRecOn < 0) return 0;   /* (the first call goes through rec_call, which sets things up) */
         rec_match();
     }
-    int i = sNatAt[vu.pc & 0x7FF];
+    int i = sNatAt[pc & 0x7FF];
     if (i < 0)
         return 0;
     const VuNativeProg *np = &gVu1Native[i];
@@ -999,7 +999,7 @@ static int nat_call(void) {
         for (int v = 0; v < sRecNValid; v++) {
             const VuRecProg *p = &gVu1Rec[sRecValid[v]];
             if (p->hash == np->hash && p->start == np->start) {
-                uint32_t r = p->fn(vu.pc);
+                uint32_t r = p->fn(pc);
                 if (!(r & VU_REC_INTERP)) { vu.pc = r & 0x7FF; ok = 1; }
                 break;
             }
@@ -1192,7 +1192,7 @@ void GsVu1_Call(int addr) {
         int timed = (g_perf_vu1_calls++ & 15) == 0;   /* (one in 16 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;
         sVsCur = VSTAT_N - 1;
-        if (addr < 0 && nat_call()) {
+        if (nat_call(addr < 0 ? vu.pc : (uint32_t)addr)) {
             sVsCalls[VSTAT_N - 3]++;
             if (timed) {
                 uint64_t dt = (rt_now_us() - t0) * 16;

@@ -29,6 +29,10 @@ import vurecomp
 class Unsup(Exception):
     pass
 
+class NeedAssume(Exception):
+    """a branch on batch-level data (the header's flags): the run needs to be told which way"""
+    pass
+
 # ------------------------------------------------------------------------------------------------ graph nodes
 class Node:
     __slots__ = ('i', 'kind', 'tmpl', 'args', 'typ', 'key')
@@ -220,7 +224,7 @@ def lane_int(s, k, lane):
             if lane == 1:
                 return ivc(0, 0, 1)               # the vertex count
             if lane == 0:
-                return ivc(s.flags)               # the flags
+                return IV(nd=node('hdr', None, (), 'i', 'x'))   # the flags (branches on them: assumptions)
         v = node('mem', None, (), 'v', k)
     # stores of integers into the lane: forward them
     w = v
@@ -777,9 +781,11 @@ class Sym:
             b = s; b.pc = s.pc + 2; b.rc = andc(s.rc, notc(c))
             return self.explore(a, stop, fallbacks, budget, depth + 1) + self.explore(b, stop, fallbacks, budget, depth + 1)
 
-    def run_batch(self, entry, flags, assume=None):
+    def run_batch(self, entry, flags, assume=None, branches=()):
         s = initial_state(entry, flags, assume)
         self.fallback = []       # conditions (with the path to them) under which the batch falls back
+        self.preconds = []       # (condition, outcome) of the batch-level branches taken as given
+        branches = list(branches)
         steps = 0
         while True:
             steps += 1
@@ -789,10 +795,20 @@ class Sym:
             if r is None:
                 continue
             if r == 'end':
+                if branches:
+                    raise Unsup('assumptions left over')
                 return s
             if r == 'fallback':
                 raise Unsup('BAL on the main path')
             _, c, tgt = r
+            if batch_level(c):
+                # a branch on the header or the registers alone: one way, checked at the start of the batch
+                if not branches:
+                    raise NeedAssume()
+                b = branches.pop(0)
+                self.preconds.append((c, b))
+                s.pc = tgt if b else s.pc + 2
+                continue
             main = s
             main.pc = s.pc + 2
             side = s.copy()
@@ -969,11 +985,28 @@ def home(n, memo, N=0):
     memo[n.i] = r
     return r
 
-def run(sym, entry, N):
+def batch_level(c):
+    """a condition from the header, registers and constants only (no vertex data, no flags)"""
+    seen = set()
+    def w(n):
+        if n.i in seen: return True
+        seen.add(n.i)
+        if input_ref(n, N0) is not None:
+            return False
+        if n.kind == 'mem' and n.key[1] == 1:
+            return False
+        if n.kind == 'reg' and n.key in ('CH', 'MAC'):
+            return False
+        if n.kind == 'op' and ('CLIPF' in n.tmpl or 'MACF' in n.tmpl):
+            return False
+        return all(w(a) for a in n.args)
+    return w(c)
+
+def run(sym, entry, N, branches=()):
     global N0
     N0 = N
-    st = sym.run_batch(entry, 0, ASSUME)
-    return st, list(sym.fallback)
+    st = sym.run_batch(entry, 0, ASSUME, branches)
+    return st, list(sym.fallback), list(sym.preconds)
 
 class Batch:
     """a batch run, sorted out: the per-vertex output slots, the fixed stores, the fallback conditions"""
@@ -1102,6 +1135,8 @@ class Gen:
         elif n.kind == 'aff':
             c, t, nn = n.key
             r = '((uint32_t)(%d%s%s) & 0xFFFFu)' % (c, ' + top' if t else '', (' + %d * n' % nn) if nn else '')
+        elif n.kind == 'hdr':
+            r = '(ld32(VUMEM(top)) & 0xFFFFu)'
         else:
             a = [self.ex(x) for x in n.args]
             e = n.tmpl.format(*a)
@@ -1119,12 +1154,33 @@ class Gen:
         self.done[n.i] = r
         return r
 
-def gen_batch(sym, h, entry):
+def gen_variants(sym, h, entry):
+    """the batch entry's variants: one per way the batch-level branches (the header's flags) can go"""
+    out = []
+    todo = [()]
+    while todo:
+        br = todo.pop(0)
+        try:
+            g = gen_batch(sym, h, entry, br)
+        except NeedAssume:
+            if len(br) >= 3:
+                raise Unsup('too many batch-level branches')
+            todo += [br + (False,), br + (True,)]
+            continue
+        except Unsup as e:
+            out.append((br, None, str(e)))
+            continue
+        out.append((br, g, None))
+    return out
+
+def gen_batch(sym, h, entry, branches=()):
     """the batch continuation at entry, worked out from two runs (9 and 12 vertices); raises Unsup"""
-    sA, fA = run(sym, entry, 9)
+    sA, fA, pA = run(sym, entry, 9, branches)
     bA = Batch(sA, fA, 9)
-    sB, fB = run(sym, entry, 12)
+    sB, fB, pB = run(sym, entry, 12, branches)
     bB = Batch(sB, fB, 12)
+    if [(canon(c, 0, {}, 9), b) for c, b in pA] != [(canon(c, 0, {}, 12), b) for c, b in pB]:
+        raise Unsup('batch-level branches differ between runs')
     if sorted(bA.slots) != sorted(bB.slots):
         raise Unsup('slots differ between runs')
     for fbk in (bA.fb, bB.fb):
@@ -1224,13 +1280,13 @@ def gen_batch(sym, h, entry):
         if canon(sA.acc, 8, {}, 9) != canon(sB.acc, 11, {}, 12):
             raise Unsup('live ACC')
         outs.append(('acc', 0, sA.acc))
-    return dict(bA=bA, pat=pat, fixed=fixed, kick=kk, outs=outs, next=sA.ended)
+    return dict(bA=bA, pat=pat, fixed=fixed, kick=kk, outs=outs, next=sA.ended, pre=pA)
 
-def emit_batch(h, entry, g):
+def emit_batch(h, entry, g, suffix=''):
     bA = g['bA']
     N = 9
     P, front, back = g['pat']
-    name = 'vn_%s_%d' % (h[:16], entry)
+    name = 'vn_%s_%d%s' % (h[:16], entry, suffix)
     slots = sorted(bA.slots)
     # the vertices the code is made from: the first ones as they are, the repeating ones (one period), the last
     plan = [('fix', k, k) for k in range(front)]
@@ -1345,6 +1401,14 @@ def emit_batch(h, entry, g):
         if kind == 'vf': ol.append('STQ((uint8_t *)&gVu1.vf[%d], %s);' % (r, e))
         elif kind == 'acc': ol.append('STQ((uint8_t *)&gVu1.acc, %s);' % e)
         else: ol.append('gVu1.vi[%d] = (uint16_t)(%s);' % (r, e))
+    gp = Gen(N, 'n', -1, {}, set())
+    gp.regs, gp.consts = REGS, CONSTS
+    pre_lines = []
+    for c, b in g.get('pre', []):
+        e = gp.ex(c)
+        pre_lines += gp.lines
+        gp.lines = []
+        pre_lines.append('if ((%s) %s 0) return 0;' % (e, '==' if b else '!='))
     L = []
     w = L.append
     w('static uint32_t %s(void) {' % name)
@@ -1363,6 +1427,8 @@ def emit_batch(h, entry, g):
         w('    const v4sf M%d = LDQ(VUMEM(%d));' % (c, c))
     for r_, v in ASSUME.items():
         w('    if (gVu1.vi[%d] != %d) return 0;' % (r_, v))
+    for l in pre_lines:
+        w('    ' + l)
     # what the batch reads and writes relative to TOP must not reach the constants (addresses wrap at 1024)
     ends = ['%d + 3 * n' % b for b in slots] + ['%d + 3 * n' % (1 + 3)]
     ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
@@ -1447,21 +1513,38 @@ def main():
         except (vurecomp.Unsupported, Unsup) as e:
             print(h[:8], 'unsupported:', e)
             continue
-        for e in sorted(p.entries):
-            if e == p.start or e == p.start + 8:
-                continue
+        ents = sorted(set(p.entries) - {p.start}) + ([p.start + 8] if p.inside(p.start + 8) and (p.start + 8) not in p.entries else [])
+        for e in ents:
             try:
-                g = gen_batch(sym, h, e)
-                name, L = emit_batch(h, e, g)
+                vs = gen_variants(sym, h, e)
+                names, bodies = [], []
+                for i, (br, g, err) in enumerate(vs):
+                    if g is None:
+                        print(h[:8], 'entry', e, 'branches', br, 'not native:', err)
+                        continue
+                    nm, L = emit_batch(h, e, g, '_v%d' % i if len(vs) > 1 else '')
+                    print(h[:8], 'entry', e, 'branches', br, 'native (%d slots, period %d, peeled %d + %d, %d fixed stores, %d live registers)' %
+                          ((len(g['bA'].slots),) + g['pat'] + (len(g['fixed']), len(g['outs']))))
+                    names.append(nm)
+                    bodies.append('\n'.join(L))
             except (Unsup, vurecomp.Unsupported) as ex:
                 print(h[:8], 'entry', e, 'not native:', ex)
                 continue
             except (RecursionError, KeyError, IndexError, ValueError, TypeError, AttributeError) as ex:
                 print(h[:8], 'entry', e, 'not native (tool error):', type(ex).__name__, ex)
                 continue
-            print(h[:8], 'entry', e, 'native (%d slots, period %d, peeled %d + %d, %d fixed stores, %d live registers)' %
-                  ((len(g['bA'].slots),) + g['pat'] + (len(g['fixed']), len(g['outs']))))
-            funcs.append('\n'.join(L))
+            if not names:
+                continue
+            funcs += bodies
+            if len(vs) > 1:
+                name = 'vn_%s_%d' % (h[:16], e)
+                d = ['static uint32_t %s(void) {' % name, '    uint32_t r;']
+                for nm in names:
+                    d.append('    if ((r = %s()) != 0) return r;' % nm)
+                d += ['    return 0;', '}']
+                funcs.append('\n'.join(d))
+            else:
+                name = names[0]
             lf, li, la = sym.entry_live
             table.append((pd['start'], h, e, name, sum(1 << r for r in lf), sum(1 << r for r in li)))
     with open(out, 'w') as f:
