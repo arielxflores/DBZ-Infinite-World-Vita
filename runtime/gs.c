@@ -731,8 +731,25 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
     if (pf)
         for (int k = 0; k < s_mix_pf; k++)
             la = mix_pf_step(la, end, base);
+#ifdef IW_PC_DEBUG
+    static int mlog = -1;
+    if (mlog < 0) mlog = getenv("IW_MIX_LOG") ? atoi(getenv("IW_MIX_LOG")) : 0;
+    extern int g_in_fight;
+    static unsigned mseen;
+    int mdump = mlog > 0 && g_in_fight && ++mseen > 3000 && mlog-- > 0;
+#endif
     while (q + MIXSEG_DATA_HDR <= end) {
         const MixSeg *sg = (const MixSeg *)q;
+#ifdef IW_PC_DEBUG
+        if (mdump) {
+            if (sg->type == MIX_DATA) {
+                const uint32_t *dw = (const uint32_t *)(q + MIXSEG_DATA_HDR);
+                fprintf(stderr, "MIX data %u bytes flags %x: %08x %08x %08x %08x\n", sg->bytes, sg->flags, dw[0], sg->bytes > 4 ? dw[1] : 0,
+                        sg->bytes > 8 ? dw[2] : 0, sg->bytes > 12 ? dw[3] : 0);
+            } else
+                fprintf(stderr, "MIX ref %u bytes off %08x flags %x tte %08x %08x\n", sg->bytes, sg->off, sg->flags, sg->tte[0], sg->tte[1]);
+        }
+#endif
         if (pf)
             la = mix_pf_step(la, end, base);
         if (sg->type == MIX_DATA) {

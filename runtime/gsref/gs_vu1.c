@@ -136,6 +136,7 @@ static inline __attribute__((always_inline)) void qcopy_pf(uint8_t *d, const uin
 static void poison_scan_k(const uint8_t *p, uint32_t len);   /* (IW_VU_POISON, below) */
 #endif
 static uint32_t sUpMemoN;   /* (GsVu1_Program's memo of the uploads, below) */
+static uint64_t sUpMemoCover;
 
 static void sigs_unknown(void);   /* (micro memory's blocks: below) */
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
@@ -152,6 +153,7 @@ void GsVu1_StateKeep(int restore) {
     } else if (kept != NULL) {
         memcpy(&vu, kept, sizeof(vu));
         sUpMemoN = 0;   /* (micro memory as it was: what was remembered of it may not hold) */
+        sUpMemoCover = 0;
         sigs_unknown();   /* (nor its blocks' keys) */
     }
 }
@@ -618,10 +620,25 @@ static unsigned sUploads, sUploadsSame, sUploadsMemo, sUploadsCopy, sUploadsHeld
 static struct { uint32_t off, lo, hi; } sUpMemo[UPM_N];   /* (source offset in main memory; micro memory bytes) */
 static uint32_t sUpMemoN, sUpMemoNext;
 static int sUpMemoOn = -1;
+static uint64_t sUpMemoCover;   /* (micro memory's 256-byte stretches some entry covers: an upload elsewhere, as nearly
+                                   all are in a fight, looks at none of the 64 entries) */
+static inline uint64_t upmemo_bits(uint32_t lo, uint32_t hi) {
+    if (hi <= lo) return 0;
+    uint32_t a = lo >> 8, b = (hi - 1) >> 8;
+    if (b > 63) b = 63;
+    if (a > 63) return 0;
+    return (b - a == 63 ? ~0ull : ((1ull << (b - a + 1)) - 1)) << a;
+}
 static void upmemo_forget(uint32_t lo, uint32_t hi) {
-    for (uint32_t k = 0; k < sUpMemoN; k++)
+    if (!(sUpMemoCover & upmemo_bits(lo, hi)))
+        return;
+    uint64_t cover = 0;
+    for (uint32_t k = 0; k < sUpMemoN; k++) {
         if (sUpMemo[k].lo < hi && lo < sUpMemo[k].hi)
             sUpMemo[k].hi = sUpMemo[k].lo = 0;
+        cover |= upmemo_bits(sUpMemo[k].lo, sUpMemo[k].hi);
+    }
+    sUpMemoCover = cover;
 }
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t i;
@@ -641,7 +658,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     }
     int fixed = sUpMemoOn && in_ram && off + count * 4 <= 0x5d9700u && hi <= sizeof(vu.micro);
     int known = 0;
-    if (fixed)
+    if (fixed && (sUpMemoCover & upmemo_bits(lo, hi)))
         for (uint32_t k = 0; k < sUpMemoN; k++)
             if (sUpMemo[k].off == off && sUpMemo[k].lo == lo && sUpMemo[k].hi == hi) { known = 1; break; }
 #ifdef IW_PC_DEBUG
@@ -842,6 +859,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         sUpMemo[k].off = off;
         sUpMemo[k].lo = lo;
         sUpMemo[k].hi = hi;
+        sUpMemoCover |= upmemo_bits(lo, hi);   /* (an entry replaced keeps its old bits till the next forget: only more looking) */
     }
 }
 
@@ -1112,7 +1130,7 @@ void GsVu1_Kick(uint32_t addr) {
 }
 static void kick_body(uint32_t addr) {
 #define kick GsVu1_Kick
-    uint8_t buf[0x4000];
+    static uint8_t buf[0x4000];   /* (the unsplit path's only: on the stack it moved every kick's callees 16 KB away) */
     if (sKickMute) {
         return;
     }
@@ -1846,6 +1864,35 @@ static inline uint32_t hv_aos_fix(uint8_t *buf, uint32_t n, uint32_t flags) {
         memmove(buf, buf + 36u * soff, 36u * n);
     return flags & ~(HV_SOA | (3u << 3));
 }
+/* the GIF packet at VU address addr (tags up to EOP) copied to dst when it is at most KICK_INLINE_MAX bytes and does not
+   wrap round VU memory, counted as a kick: its length, else 0 (GsVu1_Kick then) */
+#define KICK_INLINE_MAX 256u
+static unsigned sKickInline;
+static uint32_t kick_inline(uint32_t addr, uint8_t *dst) {
+#ifdef IW_PC_DEBUG
+    if (g_vu_poison > 0 || sCap || sKickMute)
+        return 0;
+#endif
+    uint32_t a0 = (addr & 0x3FF) * 16, a = a0, len = 0;
+    for (;;) {
+        uint64_t lo;
+        memcpy(&lo, &vu.mem[a & 0x3FFF], 8);
+        uint32_t nloop = lo & 0x7FFF, flg = (lo >> 58) & 3, nreg = (lo >> 60) & 15;
+        if (nreg == 0) nreg = 16;
+        uint32_t qw = 1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop);
+        if (len + qw * 16 > KICK_INLINE_MAX || a0 + len + qw * 16 > 0x4000)
+            return 0;
+        len += qw * 16;
+        a += qw * 16;
+        if ((lo >> 15) & 1)
+            break;
+    }
+    qcopy(dst, &vu.mem[a0], len / 16);
+    sStatKicks++;
+    sVsKickQw[sVsCur] += len / 16;
+    sKickInline++;
+    return len;
+}
 static int hfp_call(const VuNativeProg *np) {
     g_draw_where = DRW_HFPSET;
     uint32_t top = vu.top & 0x3FF, n;
@@ -1903,7 +1950,7 @@ static int hfp_call(const VuNativeProg *np) {
         /* (room for either layout: hv_block.h) */
         uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
         int aos = 0;
-        d = gs_stage_reserve(48 + (room > room4 ? room : room4));
+        d = gs_stage_reserve(48 + (room > room4 ? room : room4) + KICK_INLINE_MAX);
         g_draw_where = DRW_HFP;
         static int warm = -1;
         if (warm < 0)
@@ -2009,14 +2056,25 @@ static int hfp_call(const VuNativeProg *np) {
     memcpy(d + 16, &vu.mem[ka * 16], 16);
     uint32_t hdr[4] = {n, data / 16, flags, 1};   /* (1: the vertices are there) */
     memcpy(d + 32, hdr, 16);
-    gs_stage_commit_bytes(48 + data);
     uint64_t lo;
     memcpy(&lo, &vu.mem[ka * 16], 8);
     if (!((lo >> 15) & 1)) {
         uint32_t nreg = (uint32_t)(lo >> 60) & 15;
         if (!nreg) nreg = 16;
-        GsVu1_Kick(ka + 1 + n * nreg);
-    }
+        /* (the packet after the vertices, nearly always one: right after the block in the room reserved with it, one
+           reserve and commit less a batch, as GsVu1_Kick would put it; IW_AB=kinl: kicked as before by turns) */
+        uint32_t extra = 0;
+        extern volatile uint32_t g_ab_mask2;
+        if (!gpu_arena_direct() && !(g_ab_mask2 & 131072u))
+            extra = kick_inline(ka + 1 + n * nreg, d + 48 + data);
+        if (extra)
+            gs_stage_commit_bytes(48 + data + extra);
+        else {
+            gs_stage_commit_bytes(48 + data);
+            GsVu1_Kick(ka + 1 + n * nreg);
+        }
+    } else
+        gs_stage_commit_bytes(48 + data);
     sHfpCalls++;
 #ifdef IW_PC_DEBUG
     {   /* IW_HFP_STATS (PC): the fast path's vertices by program entry */
@@ -2581,7 +2639,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }

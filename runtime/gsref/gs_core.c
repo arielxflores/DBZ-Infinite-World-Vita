@@ -2480,13 +2480,8 @@ static const uint8_t *s_vif_pf_lo, *s_vif_pf_hi;   /* the lines already asked fo
                                                       program's start asked for the same lines again: a sample in
                                                       thirty of the draw thread's was in these loops) */
 /* (how far a batch's start reads ahead: IW_VIF_PF_BYTES, 1024; IW_AB=vifpf2: twice that every other period) */
-static uint32_t s_vif_pf_ahead;
+static uint32_t s_vif_pf_ahead = 1024u;   /* (IW_VIF_PF_BYTES: set as vif_body first runs) */
 static inline uint32_t vif_pf_ahead(void) {
-    if (!s_vif_pf_ahead) {
-        const char *e = getenv("IW_VIF_PF_BYTES");
-        uint32_t b = e ? (uint32_t)atoi(e) : 1024u;
-        s_vif_pf_ahead = b >= 64 && b <= 16384 ? b : 1024u;
-    }
     extern volatile uint32_t g_ab_mask2;
     return (g_ab_mask2 & 32u) ? s_vif_pf_ahead * 2u : s_vif_pf_ahead;
 }
@@ -2523,11 +2518,20 @@ static void vif_body(const uint32_t *w, uint32_t count) {
            without, the unpacks ~25% faster; it had been off while that thread read the data ahead, r75d) */
         const char *e = getenv("IW_VIF_PREFETCH");
         s_vif_pf = e ? atoi(e) != 0 : 1;
+        e = getenv("IW_VIF_PF_BYTES");
+        uint32_t b = e ? (uint32_t)atoi(e) : 1024u;
+        s_vif_pf_ahead = b >= 64 && b <= 16384 ? b : 1024u;
     }
 
     while (i < count) {
         uint32_t code, cmd, num, imm;
 
+        if ((direct | need) == 0 && w[i] == 0) {
+            /* (a NOP: most DMA tags carry one of their two VIF codes as one, ~2.4 a batch in a fight; through the whole
+               decode below they were ~6% of the draw thread's instructions, host callgrind) */
+            i++;
+            continue;
+        }
         if (direct != 0) {
             uint32_t qwc = (count - i) / 4 < direct ? (count - i) / 4 : direct;
             if (qwc == 0) {

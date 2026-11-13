@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 163.
+Updated 2026-11-04, build 164.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 
@@ -90,6 +90,20 @@ profile host with them out (IW_PGO_GEN), and take the profile again.
   recompiled from the same state and compared: 2.98M calls, none different (an earlier run's 2 were another thread's
   writes into the range between the two runs). The ee line counts them. iw-vita-163.vpk md5 82dac4b2, 163c 30f60bd9
   (the PGO profile of 162).
+- Build 164, the draw thread's instructions a batch (host callgrind of a fight's draw thread: scratchpad cgdraw.sh,
+  build/host-prof = make host HOST_DIR=build/host-prof HOST_CC=clang HOST_EXTRA="-O2 -fno-omit-frame-pointer"): ~3370
+  a fast-path batch, of which the native loop ~1250 on the PC (its FTOI scalar there; on the Vita the loop is NEON,
+  vh_5108cf4a_78's 4-vertex loop 94 instructions, ~24 a vertex, so there the rest is most of it): vif 17%, the
+  batch's packet after its vertices kicked separately (GsVu1_Kick 5%: reserve, copy, commit), the unpacks' copies,
+  GsVu1_Call / hfp_call ~150 each, GsVu1_Program's memo loops. Now: the packet after a fast-path batch's vertices
+  (up to 256 bytes, not wrapping) put right after the block in the room reserved with it (kick_inline; IW_AB=kinl:
+  kicked by turns; the same bytes in the same order); the VIF NOP codes (~2.4 a batch, most DMA tags' first code)
+  passed over before the decode (vif's own instructions -19%); GsVu1_Program's upload memo looked at only when an
+  entry covers the upload's stretch of micro memory (sUpMemoCover: its two 64-entry loops were half of the function's
+  instructions); kick_body's 16 KB buffer static (on the stack it moved every kick's callees 16 KB away); the VIF
+  read-ahead's size read once. Host: ~3180 a batch (cg165, before the memo change). IW_MIX_LOG=n (PC): n mixed
+  entries' segments in a fight. Host fight pictures as before, the checks (IW_GS_SIG_CHECK, IW_VU_SIG_CHECK,
+  IW_VU_UPCACHE_CHECK, IW_UPMEMO_CHECK) clean. iw-vita-164.vpk md5 b928f4e6.
 - Host A/B (scratchpad abshots.sh): menus the same to the pixel; fights with the decimation on diverge between runs
   (the AI: which steps are drawn changes what the game's random numbers are used for), so the picture check is with
   IW_DECIMATE=0 (ab162d).
