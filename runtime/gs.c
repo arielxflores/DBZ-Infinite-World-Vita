@@ -274,11 +274,11 @@ extern int gsSkipFrame, gVuSkipFrame;
 static int s_dma_zc = -1, s_dma_check, s_dma_early, s_dma_ch = -1, s_dma_refs;
 static int s_dma_gif_refs, s_dma_mode;
 /* the perf report: VIF1 data by reference in the period that ended; IW_DMA_COPY=3: the other way in the next one */
-int gs_dma_report_toggle(void) {
+int gs_dma_report_toggle(int toggle) {
     if (s_dma_zc < 0)
         return 0;   /* (not set up yet: no transfer so far) */
     int was = s_dma_zc > 0;
-    if (s_dma_mode == 3)
+    if (s_dma_mode == 3 && toggle)
         s_dma_zc = !was;
     return was;
 }   /* GIF (PATH3) data by reference too (IW_DMA_COPY=0); IW_DMA_COPY=2: VIF1 only (the
@@ -533,8 +533,13 @@ uint8_t *gs_stage_reserve(uint32_t bytes) {
     s_gpend = bytes;
     return d;
 }
+void gs_stage_commit_bytes(uint32_t bytes);
 void gs_stage_commit(void) {
-    s_gopen->bytes += s_gpend;
+    gs_stage_commit_bytes(s_gpend);
+}
+/* the same with fewer bytes than were reserved (the first ones) */
+void gs_stage_commit_bytes(uint32_t bytes) {
+    s_gopen->bytes += bytes;
     s_gpend = 0;
     /* published now if big enough, or if the GS thread has done everything published (it would wait for this) */
     static int nob = -1;

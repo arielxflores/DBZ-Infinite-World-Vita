@@ -1440,7 +1440,7 @@ def emit_batch(h, entry, g, suffix=''):
                     for base, v in zip(slots, vals):
                         if not isinstance(v, vusoa.Vec):
                             raise vusoa.SoaUnsup('slot value not a vector')
-                        sg.store4(['(vb + 16u * (%d + 3 * %s))' % (base, sg.vidx(0, l)) for l in range(4)], v)
+                        sg.store4s('(vb + 16u * (%d + 3 * %s))' % (base, sg.vidx(0, 0)), 48 * P, v)
                 bodies.append(sg.lines)
             return (list(ug.lines), bodies, which)
         except vusoa.SoaUnsup as e:

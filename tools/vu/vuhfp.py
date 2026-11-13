@@ -43,6 +43,49 @@ def clip_only(vn, c):
         return n.kind in ('cint', 'aff', 'hdr')
     return w(c)
 
+class Facing:
+    """an XYZ word whose ADC bit is the outlines' facing test (the sign flag of a cross product's z, through MACF):
+    the word with the triangle drawn (the GPU culls by winding instead: the GS thread orients strips' triangles
+    alike and the draw culls those wound clockwise, which is the triangles the test drops: checked against the
+    test's own bits in tools/vu/vuharness.c's face mode)"""
+    def __init__(self, node):
+        self.node = node
+
+def facing_free(vn, fog):
+    uses = []
+    seen = set()
+    def w(n, parent):
+        if n.i in seen:
+            return
+        seen.add(n.i)
+        if n.kind == 'op' and n.tmpl.startswith('MACF('):
+            uses.append((n, parent))
+            return
+        for a in n.args:
+            w(a, n)
+    w(fog, None)
+    if not uses:
+        return fog
+    for m, par in uses:
+        if not (par is not None and par.tmpl == '({0} & 0xFFFFu & {1})' and par.args[0] is m and par.args[1].kind == 'cint' and par.args[1].key == 32):
+            raise HfpUnsup('MAC flags in the XYZ word other than the facing test')
+    memo = {}
+    def sub(n):
+        r = memo.get(n.i)
+        if r is not None:
+            return r
+        if n.kind == 'op' and n.tmpl.startswith('MACF('):
+            r = vn.cint(0)        # (the sign flag of z clear)
+        elif n.kind == 'op':
+            r = vn.node('op', n.tmpl, [sub(a) for a in n.args], n.typ)
+        else:
+            r = n
+        memo[n.i] = r
+        return r
+    # (the test toggles the ADC bit: the programs keep the strip's parity in it (odd vertices' words with the bit
+    # set) and add 0x8000 when the sign flag is set, so drawn is the word with the bit cleared)
+    return Facing(vn.op('({0} & 0x7FFFu)', (sub(fog),), 'i'))
+
 def _find_div(n, seen=None):
     """the position whose 1 / w the XYZ value is scaled by (VDIV(VF0, 3, P, 3) in it), or None"""
     if seen is None:
@@ -58,6 +101,42 @@ def _find_div(n, seen=None):
             return r
     return None
 
+def _divided(d, p):
+    """d is P / P.w (as the programs divide: CL(MULS(P, VDIV(VF0, 3, P, 3))))"""
+    return (_is(d, 'CL(MULS({0}, {1}))') and d.args[0] is p and _is(d.args[1], 'VDIV({0}, 3, {1}, 3)')
+            and d.args[1].args[0].kind == 'const' and d.args[1].args[0].tmpl == 'VF0' and d.args[1].args[1] is p)
+
+def div_lanes(vn, x, p):
+    """for x y z of a scaled XYZ value: whether the lane is P's own divided by P.w (through selects), for which the
+    GPU gets P's lane as it is (no division here, nor the multiplication back)"""
+    out = []
+    for c in range(3):
+        y = x
+        while y.kind == 'op' and vn.SELMASK.get(y.tmpl) is not None:
+            y = y.args[0] if vn.SELMASK[y.tmpl] & (8 >> c) else y.args[1]
+        out.append(_divided(y, p))
+    return out
+
+def st_undivided(vn, st, p):
+    """S when an ST value's s t q are all S's divided by P.w, P the position the GPU gets (it interpolates S / w
+    itself): the GPU gets S, no division here; None otherwise"""
+    src = None
+    for c in range(3):
+        y = st
+        while y.kind == 'op' and vn.SELMASK.get(y.tmpl) is not None:
+            y = y.args[0] if vn.SELMASK[y.tmpl] & (8 >> c) else y.args[1]
+        if not (_is(y, 'CL(MULS({0}, {1}))') and _is(y.args[1], 'VDIV({0}, 3, {1}, 3)') and y.args[1].args[0].kind == 'const'
+                and y.args[1].args[0].tmpl == 'VF0' and y.args[1].args[1] is p):
+            return None
+        if src is not None and y.args[0] is not src:
+            return None
+        src = y.args[0]
+    return src
+
+def pos_of(form):
+    """the position node the GPU divides by its w, for an XYZ form (None: w = 1)"""
+    return form[1] if form[0] == 'direct' else form[2] if form[0] == 'scaled' else None
+
 def xyz_parts(vn, n):
     """an XYZ register value: (('direct', P) | ('scaled', X, P) | ('flat', X), fog integer node or None); None
     when it is not FTOI4 of something. direct: FTOI4(P / P.w) (the GPU gets P); scaled: FTOI4(X) with X made with
@@ -70,6 +149,7 @@ def xyz_parts(vn, n):
     fog = None
     if _is(n, 'VSETU({0}, 3, {1})'):
         n, fog = n.args
+        fog = facing_free(vn, fog)
     if not _is(n, 'FTOI4({0})'):
         return None
     if fog is None:
@@ -81,6 +161,8 @@ def xyz_parts(vn, n):
             return ('direct', p), fog
     p = _find_div(x)
     if p is not None:
+        if all(div_lanes(vn, x, p)):
+            return ('direct', p), fog
         return ('scaled', x, p), fog
     return ('flat', x), fog
 
@@ -123,6 +205,8 @@ def hfp_pattern(vn, bA, slots, kc, N, pat):
             for role, x in parts:
                 if role == 'xyz':
                     form, fg = x
+                    if isinstance(fg, Facing):
+                        fg = fg.node
                     fn_ = fg[1] if isinstance(fg, tuple) else fg
                     t.append(('xyz', form[0], isinstance(fg, tuple)) + tuple(vn.canon(nd, k, memo, N) for nd in form[1:] + (fn_,)))
                 else:
@@ -150,6 +234,11 @@ def emit_hfp(vn, h, entry, g, suffix=''):
     slots = sorted(bA.slots)
     P, front, back = hfp_pattern(vn, bA, slots, g['kick'][0], N, g['pat'])
     name = 'vh_%s_%d%s' % (h[:16], entry, suffix)
+    # the SoA layout (period 1): the vertices in groups of four, field by field (x y z w s t q colour fog: 9 vectors,
+    # 144 bytes), vertex v at slot v + soff so that the loop's groups are whole; the four at a time loop stores
+    # whole vectors (the GS thread turns them round)
+    soal = P == 1
+    soff = (4 - front % 4) % 4
     plan = [('fix', k, k) for k in range(front)]
     plan += [('loop', front + P + r, r) for r in range(P)]
     plan += [('end', N - back + j, j) for j in range(back)]
@@ -164,8 +253,19 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             raise HfpUnsup('slot roles differ between vertices')
     layout = len(rl) | sum(REGID[x] << (4 + 4 * i) for i, x in enumerate(rl))
     REGS, CONSTS = set(), set()
+    facing = [False]
     def kx(kind, kv, r):
         return ('%d' % kv) if kind == 'fix' else ('(k + %d)' % r if kind == 'loop' else '(n - %d)' % (back - r))
+    # s t q undivided (the GPU divides them by the position's w as it interpolates) when every vertex's are its
+    # position's divided
+    stsrc = {}
+    for kind, kv, r in plan:
+        parts, _o = roles(vn, bA, slots, kv, kc)
+        form = [x for role, x in parts if role == 'xyz'][0][0]
+        stn = [x for role, x in parts if role == 'st']
+        p = pos_of(form)
+        stsrc[kv] = st_undivided(vn, stn[0], p) if stn and p is not None else None
+    stu = all(v is not None for v in stsrc.values())
     bodies = []
     for kind, kv, r in plan:
         gn = vn.Gen(N, kx(kind, kv, r), kv, {}, set())
@@ -176,6 +276,9 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             if role == 'xyz':
                 form, fog = x
                 nodes += list(form[1:])
+                if isinstance(fog, Facing):
+                    facing[0] = True
+                    fog = fog.node
                 nodes.append(fog[1] if isinstance(fog, tuple) else fog)
             else:
                 nodes.append(x)
@@ -189,18 +292,29 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                     pos = gn.ex(form[1])
                 elif form[0] == 'scaled':
                     xv, pv = gn.ex(form[1]), gn.ex(form[2])
-                    pos = 'hv_scaled(%s, %s)' % (xv, pv)
+                    dl = div_lanes(vn, form[1], form[2])
+                    if any(dl):
+                        m = sum(8 >> c for c in range(3) if dl[c])
+                        pos = 'hv_scaled_sel(%s, %s, %s)' % (xv, pv, vn.vurecomp.mask_const(m))
+                    else:
+                        pos = 'hv_scaled(%s, %s)' % (xv, pv)
                 else:
                     pos = 'VSETU(%s, 3, 0x3f800000u)' % gn.ex(form[1])
+                if isinstance(fg, Facing):
+                    fg = fg.node
                 fog = ('VLANEU(%s, 3)' % gn.ex(fg[1])) if isinstance(fg, tuple) else gn.ex(fg)
             elif role == 'rgba':
                 rgba = gn.ex(x)
             else:
-                st = gn.ex(x)
+                st = gn.ex(stsrc[kv] if stu else x)
         if st is None:
             st = 'SPL(0.0f)'
         stores = ['STQ(VUMEM(top + %d + 3 * %s), %s);' % (b, gn.vk(0), gn.ex(bA.slots[b][kv])) for b in others]
-        lines = gn.lines + stores + ['hv_put(out + 36 * %s, %s, %s, %s, %s);' % (gn.vk(0), pos, st, rgba, fog)]
+        if soal:
+            put = 'hv_puts(out, %s + %du, %s, %s, %s, %s);' % (gn.vk(0), soff, pos, st, rgba, fog)
+        else:
+            put = 'hv_put(out + 36 * %s, %s, %s, %s, %s);' % (gn.vk(0), pos, st, rgba, fog)
+        lines = gn.lines + stores + [put]
         bodies.append((kind, lines))
     # the loop four periods at a time (tools/vu/vusoa.py), when it can be made
     def soa_body():
@@ -227,10 +341,13 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                             pos = [v.comp(c) for c in range(4)]
                         elif form[0] == 'scaled':
                             xv, pv = sg.ex(form[1]), sg.ex(form[2])
-                            pos = ['(%s * %s)' % (xv.comp(c), pv.comp(3)) for c in range(3)] + [pv.comp(3)]
+                            dl = div_lanes(vn, form[1], form[2])
+                            pos = [pv.comp(c) if dl[c] else '(%s * %s)' % (xv.comp(c), pv.comp(3)) for c in range(3)] + [pv.comp(3)]
                         else:
                             xv = sg.ex(form[1])
                             pos = [xv.comp(c) for c in range(3)] + ['SPL(1.0f)']
+                        if isinstance(fg, Facing):
+                            fg = fg.node
                         if isinstance(fg, tuple):
                             fog = '((v4su)%s)' % sg.ex(fg[1]).comp(3)
                         else:
@@ -239,14 +356,17 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                         v = sg.ex(x)
                         rgba = [v.comp(c) for c in range(4)]
                     else:
-                        v = sg.ex(x)
+                        v = sg.ex(stsrc[kv] if stu else x)
                         st = [v.comp(c) for c in range(3)]
                 if st is None:
                     st = ['SPL(0.0f)'] * 3
                 for b in others:
                     v = sg.ex(bA.slots[b][kv])
-                    sg.store4(['(vb + 16u * (%d + 3 * %s))' % (b, sg.vidx(0, l)) for l in range(4)], v)
-                sg.lines.append('hv_put4(out + 36 * %s, %d, %s, %s, %s, %s);' % (sg.vidx(0, 0), 36 * P, ', '.join(pos), ', '.join(st), ', '.join(rgba), fog))
+                    sg.store4s('(vb + 16u * (%d + 3 * %s))' % (b, sg.vidx(0, 0)), 48 * P, v)
+                if soal:
+                    sg.lines.append('hv_put4s(out + 36 * (%s + %du), %s, %s, %s, %s);' % (sg.vidx(0, 0), soff, ', '.join(pos), ', '.join(st), ', '.join(rgba), fog))
+                else:
+                    sg.lines.append('hv_put4(out + 36 * %s, %d, %s, %s, %s, %s);' % (sg.vidx(0, 0), 36 * P, ', '.join(pos), ', '.join(st), ', '.join(rgba), fog))
                 lines += sg.lines
             return list(ug.lines), lines
         except vusoa.SoaUnsup:
@@ -366,7 +486,10 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         i += 1
     for l in gf.lines + fl + gl.lines + ol:
         w('    ' + l)
-    w('    return %du;' % g['next'])
+    # (bit 31 of what it returns: the GS thread culls clockwise triangles, the outlines' facing test; bit 30: s t q
+    # undivided, the GPU divides them by w; bit 29: the SoA layout, bits 27-28 its slot offset)
+    fl_ = (0x80000000 if facing[0] else 0) | (0x40000000 if stu else 0) | ((0x20000000 | soff << 27) if soal else 0)
+    w('    return %du%s;' % (g['next'], (' | 0x%08xu' % fl_) if fl_ else ''))
     w('}')
     return name, L, layout
 
@@ -378,6 +501,11 @@ int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout);   /* gs_vu1.c */
 static inline v4sf hv_scaled(v4sf x, v4sf p) {
     v4sf w = BC(p, 3);
     return VSETU(x * w, 3, ((v4su)p)[3]);
+}
+/* the same with the lanes in m P's own (those the program divided by P.w: the GPU divides them) */
+static inline v4sf hv_scaled_sel(v4sf x, v4sf p, v4su m) {
+    v4sf w = BC(p, 3);
+    return VSETU(SEL(m, p, x * w), 3, ((v4su)p)[3]);
 }
 /* four vertices (lane l: the one at o + l * stride) from their fields: x y z w, s t q, r g b a, the XYZ word's w */
 static inline __attribute__((always_inline)) void hv_put4(uint8_t *o, int stride, v4sf px, v4sf py, v4sf pz, v4sf pw,
@@ -400,6 +528,36 @@ static inline __attribute__((always_inline)) void hv_put4(uint8_t *o, int stride
     memcpy(o + 32 + 2 * stride, &f[2], 4);
     memcpy(o + 32 + 3 * stride, &f[3], 4);
 #endif
+}
+/* the SoA layout: four vertices from their fields, as whole vectors (o: the group's start) */
+static inline __attribute__((always_inline)) void hv_put4s(uint8_t *o, v4sf px, v4sf py, v4sf pz, v4sf pw,
+                                                            v4sf sx, v4sf sy, v4sf sz, v4sf cr, v4sf cg, v4sf cb,
+                                                            v4sf ca, v4su fogw) {
+    sz = SEL((v4su)(sz == SPL(0.0f)), SPL(1.0f), sz);
+    v4su col = ((v4su)cr & 0xFFu) | (((v4su)cg & 0xFFu) << 8) | (((v4su)cb & 0xFFu) << 16) | ((v4su)ca << 24);
+    v4su f = ((fogw >> 4) & 0xFFu) | (((fogw >> 15) & 1u) << 8);
+#if defined(__ARM_NEON)
+    /* (one pointer, stepped: no address per field) */
+    __asm__ volatile("vst1.32 {%q1}, [%0]!\n\tvst1.32 {%q2}, [%0]!\n\tvst1.32 {%q3}, [%0]!\n\tvst1.32 {%q4}, [%0]!\n\t"
+                     "vst1.32 {%q5}, [%0]!\n\tvst1.32 {%q6}, [%0]!\n\tvst1.32 {%q7}, [%0]!\n\tvst1.32 {%q8}, [%0]!\n\t"
+                     "vst1.32 {%q9}, [%0]"
+                     : "+r"(o) : "w"(px), "w"(py), "w"(pz), "w"(pw), "w"(sx), "w"(sy), "w"(sz), "w"(col), "w"(f) : "memory");
+#else
+    memcpy(o, &px, 16); memcpy(o + 16, &py, 16); memcpy(o + 32, &pz, 16); memcpy(o + 48, &pw, 16);
+    memcpy(o + 64, &sx, 16); memcpy(o + 80, &sy, 16); memcpy(o + 96, &sz, 16); memcpy(o + 112, &col, 16);
+    memcpy(o + 128, &f, 16);
+#endif
+}
+/* the SoA layout: one vertex, at its slot */
+static inline void hv_puts(uint8_t *out, uint32_t slot, v4sf pos, v4sf st, v4sf rgba, uint32_t fogw) {
+    uint8_t *b = out + 144u * (slot >> 2) + 4u * (slot & 3u);
+    uint32_t f = ((fogw >> 4) & 0xFFu) | ((fogw >> 15) & 1u) << 8;
+    st = SEL(((v4su)(st == SPL(0.0f)) & ((v4su){0u, 0u, ~0u, 0u})), SPL(1.0f), st);
+    v4su c = (v4su)rgba & 0xFFu;
+    uint32_t col = c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24;
+    memcpy(b, &pos[0], 4); memcpy(b + 16, &pos[1], 4); memcpy(b + 32, &pos[2], 4); memcpy(b + 48, &pos[3], 4);
+    memcpy(b + 64, &st[0], 4); memcpy(b + 80, &st[1], 4); memcpy(b + 96, &st[2], 4);
+    memcpy(b + 112, &col, 4); memcpy(b + 128, &f, 4);
 }
 static inline void hv_put(uint8_t *o, v4sf pos, v4sf st, v4sf rgba, uint32_t fogw) {
     uint32_t f = ((fogw >> 4) & 0xFFu) | ((fogw >> 15) & 1u) << 8;   /* fog; the ADC bit (no triangle drawn by this

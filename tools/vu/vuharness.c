@@ -59,8 +59,10 @@ int g_gs_split, gVuSkipFrame;
 static uint8_t sStageBuf[0x4000];
 uint8_t *gs_stage_reserve(uint32_t bytes) { (void)bytes; return sStageBuf; }
 void gs_stage_commit(void) {}
+void gs_stage_commit_bytes(uint32_t bytes) { (void)bytes; }
 int Gs_GpuOn(void) { return 0; }
-int gs_dma_report_toggle(void) { return 0; }
+static unsigned sFacing[4][2];   /* vs: facing-culled triangles' vertices [culled / drawn / behind the eye / zero area][program's adc] */
+int gs_dma_report_toggle(int toggle) { (void)toggle; return 0; }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -81,8 +83,9 @@ int main(int argc, char **argv) {
     int nativerun = argc > 2 && !strcmp(argv[2], "nativerun");   /* the native loops only, once per call (counting) */
     int hfprun = argc > 2 && !strcmp(argv[2], "hfprun");         /* the homogeneous fast paths only, once per call */
     if (hfprun) {
-        static uint8_t out[96 * 36 + 64];
+        static uint8_t out[4096];
         int used = 0, lim = argc > 3 ? atoi(argv[3]) : 2000;
+        unsigned verts = 0;
         static VuState recs1;
         FILE *f2 = fopen(argv[1], "rb");
         uint32_t sz2;
@@ -97,6 +100,36 @@ int main(int argc, char **argv) {
             rec_match();
             sRecDirty = 0;
             int k = sNatAt[pc & 0x7FF];
+            if (argc > 4 && !strcmp(argv[4], "face") && k >= 0 && gVu1Native[k].hfn) {
+                /* the ADC bits against each triangle's screen-space winding (strip: every other triangle flipped) */
+                static unsigned tab[2][3][2];   /* [prim list/strip][area sign -,0,+][adc] */
+                uint32_t r1 = gVu1Native[k].hfn(out);
+                uint32_t top = recs1.top & 0x3FF, ka = (top + gVu1Native[k].hkick) & 0x3FF;
+                uint64_t lo; memcpy(&lo, &gVu1.mem[ka * 16], 8);
+                uint32_t type = (uint32_t)(lo >> 47) & 7, nn = lo & 0x7FFF;
+                uint64_t hh = gVu1Native[k].hash >> 48;
+                int outl = hh == 0x4183 || hh == 0x455d || hh == 0x4d8d || hh == 0x6dbb || hh == 0x7650 || hh == 0xd8bf;
+                if (r1 && outl && (type == 3 || type == 4)) {
+                    for (uint32_t v = 2; v < nn; v++) {
+                        if (type == 3 && v % 3 != 2) continue;
+                        float p[3][4]; uint32_t f;
+                        uint32_t hf1 = hv_flags(r1), vw1[9];
+                        for (int j = 0; j < 3; j++) { hv_vertex(out, hf1, v - 2 + j, vw1); memcpy(p[j], vw1, 16); }
+                        hv_vertex(out, hf1, v, vw1);
+                        f = vw1[8];
+                        if (p[0][3] <= 0 || p[1][3] <= 0 || p[2][3] <= 0) continue;
+                        float x0 = p[0][0] / p[0][3], y0 = p[0][1] / p[0][3], x1 = p[1][0] / p[1][3], y1 = p[1][1] / p[1][3], x2 = p[2][0] / p[2][3], y2 = p[2][1] / p[2][3];
+                        float a = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                        if (type == 4 && (v & 1)) a = -a;
+                        tab[type == 4][a < 0 ? 0 : a == 0 ? 1 : 2][(f >> 8) & 1]++;
+                    }
+                }
+                if (i == lim - 1)
+                    for (int t = 0; t < 2; t++)
+                        printf("%s: area<0: adc0 %u adc1 %u | area=0: %u %u | area>0: adc0 %u adc1 %u\n", t ? "strips" : "lists",
+                               tab[t][0][0], tab[t][0][1], tab[t][1][0], tab[t][1][1], tab[t][2][0], tab[t][2][1]);
+                continue;
+            }
             if (argc > 4 && !strcmp(argv[4], "vs") && k >= 0 && gVu1Native[k].hfn) {
                 /* the fast path's vertices against the compiled program's packet: positions divided by w here and
                    compared with its XYZ (to 1/16 pixel and a little), s t q, colour, fog */
@@ -127,9 +160,15 @@ int main(int argc, char **argv) {
                     cmp++;
                     int any = 0;
                     for (uint32_t v = 0; v < nn; v++) {
-                        const uint8_t *hv = out + 36 * v;
+                        uint32_t hvw[9];
+                        hv_vertex(out, hv_flags(r1), v, hvw);
+                        const uint8_t *hv = (const uint8_t *)hvw;
                         float P[4], st[3]; uint32_t col, f;
                         memcpy(P, hv, 16); memcpy(st, hv + 16, 12); memcpy(&col, hv + 28, 4); memcpy(&f, hv + 32, 4);
+                        if ((r1 >> 30) & 1) {   /* (s t q undivided: the GPU divides them) */
+                            for (int c = 0; c < 3; c++) st[c] /= P[3];
+                            if (st[2] == 0.0f) st[2] = 1.0f;
+                        }
                         for (uint32_t r = 0; r < nr; r++) {
                             uint32_t id = (hi >> (4 * r)) & 15;
                             const uint8_t *q = pk + 16 * (1 + v * nr + r);
@@ -138,14 +177,41 @@ int main(int argc, char **argv) {
                                 float a[3]; memcpy(a, q, 12);
                                 if (a[2] == 0.0f) a[2] = 1.0f;
                                 for (int c = 0; c < 3; c++)
-                                    if (!(fabsf(a[c] - st[c]) <= 1e-5f * fabsf(a[c]) + 1e-30f)) { vbad[0]++; any = 1; break; }
+                                    if (!(fabsf(a[c] - st[c]) <= 1e-5f * fabsf(a[c]) + 1e-30f)) {
+                                        vbad[0]++; any = 1;
+                                        static int shs;
+                                        if (shs++ < 6) printf("  st: call %d %016llx v%u lane %d: program %g fast path %g (w %g)\n", i, (unsigned long long)gVu1Native[k].hash, v, c, a[c], st[c], P[3]);
+                                        break;
+                                    }
                             } else if (id == 1) {
                                 uint32_t cc = (w4[0] & 255) | (w4[1] & 255) << 8 | (w4[2] & 255) << 16 | (w4[3] & 255) << 24;
                                 if (cc != col) { vbad[1]++; any = 1; }
                             } else if (id == 4) {
-                                int adc = (w4[3] >> 15) & 1;
+                                int adc = (w4[3] >> 15) & 1, fc = 0;
+                                uint32_t ty = (uint32_t)(lo >> 47) & 7;
+                                if ((r1 >> 31) && v >= 2 && (ty == 4 || (ty == 3 && v % 3 == 2))) {
+                                    /* the facing test as the GPU's culling: this triangle wound clockwise */
+                                    float p3[3][4];
+                                    for (int j = 0; j < 3; j++) { uint32_t vw3[9]; hv_vertex(out, hv_flags(r1), v - 2 + j, vw3); memcpy(p3[j], vw3, 16); }
+                                    if (p3[0][3] > 0 && p3[1][3] > 0 && p3[2][3] > 0) {
+                                        float x0 = p3[0][0] / p3[0][3], y0 = p3[0][1] / p3[0][3], x1 = p3[1][0] / p3[1][3];
+                                        float y1 = p3[1][1] / p3[1][3], x2 = p3[2][0] / p3[2][3], y2 = p3[2][1] / p3[2][3];
+                                        float a = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                                        if (ty == 4 && (v & 1)) a = -a;
+                                        fc = a < 0 ? 1 : a == 0 ? 3 : 0;
+                                    } else fc = 2;
+                                }
+                                if ((r1 >> 31) && v >= 2 && (ty == 4 || v % 3 == 2)) sFacing[fc == 1 ? 0 : fc == 0 ? 1 : fc][adc]++;
+                                if (adc && !((f >> 8) & 1) && fc) { if (fc == 2) vbad[7]++; continue; }
+                                if (!adc && fc == 1) { vbad[6]++; any = 1; static int shf; if (shf++ < 6) printf("  facing culls one the program draws: call %d %016llx v%u\n", i, (unsigned long long)gVu1Native[k].hash, v); }
                                 if (adc && !((f >> 8) & 1)) { vbad[7]++; continue; }   /* (culled by the clipping test: the GPU's job) */
-                                if (adc != (int)((f >> 8) & 1)) { vbad[6]++; any = 1; }
+                                if (adc != (int)((f >> 8) & 1)) {
+                                    vbad[6]++; any = 1;
+                                    static int sha;
+                                    if (sha++ < 8) printf("  adc: call %d %016llx e%u prim %u v%u/%u: program 0 fast path 1 (w %g, w3 %08x)\n", i, (unsigned long long)gVu1Native[k].hash,
+                                                          gVu1Native[k].entry, ty, v, nn, P[3], w4[3]);
+                                }
+                                if ((r1 >> 31) && ty == 5) { static int shf5; if (shf5++ < 3) printf("  facing on a fan: %016llx\n", (unsigned long long)gVu1Native[k].hash); }
                                 float x = (float)(w4[0] & 0xFFFF) / 16.0f, y = (float)(w4[1] & 0xFFFF) / 16.0f;
                                 float z = (float)((w4[2] >> 4) & 0xFFFFFF);
                                 float hx = P[0] / P[3], hy = P[1] / P[3], hz = P[2] / P[3];
@@ -170,6 +236,9 @@ int main(int argc, char **argv) {
                 if (i == lim - 1)
                     printf("fast path vs compiled: %u calls, %u compared, %u skipped (clipped / not taken), %u differed: st %u col %u x %u y %u z %u fog %u adc %u (clip culls left to the GPU %u)\n",
                            calls, cmp, skipped, bad, vbad[0], vbad[1], vbad[2], vbad[3], vbad[4], vbad[5], vbad[6], vbad[7]);
+                if (i == lim - 1)
+                    printf("facing as culling (vertices: program's adc 0 / 1): culled %u / %u, drawn %u / %u, behind the eye %u / %u, zero area %u / %u\n",
+                           sFacing[0][0], sFacing[0][1], sFacing[1][0], sFacing[1][1], sFacing[2][0], sFacing[2][1], sFacing[3][0], sFacing[3][1]);
                 continue;
             }
             if (argc > 4 && !strcmp(argv[4], "why") && k >= 0) {
@@ -199,7 +268,7 @@ int main(int argc, char **argv) {
             }
             if (argc > 4 && !strcmp(argv[4], "check") && k >= 0 && gVu1Native[k].hfn) {
                 /* four at a time against one at a time: the same vertices, memory and registers */
-                static uint8_t out2[96 * 36 + 64];
+                static uint8_t out2[4096];
                 static VuState s1, s2;
                 memset(out, 0, sizeof out); memset(out2, 0, sizeof out2);
                 g_vu_soa = 1;
@@ -221,10 +290,14 @@ int main(int argc, char **argv) {
                 if (r1) used++;
                 continue;
             }
-            if (k >= 0 && gVu1Native[k].hfn && gVu1Native[k].hfn(out))
+            if (k >= 0 && gVu1Native[k].hfn && gVu1Native[k].hfn(out)) {
+                uint32_t nn;
+                memcpy(&nn, &recs1.mem[(recs1.top & 0x3FF) * 16 + 4], 4);
                 used++;
+                verts += nn & 0xFFFF;
+            }
         }
-        rt_log("homogeneous fast paths run: %d", used);
+        rt_log("homogeneous fast paths run: %d (%u vertices)", used, verts);
         return 0;
     }
     int repeat = argc > 2 && !native && !nativerun ? atoi(argv[2]) : 0;

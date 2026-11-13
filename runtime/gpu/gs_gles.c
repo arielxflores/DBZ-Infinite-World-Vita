@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../gsref/gs_internal.h"
+#include "../gsref/hv_block.h"
 #include "../movie.h"
 
 #ifdef PLATFORM_VITA
@@ -78,6 +79,8 @@ typedef struct Op {
     uint32_t first, count;   /* vertices */
     uint8_t indexed;         /* triangles through indices (shared vertices of strips): ifirst / icount */
     uint8_t hv;              /* the vertices are the list's homogeneous ones (hv): first / indices into those */
+    uint8_t cull;            /* hv: triangles wound clockwise not drawn (the outlines' facing test) */
+    uint8_t stu;             /* hv: s t q not divided by w (the GPU interpolates them as they are) */
     uint32_t ifirst, icount;
     float xo, yo, zs;        /* hv: the GS's XYOFFSET / 16 and the depth scale (times 2), uniforms */
     /* uploads: a texture slot gets new pixels; copies: pixels drawn into a render target */
@@ -661,7 +664,48 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
 /* ---- the homogeneous fast path's vertices (gs_core.c: a block in the GIF stream after its tag's PRIM was
    written): one indexed draw of them, the GS's state as for any draw; the GPU divides by w and clips ---- */
 volatile uint32_t g_gs_hv_verts, g_gs_hv_blocks;
-int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n) {
+/* the four at a time layout (hv_block.h) turned into one record a vertex: whole groups transposed (NEON on the
+   Vita), the slots before the first vertex and after the last left out */
+static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) {
+    uint32_t v = 0;
+    uint32_t w[9];
+    /* the first group's vertices, up to a group boundary */
+    for (; v < n && ((v + soff) & 3u); v++) {
+        hv_vertex(data, HV_SOA | soff << 3, v, w);
+        memcpy(&hv[v], w, 36);
+    }
+#if defined(__ARM_NEON)
+    for (; v + 4 <= n; v += 4) {
+        const float *g = (const float *)(data + 36u * (v + soff));
+        float32x4_t x = vld1q_f32(g), y = vld1q_f32(g + 4), z = vld1q_f32(g + 8), ww = vld1q_f32(g + 12);
+        float32x4_t s = vld1q_f32(g + 16), t = vld1q_f32(g + 20), q = vld1q_f32(g + 24), c = vld1q_f32(g + 28);
+        float32x4_t f = vld1q_f32(g + 32);
+        /* 4x4 transposes: (x y z w) and (s t q c) of each vertex */
+        float32x4x2_t p0 = vtrnq_f32(x, y), p1 = vtrnq_f32(z, ww);
+        float32x4_t r0 = vcombine_f32(vget_low_f32(p0.val[0]), vget_low_f32(p1.val[0]));
+        float32x4_t r1 = vcombine_f32(vget_low_f32(p0.val[1]), vget_low_f32(p1.val[1]));
+        float32x4_t r2 = vcombine_f32(vget_high_f32(p0.val[0]), vget_high_f32(p1.val[0]));
+        float32x4_t r3 = vcombine_f32(vget_high_f32(p0.val[1]), vget_high_f32(p1.val[1]));
+        float32x4x2_t q0 = vtrnq_f32(s, t), q1 = vtrnq_f32(q, c);
+        float32x4_t u0 = vcombine_f32(vget_low_f32(q0.val[0]), vget_low_f32(q1.val[0]));
+        float32x4_t u1 = vcombine_f32(vget_low_f32(q0.val[1]), vget_low_f32(q1.val[1]));
+        float32x4_t u2 = vcombine_f32(vget_high_f32(q0.val[0]), vget_high_f32(q1.val[0]));
+        float32x4_t u3 = vcombine_f32(vget_high_f32(q0.val[1]), vget_high_f32(q1.val[1]));
+        float *o = (float *)&hv[v];
+        vst1q_f32(o, r0); vst1q_f32(o + 4, u0); vst1q_lane_f32(o + 8, f, 0);
+        vst1q_f32(o + 9, r1); vst1q_f32(o + 13, u1); vst1q_lane_f32(o + 17, f, 1);
+        vst1q_f32(o + 18, r2); vst1q_f32(o + 22, u2); vst1q_lane_f32(o + 26, f, 2);
+        vst1q_f32(o + 27, r3); vst1q_f32(o + 31, u3); vst1q_lane_f32(o + 35, f, 3);
+    }
+#endif
+    for (; v < n; v++) {
+        hv_vertex(data, HV_SOA | soff << 3, v, w);
+        memcpy(&hv[v], w, 36);
+    }
+}
+
+int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
+    uint8_t cull = (uint8_t)(flags & HV_CULL), stu = (uint8_t)((flags & HV_STU) != 0);
     if (!s_ready || n == 0)
         return 0;
     uint32_t type = (uint32_t)(gGs.prim & 7);
@@ -683,7 +727,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n) 
     float zs = 2.0f * dc.zscale * (float)zfac;
     /* draw_begin made (or found) an op of the general vertices: one of the homogeneous ones instead */
     Op *o = dc.o;
-    if (o->hv != 1 || o->xo != xo || o->yo != yo || o->zs != zs || o->first + o->count != L->nhv) {
+    if (o->hv != 1 || o->xo != xo || o->yo != yo || o->zs != zs || o->cull != cull || o->stu != stu || o->first + o->count != L->nhv) {
         if (o->count || o->icount || o->hv) {
             GROW(L->op, L->nop, L->cap_op, Op);
             o = &L->op[L->nop++];
@@ -699,12 +743,17 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n) 
         o->ifirst = L->nix;
         o->icount = 0;
         o->xo = xo; o->yo = yo; o->zs = zs;
+        o->cull = cull;
+        o->stu = stu;
         s_vc_op = ~0u;
     }
     while (L->cap_hv < L->nhv + n) { L->cap_hv = L->cap_hv ? L->cap_hv * 2 : 4096; L->hv = realloc(L->hv, sizeof(HV) * L->cap_hv); }
     while (L->cap_ix < L->nix + 3 * n) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
     HV *hv = &L->hv[L->nhv];
-    memcpy(hv, data, sizeof(HV) * n);
+    if (flags & HV_SOA)
+        hv_from_soa(hv, data, n, (flags >> 3) & 3u);
+    else
+        memcpy(hv, data, sizeof(HV) * n);
     if (!has_st || dc.fst) {
         /* texture coordinates from the registers: UV (fst), or ST / Q as they are */
         float cs, ct, cq = 1.0f;
@@ -725,8 +774,12 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n) 
         for (uint32_t k = 0; k + 3 <= n; k += 3)
             if (!hv[k + 2].pad[0]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
     } else if (type == 4) {
+        /* (culling: every other triangle of a strip turned round, so that all are wound as the first) */
         for (uint32_t k = 0; k + 3 <= n; k++)
-            if (!hv[k + 2].pad[0]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
+            if (!hv[k + 2].pad[0]) {
+                uint32_t sw = cull & k;
+                ix[ni] = base + k + sw; ix[ni + 1] = base + k + 1 - sw; ix[ni + 2] = base + k + 2; ni += 3;
+            }
     } else {
         for (uint32_t k = 1; k + 2 <= n; k++)
             if (!hv[k + 1].pad[0]) { ix[ni] = base; ix[ni + 1] = base + k; ix[ni + 2] = base + k + 1; ni += 3; }
@@ -984,7 +1037,7 @@ static int s_screen_w = 960, s_screen_h = 544;
 /* Positions in GS pixels already offset (w = 1, the general vertices have no w: not read); or, for the homogeneous
    fast path (u_hv), before the division by w: the offset and depth scale applied here, times w. s t q times w: the
    GPU's perspective-correct interpolation then gives the GS's (linear s, t, q in screen space; the fragment shader
-   divides by q). */
+   divides by q); u_hv 2: s t q as the program had them before its division by w, as they are. */
 static const char *k_vs =
     "attribute vec4 a_pos;\n"
     "attribute vec3 a_tc;\n"
@@ -1000,7 +1053,7 @@ static const char *k_vs =
     "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
     "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
     "  gl_PointSize = 1.0;\n"
-    "  v_tc = a_tc * w;\n"
+    "  v_tc = u_hv > 1.5 ? a_tc : a_tc * w;\n"
     "  v_col = a_col;\n"
     "  v_fog = a_fog;\n"
     "}\n";
@@ -1213,7 +1266,7 @@ static GLenum wrap_mode(int m) { return (m == 1 || m == 2) ? GL_CLAMP_TO_EDGE : 
    on the Vita's CPU, and the game changes its draw state every few primitives). Reset at the start of each list:
    other code (targets, the picture) sets state behind its back. ---- */
 static struct {
-    int scissor_on, blend_on, depth_on;
+    int scissor_on, blend_on, depth_on, cull_on;
     GLint sc[4];
     GLenum beq, bsf, bdf, bsa, bda, dfunc;
     int dmask, cmask;
@@ -1488,7 +1541,8 @@ static void draw_list(List *L) {
             gc_u3(10, u_ofs, o->xo, o->yo, o->zs);
         else
             gc_u3(10, u_ofs, 0.0f, 0.0f, 2.0f);
-        gc_u1(11, u_hv, o->hv ? 1.0f : 0.0f);
+        gc_u1(11, u_hv, o->hv ? (o->stu ? 2.0f : 1.0f) : 0.0f);
+        gc_cap(GL_CULL_FACE, &G.cull_on, o->hv && o->cull);
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         DRAW_OP();
@@ -1550,6 +1604,7 @@ static void present(List *L) {
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     if (!s_shown_tex) {
         glGenTextures(1, &s_shown_tex);
@@ -1619,6 +1674,8 @@ static void render_thread(void *arg) {
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);
     glGenBuffers(1, &s_hvbo);
+    glFrontFace(GL_CCW);   /* (GS and window coordinates the same way up: the outlines' facing test culls clockwise) */
+    glCullFace(GL_BACK);
     uint32_t white = 0xFFFFFFFFu;
     glGenTextures(1, &s_white);
     glBindTexture(GL_TEXTURE_2D, s_white);

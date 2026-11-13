@@ -249,8 +249,18 @@ class Soa:
     def store4(self, addrs, v):
         self.lines.append('soa_st4(%s, %s, %s, %s, %s, %s, %s, %s);' % (tuple(addrs) + tuple(v.comp(c) for c in range(4))))
 
+    def load4s(self, addr, stride):
+        """four quadwords stride bytes apart from addr (the lanes' vertices, P apart)"""
+        nm = self.new()
+        self.lines.append('v4sf %s_0, %s_1, %s_2, %s_3;' % (nm, nm, nm, nm))
+        self.lines.append('soa_ld4s(%s, %d, &%s_0, &%s_1, &%s_2, &%s_3);' % ((addr, stride) + (nm,) * 4))
+        return Vec(['%s_%d' % (nm, c) for c in range(4)])
+
+    def store4s(self, addr, stride, v):
+        self.lines.append('soa_st4s(%s, %d, %s, %s, %s, %s);' % ((addr, stride) + tuple(v.comp(c) for c in range(4))))
+
     def in_load(self, j, d):
-        return self.load4(['(vb + 16u * (%d + 3 * %s))' % (1 + j, self.vidx(d, l)) for l in range(4)])
+        return self.load4s('(vb + 16u * (%d + 3 * %s))' % (1 + j, self.vidx(d, 0)), 48 * self.P)
 
     def arr_check(self, rt, d):
         """an array read of d vertices back: is every lane's vertex done by the time this code runs?"""
@@ -597,6 +607,20 @@ static inline __attribute__((always_inline)) void soa_st4(uint8_t *p0, uint8_t *
     SOA_T4(x, y, z, w);
     STQ(p0, x); STQ(p1, y); STQ(p2, z); STQ(p3, w);
 }
+/* the same with the four quadwords stride bytes apart: one pointer, stepped by the loads themselves (no address
+   per lane to keep) */
+static inline __attribute__((always_inline)) void soa_ld4s(const uint8_t *p, int stride, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
+    v4sf a, b, c, d;
+    __asm__("vld1.32 {%q0}, [%4], %5\n\tvld1.32 {%q1}, [%4], %5\n\tvld1.32 {%q2}, [%4], %5\n\tvld1.32 {%q3}, [%4]"
+            : "=&w"(a), "=&w"(b), "=&w"(c), "=&w"(d), "+r"(p) : "r"(stride) : "memory");
+    SOA_T4(a, b, c, d);
+    *x = a; *y = b; *z = c; *w = d;
+}
+static inline __attribute__((always_inline)) void soa_st4s(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w) {
+    SOA_T4(x, y, z, w);
+    __asm__ volatile("vst1.32 {%q1}, [%0], %5\n\tvst1.32 {%q2}, [%0], %5\n\tvst1.32 {%q3}, [%0], %5\n\tvst1.32 {%q4}, [%0]"
+                     : "+r"(p) : "w"(x), "w"(y), "w"(z), "w"(w), "r"(stride) : "memory");
+}
 #else
 static inline __attribute__((always_inline)) void soa_ld4(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
     v4sf a = LDQ(p0), b = LDQ(p1), c = LDQ(p2), d = LDQ(p3);
@@ -614,6 +638,12 @@ static inline __attribute__((always_inline)) void soa_st4(uint8_t *p0, uint8_t *
     STQ(p1, __builtin_shuffle(t0, t2, (v4si){2, 3, 6, 7}));
     STQ(p2, __builtin_shuffle(t1, t3, (v4si){0, 1, 4, 5}));
     STQ(p3, __builtin_shuffle(t1, t3, (v4si){2, 3, 6, 7}));
+}
+static inline __attribute__((always_inline)) void soa_ld4s(const uint8_t *p, int stride, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
+    soa_ld4(p, p + stride, p + 2 * stride, p + 3 * stride, x, y, z, w);
+}
+static inline __attribute__((always_inline)) void soa_st4s(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w) {
+    soa_st4(p, p + stride, p + 2 * stride, p + 3 * stride, x, y, z, w);
 }
 #endif
 static inline v4su soa_ldu(const uint32_t *p) { v4su v; memcpy(&v, p, 16); return v; }

@@ -82,6 +82,7 @@ void GsGpu_FrameEnd(void);
 void gs_stage_gif(const uint8_t *p, uint32_t qwc);   /* gs.c: GIF data to the GS (its thread) */
 uint8_t *gs_stage_reserve(uint32_t bytes);
 void gs_stage_commit(void);
+void gs_stage_commit_bytes(uint32_t bytes);   /* (fewer than reserved) */
 extern int g_gs_split;
 extern int gPortResim;
 /* The frame being computed is not shown because the machine is behind (gs_draw.c: frame skipping). Its drawing

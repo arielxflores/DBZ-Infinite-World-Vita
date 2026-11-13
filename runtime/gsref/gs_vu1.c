@@ -21,6 +21,7 @@ void rt_log(const char *fmt, ...);
 int rt_log_once(const char *key, const char *fmt, ...);
 
 #include "vu1_state.h"
+#include "hv_block.h"
 
 VuState gVu1;
 #define vu gVu1
@@ -209,7 +210,7 @@ static int rec_call(uint32_t pc) {
                 static int on = -1;
                 if (on < 0) on = getenv("IW_VU_ENTRIES") != NULL;
                 if (on) {
-                    static struct { int prog; uint32_t pc; unsigned n, mod3[3], vi13[8]; } ent[256];
+                    static struct { int prog; uint32_t pc; unsigned n, mod3[3], vi13[8]; uint64_t us; uint32_t kq; } ent[256];
                     static int ne; static unsigned tot;
                     int e;
                     for (e = 0; e < ne && !(ent[e].prog == sRecValid[k] && ent[e].pc == pc); e++) {}
@@ -224,8 +225,22 @@ static int rec_call(uint32_t pc) {
                     if (++tot % 200000 == 0)
                         for (int j = 0; j < ne; j++)
                             if (ent[j].n > 2000)
-                                rt_log("entries: %.13s pc %u: %u calls, count%%3 %u/%u/%u, vi13 %u %u %u %u", gVu1Rec[ent[j].prog].name, ent[j].pc, ent[j].n,
+                                rt_log("entries: %.13s pc %u: %u calls (%.1f us, %.0f qw kicked each), count%%3 %u/%u/%u, vi13 %u %u %u %u", gVu1Rec[ent[j].prog].name, ent[j].pc, ent[j].n,
+                                       (double)ent[j].us / ent[j].n, (double)ent[j].kq / ent[j].n,
                                        ent[j].mod3[0], ent[j].mod3[1], ent[j].mod3[2], ent[j].vi13[0], ent[j].vi13[1], ent[j].vi13[2], ent[j].vi13[3]);
+                    if (e < 256) {
+                        uint64_t rt_now_us(void);
+                        uint32_t kq0 = sVsKickQw[sVsCur];
+                        uint64_t t0 = rt_now_us();
+                        uint32_t r = p->fn(pc);
+                        ent[e].us += rt_now_us() - t0;
+                        ent[e].kq += sVsKickQw[sVsCur] - kq0;
+                        sRecCalls++;
+                        if (r & VU_REC_INTERP)
+                            return (int)(0x10000 | (r & 0x7FF));
+                        vu.pc = r & 0x7FF;
+                        return 1;
+                    }
                 }
             }
 #endif
@@ -309,6 +324,27 @@ static uint64_t sUnpackUs;
 static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
 void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
     static unsigned n;
+#ifndef PLATFORM_VITA
+    {   /* IW_UNPACK_STATS: the unpacks by format, mask, mode, CL / WL (host) */
+        static int on = -1;
+        static struct { uint32_t key; unsigned calls, vecs; } t[64];
+        static int nt;
+        static unsigned tot;
+        if (on < 0) on = getenv("IW_UNPACK_STATS") != NULL;
+        if (on) {
+            uint32_t key = (cmd & 0x1F) | (vu.mode & 3) << 5 | (vu.cl & 0xFF) << 8 | (vu.wl & 0xFF) << 16;
+            int i;
+            for (i = 0; i < nt && t[i].key != key; i++) {}
+            if (i == nt && nt < 64) { t[nt].key = key; nt++; }
+            if (i < 64) { t[i].calls++; t[i].vecs += num ? num : 256; }
+            if (++tot % 100000 == 0)
+                for (int j = 0; j < nt; j++)
+                    if (t[j].calls > 1000)
+                        rt_log("unpacks: V%u-%u%s mode %u cl %u wl %u: %u calls, %u vectors", ((t[j].key >> 2) & 3) + 1, 32 >> (t[j].key & 3),
+                               (t[j].key >> 4) & 1 ? " masked" : "", (t[j].key >> 5) & 3, (t[j].key >> 8) & 0xFF, (t[j].key >> 16) & 0xFF, t[j].calls, t[j].vecs);
+        }
+    }
+#endif
     if ((n++ & 15) == 0) {
         uint64_t rt_now_us(void);
         uint64_t t0 = rt_now_us();
@@ -326,6 +362,41 @@ static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t
 
     /* The usual case by far (every vertex of every model): no mask, no row arithmetic, consecutive vectors. The
        same result as the general loop below, one tight loop per format. */
+    if (!masked && vu.mode == 0 && cl > wl && vn != 0 && vl != 3) {
+        /* the same with a skipping write (CL > WL: WL vectors written, CL - WL left as they are, again and again) */
+        uint32_t comps = vn + 1, a = addr, cy = 0;
+        for (k = 0; k < n; k++) {
+            uint8_t *dst = &vu.mem[(a & 0x3FF) * 16];
+            if (vn == 3 && vl == 0) {
+                memcpy(dst, src, 16);
+                src += 16;
+            } else {
+                uint32_t out[4] = {0, 0, 0, 0};
+                if (vl == 0) {
+                    memcpy(out, src, comps * 4);
+                    src += comps * 4;
+                } else if (vl == 1) {
+                    for (c = 0; c < comps; c++) {
+                        uint16_t w;
+                        memcpy(&w, src + c * 2, 2);
+                        out[c] = usn ? (uint32_t)w : (uint32_t)(int32_t)(int16_t)w;
+                    }
+                    src += comps * 2;
+                } else {
+                    for (c = 0; c < comps; c++)
+                        out[c] = usn ? (uint32_t)src[c] : (uint32_t)(int32_t)(int8_t)src[c];
+                    src += comps;
+                }
+                memcpy(dst, out, 16);
+            }
+            a++;
+            if (++cy == wl) {
+                a += cl - wl;
+                cy = 0;
+            }
+        }
+        return;
+    }
     if (!masked && vu.mode == 0 && cl == wl && !(vn == 3 && vl == 3) && vn != 0 && vl != 3) {
         uint32_t comps = vn + 1;
         if (vn == 3 && vl == 0) { /* four words per vector, which is all the game's models and effects send: a copy */
@@ -1002,7 +1073,11 @@ static int sHfpMode = -1;   /* IW_VU_HFP: 0 off, 1 on, 2 on and off by perf repo
 static int hfp_on(void) {
     if (g_vu_hfp < 0) {
         const char *e = getenv("IW_VU_HFP");
+#ifdef PLATFORM_VITA
+        sHfpMode = e ? atoi(e) : 2;   /* (for now: on and off by turns, compared on the device) */
+#else
         sHfpMode = e ? atoi(e) : 1;
+#endif
         if (!g_gs_split || !Gs_GpuOn())
             sHfpMode = 0;
         g_vu_hfp = sHfpMode != 0;
@@ -1018,20 +1093,20 @@ static int hfp_call(const VuNativeProg *np) {
     n &= 0xFFFF;
     if (n < 1 || n > 96)
         return 0;
-    uint32_t data = (n * 36 + 15) & ~15u;
-    uint8_t *d = gs_stage_reserve(48 + data);
+    /* (room for either layout: hv_block.h) */
+    uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
+    uint8_t *d = gs_stage_reserve(48 + (room > room4 ? room : room4));
     uint32_t r = np->hfn(d + 48);
     if (!r)
         return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
+    uint32_t flags = hv_flags(r), data = hv_bytes(n, flags);
     uint32_t ka = (top + np->hkick) & 0x3FF;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
     memcpy(d + 16, &vu.mem[ka * 16], 16);
-    uint32_t hdr[4] = {n, data / 16, 0, 0};
+    uint32_t hdr[4] = {n, data / 16, flags, 0};
     memcpy(d + 32, hdr, 16);
-    if (data > n * 36)
-        memset(d + 48 + n * 36, 0, data - n * 36);
-    gs_stage_commit();
+    gs_stage_commit_bytes(48 + data);
     uint64_t lo;
     memcpy(&lo, &vu.mem[ka * 16], 8);
     if (!((lo >> 15) & 1)) {
@@ -1135,8 +1210,14 @@ static int nat_call(uint32_t pc) {
         return 1;
     }
 #endif
+#ifndef PLATFORM_VITA
+    static unsigned hfp_took[256];
+#endif
     if (np->hfn && hfp_on() && hfp_call(np)) {
         sNatCalls++;
+#ifndef PLATFORM_VITA
+        hfp_took[i & 255]++;
+#endif
         return 1;
     }
     uint32_t r = np->fn();
@@ -1152,7 +1233,8 @@ static int nat_call(uint32_t pc) {
             if (++tick % 200000 == 0)
                 for (int j = 0; j < gVu1NativeCount && j < 256; j++)
                     if (all[j] > 2000)
-                        rt_log("native: %016llx entry %u: %u of %u fell back", (unsigned long long)gVu1Native[j].hash, gVu1Native[j].entry, fb[j], all[j]);
+                        rt_log("native: %016llx entry %u: %u of %u fell back (the fast path took %u)%s", (unsigned long long)gVu1Native[j].hash, gVu1Native[j].entry, fb[j], all[j],
+                               hfp_took[j], gVu1Native[j].hfn ? "" : " (no fast path)");
         }
     }
 #endif
@@ -1342,8 +1424,11 @@ int GsVu1_Report(char *buf, int n, double secs) {
 #endif
         g_vu_soa = sSoaMode != 0;
     }
-    int gs_dma_report_toggle(void);
-    int dma_was = gs_dma_report_toggle();
+    int gs_dma_report_toggle(int toggle);
+    static unsigned period;
+    period++;
+    /* (with the fast path on and off by turns too: the DMA way changes every other period, the four combinations) */
+    int dma_was = gs_dma_report_toggle(sHfpMode != 2 || !(period & 1));
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;

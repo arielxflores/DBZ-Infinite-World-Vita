@@ -25,6 +25,7 @@
 #include <string.h>
 #include <time.h>
 #include "gs_internal.h"
+#include "hv_block.h"
 #include "port_addr.h"
 void rt_log(const char *fmt, ...);
 
@@ -1740,18 +1741,19 @@ int GsGpu_Enabled(void) {
 
 /* ------------------------------------------------------------------------------------------------ GIF */
 
-int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n);
+int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags);
 int Gs_GpuOn(void) { return sGpu && sDrawFrom == 0; }
 
 /* The homogeneous fast path's block (gs_vu1.c, tools/vu/vuhfp.py): a batch's vertices before the division by w,
    after the GIF tag its packet had (PRE / PRIM written as for that tag). To the GPU as they are; when the GPU's
    path cannot take them (flat shading through PRMODE, a debugging mode), as the packet would have been: divided
    here, through the registers. */
-static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n) {
+static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags) {
     if (((rlo >> 46) & 1) && ((rlo >> 58) & 3) == 0)
         reg_write(0, (rlo >> 47) & 0x7FF);
-    if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE && GsGpu_HV(rlo, rhi, data, n))
+    if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE && GsGpu_HV(rlo, rhi, data, n, flags))
         return;
+    uint32_t type = (uint32_t)(gs.prim & 7);
     uint32_t nreg = (uint32_t)(rlo >> 60) & 15, has_st = 0, xyz2 = 0;
     if (!nreg) nreg = 16;
     for (uint32_t r = 0; r < nreg; r++) {
@@ -1760,13 +1762,19 @@ static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
         if (id == 5) xyz2 = 1;
     }
     for (uint32_t k = 0; k < n; k++) {
-        const uint8_t *v = data + 36 * k;
+        uint32_t vw[9];
+        hv_vertex(data, flags, k, vw);
         float pos[4], st[3];
         uint32_t col, f;
-        memcpy(pos, v, 16);
-        memcpy(st, v + 16, 12);
-        memcpy(&col, v + 28, 4);
-        memcpy(&f, v + 32, 4);
+        memcpy(pos, vw, 16);
+        memcpy(st, vw + 4, 12);
+        col = vw[7];
+        f = vw[8];
+        if ((flags & 2) && pos[3] != 0.0f) {
+            /* (s t q left undivided for the GPU) */
+            float iw0 = 1.0f / pos[3];
+            st[0] *= iw0; st[1] *= iw0; st[2] *= iw0;
+        }
         if (has_st) {
             uint32_t s32, t32;
             memcpy(&s32, &st[0], 4);
@@ -1780,6 +1788,23 @@ static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
         double z = (double)pos[2] * (double)iw * (xyz2 ? 16.0 : 1.0);
         uint32_t zi = z <= 0.0 ? 0u : z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z;
         int kick = !((f >> 8) & 1);
+        if ((flags & 1) && k >= 2 && (type == 3 || type == 4) && (type == 4 || k % 3 == 2)) {
+            /* the facing test: a triangle wound clockwise on screen is not drawn (a strip's every other one the other
+               way round) */
+            float q[3][4];
+            for (int j = 0; j < 3; j++) {
+                uint32_t qw[9];
+                hv_vertex(data, flags, k - 2 + j, qw);
+                memcpy(q[j], qw, 16);
+            }
+            if (q[0][3] != 0.0f && q[1][3] != 0.0f && q[2][3] != 0.0f) {
+                float x0 = q[0][0] / q[0][3], y0 = q[0][1] / q[0][3], x1 = q[1][0] / q[1][3], y1 = q[1][1] / q[1][3];
+                float x2 = q[2][0] / q[2][3], y2 = q[2][1] / q[2][3];
+                float a = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                if (type == 4 && (k & 1)) a = -a;
+                if (a < 0.0f) kick = 0;
+            }
+        }
         if (xyz2)
             vertex(x, y, zi, kick, (uint32_t)(gs.fog >> 56));
         else
@@ -1805,10 +1830,12 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
             if (tag_lo == IW_HV_MAGIC_LO && tag_hi == IW_HV_MAGIC_HI && qwc >= 2) {
                 /* the homogeneous fast path's block: the packet's own tag, a header, the vertices */
                 uint32_t hn, hq;
+                uint32_t hf;
                 memcpy(&hn, q + 2, 4);
                 memcpy(&hq, (const uint8_t *)(q + 2) + 4, 4);
+                memcpy(&hf, (const uint8_t *)(q + 2) + 8, 4);
                 if (2 + hq <= qwc) {
-                    hv_block(q[0], q[1], (const uint8_t *)(q + 4), hn);
+                    hv_block(q[0], q[1], (const uint8_t *)(q + 4), hn, hf);
                     q += 2 * (2 + hq);
                     qwc -= 2 + hq;
                 }
