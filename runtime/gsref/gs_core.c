@@ -2504,6 +2504,14 @@ static void vif_body(const uint32_t *w, uint32_t count) {
             uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
             if (s_vif_pf && !(g_ab_mask & 2) && need > 8 && !g_vu_skip_unpack)
                 vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
+            {   /* (the next command's line, past this one's data, asked for now: the loads of the commands were the
+                   draw thread's longest waits (the host's perf: 57% of vif's own time on the instructions after the
+                   load), the data's read-ahead reaching at most 1 KB in and the stream's 256 bytes past the command
+                   before it; IW_AB=vifnext: not every other period) */
+                extern volatile uint32_t g_ab_mask2;
+                if (i + need < count && !(g_ab_mask2 & 4096u))
+                    __builtin_prefetch(&w[i + need]);
+            }
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
@@ -2599,7 +2607,14 @@ static void vif_body(const uint32_t *w, uint32_t count) {
         case 0x20: need = 1; break;
         case 0x30: case 0x31: need = 4; break;
         case 0x4A: need = (num ? num : 256) * 2; break;
-        case 0x50: case 0x51: direct = imm ? imm : 65536; break;
+        case 0x50: case 0x51:
+            direct = imm ? imm : 65536;
+            {   /* (as above: the command after the GIF data) */
+                extern volatile uint32_t g_ab_mask2;
+                if (i + direct * 4 < count && !(g_ab_mask2 & 4096u))
+                    __builtin_prefetch(&w[i + direct * 4]);
+            }
+            break;
         default:
             if (cmd >= 0x60) {
                 need = GsVu1_UnpackWords(cmd, num);
