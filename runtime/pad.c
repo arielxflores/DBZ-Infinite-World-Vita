@@ -1,4 +1,5 @@
 /* libpad, high level: one DualShock 2 in port 0, read from the host's controls. */
+#include <stdlib.h>
 #include <string.h>
 #include "rt.h"
 
@@ -48,6 +49,19 @@ HLE(hle_scePadRead) {
     d[5] = sticks[1];   /* right y */
     d[6] = sticks[2];   /* left x */
     d[7] = sticks[3];   /* left y */
+#ifndef PLATFORM_VITA
+    {   /* IW_DPAD_STICK=1 (PC): the d-pad (a test script's presses) as the left stick too (the story's fields move
+           by the stick only) */
+        static int on = -1;
+        if (on < 0) on = getenv("IW_DPAD_STICK") != NULL;
+        if (on) {
+            if (b & 0x8000) d[6] = 0x00;
+            if (b & 0x2000) d[6] = 0xFF;
+            if (b & 0x1000) d[7] = 0x00;
+            if (b & 0x4000) d[7] = 0xFF;
+        }
+    }
+#endif
     /* pressure: right left up down triangle circle cross square L1 R1 L2 R2 */
     static const uint16_t pb[12] = {0x2000, 0x8000, 0x1000, 0x4000, 0x0010, 0x0020, 0x0040, 0x0080,
                                     0x0004, 0x0008, 0x0001, 0x0002};

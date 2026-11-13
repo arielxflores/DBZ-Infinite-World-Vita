@@ -79,6 +79,34 @@ Updated 2026-11-11, build 177.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Build 181 (2026-11-12): Dragon Mission's fields sharp; whole pictures drawn out to their edges
+
+iw-vita-181c.vpk (md5 9813e1fa), iw-vita-181p.vpk (IW_PLAY, md5 ce6224ca), APP_VER 01.81. Rounds r181a-h = r180a-h
+on 181c (r180 superseded).
+
+- The user (180p): Dragon Mission's third-person fields muddy, "frames blending, like underwater", most when
+  dashing; the "c" of "configuration" still cut.
+- The fields' blur (host: seqsm.sh's first mission, IW_DPAD_STICK=1 to walk; IW_TGT_LOG=1: lists drawing from 000
+  into 070; IW_SPRITE_LOG=0): a sprite over the whole frame from the display buffer (000, TBP 0) into the draw buffer
+  (070), blended (ALPHA 0x44), its vertex alpha the trail's strength (from 0x80 down by about one every five steps as
+  a mission starts: the last picture whole, fading out over ten seconds; also when dashing). At 60 pictures a second
+  the last picture is a step old; on the Vita, two to four (the decimation): everything smeared into it. Now left out
+  (gs_gles.c fb_blur_draw: TBP 0 at 24/32 bits, into 070, ABE and TME, the whole frame, alpha under 0x80),
+  IW_FB_BLUR=1 to draw it; also caught in a Plains fight's start. Host: Goku sharp running.
+- The "c": 180's box takes in column 0 (read by 42% at the GS's outermost pixel), but the game draws its 2D pictures
+  from their texels' centres (u 0.5 to w - 0.5), so half of each outermost texel lies outside the quad; at the
+  GS's resolution and blur nothing shows, drawn sharp at 3-4x the letter on the edge was cut straight down its
+  stroke. sprite_whole (gs_gles.c): a sprite drawing a picture whole (u 0.5 .. pw - 0.5, v 0.5 .. ph - 0.5 of the
+  picture uploaded into the texture's corner) is drawn half a texel bigger all round, its box the picture's
+  outermost texels. Pieces of pictures are left as they are. IW_SPRITE_WHOLE=0: not. Host: the "c" round; menus,
+  Options, Controller page, select screens, loading, the fight's HUD and pause as before.
+- The picture's size per texture (Slot pw / ph) now comes from its corner block's own record (gs_core.c sCorner):
+  the upload log is a ring of 2048 and a picture uploaded the same again and again is skipped, so a texture made
+  again long after its first upload found no size (and kept 179's box). Possibly why 180's fix did not reach the
+  Vita.
+- Host debug: IW_DPAD_STICK=1 (pad.c: the d-pad as the left stick), IW_SLOT_LOG=1 (texture slots of 128+ wide
+  palette pictures with their picture's size), IW_SPRITE_LOG now with the slot, colour, ALPHA and FRAME.
+
 ## Build 180 (2026-11-12): the Square Mash label and help in the game's lettering; edge texels kept
 
 iw-vita-180c.vpk (md5 75f0bb02), iw-vita-180p.vpk (IW_PLAY, md5 7fb23789), APP_VER 01.80. Rounds r180a-h = r179a-h

@@ -482,6 +482,10 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
         Gs_TextureUploadSize(t0, &uw, &uh);
         s->pw = (uint16_t)(uw <= tw ? uw : 0);
         s->ph = (uint16_t)(uh <= th ? uh : 0);
+#ifdef IW_PC_DEBUG
+        if (getenv("IW_SLOT_LOG") && bits <= 8 && tw >= 128)
+            rt_log("slot %d: tbp %04x %ux%u psm %02x picture %ux%u step %u", free_slot, tbp, tw, th, psm, s->pw, s->ph, g_task_steps);
+#endif
     }
     s_slot_seq++;
     s->w = tw;
@@ -1464,11 +1468,86 @@ static float pad_shift(float x0) {
     return t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
 }
 
+/* The game's motion blur: the picture shown last (the display buffer, 000, at TBP 0) laid over the new one with alpha,
+   a sprite over the whole frame into the draw buffer (070), blended ((Cs - Cd) * As + Cd), its alpha as strong as
+   it wants the trail (the story's fields: from 0x80, the last picture whole, fading out over ten seconds as a mission
+   starts; when dashing). Tuned for 60 pictures a second, where the last one is one step old; on the Vita the last
+   one shown is the decimation's two to four steps old, and the blend smeared everything into it: "muddy", "like
+   underwater" (the user, 180p, Dragon Mission's third-person fields). Left out, as the intros' feedback since 174
+   (IW_FB_BLUR=1: drawn as the game asks). */
+static int fb_blur_draw(int ctx, const GsVertex *gv) {
+    static int keep = -1;
+    if (keep < 0) {
+        keep = getenv("IW_FB_BLUR") && atoi(getenv("IW_FB_BLUR")) != 0;
+        rt_log("GPU: the game's motion blur (the last picture laid over the next) %s", keep ? "drawn (IW_FB_BLUR=1)" : "left out (IW_FB_BLUR=1: drawn)");
+    }
+    if (keep)
+        return 0;
+    uint64_t tex0 = gGs.tex0[ctx], frame = gGs.frame[ctx], prim = gGs.prim;
+    if ((tex0 & 0x3FFF) != 0 || (frame & 0x1FF) != 0x70 || !((prim >> 6) & 1) || !((prim >> 4) & 1) ||
+        Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) < 24)
+        return 0;
+    float x0 = gv[0].x < gv[1].x ? gv[0].x : gv[1].x, x1 = gv[0].x < gv[1].x ? gv[1].x : gv[0].x;
+    float y0 = gv[0].y < gv[1].y ? gv[0].y : gv[1].y, y1 = gv[0].y < gv[1].y ? gv[1].y : gv[0].y;
+    if (x0 > 8.0f || y0 > 8.0f || x1 < 500.0f || y1 < 400.0f || gv[1].a >= 0x80)   /* (the whole frame, translucent) */
+        return 0;
+    static unsigned n;
+    if (!n++)
+        rt_log("GPU: the game's motion blur left out (alpha %02x, from 000 into %03x)", gv[1].a, (unsigned)(frame & 0x1FF));
+    return 1;
+}
+
+/* A picture drawn whole, by its texels' centres (u 0.5 to w - 0.5, v 0.5 to h - 0.5, the game's way with its 2D
+   pictures), is drawn out to its edges here: the quad half a texel bigger all round, the box its outermost texels.
+   The GS draws such a sprite with half of each outermost texel outside it; at its resolution, blurred, nothing shows,
+   but drawn sharp at three or four times as many pixels a letter standing on the picture's edge was cut straight
+   down the middle of its stroke (the "c" of "configuration" in the Controller page's help: column 0, after build
+   180's box still flat on its left, the user: "still cut off"). Only a picture uploaded whole into the texture's
+   corner (Slot pw / ph), the whole of it drawn: pieces of a picture (a label drawn in two halves) are left as they
+   are. IW_SPRITE_WHOLE=0: not. */
+static void sprite_whole(V *q, const DrawCtx *dc, const GsVertex *a, const GsVertex *b, int fst) {
+    static int on = -1;
+    if (on < 0)
+        on = !(getenv("IW_SPRITE_WHOLE") && atoi(getenv("IW_SPRITE_WHOLE")) == 0);
+    if (!on || dc->ti < 0 || s_rsx == 1.0f)
+        return;
+    const Slot *sl = &s_slots[dc->ti];
+    if (!sl->pw || !sl->ph)
+        return;
+    float tw = dc->tw, th = dc->th;
+    float ua = fst ? a->u / 16.0f : a->s * tw, ub = fst ? b->u / 16.0f : b->s * tw;
+    float va = fst ? a->v / 16.0f : a->t * th, vb = fst ? b->v / 16.0f : b->t * th;
+    if (!fst && ((a->q != 0.0f && a->q != 1.0f) || (b->q != 0.0f && b->q != 1.0f)))
+        return;
+    float u0 = ua < ub ? ua : ub, u1 = ua < ub ? ub : ua, v0 = va < vb ? va : vb, v1 = va < vb ? vb : va;
+    if (fabsf(u0 - 0.5f) > 0.01f || fabsf(v0 - 0.5f) > 0.01f || fabsf(u1 - ((float)sl->pw - 0.5f)) > 0.01f ||
+        fabsf(v1 - ((float)sl->ph - 0.5f)) > 0.01f)
+        return;
+    float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y, s0 = q[0].s, s1 = q[2].s, t0 = q[0].t, t1 = q[2].t;
+    if (x1 == x0 || y1 == y0 || s1 == s0 || t1 == t0)
+        return;
+    float hs = (s1 > s0 ? 0.5f : -0.5f) / tw, ht = (t1 > t0 ? 0.5f : -0.5f) / th;   /* (half a texel, outward) */
+    float kx = (x1 - x0) / (s1 - s0), ky = (y1 - y0) / (t1 - t0);
+    float nx0 = x0 - hs * kx, nx1 = x1 + hs * kx, ny0 = y0 - ht * ky, ny1 = y1 + ht * ky;
+    float b4[4] = {0.5f / tw, 0.5f / th, ((float)sl->pw - 0.5f) / tw, ((float)sl->ph - 0.5f) / th};
+    for (int j = 0; j < 6; j++) {
+        int ax = q[j].x == x0, ay = q[j].y == y0;
+        q[j].x = ax ? nx0 : nx1;
+        q[j].s = ax ? s0 - hs : s1 + hs;
+        q[j].y = ay ? ny0 : ny1;
+        q[j].t = ay ? t0 - ht : t1 + ht;
+        memcpy(q[j].box, b4, sizeof b4);
+        q[j].pad[0] = 255;
+    }
+}
+
 extern int gsSkipFrame;   /* (gs.c's picture skip: this picture's primitives not drawn) */
 void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
     if (gsSkipFrame)
         return;
     if (!s_ready)
+        return;
+    if (type == 6 && fb_blur_draw(ctx, gv))
         return;
     List *L = &s_lists[s_fill];
     DrawCtx dc;
@@ -1512,8 +1591,9 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
             if (lt >= 0 && (int)(gGs.tex0[ctx] & 0x3FFF) == lt) {
                 static unsigned nlog;
                 if (tw >= 128.0f && nlog++ < 200)
-                    rt_log("sprite %x: xy %.2f,%.2f - %.2f,%.2f fst %d uv %.2f,%.2f - %.2f,%.2f st %.4f,%.4f - %.4f,%.4f tex %gx%g step %u",
-                           lt, a.x, a.y, b.x, b.y, fst, a.u / 16.0f, a.v / 16.0f, b.u / 16.0f, b.v / 16.0f, a.s, a.t, b.s, b.t, tw, th, g_task_steps);
+                    rt_log("sprite %x: xy %.2f,%.2f - %.2f,%.2f fst %d uv %.2f,%.2f - %.2f,%.2f st %.4f,%.4f - %.4f,%.4f tex %gx%g ti %d rgba %02x%02x%02x%02x alpha %llx frame %llx step %u",
+                           lt, a.x, a.y, b.x, b.y, fst, a.u / 16.0f, a.v / 16.0f, b.u / 16.0f, b.v / 16.0f, a.s, a.t, b.s, b.t, tw, th, ti,
+                           b.r, b.g, b.b, b.a, (unsigned long long)gGs.alpha[ctx], (unsigned long long)gGs.frame[ctx], g_task_steps);
             }
         }
 #endif
@@ -1592,6 +1672,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
                     }
                 }
             }
+            sprite_whole(q, &dc, &gv[0], &gv[1], fst);
             sprite_bake_box(q, &dc);
         }
         o->count += 6;

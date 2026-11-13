@@ -1483,6 +1483,7 @@ static int pool_alloc(uint32_t len, uint32_t *off) {
 typedef struct { uint32_t seq, dbp, dbw, dpsm, x, y, w, h; uint64_t hash; } UpRec;
 #define UPLOG 2048
 static UpRec sUpLog[UPLOG];
+static struct { uint32_t seq; uint16_t fmt, w, h; } sCorner[16384];   /* (by block: the picture uploaded from its corner there) */
 /* sBlockId: what each block holds: (upload bytes' hash, upload geometry); 0: unknown */
 
 uint32_t gGsIdFailX, gGsIdFailY, gGsIdFailBlk;   /* (debugging: where a texture stopped being known) */
@@ -1651,6 +1652,13 @@ static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, 
     }
     UpRec *r = &sUpLog[seq % UPLOG];
     r->seq = seq; r->dbp = dbp; r->dbw = dbw; r->dpsm = dpsm; r->x = x; r->y = y; r->w = w; r->h = h; r->hash = hash;
+    if (x == 0 && y == 0) {   /* (a picture from its corner: its size kept by its first block, for as long as that block is its) */
+        uint32_t b = dbp & 0x3FFF;
+        sCorner[b].seq = seq;
+        sCorner[b].fmt = (uint16_t)(dbw | dpsm << 8);
+        sCorner[b].w = (uint16_t)w;
+        sCorner[b].h = (uint16_t)h;
+    }
     return 1;
 }
 
@@ -1709,10 +1717,11 @@ uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
 int Gs_TextureUploadSize(uint64_t t0, uint32_t *w, uint32_t *h) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t seq = sBlockWriter[tbp & 0x3FFF];
-    const UpRec *r = &sUpLog[seq % UPLOG];
-    if (seq && r->seq == seq && r->dbp == tbp && r->dbw == tbw && r->dpsm == psm && r->x == 0 && r->y == 0) {
-        *w = r->w;
-        *h = r->h;
+    /* (by the corner block's own record: the upload log is a ring of 2048, and a picture uploaded again and again
+       the same is skipped (same_as_before), its first upload long out of the ring when its texture is made again) */
+    if (seq && sCorner[tbp].seq == seq && sCorner[tbp].fmt == (uint16_t)(tbw | psm << 8)) {
+        *w = sCorner[tbp].w;
+        *h = sCorner[tbp].h;
         return 1;
     }
     *w = *h = 0;
