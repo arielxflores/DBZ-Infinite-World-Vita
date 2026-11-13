@@ -2138,7 +2138,8 @@ static void where_report(void) {
     char buf[600];
     {   /* the game's threads in the port's own code */
         static const char *en[EEW_N] = {"guest code", "DMA kicks", "their copies", "their waits for room", "waking the draw thread",
-                                        "the reads back's scan", "interrupts", "system calls", "skinning", "the mirror"};
+                                        "the reads back's scan", "interrupts", "system calls", "skinning", "the mirror",
+                                        "their interrupts raised", "their ends handed on", "their queue entries opened"};
         uint32_t sum = 0;
         for (int i = 0; i < EEW_N; i++) sum += s_eew[i];
         if (sum) {

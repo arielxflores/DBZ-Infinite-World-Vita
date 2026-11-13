@@ -1398,7 +1398,14 @@ int gs_vif1_mix_on(void) {   /* (hw.c, at a VIF1 chain's kick) */
 }
 static uint32_t s_mix_lim;   /* (IW_DMA_MIX_KB, 8: a mixed entry handed on once this big, so the draw thread is fed
                                 as the game goes instead of a whole chain at its end) */
+static QHead *mix_open_body(uint32_t need);
 static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for need more bytes */
+    EEW_PUSH(EEW_MIXOPEN);
+    QHead *h = mix_open_body(need);
+    EEW_POP();
+    return h;
+}
+static QHead *mix_open_body(uint32_t need) {
     Ring *wq = WQ;
     if (!s_mix_lim) {
         const char *e = getenv("IW_DMA_MIX_KB");

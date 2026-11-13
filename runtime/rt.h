@@ -57,7 +57,8 @@ void kernel_idle_wait_us(uint32_t us);
 extern uint32_t g_frame_count;
 
 /* where the game's thread is in the port's own code (kernel.c's sampler: the "ee thread, sampled" line) */
-enum { EEW_GUEST, EEW_DMA, EEW_COPY, EEW_QWAIT, EEW_PUBLISH, EEW_SCAN, EEW_IRQ, EEW_SYSCALL, EEW_SKIN, EEW_MIRROR, EEW_N };
+enum { EEW_GUEST, EEW_DMA, EEW_COPY, EEW_QWAIT, EEW_PUBLISH, EEW_SCAN, EEW_IRQ, EEW_SYSCALL, EEW_SKIN, EEW_MIRROR,
+       EEW_RAISE, EEW_DMAEND, EEW_MIXOPEN, EEW_N };
 extern volatile uint8_t g_ee_where;
 #define EEW_PUSH(w) uint8_t eew_save_ = g_ee_where; g_ee_where = (uint8_t)(w)
 #define EEW_POP() (g_ee_where = eew_save_)
