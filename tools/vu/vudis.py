@@ -164,4 +164,5 @@ def main():
                 print('; program %04x-%04x hash %s' % (p['start'], p['end'], h))
                 print('\n'.join(dis(p['words'], p['start'])))
 
-main()
+if __name__ == '__main__':
+    main()

@@ -72,6 +72,18 @@ static volatile uint32_t sVsCalls[VSTAT_N], sVsKickQw[VSTAT_N];
 static volatile uint64_t sVsUs[VSTAT_N];
 static int sVsCur = VSTAT_N - 1;
 
+/* native batch loops of the programs in micro memory: by continuation pc (one table entry each; 0: none) */
+static int16_t sNatAt[0x800];
+static int sNatOn = -1;   /* IW_VU_NATIVE=0: never */
+static void nat_match(void) {
+    memset(sNatAt, 0xFF, sizeof sNatAt);
+    for (int v = 0; v < sRecNValid; v++) {
+        const VuRecProg *p = &gVu1Rec[sRecValid[v]];
+        for (int i = 0; i < gVu1NativeCount; i++)
+            if (gVu1Native[i].hash == p->hash && gVu1Native[i].start == p->start)
+                sNatAt[gVu1Native[i].entry & 0x7FF] = (int16_t)i;
+    }
+}
 static void rec_match(void) {
     int i = 0;
     sRecNValid = 0;
@@ -90,6 +102,7 @@ static void rec_match(void) {
         }
     }
     sRecDirty = 0;
+    nat_match();
 }
 
 /* runs the call in a recompiled program if the one in micro memory is one; 0: not (the interpreter runs it) */
@@ -191,6 +204,31 @@ static int rec_call(uint32_t pc) {
             }
 #endif
             sVsCur = sRecValid[k] < VSTAT_N - 1 ? sRecValid[k] : VSTAT_N - 2;
+#ifndef PLATFORM_VITA
+            {   /* IW_VU_ENTRIES: per program and entry, calls, the vertex count's and vi13's distribution (host) */
+                static int on = -1;
+                if (on < 0) on = getenv("IW_VU_ENTRIES") != NULL;
+                if (on) {
+                    static struct { int prog; uint32_t pc; unsigned n, mod3[3], vi13[8]; } ent[256];
+                    static int ne; static unsigned tot;
+                    int e;
+                    for (e = 0; e < ne && !(ent[e].prog == sRecValid[k] && ent[e].pc == pc); e++) {}
+                    if (e == ne && ne < 256) { ent[ne].prog = sRecValid[k]; ent[ne].pc = pc; ne++; }
+                    if (e < 256) {
+                        uint32_t cnt = 0; memcpy(&cnt, &vu.mem[(vu.tops & 0x3FF) * 16 + 4], 4);
+                        (void)cnt;
+                        uint32_t top = (pc == 0) ? 0 : vu.top;
+                        uint16_t c16; memcpy(&c16, &vu.mem[(top & 0x3FF) * 16 + 4], 2);
+                        ent[e].n++; ent[e].mod3[c16 % 3]++; ent[e].vi13[vu.vi[13] & 7]++;
+                    }
+                    if (++tot % 200000 == 0)
+                        for (int j = 0; j < ne; j++)
+                            if (ent[j].n > 2000)
+                                rt_log("entries: %.13s pc %u: %u calls, count%%3 %u/%u/%u, vi13 %u %u %u %u", gVu1Rec[ent[j].prog].name, ent[j].pc, ent[j].n,
+                                       ent[j].mod3[0], ent[j].mod3[1], ent[j].mod3[2], ent[j].vi13[0], ent[j].vi13[1], ent[j].vi13[2], ent[j].vi13[3]);
+                }
+            }
+#endif
             uint32_t r = p->fn(pc);
             sRecCalls++;
             if (r & VU_REC_INTERP) {
@@ -366,10 +404,32 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
 
 /* ---------------------------------------------------------------------------------------------- interpreter */
 
+static uint8_t *sCap;          /* IW_VU_NATIVE_CHECK: kicks collected here instead of sent */
+static uint32_t sCapLen, sCapMax;
+static void vu1_send(const uint8_t *src, uint32_t len);
 void GsVu1_Kick(uint32_t addr) {
 #define kick GsVu1_Kick
     uint8_t buf[0x4000];
     if (sKickMute) {
+        return;
+    }
+    if (sCap) {
+        uint32_t a0 = (addr & 0x3FF) * 16, a = a0, len = 0;
+        for (;;) {
+            uint64_t lo;
+            memcpy(&lo, &vu.mem[a & 0x3FFF], 8);
+            uint32_t nloop = lo & 0x7FFF, flg = (lo >> 58) & 3, nreg = (lo >> 60) & 15;
+            if (nreg == 0) nreg = 16;
+            uint32_t qw = 1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop);
+            if (len + qw * 16 > 0x4000) break;
+            len += qw * 16; a += qw * 16;
+            if ((lo >> 15) & 1) break;
+        }
+        if (sCapLen + len + 4 <= sCapMax) {
+            memcpy(sCap + sCapLen, &len, 4);
+            for (uint32_t i = 0; i < len; i++) sCap[sCapLen + 4 + i] = vu.mem[(a0 + i) & 0x3FFF];
+            sCapLen += 4 + len;
+        }
         return;
     }
     uint32_t a0 = (addr & 0x3FF) * 16, a = a0, len = 0;
@@ -416,6 +476,20 @@ void GsVu1_Kick(uint32_t addr) {
     }
     if (timed)
         g_perf_kick_us += (rt_now_us() - k0) * 16;
+}
+
+/* a packet collected by the checker, to the GS */
+static void vu1_send(const uint8_t *src, uint32_t len) {
+    if (!len)
+        return;
+    if (g_gs_split) {
+        memcpy(gs_stage_reserve(len), src, len);
+        gs_stage_commit();
+    } else {
+        static uint8_t buf[0x4000];
+        memcpy(buf, src, len);
+        Gs_Gif(buf, len / 16);
+    }
 }
 
 #define DEST(n) ((dest >> (3 - (n))) & 1) /* field order in the instruction: x y z w */
@@ -884,6 +958,107 @@ static int hle_program6(void) {
     return 1;
 }
 
+/* a batch continuation (MSCNT) through its native loop: 1 done, 0 not (the compiled program runs it) */
+static unsigned sNatCalls, sNatFall, sNatChecks, sNatBad;
+static int nat_call(void) {
+    if (sNatOn < 0) {
+        sNatOn = !(getenv("IW_VU_NATIVE") && atoi(getenv("IW_VU_NATIVE")) == 0);
+        rt_log("VU1: %d native batch loops%s", gVu1NativeCount, sNatOn ? "" : " (not used: IW_VU_NATIVE=0)");
+    }
+    if (!sNatOn)
+        return 0;
+    if (sRecOn < 0 || sRecDirty) {
+        if (sRecOn < 0) return 0;   /* (the first call goes through rec_call, which sets things up) */
+        rec_match();
+    }
+    int i = sNatAt[vu.pc & 0x7FF];
+    if (i < 0)
+        return 0;
+    const VuNativeProg *np = &gVu1Native[i];
+#ifndef PLATFORM_VITA
+    static int check = -1;
+    if (check < 0) check = getenv("IW_VU_NATIVE_CHECK") != NULL;
+    if (check) {
+        /* the native loop and the compiled program from the same state: the same memory, kicks and live registers */
+        static VuState before, after;
+        static uint8_t capn[0x40000], capr[0x40000];
+        memcpy(&before, &vu, sizeof vu);
+        sCap = capn; sCapLen = 0; sCapMax = sizeof capn;
+        uint32_t rn = np->fn();
+        uint32_t lenn = sCapLen;
+        sCap = NULL;
+        if (!rn) {
+            memcpy(&vu, &before, sizeof vu);
+            sNatFall++;
+            return 0;
+        }
+        memcpy(&after, &vu, sizeof vu);
+        memcpy(&vu, &before, sizeof vu);
+        sCap = capr; sCapLen = 0; sCapMax = sizeof capr;
+        int ok = 0;
+        for (int v = 0; v < sRecNValid; v++) {
+            const VuRecProg *p = &gVu1Rec[sRecValid[v]];
+            if (p->hash == np->hash && p->start == np->start) {
+                uint32_t r = p->fn(vu.pc);
+                if (!(r & VU_REC_INTERP)) { vu.pc = r & 0x7FF; ok = 1; }
+                break;
+            }
+        }
+        uint32_t lenr = sCapLen;
+        sCap = NULL;
+        sNatChecks++;
+        const char *what = NULL;
+        int at = -1;
+        if (!ok) what = "compiled program did not run";
+        if (!what && lenn != lenr) what = "kick length";
+        if (!what && memcmp(capn, capr, lenn)) { what = "kick bytes"; for (at = 0; at < (int)lenn && capn[at] == capr[at]; at++) {} }
+        if (!what && rn != vu.pc) what = "next pc";
+        for (int q = 0; q < 0x4000 && !what; q += 16)
+            if (memcmp(&after.mem[q], &vu.mem[q], 16)) { what = "memory"; at = q / 16; }
+        for (int r = 1; r < 32 && !what; r++)
+            if (((np->live_vf >> r) & 1) && memcmp(&after.vf[r], &vu.vf[r], 16)) { what = "vf"; at = r; }
+        for (int r = 1; r < 16 && !what; r++)
+            if (((np->live_vi >> r) & 1) && after.vi[r] != vu.vi[r]) { what = "vi"; at = r; }
+        if (what) {
+            sNatBad++;
+            char key[96];
+            snprintf(key, sizeof key, "natchk_%016llx_%u_%s", (unsigned long long)np->hash, np->entry, what);
+            if (!strcmp(what, "memory")) {
+                uint32_t a[4], b[4];
+                memcpy(a, &after.mem[at * 16], 16); memcpy(b, &vu.mem[at * 16], 16);
+                rt_log_once(key, "VU1 native check: %016llx entry %u: memory %d (top %u) differs: native %08x %08x %08x %08x, compiled %08x %08x %08x %08x",
+                            (unsigned long long)np->hash, np->entry, at, before.top, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            } else {
+                char pk[256]; int pl = 0;
+                for (uint32_t o = 0; o + 4 <= lenn && pl < 100;) { uint32_t l; memcpy(&l, capn + o, 4); pl += snprintf(pk + pl, sizeof pk - pl, " %u", l); o += 4 + l; }
+                pl += snprintf(pk + pl, sizeof pk - pl, " /");
+                for (uint32_t o = 0; o + 4 <= lenr && pl < 200;) { uint32_t l; memcpy(&l, capr + o, 4); pl += snprintf(pk + pl, sizeof pk - pl, " %u", l); o += 4 + l; }
+                rt_log_once(key, "VU1 native check: %016llx entry %u: %s %d differs (kicks %u / %u bytes:%s; n %u, vi13 %u)", (unsigned long long)np->hash,
+                            np->entry, what, at, lenn, lenr, pk, (unsigned)(before.mem[(before.top & 0x3FF) * 16 + 4] | before.mem[(before.top & 0x3FF) * 16 + 5] << 8), before.vi[13]);
+            }
+        }
+        if (sNatChecks % 20000 == 0)
+            rt_log("VU1 native check: %u batches compared, %u differed, %u fell back", sNatChecks, sNatBad, sNatFall);
+        /* the compiled program's results stand: its kicks go out */
+        for (uint32_t o = 0; o + 4 <= lenr;) {
+            uint32_t l;
+            memcpy(&l, capr + o, 4);
+            vu1_send(capr + o + 4, l);
+            o += 4 + l;
+        }
+        return 1;
+    }
+#endif
+    uint32_t r = np->fn();
+    if (!r) {
+        sNatFall++;
+        return 0;
+    }
+    sNatCalls++;
+    vu.pc = r & 0x7FF;
+    return 1;
+}
+
 /* MSCAL / MSCALF (addr = instruction address) or MSCNT (addr < 0: continue where the last run stopped). */
 void GsVu1_Call(int addr) {
     vu.top = vu.tops;
@@ -1017,6 +1192,17 @@ void GsVu1_Call(int addr) {
         int timed = (g_perf_vu1_calls++ & 15) == 0;   /* (one in 16 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;
         sVsCur = VSTAT_N - 1;
+        if (addr < 0 && nat_call()) {
+            sVsCalls[VSTAT_N - 3]++;
+            if (timed) {
+                uint64_t dt = (rt_now_us() - t0) * 16;
+                g_perf_vu1_us += dt;
+                sVsUs[VSTAT_N - 3] += dt;
+            }
+            if (!g_gs_threaded)
+                g_perf_where = was;
+            return;
+        }
         int r = rec_call(addr < 0 ? vu.pc : (uint32_t)addr);
         if (r == 0) {
             run(addr < 0 ? vu.pc : (uint32_t)addr);
@@ -1057,7 +1243,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
                 best = i;
         if (best < 0)
             break;
-        const char *name = best == VSTAT_N - 1 ? "interpreter" : best < gVu1RecCount ? gVu1Rec[best].name : "?";
+        const char *name = best == VSTAT_N - 1 ? "interpreter" : best == VSTAT_N - 3 ? "native loops" : best < gVu1RecCount ? gVu1Rec[best].name : "?";
         len += snprintf(buf + len, (size_t)(n - len), " %.13s %.1f ms/s (%.0f calls/s, %.1f us, %.0f qw/call)%s", name,
                         (double)du[best] / 1000.0 / secs, dc[best] / secs, dc[best] ? (double)du[best] / dc[best] : 0.0,
                         dc[best] ? (double)dq[best] / dc[best] : 0.0, "");

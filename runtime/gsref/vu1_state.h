@@ -101,4 +101,16 @@ typedef struct VuRecProg {
 extern const VuRecProg gVu1Rec[];
 extern const int gVu1RecCount;
 
+/* native batch loops (gen-usa/vu1_native.c, tools/vu/vunative.py): a program's MSCNT continuation at `entry`
+   without the VU's pipelining; returns the next pc, or 0 when the batch is left to the compiled program */
+typedef struct VuNativeProg {
+    uint32_t start;         /* the program's start in micro memory (bytes) */
+    uint64_t hash;          /* its gVu1Rec hash */
+    uint32_t entry;         /* the continuation (instruction address) */
+    uint32_t (*fn)(void);
+    uint32_t live_vf, live_vi;   /* the registers a later call may read (for IW_VU_NATIVE_CHECK) */
+} VuNativeProg;
+extern const VuNativeProg gVu1Native[];
+extern const int gVu1NativeCount;
+
 #endif
