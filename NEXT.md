@@ -79,6 +79,52 @@ Updated 2026-11-11, build 177.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Build 182 (2026-11-12): the Vita's START and SELECT, no PS2 hardware in the words, Dragon Mission's pause again
+
+iw-vita-182c.vpk (md5 78fc8f4e), iw-vita-182p.vpk (IW_PLAY, md5 56116935), APP_VER 01.82. Rounds r182a-h = r181a-h
+on 182c (r181 superseded).
+
+- The user (181p): START / SELECT prompts as the Vita's buttons, every PS2 reference out that can be, Dragon Duel's
+  "1P VS 2P" as "Multiplayer", no text on Dragon Mission's third-person pause, the "c" of "configuration" still a
+  little cut, the "s" of the main menu's "settings" bubble cut on its right.
+- Dragon Mission's pause (host: seq_dmpause, the first mission's field, start): the menu's frame came up empty and
+  the game hung in Menu_DrawItemList. The recompiler's callee-saved analysis (tools/iwrecomp/emit.py) stored at a
+  function's exits only the saved registers it may change for its caller; one that saves and restores $s1 itself
+  but changes it in between, then calls code handed the changed value in the CPU context, left that value there for
+  its caller: Menu_DrawItemList's item count came back from Sprite_DrawEntry (0x1b7520) as a pointer, the loop ran
+  over garbage. Now those saved-and-restored registers are stored too (nocs: saved_f). All code generated again
+  (tools/regen.sh); the pause shows "Continue Mission / Invert ... / Retry Mission / Map / Main Menu" on the host.
+  PGO profile retaken on the new code (the fight loop 900 s, character select 420 s; scratchpad pgorun2.sh).
+- Help lines cut at their edge (the "c", the "s"): the game's help pictures were made with the text measured to the
+  pixel, the widest line's first / last letter standing on the picture's edge with its outer stroke cut off; sharp
+  at 3-4x it shows. gs_gles.c text_relief: such a picture (4-bit, lines 26 rows apart, dark lettering, 3/4 clear,
+  ink at column 0 or the last) is moved a texel right in its decoded texture with a column either side from its
+  edge columns at 2/5 alpha; sprite_whole draws it out to those (Slot relief). IW_TEXT_RELIEF=0: not. Host: the
+  Controller page's "configuration" and the main menu's "settings" round.
+- START and SELECT (tools/replace/paints.py, was labels.py: all the painted pictures in one): the PS2's buttons in
+  the pictures (SELECT's flat rectangle in the menus' 168 x 32 legend picture; START's triangle in the Controller
+  page's 56 x 32) drawn as the Vita's: the small capsule both its buttons are, black outline, the face light at the
+  top and darker down, a faint shadow, over the name where the PS2's button sat. Only our rows are kept.
+- Dragon Duel: "1P VS 2P" as "MULTIPLAYER" in the list's lettering (Inter Black, the fill's three reds on the game's
+  rows, dark outline 2.5, the grey halo lit up and right, the shadow down-left), squeezed to 0.9: as wide as
+  "CPU VS CPU"; highlighted it lights as the others (the palette's indices). The row's band (rows 44-80) ours.
+- PS2 hardware in the messages (tools/replace/messages.py, the game's own lettering cut): "Do not remove memory card
+  (PS2), controller, or switch off/reset the console." (loading, saving, checking, creating, formatting) -> "Do not
+  remove memory card or switch off the console."; "MEMORY CARD slot 1" / "slot 2" -> "MEMORY CARD"; the Options'
+  Save / Load help (entry 105, was help_ps2.py from upload dumps, now from the disc) -> "Save game on the / memory
+  card." (its last line out, the full stop from it, moved down half a line: centred in the bubble). New cut kinds
+  (upload_replace.c RepCut): REP_ERASE (a rectangle cleared: the slash of "off/reset" parted from the "f" by which
+  glyph's fill each pixel is nearest), REP_COPY / REP_COPY_TO (a block copied), x0 -1 (rows moved down). Host
+  (IW_REPLACE_CHECK=1): all "as made"; the save dialog's "MEMORY CARD", the help centred.
+- The user (during 182): in Dragon Mission's third-person fields, the controls on the rear touch pad to the shoulder
+  buttons and those on the shoulders to the rear pad, by default. pad.c pad_dm_field: the field's task "[MSNF] MAIN"
+  on the game's list and no fight's "[BTL] MAIN" (by name: their functions change with their states; the field's
+  [PLY] MAIN is 2f4130, a fight's 227520); plat_vita.c plat_pad_buttons then gives L / R as L2 / R2 and the rear
+  pad's halves as L1 / R1 (only when one of the four is down). IW_DM_SHOULDERS=0 (env.txt, test builds): not.
+  Host: IW_PAD_LOG=1 logs the field coming and going.
+- Left as they are: the Controller page's L2 / R2 (the rear touch pad's halves on the Vita), "2P" (a second
+  player's settings), the Budokai 3 bonus and the controller-port messages (never shown: no PS2 data, one pad).
+
 ## Build 181 (2026-11-12): Dragon Mission's fields sharp; whole pictures drawn out to their edges
 
 iw-vita-181c.vpk (md5 9813e1fa), iw-vita-181p.vpk (IW_PLAY, md5 ce6224ca), APP_VER 01.81. Rounds r181a-h = r180a-h
