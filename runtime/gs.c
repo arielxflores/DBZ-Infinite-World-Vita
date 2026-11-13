@@ -1001,9 +1001,13 @@ static void ref_submit(uint32_t kind, const void *data, uint32_t bytes) {
     g_perf_where = was;
 }
 
-/* a frame ends at the first transfer after a vertical blank (in the game's order of things) */
+/* a frame ends at the first transfer after a vertical blank (in the game's order of things); while a fight is
+   decimated, at the start of the step after a drawn one instead (gs_dec_frame_end): the decimation's blanks come
+   in the middle of a drawn step's transfers too, and each cut made the picture two or three lists, each waiting for
+   the render thread's turn */
+extern int g_dec_active;
 static void ref_frame_check(void) {
-    if (s_ref_frame != g_frame_count) {
+    if (s_ref_frame != g_frame_count && !g_dec_active) {
         s_ref_frame = g_frame_count;
         if (s_ref_drawn)
             ref_submit(Q_FRAME, s_priv, sizeof s_disp);

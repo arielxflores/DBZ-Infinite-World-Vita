@@ -1871,7 +1871,7 @@ void kernel_init(void) {
 /* The game thread's profile (IW_FNPROF, iwcpu.h): every millisecond or so (an irregular period, not in step with
    the frames) the recompiled function the running guest thread is in, when it runs game code; every 30 seconds
    the functions with most samples, logged. */
-#ifdef IW_FNPROF
+#if 1   /* (the GS / draw threads' places sampled with it: kept without IW_FNPROF too, the function part left out) */
 #define FNP_N 8192
 static uint32_t s_fnp_addr[FNP_N], s_fnp_cnt[FNP_N];
 static void fnprof_report(uint32_t total, uint32_t other) {
@@ -1976,7 +1976,11 @@ static void fnprof_thread(void *arg) {
         s_drw[g_draw_where & 15]++;
         s_vuw[g_vu_where & 1]++;
         int cur = s_current;
+#ifdef IW_FNPROF
         if (cur && g_perf_where == PERF_GAME) {
+#else
+        if (0) {
+#endif
             uint32_t a = s_threads[cur].cpu.fn;
             uint32_t h = (a * 2654435761u) >> 19;
             for (int k = 0; k < 32; k++, h = (h + 1) & (FNP_N - 1)) {
@@ -1988,7 +1992,7 @@ static void fnprof_thread(void *arg) {
             }
         }
         uint64_t now = rt_now_us();
-        if (now - last >= 30000000) {
+        if (now - last >= 10000000) {
             fnprof_report(total, 0);
             where_report();
             total = 0;
@@ -2008,7 +2012,7 @@ void kernel_start_main(uint32_t entry) {
     t->cpu.vf[0].f[3] = 1.0f;
     s_current = 1;
     plat_thread_create("timer", timer_thread, NULL, 64, 0);
-#ifdef IW_FNPROF
+#if 1
     plat_thread_create("prof", fnprof_thread, NULL, 64, 0);
 #endif
     GuestFn f = guest_fn(entry);
