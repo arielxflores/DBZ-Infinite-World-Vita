@@ -503,11 +503,11 @@ static void pace_display_cb(void *framebuf) {
         if (l > g_gpu_lat_max) g_gpu_lat_max = l;
     }
     const uint64_t P = 16683;
-    if (!nom || now < nom || now - nom > 1000000) {
+    if (!nom || (now < nom && nom - now > 200000) || (now >= nom && now - nom > 1000000)) {
         prev_nom = 0;
         return;
     }
-    uint32_t r = (uint32_t)(now - nom);
+    uint32_t r = now > nom ? (uint32_t)(now - nom) : 0;   /* (ready before its step's time: the game ran ahead, IW_DEC_AHEAD) */
     g_pace_r_sum += r;
     if (r > g_pace_r_max) g_pace_r_max = r;
     if (r < g_pace_r_min) g_pace_r_min = r;

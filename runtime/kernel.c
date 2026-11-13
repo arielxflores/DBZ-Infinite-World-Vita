@@ -997,13 +997,15 @@ static void perf_report_fn(void) {
             memcpy(&mask, g_ram + g - 0x75f8, 4);
             extern volatile uint32_t g_evb_count;
             static uint32_t evb0;
-            extern volatile uint32_t g_dec_catchups, g_dec_early;
-            static uint32_t dc0, de0;
-            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u); early blanks %.1f/s, the decimation's catch-up blanks %.1f/s (%.1f/s of them early, for a drawn step)", reload + 1, count, mask,
-                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)), (g_evb_count - evb0) / s, (g_dec_catchups - dc0) / s, (g_dec_early - de0) / s);
+            extern volatile uint32_t g_dec_catchups, g_dec_early, g_dec_ahead;
+            static uint32_t dc0, de0, da0;
+            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u); early blanks %.1f/s, the decimation's catch-up blanks %.1f/s (%.1f/s of them early, for a drawn step; %.1f/s the game ahead of the clock)", reload + 1, count, mask,
+                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)), (g_evb_count - evb0) / s, (g_dec_catchups - dc0) / s, (g_dec_early - de0) / s,
+                   (g_dec_ahead - da0) / s);
             evb0 = g_evb_count;
             dc0 = g_dec_catchups;
             de0 = g_dec_early;
+            da0 = g_dec_ahead;
         }
         int kernel_idle_report(char *buf, int n, uint64_t wall_us);
         if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)
@@ -1089,7 +1091,7 @@ static uint64_t s_dec_t0;
 static uint32_t s_dec_steps;
 static int s_dec_was, s_dec_cap = -1;
 static uint32_t s_dec_poll_us = 2000;   /* (IW_DEC_POLL_US: the timer's look again while the game waits for its flip) */
-volatile uint32_t g_dec_catchups, g_dec_early;
+volatile uint32_t g_dec_catchups, g_dec_early, g_dec_ahead;
 int kernel_dec_step_start(int active) {
     if (!active) {
         s_dec_was = 0;
@@ -1128,16 +1130,26 @@ static int dec_flip_due(uint64_t now) {   /* the step just done is late: its bla
     const double period = IW_NTSC ? 16683.0 : 20000.0;
     if (!s_dec_was || !g_dec_active)
         return 0;
-    if (now < s_dec_t0 + (uint64_t)((double)s_dec_steps * period)) {
+    uint64_t due = s_dec_t0 + (uint64_t)((double)s_dec_steps * period);
+    if (now < due) {
         /* (on time: early by up to a step when the next step can be drawn at once, IW_DEC_EARLY=0: not) */
         extern int dec_draw_ready(void);
-        static int early = -1;
+        static int early = -1, ahead = -1;
         if (early < 0) early = getenv("IW_DEC_EARLY") ? atoi(getenv("IW_DEC_EARLY")) : 1;
+        /* (and the game ahead of the clock by up to IW_DEC_AHEAD steps whatever the draw thread's state: the time
+           the game's thread would idle till the clock caught up, spent on its next steps instead; a step it is
+           ahead for is drawn as soon as the draw thread is ready, the time banked paying for it. Its pictures go
+           on the screen at their steps' times all the same (the pace). IW_AB=dahead: not every other period) */
+        if (ahead < 0) ahead = getenv("IW_DEC_AHEAD") ? atoi(getenv("IW_DEC_AHEAD")) : 2;
         extern volatile uint32_t g_ab_mask;
-        if (!early || (g_ab_mask & 16384u) || now + (uint64_t)period < s_dec_t0 + (uint64_t)((double)s_dec_steps * period) ||
+        int ah = (g_ab_mask & (1u << 27)) ? 0 : ahead;
+        if (ah > 0 && now + (uint64_t)((double)ah * period) >= due)
+            g_dec_ahead++;
+        else if (!early || (g_ab_mask & 16384u) || now + (uint64_t)period < due ||
             !dec_draw_ready())   /* (IW_AB=dearly: not every other period) */
             return 0;
-        g_dec_early++;
+        else
+            g_dec_early++;
     }
     /* (and the game's main thread waiting for the flip: 0x142710 sets gp-0x75e8, the handler flips only then) */
     uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);
