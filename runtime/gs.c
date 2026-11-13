@@ -286,12 +286,15 @@ extern int gsSkipFrame, gVuSkipFrame;
 static int s_dma_zc = -1, s_dma_check, s_dma_early, s_dma_ch = -1, s_dma_refs;
 static int s_dma_gif_refs, s_dma_mode;
 /* the perf report: VIF1 data by reference in the period that ended; IW_DMA_COPY=3: the other way in the next one */
+static int s_dma_hyb;   /* IW_DMA_COPY=4 (or 5's turn): the REF tags' data by reference, the rest copied, ends at once */
 int gs_dma_report_toggle(int toggle) {
     if (s_dma_zc < 0)
         return 0;   /* (not set up yet: no transfer so far) */
-    int was = s_dma_zc > 0;
+    int was = s_dma_hyb ? 2 : s_dma_zc > 0;
     if (s_dma_mode == 3 && toggle)
         s_dma_zc = !was;
+    if (s_dma_mode == 5 && toggle)   /* (5: 2 and 4 by turns, each perf report period) */
+        s_dma_hyb = !s_dma_hyb;
     return was;
 }   /* GIF (PATH3) data by reference too (IW_DMA_COPY=0); IW_DMA_COPY=2: VIF1 only (the
                                 vertical blank handler's sceGsPutDrawEnv polls the GIF channel: it must end at once) */
@@ -501,6 +504,10 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
     const uint8_t *p = (const uint8_t *)data;
     if (!g_gs_threaded || s_dma_zc <= 0 || bytes < 64 || p < g_ram || p + bytes > g_ram + IW_RAM_SIZE)
         return 0;
+    /* IW_DMA_COPY=4: the data the chain's REF tags point at (the models' vertices, kept where they are) by reference,
+       the packets' own data (CNT, NEXT, ...: rewritten every frame) copied, and the transfer ends at once */
+    if (s_dma_hyb && !(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4))
+        return 0;
     DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7};
     enqueue(kind, &r, sizeof r);
     s_dma_refs++;
@@ -534,7 +541,8 @@ void gs_dma_begin(int ch) {
 #else
         s_dma_mode = e ? atoi(e) : 1;
 #endif
-        s_dma_zc = s_dma_mode == 0 || s_dma_mode == 2 || s_dma_mode == 3;
+        s_dma_zc = s_dma_mode == 0 || s_dma_mode == 2 || s_dma_mode == 3 || s_dma_mode == 4 || s_dma_mode == 5;
+        s_dma_hyb = s_dma_mode == 4;
         s_dma_gif_refs = s_dma_mode == 0;
         e = getenv("IW_DMA_CHECK");
         s_dma_check = e && atoi(e) != 0;
@@ -550,7 +558,7 @@ int gs_dma_end(int ch) {
     s_dma_ch = -1;
     if (g_gs_threaded)
         dq_flush();   /* the transfer's data to the draw thread now */
-    if (s_dma_refs == 0 || s_dma_early)
+    if (s_dma_refs == 0 || s_dma_early || s_dma_hyb)
         return 0;
     __atomic_add_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST);
     uint32_t c = (uint32_t)ch;
@@ -594,11 +602,12 @@ static void gq_flush(void) {
 #define PREFETCH_W(p) __builtin_prefetch((p), 1)
 #endif
 static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines are asked for up to */
+volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this period) */
 static int s_gq_pfon = -1;
 static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */
     if (s_gq_pfon < 0)
         s_gq_pfon = !(getenv("IW_GQ_PREFETCH") && atoi(getenv("IW_GQ_PREFETCH")) == 0);
-    if (!s_gq_pfon)
+    if (!s_gq_pfon || (g_ab_mask & 1))
         return;
     uint32_t want = at + 1024;
     if ((int32_t)(s_gq_pf - at) < 0 || (int32_t)(s_gq_pf - want) > 4096)
@@ -793,7 +802,7 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         s_tok_on = !(getenv("IW_GS_TOKENS") && atoi(getenv("IW_GS_TOKENS")) == 0);
         rt_log("GS: repeated uploads %s", s_tok_on ? "sent as tokens (IW_GS_TOKENS=0: not)" : "sent whole (IW_GS_TOKENS=0)");
     }
-    if (!s_tok_on || p < g_ram || p + qwc * 16 > g_ram + IW_RAM_SIZE) {
+    if (!s_tok_on || (g_ab_mask & 4) || p < g_ram || p + qwc * 16 > g_ram + IW_RAM_SIZE) {
         stage_raw(p, qwc);
         if (st.flg == 2 || s_gscan.flg == 2)
             s_tok_sent += qwc * 16;

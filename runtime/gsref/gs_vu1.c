@@ -1778,6 +1778,20 @@ int GsVu1_Report(char *buf, int n, double secs) {
     int gs_dq_report_toggle(void);
     int dq_was = gs_dq_report_toggle();
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
+    /* IW_AB=name: that feature off every other period (gqpf: the GS queue's prefetch, vifpf: the VIF data's, tokens:
+       upload tokens, bake: sprites' boxes baked), for the comparison in one run */
+    extern volatile uint32_t g_ab_mask;
+    static int ab_bit = -1;
+    if (ab_bit < 0) {
+        const char *e = getenv("IW_AB");
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake"};
+        ab_bit = 0;
+        for (int k = 0; e && k < 4; k++)
+            if (!strcmp(e, names[k])) ab_bit = 1 << k;
+    }
+    uint32_t ab_was = g_ab_mask;
+    if (ab_bit)
+        g_ab_mask ^= (uint32_t)ab_bit;
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;
     if (sHfpMode == 2)
@@ -1810,7 +1824,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static unsigned up0, us0;
     int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; draw queue %d KB; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
                        unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs, hpc / secs, wk_was ? "" : " (off this period)",
-                       dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
+                       dma_was == 2 ? "by reference where the chain points (REF), copied otherwise" : dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
     up0 = sUploads; us0 = sUploadsSame;
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;

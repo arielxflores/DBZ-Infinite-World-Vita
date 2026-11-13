@@ -2200,6 +2200,7 @@ void GsRef_Vif1(const uint32_t *w, uint32_t count);
    The lines a batch's data takes are asked for when its VU program is started (the program works out of the
    caches meanwhile) and when an unpack begins. IW_VIF_PREFETCH=0: not. */
 static int s_vif_pf = -1;
+extern volatile uint32_t g_ab_mask;
 static const uint8_t *s_vif_pf_lo, *s_vif_pf_hi;   /* the lines already asked for (a batch's every unpack and its
                                                       program's start asked for the same lines again: a sample in
                                                       thirty of the draw thread's was in these loops) */
@@ -2246,7 +2247,7 @@ static void vif(const uint32_t *w, uint32_t count) {
                first was a fifth of all the copying of a frame; the vertex data is copied again by the unpack.) */
             const uint32_t *b = &w[i];
             uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
-            if (s_vif_pf && need > 8 && !g_vu_skip_unpack)
+            if (s_vif_pf && !(g_ab_mask & 2) && need > 8 && !g_vu_skip_unpack)
                 vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
@@ -2314,10 +2315,10 @@ static void vif(const uint32_t *w, uint32_t count) {
         case 0x04: GsVu1_SetItop(imm); break;
         case 0x05: GsVu1_SetMode(imm); break;
         case 0x14: case 0x15:
-            if (s_vif_pf && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);   /* (the next batch's data, while this one's program runs) */
+            if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);   /* (the next batch's data, while this one's program runs) */
             g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_VIF; break;
         case 0x17:
-            if (s_vif_pf && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);
+            if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);
             g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_VIF; break;
         case 0x20: need = 1; break;
         case 0x30: case 0x31: need = 4; break;

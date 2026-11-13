@@ -912,7 +912,8 @@ static int s_box_bake = -1;
 static void sprite_bake_box(V *q) {
     if (s_box_bake < 0)
         s_box_bake = !(getenv("IW_BOX_BAKE") && atoi(getenv("IW_BOX_BAKE")) == 0);
-    if (!s_box_bake || !q[0].pad[0] || (s_box_bake == 2 && (s_frame & 1)))   /* (2: every other list, to compare) */
+    extern volatile uint32_t g_ab_mask;
+    if (!s_box_bake || !q[0].pad[0] || (s_box_bake == 2 && (s_frame & 1)) || (g_ab_mask & 8))   /* (2: every other list) */
         return;
     float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
     if (fabsf(x1 - x0) < 8.0f || fabsf(y1 - y0) < 8.0f)
@@ -2579,6 +2580,36 @@ static void present(List *L) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_shown_tex, 0);
     }
     RTgt *t = L->has_display && L->present ? rtarget(L->disp_fbp, 0, 0) : NULL;
+    static int direct = -1;   /* IW_SHOWN_COPY=1: the picture copied into s_shown first, as before build 66 */
+    if (direct < 0)
+        direct = !(getenv("IW_SHOWN_COPY") && atoi(getenv("IW_SHOWN_COPY")) != 0);
+    if (direct) {
+        /* the picture straight from its target to the screen (a full-screen copy a picture less: 1.75 ms of the
+           GPU's); a list without a new picture (at least every few lists) shows the last one's target again */
+        static uint32_t last_fbp = ~0u;
+        static float lu0, lu1, lv0, lv1;
+        if (t) {
+            last_fbp = L->disp_fbp;
+            lu0 = (float)L->disp_dbx / (float)t->w;
+            lu1 = (float)(L->disp_dbx + L->disp_w) / (float)t->w;
+            lv0 = (float)L->disp_dby / (float)t->h;
+            lv1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
+        } else if (last_fbp != ~0u)
+            t = rtarget(last_fbp, 0, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, s_screen_w, s_screen_h);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (t) {
+            int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
+            float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;
+            /* (the target is the same way up as s_shown was: its first row at the bottom of the screen's -1..1) */
+            blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, t->tex, -dw, dw, 1, -1, lu0, lu1, lv0, lv1);
+            t->param = 0;
+        }
+        plat_gl_present(s_screen_w, s_screen_h);
+        return;
+    }
     if (t) {
         /* the new picture into s_shown, the same way up as the target, pixel for pixel (its size at the targets'
            scale: nothing filtered until it goes on the screen) */
