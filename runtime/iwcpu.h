@@ -62,7 +62,9 @@ typedef struct CPU {
 
 /* Where the game's time goes, on the Vita too: each function notes itself in c->fn on the way in and puts its
    caller's back on the way out (a load and two stores a call); a sampling thread reads it (kernel.c). */
+#ifndef IW_NO_FNPROF   /* (a release build may leave it out: make VITA_EXTRA=-DIW_NO_FNPROF) */
 #define IW_FNPROF 1
+#endif
 #ifdef IW_FNPROF
 /* (volatile: else GCC drops a leaf function's two stores, the second putting back what was there) */
 #define IW_FN_ENTER(c, a) uint32_t fnsave_ = (c)->fn; *(volatile uint32_t *)&(c)->fn = (a)

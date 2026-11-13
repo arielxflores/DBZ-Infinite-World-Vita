@@ -73,6 +73,7 @@ static char s_data[512] = ".";
 const char *plat_data_dir(void) { return s_data; }
 
 static FILE *s_logf;
+void plat_log_flush(void) {}
 void plat_log_write(const char *s, size_t n) {
     fwrite(s, 1, n, stdout);
     fflush(stdout);

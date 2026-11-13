@@ -43,6 +43,10 @@ void rt_fatal(const char *fmt, ...) {
     rt_log("FATAL:");
     rt_logv(fmt, ap);
     va_end(ap);
+    {
+        void plat_log_flush(void);
+        plat_log_flush();
+    }
     plat_present_text();
     plat_sleep_us(3000000);
     exit(1);

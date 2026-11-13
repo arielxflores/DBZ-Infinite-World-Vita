@@ -511,9 +511,14 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         return;   /* (micro memory has these words from there already) */
     if (sUpMemoOn)
         upmemo_forget(lo, hi);
-    if ((addr * 8) + count * 4 <= sizeof(vu.micro))
-        memcpy(&vu.micro[addr * 8], words, count * 4);
-    else
+    if ((addr * 8) + count * 4 <= sizeof(vu.micro)) {
+        /* (with the words read ahead: they come from the game's packets, out of the caches, ~0.5 MB a picture in a
+           fight; the library's copy waited for each line) */
+        uint32_t nq = count / 4;
+        qcopy_pf(&vu.micro[addr * 8], (const uint8_t *)words, nq, upld() ? upld() : 256);
+        if (count & 3)
+            memcpy(&vu.micro[addr * 8 + nq * 16], (const uint8_t *)words + nq * 16, (count & 3) * 4);
+    } else
         for (i = 0; i < count; i++)
             memcpy(&vu.micro[((addr * 8) + i * 4) & 0x3FFC], &words[i], 4);
     if (fixed) {
@@ -2122,9 +2127,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static int ab_bit = -1;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
-        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb"};
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb"};
         ab_bit = 0;
-        for (int k = 0; e && k < 12; k++)
+        for (int k = 0; e && k < 13; k++)
             if (!strcmp(e, names[k])) ab_bit = 1 << k;
     }
     uint32_t ab_was = g_ab_mask;

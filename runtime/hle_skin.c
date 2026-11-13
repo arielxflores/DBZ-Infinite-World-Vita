@@ -148,6 +148,12 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
     if (pfd > 1)   /* (the first ones' places, before the loop asks for those pfd on) */
         for (uint32_t k = 1; k < pfd && k < t1; k++)
             __builtin_prefetch(m + ((LW(m, t2 + 32 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)), 1);
+    /* (the matrix in registers, the vertices read and written where they are when the whole group's inputs and
+       each output lie in main memory: the helpers went through a quadword on the stack each way, and the matrix was
+       read again each vertex, the compiler not knowing the stores leave it alone; the same operations in the same
+       order: the same results) */
+    const VV c0 = M->c[0], c1 = M->c[1], c2 = M->c[2];
+    int fast1 = !(t2 & 15u) && t2 < IW_RAM_SIZE && t1 <= (IW_RAM_SIZE - t2) / 32u;
     for (; t1; t1--, t2 += 32) {
         if (t1 > pfd) {
             uint32_t na = (LW(m, t2 + 32 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
@@ -155,21 +161,37 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
             __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
         } else if (t1 > 1)
             __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
-        VV p = ld(m, t2), n = ld(m, t2 + 16);
-        uint32_t at = LW(m, t2 + 12) | UNC;
-        VV a = VMADDB(base, M->c[0], p, 0);
-        a = VMADDB(a, M->c[1], p, 1);
-        VV op = VMADDB(a, M->c[2], p, 2);
-        a = VSEL(XYZ, VMULB(M->c[0], n, 0), a);   /* mulax.xyz acc: w carried over from the position */
-        a = VMADDB(a, M->c[1], n, 1);
-        VV on = VMADDB(a, M->c[2], n, 2);
-        st(m, at, op);
-        st(m, at + 16, on);
+        VV p, n;
+        uint32_t at;
+        if (fast1) {
+            p = VLD(m + t2);
+            n = VLD(m + t2 + 16);
+            at = LWr(m, t2 + 12) | UNC;
+        } else {
+            p = ld(m, t2);
+            n = ld(m, t2 + 16);
+            at = LW(m, t2 + 12) | UNC;
+        }
+        VV a = VMADDB(base, c0, p, 0);
+        a = VMADDB(a, c1, p, 1);
+        VV op = VMADDB(a, c2, p, 2);
+        a = VSEL(XYZ, VMULB(c0, n, 0), a);   /* mulax.xyz acc: w carried over from the position */
+        a = VMADDB(a, c1, n, 1);
+        VV on = VMADDB(a, c2, n, 2);
+        uint32_t u = IW_UCAB(at & ~15u);
+        if (u <= IW_RAM_SIZE - 32u) {
+            VST(m + u, op);
+            VST(m + u + 16, on);
+        } else {
+            st(m, at, op);
+            st(m, at + 16, on);
+        }
         skin_mark(at);
     }
     if (pfd > 1)
         for (uint32_t k = 1; k < pfd && k < t4; k++)
             __builtin_prefetch(m + ((LW(m, t5 + 16 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)), 1);
+    int fast4 = !(t5 & 15u) && t5 < IW_RAM_SIZE && t4 <= (IW_RAM_SIZE - t5) / 16u;
     for (; t4; t4--, t5 += 16) {
         if (t4 > pfd) {
             uint32_t na = (LW(m, t5 + 16 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
@@ -177,11 +199,23 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
             __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
         } else if (t4 > 1)
             __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
-        VV p = ld(m, t5);
-        uint32_t at = LW(m, t5 + 12) | UNC;
-        VV a = VMADDB(base, M->c[0], p, 0);
-        a = VMADDB(a, M->c[1], p, 1);
-        st(m, at, VMADDB(a, M->c[2], p, 2));
+        VV p;
+        uint32_t at;
+        if (fast4) {
+            p = VLD(m + t5);
+            at = LWr(m, t5 + 12) | UNC;
+        } else {
+            p = ld(m, t5);
+            at = LW(m, t5 + 12) | UNC;
+        }
+        VV a = VMADDB(base, c0, p, 0);
+        a = VMADDB(a, c1, p, 1);
+        VV r = VMADDB(a, c2, p, 2);
+        uint32_t u = IW_UCAB(at & ~15u);
+        if (u <= IW_RAM_SIZE - 16u)
+            VST(m + u, r);
+        else
+            st(m, at, r);
         skin_mark(at);
     }
 }

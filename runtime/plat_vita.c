@@ -71,7 +71,7 @@ static int role_mask(const char *name) {
     /* (IW_GS_CORE0=1, for profiles: psp2prof samples cores 0-2 only, so the GS thread moved to the render thread's) */
     if (!strcmp(name, "gs") && getenv("IW_GS_CORE0"))
         return SCE_KERNEL_CPU_MASK_USER_0;
-    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier") || !strcmp(name, "perf"))
+    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier") || !strcmp(name, "perf") || !strcmp(name, "log"))
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
@@ -116,7 +116,7 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
        (a smaller number) than the guest threads (160, as the main thread) */
     /* (the VU worker above the render thread on their core: render mostly waits for the GPU, and a batch the
        worker has started holds up the GS thread until it is done) */
-    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") || !strcmp(name, "perf") ? 190 : 160;
+    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") || !strcmp(name, "perf") || !strcmp(name, "log") ? 190 : 160;
     if (!strcmp(name, "vu") && getenv("IW_VU_PRIO"))   /* (tests: the VU worker's priority, 64-191) */
         prio = atoi(getenv("IW_VU_PRIO"));
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
@@ -216,8 +216,80 @@ static char s_lines[TEXT_LINES][120];
 static int s_nlines;
 static volatile int s_text_dirty;
 
+/* (the file written by a thread of its own, from a ring: each sceIoWrite to the memory card took milliseconds, and a
+   line logged from the timer, draw or GS thread held it up that long; IW_LOG_SYNC=1: written at once) */
+#define LOGRING (128u << 10)
+static char *s_logring;
+static volatile uint32_t s_log_head, s_log_tail;   /* (bytes, counting on) */
+static volatile int s_log_lock;
+static int s_log_async = -1;
+static void log_lock(void) {
+    while (__atomic_exchange_n(&s_log_lock, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield");
+}
+static void log_unlock(void) { __atomic_store_n(&s_log_lock, 0, __ATOMIC_RELEASE); }
+static void log_drain_locked(void) {   /* (the caller holds the lock) */
+    uint32_t h = s_log_head, t = s_log_tail;
+    while (t != h) {
+        uint32_t pos = t % LOGRING, run = h - t;
+        if (run > LOGRING - pos) run = LOGRING - pos;
+        if (s_logfd >= 0) sceIoWrite(s_logfd, s_logring + pos, run);
+        t += run;
+    }
+    s_log_tail = t;
+}
+static void log_thread(void *arg) {
+    (void)arg;
+    static char buf[16384];
+    for (;;) {
+        sceKernelDelayThread(50000);
+        for (;;) {
+            log_lock();
+            uint32_t h = s_log_head, t = s_log_tail, run = h - t, pos = t % LOGRING;
+            if (run > LOGRING - pos) run = LOGRING - pos;
+            if (run > sizeof buf) run = sizeof buf;
+            memcpy(buf, s_logring + pos, run);
+            s_log_tail = t + run;
+            log_unlock();
+            if (!run) break;
+            if (s_logfd >= 0) sceIoWrite(s_logfd, buf, run);   /* (outside the lock: the writers go on meanwhile) */
+        }
+    }
+}
+void plat_log_flush(void) {
+    if (!s_logring) return;
+    log_lock();
+    log_drain_locked();
+    log_unlock();
+}
 void plat_log_write(const char *s, size_t n) {
-    if (s_logfd >= 0)
+    if (s_log_async < 0 && s_logfd >= 0) {
+        s_log_async = !(getenv("IW_LOG_SYNC") && atoi(getenv("IW_LOG_SYNC")) != 0);
+        if (s_log_async) {
+            s_logring = malloc(LOGRING);
+            if (s_logring)
+                plat_thread_create("log", log_thread, NULL, 64, 0);
+            else
+                s_log_async = 0;
+        }
+    }
+    if (s_log_async > 0 && s_logring) {
+        log_lock();
+        if (s_log_head + n - s_log_tail > LOGRING)
+            log_drain_locked();   /* (full: written here, as before) */
+        if (n > LOGRING) {
+            if (s_logfd >= 0) sceIoWrite(s_logfd, s, n);
+        } else {
+            for (size_t k = 0; k < n;) {
+                uint32_t pos = (s_log_head + k) % LOGRING, run = (uint32_t)(n - k);
+                if (run > LOGRING - pos) run = LOGRING - pos;
+                memcpy(s_logring + pos, s + k, run);
+                k += run;
+            }
+            s_log_head += (uint32_t)n;
+        }
+        log_unlock();
+    } else if (s_logfd >= 0)
         sceIoWrite(s_logfd, s, n);
     char line[120];
     size_t k = n < sizeof line - 1 ? n : sizeof line - 1;

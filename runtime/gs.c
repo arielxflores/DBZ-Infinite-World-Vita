@@ -491,18 +491,25 @@ static uint32_t s_dtail_split, s_dtail_done;   /* (ring positions, counting on) 
 static uint32_t s_dtail_rpos[DTAIL_N], s_dtail_roff[DTAIL_N];
 static int s_dtail_n, s_dtail_i;
 volatile uint32_t g_dtail_early, g_dtail_plain;
+static int s_dtail_kb2;   /* (IW_DMA_TAIL_KB2: the size in the periods IW_AB=tailkb turns it on, 32 by default) */
 static int dtail_on(void) {
     if (s_dtail_kb < 0) {
         const char *e = getenv("IW_DMA_TAIL_KB");
         s_dtail_kb = e ? atoi(e) : 16;
         if (s_dtail_kb > 256) s_dtail_kb = 256;
+        e = getenv("IW_DMA_TAIL_KB2");
+        s_dtail_kb2 = e ? atoi(e) : 32;
+        if (s_dtail_kb2 > 256) s_dtail_kb2 = 256;
         if (s_dtail_kb > 0)
-            s_dtail_buf = plat_alloc_ram(((uint32_t)s_dtail_kb << 10) + 64);
+            s_dtail_buf = plat_alloc_ram(((uint32_t)(s_dtail_kb > s_dtail_kb2 ? s_dtail_kb : s_dtail_kb2) << 10) + 64);
         if (!s_dtail_buf)
             s_dtail_kb = 0;
         rt_log("DMA: a VIF1 transfer's end signalled %s", s_dtail_kb ? "once its last references are copied (IW_DMA_TAIL_KB)" : "when the draw thread is done with it");
     }
-    return s_dtail_kb > 0 && !s_cq_on && !(g_ab_mask & 64);
+    /* (not in a picture being skipped: its unpacks are left out, so the draw thread is through a transfer at once, and
+       copying its tail first only cost a copy) */
+    extern int g_vu_skip_unpack;
+    return s_dtail_kb > 0 && !s_cq_on && !(g_ab_mask & 64) && !g_vu_skip_unpack;
 }
 static uint32_t s_dtail_scan;           /* (the plan: entries looked at so far, from where, and their references) */
 static int s_dtail_scanning, s_dtail_nref;
@@ -526,7 +533,7 @@ static void dtail_plan(uint32_t t) {   /* (the draw thread at a reference: the t
             s_dtail_scanning = 0;
             if (*(const uint32_t *)(h + 1) != 1)
                 return;
-            uint32_t lim = (uint32_t)s_dtail_kb << 10, sum = 0;
+            uint32_t lim = (uint32_t)((g_ab_mask & 4096u) && s_dtail_kb2 > 0 ? s_dtail_kb2 : s_dtail_kb) << 10, sum = 0;
             int k = n;
             while (k > 0 && n - k < DTAIL_N && sum + ((s_dtail_refbytes[k - 1] + 15) & ~15u) <= lim) {
                 sum += (s_dtail_refbytes[k - 1] + 15) & ~15u;
