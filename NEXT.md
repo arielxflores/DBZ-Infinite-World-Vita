@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-12, build 183.
+Updated 2026-11-13, build 184.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,45 @@ Updated 2026-11-12, build 183.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 184 (2026-11-13): multisampling to try, the select screens' flicker to catch, clocks after the LiveArea
+
+iw-vita-184c.vpk (md5 1b01667f), iw-vita-184p.vpk (IW_PLAY, md5 adad0ac5), APP_VER 01.84, PGO profile 183's (only
+plat_vita.c's changed functions go without it). PC-checked only (the Vita busy). Rounds (supersede r183a-h):
+r184a fight baseline (IW_GPU_PROF=120), r184b the same with IW_MSAA=4, r184c IW_MSAA=2, r184d character / stage
+select with IW_SCREEN_GRID (the flicker), r184e the same with IW_MSAA=4 (the captures: the characters' edges),
+r184f IW_VU_WORKER=2, r184g-i IW_AB=vdsrc / dsend / hvco, r184j / r184k psp2prof 0x2 / 0x4.
+
+- Ideas from Digital Foundry's Killzone Mercenary article (the user's attachment): native resolution with MSAA
+  (here already the screen's 960 x 544), dynamic horizontal resolution in motion, quarter-resolution particles,
+  skinning on the GPU. A fight is the draw thread's (CPU) limit with the GPU ~65% busy (r167: 27-30 ms a picture at
+  ~22 a second), so the GPU's spare time goes to the picture: IW_MSAA=2 / 4 (plat_vita.c) multisamples every
+  render target (vitaGL's mode is global at 2bdbe89; e119b3e has it per framebuffer). vitagl-iw.patch: the depth
+  buffer's first fill (the mask update bit, our keep-depth path) covers all its samples (it filled one sample's
+  worth). Dynamic resolution and quarter-resolution particles save GPU time the fights do not lack; GPU skinning
+  (the VU1 programs as vertex programs) stays the big CPU item (Builds 161-162's notes).
+- The select screens' flicker (the user, 168p and 173p; never on the PC): the Vita's depth buffer is float
+  (vitaGL's DF32M), the PC's 24-bit, so ties the PC rounds away (the BT3 port's red planet clouds) were suspected.
+  IW_DEPTH_F32=1 (PC) gives the PC a float depth buffer: character select over 160 steps, cell by cell, the same
+  as with 24 bits (the characters' animation and the blinking arrows only), and the bottom band (the clouds, tex
+  1019, 5 sprites at z 0.0000985) shares its depth with nothing drawn over it (IW_OPS_DUMP=step, PC: a list's
+  draws with their depth tests and boxes): not a depth tie. To see it on the Vita: IW_SCREEN_GRID=step,n[,step,n]
+  logs n shown pictures as a 32 x 18 grid of brightness (cells of 30 x 30 pixels, read from the display buffer
+  three swaps old, as IW_SCREEN_LOG), tools/vita/gridblink.py LOG lists the cells where a picture differs from
+  both neighbours that are alike. PC (plat_host.c logs the same grid): 60 cell blinks in 150 pictures of
+  character select, all on the characters and the arrows. r184d / r184e: 150 pictures from step 3950 (character
+  select's idle 600 steps) and from 5100 (stage select's).
+- Back from the LiveArea or sleep the system's clocks come back (333 MHz) and the game stayed there (the BT3 port's
+  "clocks set again"): the vertical blanks' thread checks the clocks every ~2 s and sets the game's again (logged,
+  the first five times). A film playing keeps the screen from dimming and the system from sleeping
+  (sceKernelPowerTick every ~2 s while movie_gl_fullscreen). A disc read that fails opens the image again and
+  tries three times, a quarter second apart (the BT3 port's archive after sleep).
+- The game's frame copy (070 -> 000, 8 strips) samples a GS half texel to the right (its sprites' s at x + 0.5 for
+  the GS's pixel centres, the GL's centres already at + 0.5): the shown picture is 070 moved a screen pixel left
+  (IW_TGT_DUMP=70,step + IW_TGT_DUMP_NEXT=0: best match at dx -1, mean difference 0.46). Not changed (a pixel);
+  a later idea: the copy as a swap of the two targets (a full-screen pass a picture less, ~1.7 ms of the GPU's),
+  which needs the next picture's first draws into 070 to cover it (a fight's list ends with the copy, the next
+  starts with a blended full-screen draw then an opaque one).
 
 ## Build 183 (2026-11-12): build 182 rebuilt from the recovered source
 

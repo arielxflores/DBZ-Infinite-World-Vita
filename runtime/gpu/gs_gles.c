@@ -2863,7 +2863,18 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
 #if defined(PLATFORM_VITA)
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, t->pw, t->ph);
 #elif defined(GL_DEPTH_COMPONENT24_OES)
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, t->pw, t->ph);
+    {   /* IW_DEPTH_F32=1 (PC): a float depth buffer as the Vita's (vitaGL's DF32M), which keeps the fractions
+           the 24-bit one rounds away: the Vita's depth ties seen here (zlead_init) */
+        static int f32 = -1;
+        if (f32 < 0) f32 = getenv("IW_DEPTH_F32") && atoi(getenv("IW_DEPTH_F32")) != 0;
+        glGetError();
+        glRenderbufferStorage(GL_RENDERBUFFER, f32 ? 0x8CAC /* GL_DEPTH_COMPONENT32F */ : GL_DEPTH_COMPONENT24_OES, t->pw, t->ph);
+        if (f32 && glGetError() != GL_NO_ERROR) {
+            rt_log("GPU: no float depth here (IW_DEPTH_F32): 24-bit");
+            f32 = 0;
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, t->pw, t->ph);
+        }
+    }
 #else
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, t->pw, t->ph);
 #endif
@@ -3925,6 +3936,11 @@ static void draw_list(List *L) {
                     rt_log("GPU: target %03x dumped (%dx%d) to %s", fbp, w, h, fn);
                 }
             fbp = -1;
+            {   /* IW_TGT_DUMP_NEXT=fbp (PC): that target too, at the list after (the frame's copy, for one) */
+                static int next = 1;
+                if (next && getenv("IW_TGT_DUMP_NEXT")) { fbp = (int)strtoul(getenv("IW_TGT_DUMP_NEXT"), NULL, 16); at = 0; }
+                next = 0;
+            }
         }
     }
     {   /* IW_TGT_LOG=1 (PC): the targets each list draws into and the targets it draws from, when that changes */
@@ -5102,6 +5118,45 @@ static void render_thread(void *arg) {
             draw_list(L);
         }
         g_rt_draw_us += rt_now_us() - t0;
+#ifdef IW_PC_DEBUG
+        {   /* IW_OPS_DUMP=n (PC): the draws of the first list from the game's n-th step on, each with its depth test and the box its vertices cover */
+            static long od = -2;
+            if (od == -2) od = getenv("IW_OPS_DUMP") ? atol(getenv("IW_OPS_DUMP")) : -1;
+            extern volatile uint32_t g_task_steps;
+            static int odn = -1;
+            if (odn < 0) odn = getenv("IW_OPS_DUMP_N") ? atoi(getenv("IW_OPS_DUMP_N")) : 1;
+            if (od >= 0 && (long)g_task_steps >= od) {   /* (the game's step: the first list from it on; IW_OPS_DUMP_N lists) */
+                if (--odn <= 0) od = -1;
+                rt_log("ops: list %u, step %u", s_rframe, g_task_steps);
+                for (uint32_t i = 0; i < L->nop; i++) {
+                    const Op *o = &L->op[i];
+                    if (o->kind != OP_DRAW) { rt_log("ops %u: kind %u slot %d %ux%u", i, o->kind, o->slot, o->w, o->h); continue; }
+                    const DState *d = &L->st[o->state];
+                    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
+                    uint32_t n = o->indexed ? o->icount : o->count;
+                    for (uint32_t k = 0; k < n; k++) {
+                        uint32_t vi = o->indexed ? L->ix[o->ifirst + k] : o->first + k;
+                        float x, y, z;
+                        if (!o->hv) { if (vi >= L->nv) break; x = L->v[vi].x; y = L->v[vi].y; z = L->v[vi].z; }
+                        else if (o->hv == 2) { if (vi >= L->nhv) break; const HV *h = &L->hv[vi]; float w = h->w != 0.0f ? h->w : 1.0f;
+                            x = h->x / w - o->xo; y = h->y / w - o->yo; z = h->z / w * o->zs * 0.5f; }
+                        else break;
+                        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z;
+                    }
+                    rt_log("ops %u: fbp %03x hv %u ix %u n %u tex %d abe %u z %u/%u/%u ate %u/%u box %.0f-%.0f,%.0f-%.0f z %.7f-%.7f",
+                           i, d->fbp, o->hv, o->indexed, n, d->tex, d->abe, d->zte, d->ztst, d->zmsk, d->ate, d->atst, x0, x1, y0, y1, z0, z1);
+                    if (d->tex <= -2 && !o->hv && !o->indexed && getenv("IW_OPS_DUMP_V")) {
+                        rt_log("   tfx %u tcc %u ts %.6f %.6f %.6f mask %u%u%u%u fge %u date %u ate %u", d->tfx, d->tcc, d->tsu, d->tsv, d->tov,
+                               d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, d->date, d->ate);
+                        for (uint32_t k = 0; k < o->count && k < 6; k++) {
+                            const V *v = &L->v[o->first + k];
+                            rt_log("   v %.3f %.3f s %.6f t %.6f q %.3f rgba %u %u %u %u pad %u", v->x, v->y, v->s, v->t, v->q, v->r, v->g, v->b, v->a, v->pad[0]);
+                        }
+                    }
+                }
+            }
+        }
+#endif
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
             uint32_t draws = 0, verts = 0, ups = 0;
             for (uint32_t i = 0; i < L->nop; i++) {

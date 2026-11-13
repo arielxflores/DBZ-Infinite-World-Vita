@@ -1,11 +1,13 @@
 /* The disc: an ISO 9660 image (2048-byte sectors), with path lookup. */
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
 
 static void *s_iso;
 static PlatMutex *s_lock;
+static char s_iso_path[512];   /* (to open it again: cd_read_sectors) */
 static uint32_t s_root_lsn, s_root_size;
 
 volatile uint32_t g_cd_reads, g_cd_sectors;   /* (the perf report's disc line) */
@@ -16,6 +18,19 @@ int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst) {
     plat_mutex_lock(s_lock);
     uint64_t t0 = rt_now_us();
     int ok = plat_file_pread(s_iso, dst, (size_t)count * 2048, (uint64_t)lsn * 2048) == (long)count * 2048;
+    /* A read that fails (the Vita back from its sleep with the memory card's files not ready yet, as the BT3 port
+       found with its archive): the image opened again and the read tried again, three times, a quarter of a
+       second apart, before the game is told */
+    for (int k = 0; !ok && k < 3 && s_iso_path[0]; k++) {
+        rt_log("disc: read of %u sectors at %u failed: the image opened again (%d)", count, lsn, k + 1);
+        plat_sleep_us(250000);
+        void *f = plat_file_open(s_iso_path);
+        if (f) {
+            plat_file_close(s_iso);
+            s_iso = f;
+        }
+        ok = plat_file_pread(s_iso, dst, (size_t)count * 2048, (uint64_t)lsn * 2048) == (long)count * 2048;
+    }
     uint64_t dt = rt_now_us() - t0;
     g_cd_reads++;
     g_cd_sectors += count;
@@ -41,6 +56,7 @@ int cd_open_image(const char *path) {
     if (!s_iso)
         return -1;
     s_lock = plat_mutex_create();
+    s_iso_path[0] = 0;   /* (no retries while it is being checked: set once it is an ISO image)*/
     uint8_t pvd[2048];
     if (cd_read_sectors(16, 1, pvd) != 0 || memcmp(pvd + 1, "CD001", 5) != 0) {
         rt_log("disc: %s is not an ISO 9660 image", path);
@@ -55,6 +71,7 @@ int cd_open_image(const char *path) {
     memcpy(vol, pvd + 40, 32);
     vol[32] = 0;
     rt_log("disc: %s, volume \"%s\"", path, vol);
+    snprintf(s_iso_path, sizeof s_iso_path, "%s", path);
     return 0;
 }
 

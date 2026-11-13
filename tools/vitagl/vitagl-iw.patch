@@ -54,7 +54,7 @@ index 15e59ea..2f13208 100644
  	default:
  		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
 diff --git a/source/gxm.c b/source/gxm.c
-index 7bcce62..648fb6e 100644
+index 7bcce62..4c2bdbe 100644
 --- a/source/gxm.c
 +++ b/source/gxm.c
 @@ -566,14 +566,81 @@ void start_shader_patcher(void) {
@@ -147,7 +147,7 @@ index 7bcce62..648fb6e 100644
  #ifdef LOG_ERRORS
  			if (r) {
  				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on display.\n", __FILE__, __LINE__, get_gxm_error_literal(r));
-@@ -637,8 +705,26 @@ void scene_reset(void) {
+@@ -637,8 +705,27 @@ void scene_reset(void) {
  				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
  				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
  				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
@@ -157,7 +157,8 @@ index 7bcce62..648fb6e 100644
 +				// against what it drew before, not against the background depth
 +				if (active_write_fb->keep_depth) {
 +					unsigned int dw = VGL_ALIGN(active_write_fb->width, SCE_GXM_TILE_SIZEX), dh = VGL_ALIGN(active_write_fb->height, SCE_GXM_TILE_SIZEY);
-+					vgl_memset(active_write_fb->depthbuffer.depthData, 0x80, 4 * dw * dh); // (the mask update bit set, as STORE_DEPTH_STENCIL does)
++					unsigned int ns = msaa_mode == SCE_GXM_MULTISAMPLE_4X ? 4 : msaa_mode == SCE_GXM_MULTISAMPLE_2X ? 2 : 1; // (its samples: init_depth_stencil_buffer's)
++					vgl_memset(active_write_fb->depthbuffer.depthData, 0x80, 4 * dw * dh * ns); // (the mask update bit set, as STORE_DEPTH_STENCIL does)
 +					sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
 +					sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
 +				}
@@ -174,7 +175,7 @@ index 7bcce62..648fb6e 100644
  			// If a rendertarget is not bound to the in use framebuffer, we get one for it
  			if (!active_write_fb->target) {
  #ifdef HAVE_SHARED_RENDERTARGETS
-@@ -670,9 +756,10 @@ void scene_reset(void) {
+@@ -670,9 +757,10 @@ void scene_reset(void) {
  #else
  			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
  #endif
@@ -186,7 +187,7 @@ index 7bcce62..648fb6e 100644
  #ifdef LOG_ERRORS
  			if (r)
  				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on framebuffer 0x%08X.\n", __FILE__, __LINE__, get_gxm_error_literal(r), active_write_fb);
-@@ -992,6 +1079,19 @@ void glFlush(void) {
+@@ -992,6 +1080,19 @@ void glFlush(void) {
  	scene_reset();
  }
  

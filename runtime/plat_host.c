@@ -326,6 +326,48 @@ void plat_gl_present(int w, int h) {
         extern void rt_log(const char *fmt, ...);
         rt_log("shown %u: brightness %.1f", g_frame_count, (double)sum / ((w * h + 6) / 7) / 3.0);
     }
+    {   /* IW_SCREEN_GRID=step,n[,step,n]: as on the Vita (plat_vita.c), the screen's 32 x 18 grid of brightness, to
+           check tools/vita/gridblink.py against the PC's pictures */
+        static int gon = -1, gwin;
+        static unsigned gstep[2], gn[2];
+        extern volatile uint32_t g_task_steps, g_present_frame;
+        extern void rt_log(const char *fmt, ...);
+        if (gon < 0) {
+            const char *e = getenv("IW_SCREEN_GRID");
+            gon = e && sscanf(e, "%u,%u,%u,%u", &gstep[0], &gn[0], &gstep[1], &gn[1]) >= 2;
+            gwin = 0;
+        }
+        if (gon && gwin < 2 && gn[gwin] > 0 && g_task_steps >= gstep[gwin] && w == 960 && h == 544) {
+            static uint8_t *gp;
+            if (!gp) gp = malloc((size_t)w * h * 4);
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, gp);
+            static char gl[640];
+            static const char hx[] = "0123456789abcdef";
+            int o = 0;
+            for (int cy = 0; cy < 18; cy++) {
+                if (cy == 0 || cy == 9)
+                    o = snprintf(gl, sizeof gl, "grid %u %u %c ", (unsigned)g_present_frame, (unsigned)g_task_steps, cy ? 'b' : 'a');
+                for (int cx = 0; cx < 32; cx++) {
+                    uint32_t sum = 0;
+                    for (int sy = 0; sy < 4; sy++) {
+                        const uint8_t *row = gp + ((size_t)(h - 1 - (cy * 30 + 4 + sy * 7)) * w + cx * 30 + 4) * 4;
+                        for (int sx = 0; sx < 4; sx++) {
+                            const uint8_t *p = row + sx * 7 * 4;
+                            sum += (p[0] * 2 + p[1] * 5 + p[2]) >> 3;
+                        }
+                    }
+                    sum >>= 4;
+                    gl[o++] = hx[sum >> 4];
+                    gl[o++] = hx[sum & 15];
+                }
+                if (cy == 8 || cy == 17) {
+                    gl[o] = 0;
+                    rt_log("%s", gl);
+                }
+            }
+            if (--gn[gwin] == 0) gwin++;
+        }
+    }
     if (!dump)
         return;
     uint8_t *px = malloc((size_t)w * h * 4);

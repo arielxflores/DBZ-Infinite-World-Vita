@@ -234,10 +234,39 @@ uint64_t plat_time_us(void) {
 #include <psp2/display.h>
 volatile uint64_t g_plat_vblank_us;
 static volatile uint32_t s_vbl_n, s_vbl_min = ~0u, s_vbl_max;
+/* The clocks the game set (plat_init): back from the LiveArea (the PS button) or from the system's sleep the system
+   has its own clocks again, and the game ran on at 333 MHz (the BT3 port's "clocks set again"). Checked every two
+   seconds by the vertical blanks' thread, set again when they differ. */
+static volatile int s_clk_arm, s_clk_bus, s_clk_gpu, s_clk_xbar;
+static volatile uint32_t s_clk_again;
+static void clocks_check(void) {
+    if (!s_clk_arm)
+        return;
+    int a = scePowerGetArmClockFrequency(), b = scePowerGetBusClockFrequency(), g = scePowerGetGpuClockFrequency(),
+        x = scePowerGetGpuXbarClockFrequency();
+    if ((s_clk_arm > 0 && a != s_clk_arm) || (s_clk_bus > 0 && b != s_clk_bus) || (s_clk_gpu > 0 && g != s_clk_gpu) ||
+        (s_clk_xbar > 0 && x != s_clk_xbar)) {
+        if (s_clk_arm > 0) scePowerSetArmClockFrequency(s_clk_arm);
+        if (s_clk_bus > 0) scePowerSetBusClockFrequency(s_clk_bus);
+        if (s_clk_gpu > 0) scePowerSetGpuClockFrequency(s_clk_gpu);
+        if (s_clk_xbar > 0) scePowerSetGpuXbarClockFrequency(s_clk_xbar);
+        if (++s_clk_again <= 5 || s_clk_again % 100 == 0)   /* (the log not flooded if the system keeps refusing) */
+            rt_log("Vita: the clocks were ARM %d, bus %d, GPU %d, crossbar %d MHz (back from the LiveArea or sleep?): set again (%u times)",
+                   a, b, g, x, s_clk_again);
+    }
+}
 static void vsync_thread(void *arg) {
     (void)arg;
     for (;;) {
         sceDisplayWaitVblankStart();
+        if ((s_vbl_n & 127) == 64) {
+            clocks_check();
+            /* a film playing (the opening, the story's films) keeps the screen from dimming and the system from
+               its sleep, as a pad's buttons do; elsewhere the system's own timers, as in any game */
+            extern int movie_gl_fullscreen(void);
+            if (movie_gl_fullscreen())
+                sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+        }
         uint64_t t = sceKernelGetProcessTimeWide(), d = t - g_plat_vblank_us;
         __atomic_store_n(&s_time_base, t, __ATOMIC_RELAXED);
         if (g_plat_vblank_us && d < 1000000) {
@@ -512,9 +541,19 @@ int plat_gl_init(void) {
         vglUseCachedMem(GL_TRUE);
         rt_log("vitaGL: memory pools cached (IW_VGL_CACHED)");
     }
+    /* IW_MSAA=2 / 4 (a test): every render target multisampled (vitaGL's msaa mode is global: the frame, the
+       copies, the shadow maps; depth buffers 2 / 4 times the samples), the edges of the 3D smoothed as Killzone
+       Mercenary's at the screen's resolution; the GPU's cost and the memory to be seen (IW_GPU_PROF) */
+    SceGxmMultisampleMode msaa = SCE_GXM_MULTISAMPLE_NONE;
+    {
+        int m = getenv("IW_MSAA") ? atoi(getenv("IW_MSAA")) : 0;
+        if (m == 2) msaa = SCE_GXM_MULTISAMPLE_2X;
+        else if (m >= 4) msaa = SCE_GXM_MULTISAMPLE_4X;
+        if (m) rt_log("vitaGL: %dx multisampling (IW_MSAA)", m >= 4 ? 4 : 2);
+    }
     /* (as vglInitExtended, but leaving 16 MB of physically contiguous memory to the movie player's pictures) */
     GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 16 * 1024 * 1024,
-                                             SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, SCE_GXM_MULTISAMPLE_NONE);
+                                             SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, msaa);
     /* shaders compiled in glCompileShader (in pairs, as the back end does), so that a failure shows there with its
        log instead of inside glLinkProgram (the default, postponed mode, crashes linking a shader that failed) */
     vglSetSemanticBindingMode(VGL_MODE_SHADER_PAIR);
@@ -652,6 +691,53 @@ void plat_gl_present(int w, int h) {
     buf_set[b] = 1;
     s_swap_us[b] = rt_now_us();
     vglSwapBuffers(GL_FALSE);
+    {   /* IW_SCREEN_GRID=step,n[,step,n]: from that logic step on, n pictures each logged as the mean brightness of
+           a 32 x 18 grid of the screen (cells of 30 x 30, 16 samples each; a byte per cell in hex, two lines of 288):
+           tools/vita/gridblink.py finds the cells that flicker (a picture unlike both its neighbours, which are
+           alike), for the flickers the runner's captures (seconds apart) miss. The buffer read is three swaps old,
+           finished and shown, as IW_SCREEN_LOG's. */
+        static int gon = -1, gwin;
+        static uint32_t gstep[2], gn[2];
+        if (gon < 0) {
+            const char *e = getenv("IW_SCREEN_GRID");
+            unsigned s0 = 0, n0 = 0, s1 = 0, n1 = 0;
+            gon = e && sscanf(e, "%u,%u,%u,%u", &s0, &n0, &s1, &n1) >= 2;
+            gstep[0] = s0; gn[0] = n0; gstep[1] = s1; gn[1] = n1;
+            gwin = 0;
+            if (gon) rt_log("screen grid: %u pictures from step %u, %u from step %u", n0, s0, n1, s1);
+        }
+        extern volatile uint32_t g_task_steps;
+        unsigned gb = gxm_back_buffer_index & 7;
+        const uint32_t *gfb = (const uint32_t *)gxm_color_surfaces_addr[gb];
+        if (gon && gwin < 2 && gn[gwin] > 0 && g_task_steps >= gstep[gwin] && gfb && buf_set[gb]) {
+            static char gl[640];
+            const int stride = DISPLAY_STRIDE > 0 ? DISPLAY_STRIDE : 960;
+            static const char hx[] = "0123456789abcdef";
+            int o = 0;
+            for (int cy = 0; cy < 18; cy++) {
+                if (cy == 0 || cy == 9)   /* (two lines of 9 rows: rt_log's lines are at most 1 KB) */
+                    o = snprintf(gl, sizeof gl, "grid %u %u %c ", (unsigned)buf_frame[gb], (unsigned)g_task_steps, cy ? 'b' : 'a');
+                for (int cx = 0; cx < 32; cx++) {
+                    uint32_t sum = 0;
+                    for (int sy = 0; sy < 4; sy++) {
+                        const uint32_t *row = gfb + (size_t)(cy * 30 + 4 + sy * 7) * stride + cx * 30 + 4;
+                        for (int sx = 0; sx < 4; sx++) {
+                            uint32_t p = row[sx * 7];
+                            sum += ((p & 0xFF) * 2 + ((p >> 8) & 0xFF) * 5 + ((p >> 16) & 0xFF)) >> 3;
+                        }
+                    }
+                    sum >>= 4;
+                    gl[o++] = hx[sum >> 4];
+                    gl[o++] = hx[sum & 15];
+                }
+                if (cy == 8 || cy == 17) {
+                    gl[o] = 0;
+                    rt_log("%s", gl);
+                }
+            }
+            if (--gn[gwin] == 0) gwin++;
+        }
+    }
     if (left <= 0)
         return;
     unsigned nb = gxm_back_buffer_index & 7;
@@ -911,6 +997,8 @@ void plat_init(void) {
         const char *x = getenv("IW_XBAR_MHZ");
         int xbar = x ? atoi(x) : 166;
         int rx = xbar > 0 ? scePowerSetGpuXbarClockFrequency(xbar) : 0;
+        s_clk_bus = bus; s_clk_gpu = gpu; s_clk_xbar = xbar;
+        s_clk_arm = arm != 0 ? arm : -1;   /* (last: clocks_check starts once it is set) */
         rt_log("Vita: clocks set (%08x %08x %08x %08x): ARM %d MHz, bus %d MHz, GPU %d MHz, GPU crossbar %d MHz", (unsigned)ra, (unsigned)rb,
                (unsigned)rg, (unsigned)rx, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(),
                scePowerGetGpuXbarClockFrequency());
