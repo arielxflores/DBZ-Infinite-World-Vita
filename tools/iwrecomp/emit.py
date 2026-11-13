@@ -1264,6 +1264,11 @@ class Emitter:
                         changed = True
         self.sin = {a: frozenset(v) for a, v in sin.items()}
         self.sout = {a: frozenset(v) for a, v in sout.items()}
+        # (the saved registers each function stores in its own frame: it may change them in between, and hand c with
+        # the changed value to the code it calls; at its exits they are stored back, restored, for whoever reads c
+        # next - build 182's fix: Menu_DrawItemList's item count came back from Sprite_DrawEntry (0x1b7520) as a
+        # pointer, Dragon Mission's field pause empty and hung; lost with the source in the container's loss)
+        self.saved = {a: frozenset(v[2]) for a, v in local.items()}
         self.stats['cs: functions reading saved registers'] = sum(1 for v in sin.values() if v)
         self.stats['cs: functions changing saved registers'] = sum(1 for v in sout.values() if v)
         self.stats['cs: rounds'] = rounds
@@ -1375,6 +1380,7 @@ class Emitter:
         start, end = fn.start, fn.end
         insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn, record=True)
         sout_f = self.sout.get(start, frozenset())
+        saved_f = getattr(self, 'saved', {}).get(start, frozenset())
         node_set = set(nodes)
         # registers
         used = set()
@@ -1493,8 +1499,9 @@ class Emitter:
 
         def nocs(regs):
             """what to store when leaving the function or handing c to code that does not read s0-s7 / fp / ra:
-            the caller-saved registers, and the callee-saved ones this function may change for its caller"""
-            return {x for x in regs if x not in CS or x in sout_f}
+            the caller-saved registers, the callee-saved ones this function may change for its caller, and those it
+            saves and restores itself (c may hold a value of them it handed on in between)"""
+            return {x for x in regs if x not in CS or x in sout_f or x in saved_f}
 
         def call_store(t, regs):
             """what to store before calling guest function t"""

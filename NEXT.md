@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 189.
+Updated 2026-11-13, build 190.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,28 @@ Updated 2026-11-13, build 189.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 190 (2026-11-13): Dragon Mission's field pause again; the Square prompt smaller
+
+iw-vita-190c.vpk (md5 717aa747), iw-vita-190p.vpk (IW_PLAY, md5 23362a62), iw-vita-190m.vpk (+ 4x multisampling, md5
+3fd457ee), APP_VER 01.90.
+Rounds r190a-k = r189a-k on 190c (r189 superseded).
+
+- The user (189p): the quick menu (several times, the LiveArea and back) and the fight's music fine. Still no text
+  on Dragon Mission's third-person pause; "some rendering issues" in those fields (asked what they look like).
+- The pause: build 182's recompiler fix (emit.py: the saved registers a function stores in its own frame stored
+  back at its exits too) was lost with the source: the recovered emit.py's nocs had only sout_f. The host, the
+  first mission's field, Start (seq_dmpause2: +1300 after the field's task): the game hung at once in 0x287640
+  (read16 at unmapped addresses, millions of lines). Back now (self.saved from analyze_cs, nocs takes saved_f); all
+  96 code files generated again; the host: the pause with "Pause / Continue Mission / Invert Vertical Camera
+  Controls OFF / Invert Horizontal ... / Retry Mission / Map / Main Menu". The PGO profile is 183's (the stores at
+  exits leave the control flow, which the profile's hashes are of, as it was: code_052.c with
+  -Wprofile-instr-out-of-date, 3 of 228 functions mismatched; code_010.c none).
+- The fights' quick-time prompt (the user: "make the square button prompt and yellow clash shape smaller, as
+  Tenkaichi 3 shows them"): gs_gles.c prompt_shrink: sprites from the HUD picture tex_patch.c knows (Slot.patched),
+  from its stick cells (rows 0-95: the Square button) or the star below them (the yellow shape), drawn at 0.65 of
+  their size about their own centres (the button stays on the star's middle). IW_PROMPT_SCALE=n (1: as the game).
+  Host IW_TEST_LEVER=9500,1: both corners' prompts smaller, in their corners.
 
 ## Build 189 (2026-11-13): "Controls" everywhere it said "Controller"; the GS thread below the shell
 

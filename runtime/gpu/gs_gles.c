@@ -1514,6 +1514,39 @@ static float pad_shift(float x0) {
     return t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
 }
 
+/* The fights' quick-time prompt (the user, 189p: "make the square button prompt and yellow clash shape smaller, as
+   Tenkaichi 3 shows its prompts"): the Square button (tex_patch.c, in the stick's cells of the HUD picture) and the
+   yellow star behind it, both sprites from that picture (Slot.patched), drawn smaller about their own centres (the
+   button sits on the star's centre, so they stay one shape). IW_PROMPT_SCALE (default 0.65; 1: as the game draws
+   them). Only those parts of the picture: the cells (rows 0-95) and the star below them (PROMPT_STAR). */
+#define PROMPT_STAR_X0 0.0f
+#define PROMPT_STAR_X1 128.0f
+#define PROMPT_STAR_Y0 96.0f
+#define PROMPT_STAR_Y1 176.0f
+static float s_prompt_scale = -1.0f;
+volatile uint32_t g_prompt_shrunk;
+static void prompt_shrink(V *q, float tw, float th) {
+    if (s_prompt_scale < 0.0f) {
+        const char *e = getenv("IW_PROMPT_SCALE");
+        s_prompt_scale = e ? (float)atof(e) : 0.65f;
+        if (s_prompt_scale <= 0.0f || s_prompt_scale > 2.0f) s_prompt_scale = 1.0f;
+        rt_log("GPU: the fights' Square prompt and its star drawn at %.2f of their size (IW_PROMPT_SCALE)", s_prompt_scale);
+    }
+    if (s_prompt_scale == 1.0f)
+        return;
+    const float uc = 0.5f * (q[0].s + q[2].s) * tw, vc = 0.5f * (q[0].t + q[2].t) * th;   /* (the texels' middle) */
+    const int cell = vc < 96.0f && uc < 240.0f;
+    const int star = uc >= PROMPT_STAR_X0 && uc < PROMPT_STAR_X1 && vc >= PROMPT_STAR_Y0 && vc < PROMPT_STAR_Y1;
+    if (!cell && !star)
+        return;
+    const float cx = 0.5f * (q[0].x + q[2].x), cy = 0.5f * (q[0].y + q[2].y), k = s_prompt_scale;
+    for (int j = 0; j < 6; j++) {
+        q[j].x = cx + (q[j].x - cx) * k;
+        q[j].y = cy + (q[j].y - cy) * k;
+    }
+    g_prompt_shrunk++;
+}
+
 /* The game's motion blur: the picture shown last (the display buffer, 000, at TBP 0) laid over the new one with alpha,
    a sprite over the whole frame into the draw buffer (070), blended ((Cs - Cd) * As + Cd), its alpha as strong as
    it wants the trail (the story's fields: from 0x80, the last picture whole, fading out over ten seconds as a mission
@@ -1691,6 +1724,8 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
                 }
             }
         }
+        if (ti >= 0 && s_slots[ti].patched)
+            prompt_shrink(q, tw, th);
         if (ti != -1) {
             put_box(q, 6, &dc);   /* (its edge texels sampled at their centres: no line of the next one along an edge) */
             if (ti >= 0 && s_slots[ti].vita) {   /* (moved inside its box: past its edges, the edges' empty texels) */
