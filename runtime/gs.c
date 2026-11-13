@@ -638,6 +638,134 @@ static void gs_thread(void *arg) {
     }
 }
 
+/* ---- the VU worker: the homogeneous fast path's vertices on another core (render's, core 0, which the render
+   thread leaves mostly idle: it waits for the GPU). The draw thread works each batch's checks, registers and closing
+   stores out at once (gs_vu1.c's hfp_post, the generated vk_ functions), keeps the batch's room in the GS thread's
+   stream and goes on with the VIF data; the worker fills the room (vl_) and marks the block ready, which the GS
+   thread waits for when it gets there. VU memory the vertices read or write is not unpacked into until they are
+   done (vu_wk_conflict); anything else that runs VU code or reads its memory waits for all of them (vu_wk_drain).
+   IW_VU_WORKER=0: off (the draw thread does it all, as before). ---- */
+#include "vu1_state.h"
+#define WK_N 8
+static VuJob s_wk[WK_N];
+static volatile uint32_t s_wk_head, s_wk_tail;   /* jobs posted / done, counting on */
+static volatile int s_wk_sleeping;
+static PlatMutex *s_wk_mx;
+static PlatCond *s_wk_cv;
+static int s_wk_on = -1;
+int g_vu_wk_mode = 1;   /* IW_VU_WORKER: 0 off, 1 on, 2 on and off by perf report period (the Vita's default for now) */
+volatile int g_vu_wk_active = 1;
+volatile uint8_t g_vu_where;                    /* the worker: 1 at work (the profiler thread samples it) */
+volatile uint32_t g_wk_jobs;
+volatile uint64_t g_wk_wait_us[3];               /* the draw thread waiting for the worker: ring full, an unpack
+                                                    over a job's memory, other VU work (vu_wk_drain) */
+volatile uint32_t g_wk_wakes;                    /* jobs posted to a sleeping worker */
+static inline void cpu_relax(void) {
+#if defined(__arm__)
+    __asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause");
+#endif
+}
+static void vu_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        uint32_t t = s_wk_tail;
+        if (__atomic_load_n(&s_wk_head, __ATOMIC_ACQUIRE) == t) {
+            g_vu_where = 0;
+            /* (a while spinning: in a fight the next batch comes within microseconds, and waking a sleeping thread
+               on another core takes longer than that; but not while the render thread, on this core and below the
+               worker, has a list to draw: it gets the core between batches then) */
+            extern int GsGpu_RenderPending(void);
+            for (int spin = 0; __atomic_load_n(&s_wk_head, __ATOMIC_ACQUIRE) == t;) {
+                if (++spin < 3000 && !((spin & 63) == 1 && GsGpu_RenderPending())) { cpu_relax(); continue; }
+                plat_mutex_lock(s_wk_mx);
+                __atomic_store_n(&s_wk_sleeping, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&s_wk_head, __ATOMIC_SEQ_CST) == t)
+                    plat_cond_timedwait_us(s_wk_cv, s_wk_mx, 5000);
+                __atomic_store_n(&s_wk_sleeping, 0, __ATOMIC_SEQ_CST);
+                plat_mutex_unlock(s_wk_mx);
+                spin = 0;
+            }
+        }
+        g_vu_where = 1;
+        VuJob *j = &s_wk[t % WK_N];
+        j->loop(j, j->out);
+        __atomic_store_n(j->ready, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_wk_tail, t + 1, __ATOMIC_RELEASE);
+        g_wk_jobs++;
+    }
+}
+static int wk_on(void) {
+    if (s_wk_on < 0) {
+        const char *e = getenv("IW_VU_WORKER");
+#ifdef PLATFORM_VITA
+        g_vu_wk_mode = e ? atoi(e) : 2;
+#else
+        g_vu_wk_mode = e ? atoi(e) : 1;
+#endif
+        s_wk_on = g_gs_split && g_vu_wk_mode != 0 && !getenv("IW_VU_NATIVE_CHECK");
+        if (s_wk_on) {
+            s_wk_mx = plat_mutex_create();
+            s_wk_cv = plat_cond_create();
+            plat_thread_create("vu", vu_worker, NULL, 256, 0);
+        }
+        rt_log("VU1: the fast path's vertices %s", !s_wk_on ? "on the draw thread" : g_vu_wk_mode == 2 ?
+               "on a worker thread (core 0) and on the draw thread by turns (IW_VU_WORKER=2)" : "on a worker thread (core 0)");
+    }
+    return s_wk_on;
+}
+static void wk_wait_tail(uint32_t upto, int why) {   /* until the jobs before `upto` are done */
+    if ((int32_t)(__atomic_load_n(&s_wk_tail, __ATOMIC_ACQUIRE) - upto) >= 0)
+        return;
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_WAIT_;
+    uint64_t t0 = rt_now_us();
+    while ((int32_t)(__atomic_load_n(&s_wk_tail, __ATOMIC_ACQUIRE) - upto) < 0)
+        cpu_relax();
+    g_wk_wait_us[why] += rt_now_us() - t0;
+    g_draw_where = w;
+}
+/* the next job's slot (waiting for one), or NULL when the worker is off */
+VuJob *vu_wk_slot(void) {
+    if (!wk_on() || !g_vu_wk_active)
+        return NULL;
+    wk_wait_tail(s_wk_head - WK_N + 1, 0);
+    return &s_wk[s_wk_head % WK_N];
+}
+/* the slot filled: to the worker */
+void vu_wk_publish(void) {
+    __atomic_store_n(&s_wk_head, s_wk_head + 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_wk_sleeping, __ATOMIC_SEQ_CST)) {
+        g_wk_wakes++;
+        plat_mutex_lock(s_wk_mx);
+        plat_cond_signal(s_wk_cv);
+        plat_mutex_unlock(s_wk_mx);
+    }
+}
+/* until every job is done */
+void vu_wk_drain(void) {
+    if (s_wk_on > 0)
+        wk_wait_tail(s_wk_head, 2);
+}
+/* VU memory [lo, lo + len) (quadwords, wrapping at 1024) about to be written: the jobs that read or write it done */
+void vu_wk_conflict(uint32_t lo, uint32_t len) {
+    if (s_wk_on <= 0)
+        return;
+    uint32_t h = s_wk_head;
+    if (len >= 1024) { wk_wait_tail(h, 1); return; }
+    lo &= 0x3FF;
+    for (uint32_t i = __atomic_load_n(&s_wk_tail, __ATOMIC_ACQUIRE); (int32_t)(h - i) > 0; i++) {
+        const VuJob *j = &s_wk[i % WK_N];
+        /* (a job's range never wraps: vk_ makes sure; the written one may) */
+        uint32_t a0 = lo, a1 = lo + len, b0 = j->top, b1 = j->top + j->lend;
+        int hit = (a0 < b1 && b0 < a1) || (a1 > 1024 && b0 < a1 - 1024);
+        if (hit) {
+            wk_wait_tail(i + 1, 1);
+        }
+    }
+}
+
 /* ---- frame skip: when the draw or the GS thread is a whole frame behind the game, the next frame is not drawn
    (its vertex programs are not run, its primitives not drawn; uploads, registers and VU memory are kept up), so
    the game keeps its speed and the picture rate drops instead. At most IW_FRAMESKIP frames in a row (Vita: 2,

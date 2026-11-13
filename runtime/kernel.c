@@ -1375,17 +1375,18 @@ static void fnprof_report(uint32_t total, uint32_t other) {
     (void)other;
 }
 /* where the GS and draw threads were at each sample (gs_internal.h's GSW_* / DRW_*), reported with the game's */
-extern volatile uint8_t g_gs_where, g_draw_where;
-static uint32_t s_gsw[16], s_drw[16];
+extern volatile uint8_t g_gs_where, g_draw_where, g_vu_where;
+static uint32_t s_gsw[16], s_drw[16], s_vuw[2];
 static void where_report(void) {
     static const char *gn[] = {"waiting", "GIF", "homogeneous blocks", "packed vertices", "draw states", "textures",
-                               "uploads", "deferred uploads written", "waiting for the render thread"};
+                               "uploads", "deferred uploads written", "waiting for the render thread",
+                               "waiting for the VU worker"};
     static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 programs", "program uploads", "GIF copies",
                                "waiting for the GS thread"};
     char buf[600];
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;
-        int n = t ? 7 : 9;
+        int n = t ? 7 : 10;
         for (int i = 0; i < 16; i++) sum += c[i];
         if (!sum) continue;
         int o = snprintf(buf, sizeof buf, "%s thread, sampled:", t ? "draw" : "gs");
@@ -1395,6 +1396,24 @@ static void where_report(void) {
         rt_log("%s", buf);
         memset(c, 0, 16 * sizeof *c);
     }
+    if (s_vuw[1]) {
+        extern volatile uint32_t g_wk_jobs, g_wk_wakes;
+        extern volatile uint64_t g_wk_wait_us[3];
+        static uint32_t j0, k0;
+        static uint64_t w0[3];
+        double w[3];
+        for (int i = 0; i < 3; i++) {
+            w[i] = (double)(g_wk_wait_us[i] - w0[i]) / 1000.0;
+            w0[i] = g_wk_wait_us[i];
+        }
+        rt_log("vu worker thread, sampled: at work %.0f%% (%u batches, %u of them woke it; the draw thread waited for it "
+               "%.0f ms: ring full %.0f, unpacks over its memory %.0f, other VU work %.0f)",
+               s_vuw[1] * 100.0 / (s_vuw[0] + s_vuw[1]), g_wk_jobs - j0, g_wk_wakes - k0, w[0] + w[1] + w[2], w[0], w[1],
+               w[2]);
+        j0 = g_wk_jobs;
+        k0 = g_wk_wakes;
+    }
+    s_vuw[0] = s_vuw[1] = 0;
 }
 static void fnprof_thread(void *arg) {
     (void)arg;
@@ -1406,6 +1425,7 @@ static void fnprof_thread(void *arg) {
         total++;
         s_gsw[g_gs_where & 15]++;
         s_drw[g_draw_where & 15]++;
+        s_vuw[g_vu_where & 1]++;
         int cur = s_current;
         if (cur && g_perf_where == PERF_GAME) {
             uint32_t a = s_threads[cur].cpu.fn;

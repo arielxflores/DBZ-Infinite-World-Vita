@@ -59,7 +59,7 @@ static int core3_ok(void) {
 }
 
 static int role_mask(const char *name) {
-    if (!strcmp(name, "render"))
+    if (!strcmp(name, "render") || !strcmp(name, "vu"))
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
@@ -102,7 +102,9 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : role_mask(name);
     /* the timer must get the CPU even while guest code spins in a polling loop: it runs at a higher priority
        (a smaller number) than the guest threads (160, as the main thread) */
-    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : 160;
+    /* (the VU worker above the render thread on their core: render mostly waits for the GPU, and a batch the
+       worker has started holds up the GS thread until it is done) */
+    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : 160;
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);

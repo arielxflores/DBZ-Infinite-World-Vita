@@ -22,6 +22,10 @@ int rt_log_once(const char *key, const char *fmt, ...);
 
 #include "vu1_state.h"
 #include "hv_block.h"
+VuJob *vu_wk_slot(void);
+void vu_wk_publish(void);
+void vu_wk_drain(void);
+void vu_wk_conflict(uint32_t lo, uint32_t len);
 
 VuState gVu1;
 #define vu gVu1
@@ -29,6 +33,7 @@ VuState gVu1;
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
 void GsVu1_StateKeep(int restore) {
     static unsigned char *kept;
+    vu_wk_drain();
     if (!restore) {
         if (kept == NULL) {
             kept = malloc(sizeof(vu));
@@ -327,6 +332,7 @@ static int rec_call(uint32_t pc) {
 static unsigned sUploads, sUploadsSame;
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t i;
+    vu_wk_drain();   /* (as the VIF's MPG waits for the program to end) */
     /* (the same words as micro memory has already, as the game sends its programs again and again: nothing to
        look up again) */
     sUploads++;
@@ -369,6 +375,12 @@ static uint64_t sUnpackUs;
 static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
 void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
     static unsigned n;
+    {   /* (the quadwords it writes, generously: not where a batch on the worker reads or writes) */
+        uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), nv = num ? num : 256;
+        uint32_t cl = vu.cl ? vu.cl : 1, wl = vu.wl ? vu.wl : 1;
+        uint32_t len = cl > wl ? (nv + wl - 1) / wl * cl : nv;
+        vu_wk_conflict(addr, len + 1);
+    }
 #ifndef PLATFORM_VITA
     {   /* IW_UNPACK_STATS: the unpacks by format, mask, mode, CL / WL (host) */
         static int on = -1;
@@ -1130,6 +1142,9 @@ static int hfp_on(void) {
     }
     return g_vu_hfp;
 }
+/* the VU worker (gs.c) */
+static unsigned sHfpPosted;
+
 /* the batch through its fast path: its vertices into the GS thread's stream as a block, then what its packet has
    after them (the program's closing tags); 1 done, 0 not (nothing changed) */
 static int hfp_call(const VuNativeProg *np) {
@@ -1149,7 +1164,7 @@ static int hfp_call(const VuNativeProg *np) {
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
     memcpy(d + 16, &vu.mem[ka * 16], 16);
-    uint32_t hdr[4] = {n, data / 16, flags, 0};
+    uint32_t hdr[4] = {n, data / 16, flags, 1};   /* (1: the vertices are there) */
     memcpy(d + 32, hdr, 16);
     gs_stage_commit_bytes(48 + data);
     uint64_t lo;
@@ -1160,6 +1175,102 @@ static int hfp_call(const VuNativeProg *np) {
         GsVu1_Kick(ka + 1 + n * nreg);
     }
     sHfpCalls++;
+    vu.pc = r & 0x7FF;
+    return 1;
+}
+
+/* the same with the vertices left to the VU worker: 1 posted, 0 the batch is the fast path's but not the
+   worker's (hfp_call takes it), -1 not the fast path's at all (nothing changed either way) */
+static int hfp_post(const VuNativeProg *np) {
+    VuJob *j = vu_wk_slot();
+    if (!j)
+        return 0;
+#ifndef PLATFORM_VITA
+    {   /* IW_VU_SPLIT_CHECK=1 (PC): vk_ then vl_ against vh_ from the same state: the same vertices, memory and
+           registers (the state put back after) */
+        static int chk = -1;
+        if (chk < 0) chk = getenv("IW_VU_SPLIT_CHECK") != NULL;
+        if (chk) {
+            vu_wk_drain();   /* (the jobs posted would change memory under the copies) */
+            static VuState before, afterh;
+            static uint8_t bh[96 * 36 + 1024], bl[96 * 36 + 1024];
+            static unsigned nchk, nbad;
+            memcpy(&before, &vu, sizeof vu);
+            memset(bh, 0, sizeof bh);
+            memset(bl, 0, sizeof bl);
+            uint32_t rh = np->hfn(bh);
+            memcpy(&afterh, &vu, sizeof vu);
+            memcpy(&vu, &before, sizeof vu);
+            VuJob jj;
+            uint32_t rk = np->kfn(&jj);
+            const char *what = NULL;
+            if (rk == 0xFFFFFFFFu) {
+                /* (not the worker's: nothing may have changed) */
+                if (memcmp(&vu, &before, sizeof vu)) what = "state changed by a refused split";
+            } else if ((rk == 0) != (rh == 0)) {
+                what = "taken by one and not the other";
+            } else if (rk) {
+                jj.loop(&jj, bl);
+                uint32_t n = jj.n, flags = hv_flags(rk);
+                if (rk != rh) what = "return value";
+                else if (memcmp(bh, bl, hv_bytes(n, flags))) what = "vertices";
+                else if (memcmp(afterh.mem, vu.mem, sizeof vu.mem)) what = "memory";
+                else if (memcmp(afterh.vf, vu.vf, sizeof vu.vf) || memcmp(afterh.vi, vu.vi, sizeof vu.vi) ||
+                         memcmp(&afterh.acc, &vu.acc, sizeof vu.acc)) what = "registers";
+            }
+            nchk++;
+            if (what) {
+                nbad++;
+                char key[96];
+                snprintf(key, sizeof key, "splitchk_%016llx_%u_%s", (unsigned long long)np->hash, np->entry, what);
+                int at = -1;
+                for (int q = 0; q < 1024 && !strcmp(what, "memory"); q++)
+                    if (memcmp(&afterh.mem[q * 16], &vu.mem[q * 16], 16)) { at = q; break; }
+                uint32_t a[4] = {0}, b[4] = {0}, o[4] = {0};
+                if (at >= 0) { memcpy(a, &afterh.mem[at * 16], 16); memcpy(b, &vu.mem[at * 16], 16); memcpy(o, &before.mem[at * 16], 16); }
+                rt_log_once(key, "VU1 split check: %016llx entry %u: %s differs (n %u, top %u, lend %u, span %u): at %d (top+%d) whole %08x %08x %08x %08x split %08x %08x %08x %08x before %08x %08x %08x %08x",
+                            (unsigned long long)np->hash, np->entry, what, jj.n, jj.top, jj.lend, jj.span, at, at - (int)jj.top,
+                            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], o[0], o[1], o[2], o[3]);
+            }
+            if (nchk % 20000 == 0)
+                rt_log("VU1 split check: %u batches, %u differed", nchk, nbad);
+            memcpy(&vu, &before, sizeof vu);
+        }
+    }
+#endif
+    {   /* (what vk_ reads and writes, generously: not where a batch on the worker is; its count read only then) */
+        uint32_t top = vu.top & 0x3FF, n;
+        vu_wk_conflict(top, 1);
+        memcpy(&n, &vu.mem[top * 16 + 4], 4);
+        n &= 0xFFFF;
+        vu_wk_conflict(top, n > 96 ? 1024 : 4 * n + 260);
+    }
+    uint32_t r = np->kfn(j);
+    if (r == 0)
+        return -1;
+    if (r == 0xFFFFFFFFu)
+        return 0;
+    uint32_t top = j->top, n = j->n, flags = hv_flags(r), data = hv_bytes(n, flags);
+    uint32_t ka = (top + np->hkick) & 0x3FF;
+    uint8_t *d = gs_stage_reserve(48 + data);
+    static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
+    memcpy(d, magic, 16);
+    memcpy(d + 16, &vu.mem[ka * 16], 16);   /* (the tag: vk_ stored it) */
+    uint32_t hdr[4] = {n, data / 16, flags, 0};   /* (0: not yet; the worker sets it) */
+    memcpy(d + 32, hdr, 16);
+    j->out = d + 48;
+    j->ready = (uint32_t *)(d + 44);
+    gs_stage_commit_bytes(48 + data);
+    vu_wk_publish();
+    uint64_t lo;
+    memcpy(&lo, &vu.mem[ka * 16], 8);
+    if (!((lo >> 15) & 1)) {
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        GsVu1_Kick(ka + 1 + n * nreg);   /* (beyond what the worker reads and writes: vk_ made sure) */
+    }
+    sHfpCalls++;
+    sHfpPosted++;
     vu.pc = r & 0x7FF;
     return 1;
 }
@@ -1258,13 +1369,25 @@ static int nat_call(uint32_t pc) {
 #ifndef PLATFORM_VITA
     static unsigned hfp_took[256];
 #endif
-    if (np->hfn && hfp_on() && hfp_call(np)) {
-        sNatCalls++;
+    if (np->hfn && hfp_on()) {
+        int p = np->kfn ? hfp_post(np) : 0;
+        if (p > 0) {
+            sNatCalls++;
 #ifndef PLATFORM_VITA
-        hfp_took[i & 255]++;
+            hfp_took[i & 255]++;
 #endif
-        return 1;
+            return 1;
+        }
+        vu_wk_drain();   /* (what follows runs here, on VU memory the worker may still use) */
+        if (p == 0 && hfp_call(np)) {
+            sNatCalls++;
+#ifndef PLATFORM_VITA
+            hfp_took[i & 255]++;
+#endif
+            return 1;
+        }
     }
+    vu_wk_drain();
     uint32_t r = np->fn();
 #ifndef PLATFORM_VITA
     {   /* IW_VU_NATIVE_STATS: which batch entries fall back how often */
@@ -1436,6 +1559,7 @@ void GsVu1_Call(int addr) {
                 g_perf_where = was;
             return;
         }
+        vu_wk_drain();
         int r = rec_call(addr < 0 ? vu.pc : (uint32_t)addr);
         if (r == 0) {
             run(addr < 0 ? vu.pc : (uint32_t)addr);
@@ -1479,9 +1603,15 @@ int GsVu1_Report(char *buf, int n, double secs) {
         g_vu_soa = !g_vu_soa;
     if (sHfpMode == 2)
         g_vu_hfp = !g_vu_hfp;
-    static unsigned hf0;
-    unsigned hfc = sHfpCalls - hf0;
+    extern int g_vu_wk_mode;
+    extern volatile int g_vu_wk_active;
+    int wk_was = g_vu_wk_active;
+    if (g_vu_wk_mode == 2)
+        g_vu_wk_active = !g_vu_wk_active;   /* (the jobs posted finish as they are; the next batches go the other way) */
+    static unsigned hf0, hp0;
+    unsigned hfc = sHfpCalls - hf0, hpc = sHfpPosted - hp0;
     hf0 = sHfpCalls;
+    hp0 = sHfpPosted;
     static uint64_t un0;
     double unms = (double)(sUnpackUs - un0) / 1000.0 / secs;
     un0 = sUnpackUs;
@@ -1499,8 +1629,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
     if (!total)
         return 0;
     static unsigned up0, us0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s; VIF1 data %s; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
-                       unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs,
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
+                       unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs, hpc / secs, wk_was ? "" : " (off this period)",
                        dma_was ? "by reference" : "copied", (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
     up0 = sUploads; us0 = sUploadsSame;
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {

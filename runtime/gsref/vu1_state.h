@@ -101,6 +101,18 @@ typedef struct VuRecProg {
 extern const VuRecProg gVu1Rec[];
 extern const int gVu1RecCount;
 
+/* a homogeneous fast path batch split in two (tools/vu/vuhfp.py): its checks, the registers and the stores after
+   its vertices (vk_: on the draw thread, at once) and its vertices (vl_: on the VU worker thread, later, from the
+   registers and constants as they were, into the GS thread's stream where the block's room was kept) */
+typedef struct VuJob {
+    uint32_t top, n, span, lend;        /* lend: the quadwords from top the vertices read and write */
+    uint32_t (*loop)(const struct VuJob *j, uint8_t *out);
+    uint8_t *out;                       /* where the vertices go (the block's room in the GS thread's stream) */
+    uint32_t *ready;                    /* set to 1 when they are there (the block's header) */
+    uint32_t pad;
+    float r[32][4] __attribute__((aligned(16)));   /* the registers and constants the vertices read */
+} VuJob;
+
 /* native batch loops (gen-usa/vu1_native.c, tools/vu/vunative.py): a program's MSCNT continuation at `entry`
    without the VU's pipelining; returns the next pc, or 0 when the batch is left to the compiled program */
 typedef struct VuNativeProg {
@@ -112,6 +124,9 @@ typedef struct VuNativeProg {
     uint32_t (*hfn)(uint8_t *out);   /* the homogeneous fast path (tools/vu/vuhfp.py), or NULL: the vertices for the
                                         GS thread (36 bytes each) at out; returns the next pc, or 0 */
     uint32_t hkick;                  /* where (from TOP) the batch kicks its packet */
+    uint32_t (*kfn)(VuJob *j);       /* the fast path split for the VU worker (VuJob), or NULL: 0 when the fast
+                                        path does not take the batch, 0xFFFFFFFF when only hfn may (nothing changed
+                                        either way), else what hfn returns, the job filled in */
 } VuNativeProg;
 extern const VuNativeProg gVu1Native[];
 

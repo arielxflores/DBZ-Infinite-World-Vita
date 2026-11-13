@@ -266,6 +266,9 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         p = pos_of(form)
         stsrc[kv] = st_undivided(vn, stn[0], p) if stn and p is not None else None
     stu = all(v is not None for v in stsrc.values())
+    OTHERS = set()
+    for kind, kv, r in plan:
+        OTHERS |= set(roles(vn, bA, slots, kv, kc)[1])
     bodies = []
     for kind, kv, r in plan:
         gn = vn.Gen(N, kx(kind, kv, r), kv, {}, set())
@@ -410,88 +413,149 @@ def emit_hfp(vn, h, entry, g, suffix=''):
     for (c, t, nn), v in g['fixed']:
         if t and c == kc and nn == 0:
             tv = gt.ex(v)
-    L = []
-    w = L.append
-    w('static uint32_t %s(uint8_t *out) {' % name)
-    w('    uint32_t top = gVu1.top & 0x3FFu;')
-    w('    uint32_t n = ld32(VUMEM(top) + 4) & 0xFFFFu;')
-    # (the native loop wants a whole period twice over, its clipping decisions read the vertices before; the fast
-    # path only each vertex's own values: the first vertices and the last ones are enough)
-    w('    if (n < %d || n > 96) return 0;' % max(front + back, 1))
-    for rgn in sorted(REGS):
-        if rgn.startswith('V'): w('    const v4sf R_%s = LDQ((const uint8_t *)&gVu1.vf[%s]);' % (rgn, rgn[1:]))
-        elif rgn.startswith('i'): w('    const uint32_t R_%s = gVu1.vi[%s];' % (rgn, rgn[1:]))
-        elif rgn == 'ACC': w('    const v4sf R_ACC = LDQ((const uint8_t *)&gVu1.acc);')
-        elif rgn == 'I': w('    const float R_I = gVu1.i;')
-        elif rgn == 'Q': w('    const float R_Q = gVu1.qReady ? gVu1.qPending : gVu1.q;')
-        elif rgn == 'CH': w('    const uint32_t R_CH = gVu1.clipLatest;')
-        elif rgn == 'MAC': w('    const uint32_t R_MAC = gVu1.mac;')
-    for c in sorted(CONSTS):
-        w('    const v4sf M%d = LDQ(VUMEM(%d));' % (c, c))
-    for r_, v in g['assume'].items():
-        w('    if (gVu1.vi[%d] != %d) return 0;' % (r_, v))
-    for l in pre_lines:
-        w('    ' + l)
-    ends = ['%d + %d * n' % (b, vn.OS) for b in slots] + ['%d + %d * n' % (1 + vn.IS, vn.IS)]
-    ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
-    w('    uint32_t span = 0;')
-    w('    {')
-    for e in ends:
-        w('        if (%s > span) span = %s;' % (e, e))
-    for c in sorted(CONSTS):
-        w('        if (((%du - top) & 0x3FFu) < span) return 0;' % c)
-    for (c, t, nn), _ in g['fixed']:
-        if not t:
-            w('        if (((%du - top) & 0x3FFu) < span) return 0;' % c)
-    w('    }')
-    if soa:
-        w('    uint8_t *const vb = gVu1.mem + 16u * top;')
-        w('    (void)vb;')
-    for l in gt.lines:
-        w('    ' + l)
-    w('    if (!hv_tag_ok(%s, n, 0x%xu)) return 0;' % (tv, layout))
-    i = 0
-    while i < len(bodies):
-        kind, lines = bodies[i]
-        if kind == 'loop':
-            body = []
-            while i < len(bodies) and bodies[i][0] == 'loop':
-                body.append(bodies[i][1])
-                i += 1
-            w('    {')
-            w('    uint32_t k = %d;' % front)
-            if soa:
-                w('    {')
-                for l in soa[0]: w('    ' + l)
-                w('    if (g_vu_soa && top + span <= 1024u)')
-                w('    for (; k + %d <= n - %d; k += %d) {' % (4 * P, back, 4 * P))
-                for l in soa[1]: w('        ' + l)
-                w('    }')
-                w('    }')
-            w('    for (; k + %d <= n - %d; k += %d) {' % (P, back, P))
-            for b_ in body:
-                w('        {')
-                for l in b_: w('            ' + l)
-                w('        }')
-            w('    }')
-            for r_ in range(P - 1):
-                w('    if (k + %d < n - %d) {' % (r_, back))
-                for l in body[r_]: w('        ' + l)
-                w('    }')
-            w('    }')
-            continue
+    def regs_load(w):
+        for rgn in sorted(REGS):
+            if rgn.startswith('V'): w('    const v4sf R_%s = LDQ((const uint8_t *)&gVu1.vf[%s]);' % (rgn, rgn[1:]))
+            elif rgn.startswith('i'): w('    const uint32_t R_%s = gVu1.vi[%s];' % (rgn, rgn[1:]))
+            elif rgn == 'ACC': w('    const v4sf R_ACC = LDQ((const uint8_t *)&gVu1.acc);')
+            elif rgn == 'I': w('    const float R_I = gVu1.i;')
+            elif rgn == 'Q': w('    const float R_Q = gVu1.qReady ? gVu1.qPending : gVu1.q;')
+            elif rgn == 'CH': w('    const uint32_t R_CH = gVu1.clipLatest;')
+            elif rgn == 'MAC': w('    const uint32_t R_MAC = gVu1.mac;')
+        for c in sorted(CONSTS):
+            w('    const v4sf M%d = LDQ(VUMEM(%d));' % (c, c))
+    def prologue(w):
+        w('    uint32_t top = gVu1.top & 0x3FFu;')
+        w('    uint32_t n = ld32(VUMEM(top) + 4) & 0xFFFFu;')
+        # (the native loop wants a whole period twice over, its clipping decisions read the vertices before; the fast
+        # path only each vertex's own values: the first vertices and the last ones are enough)
+        w('    if (n < %d || n > 96) return 0;' % max(front + back, 1))
+        regs_load(w)
+        for r_, v in g['assume'].items():
+            w('    if (gVu1.vi[%d] != %d) return 0;' % (r_, v))
+        for l in pre_lines:
+            w('    ' + l)
+        ends = ['%d + %d * n' % (b, vn.OS) for b in slots] + ['%d + %d * n' % (1 + vn.IS, vn.IS)]
+        ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
+        w('    uint32_t span = 0;')
         w('    {')
-        for l in lines: w('        ' + l)
+        for e in ends:
+            w('        if (%s > span) span = %s;' % (e, e))
+        for c in sorted(CONSTS):
+            w('        if (((%du - top) & 0x3FFu) < span) return 0;' % c)
+        for (c, t, nn), _ in g['fixed']:
+            if not t:
+                w('        if (((%du - top) & 0x3FFu) < span) return 0;' % c)
         w('    }')
-        i += 1
-    for l in gf.lines + fl + gl.lines + ol:
-        w('    ' + l)
+        if soa:
+            w('    uint8_t *const vb = gVu1.mem + 16u * top;')
+            w('    (void)vb;')
+        for l in gt.lines:
+            w('    ' + l)
+        w('    if (!hv_tag_ok(%s, n, 0x%xu)) return 0;' % (tv, layout))
+    def loops(w):
+        i = 0
+        while i < len(bodies):
+            kind, lines = bodies[i]
+            if kind == 'loop':
+                body = []
+                while i < len(bodies) and bodies[i][0] == 'loop':
+                    body.append(bodies[i][1])
+                    i += 1
+                w('    {')
+                w('    uint32_t k = %d;' % front)
+                if soa:
+                    w('    {')
+                    for l in soa[0]: w('    ' + l)
+                    w('    if (g_vu_soa && top + span <= 1024u)')
+                    w('    for (; k + %d <= n - %d; k += %d) {' % (4 * P, back, 4 * P))
+                    for l in soa[1]: w('        ' + l)
+                    w('    }')
+                    w('    }')
+                w('    for (; k + %d <= n - %d; k += %d) {' % (P, back, P))
+                for b_ in body:
+                    w('        {')
+                    for l in b_: w('            ' + l)
+                    w('        }')
+                w('    }')
+                for r_ in range(P - 1):
+                    w('    if (k + %d < n - %d) {' % (r_, back))
+                    for l in body[r_]: w('        ' + l)
+                    w('    }')
+                w('    }')
+                continue
+            w('    {')
+            for l in lines: w('        ' + l)
+            w('    }')
+            i += 1
     # (bit 31 of what it returns: the GS thread culls clockwise triangles, the outlines' facing test; bit 30: s t q
     # undivided, the GPU divides them by w; bit 29: the SoA layout, bits 27-28 its slot offset)
     fl_ = (0x80000000 if facing[0] else 0) | (0x40000000 if stu else 0) | ((0x20000000 | soff << 27) if soal else 0)
-    w('    return %du%s;' % (g['next'], (' | 0x%08xu' % fl_) if fl_ else ''))
+    ret = '    return %du%s;' % (g['next'], (' | 0x%08xu' % fl_) if fl_ else '')
+    L = []
+    w = L.append
+    w('static uint32_t %s(uint8_t *out) {' % name)
+    prologue(w)
+    loops(w)
+    for l in gf.lines + fl + gl.lines + ol:
+        w('    ' + l)
+    w(ret)
     w('}')
-    return name, L, layout
+    # the same in two (VuJob, gs_vu1.c's VU worker): vk_ the checks, a copy of the registers and constants the
+    # vertices read, then what the batch leaves after them (its fixed stores, its registers); vl_ the vertices alone
+    order = sorted(REGS) + ['M%d' % c for c in sorted(CONSTS)]
+    if len(order) > 32:
+        return name, L, layout, None   # (no worker split: more than the job holds)
+    kname, lname = 'vk' + name[2:], 'vl' + name[2:]
+    lend = 'lend_'
+    nreg = layout & 15
+    K = []
+    w = K.append
+    w('static uint32_t %s(const VuJob *j, uint8_t *out);' % lname)
+    w('static uint32_t %s(VuJob *j) {' % kname)
+    prologue(w)
+    # (the quadwords from top the vertices read and write: the fixed stores and the packet's closing tags, done here
+    # at once, must lie beyond them; and all of it before the end of memory)
+    oth = max(OTHERS) if OTHERS else 0
+    w('    uint32_t %s = %d + %d * n;' % (lend, vn.IS + 1, vn.IS))
+    w('    if (%d + %d * n > %s) %s = %d + %d * n;' % (oth, vn.OS, lend, lend, oth, vn.OS))
+    # (0xFFFFFFFF: this variant's batch, but not for the worker: hfn takes it then, nothing changed here)
+    w('    if (top + span > 1024u || top + %s > 1024u) return 0xFFFFFFFFu;' % lend)
+    for (c, t, nn), _ in g['fixed']:
+        if t:
+            w('    if (%d + %d * n < %s) return 0xFFFFFFFFu;' % (c, nn, lend))
+    w('    if (%d + 1 + %d * n < %s || %d + 1 + %d * n + 16 > 1024u - top) return 0xFFFFFFFFu;' % (kc, nreg, lend, kc, nreg))
+    w('    j->top = top; j->n = n; j->span = span; j->lend = %s; j->loop = %s;' % (lend, lname))
+    for idx, nm in enumerate(order):
+        if nm.startswith('M') or nm.startswith('V') or nm == 'ACC':
+            w('    STQ((uint8_t *)j->r[%d], %s);' % (idx, nm if nm.startswith('M') else 'R_' + nm))
+        else:
+            w('    memcpy(j->r[%d], &R_%s, 4);' % (idx, nm))
+    for l in gf.lines + fl + gl.lines + ol:
+        w('    ' + l)
+    w(ret)
+    w('}')
+    LL = []
+    w = LL.append
+    w('static uint32_t %s(const VuJob *j, uint8_t *out) {' % lname)
+    w('    const uint32_t top = j->top, n = j->n, span = j->span;')
+    w('    (void)span;')
+    for idx, nm in enumerate(order):
+        if nm.startswith('M'):
+            w('    const v4sf %s = LDQ((const uint8_t *)j->r[%d]);' % (nm, idx))
+        elif nm.startswith('V') or nm == 'ACC':
+            w('    const v4sf R_%s = LDQ((const uint8_t *)j->r[%d]);' % (nm, idx))
+        elif nm in ('I', 'Q'):
+            w('    float R_%s; memcpy(&R_%s, j->r[%d], 4);' % (nm, nm, idx))
+        else:
+            w('    uint32_t R_%s; memcpy(&R_%s, j->r[%d], 4);' % (nm, nm, idx))
+    if soa:
+        w('    uint8_t *const vb = gVu1.mem + 16u * top;')
+        w('    (void)vb;')
+    loops(w)
+    w('    return 1;')
+    w('}')
+    return name, L, layout, (kname, K, lname, LL)
 
 PRELUDE = r"""
 /* ---- the homogeneous fast path (tools/vu/vuhfp.py): one vertex as the GS thread takes it (36 bytes: x y z w

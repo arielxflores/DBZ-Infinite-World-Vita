@@ -1616,7 +1616,7 @@ def main():
                     vs = gen_variants(sym, h, e)
                 if (IS, OS) != (3, 3):
                     print(h[:8], 'entry', e, 'vertex data %d quadwords a vertex, the packet %d' % (IS, OS))
-                names, bodies, hnames, kicks = [], [], [], set()
+                names, bodies, hnames, kicks, knames = [], [], [], set(), []
                 for i, (br, g, err) in enumerate(vs):
                     if g is None:
                         print(h[:8], 'entry', e, 'branches', br, 'not native:', err)
@@ -1628,9 +1628,14 @@ def main():
                     bodies.append('\n'.join(L))
                     if os.environ.get('VUHFP', '1') != '0':
                         try:
-                            hn, HL, lay = vuhfp.emit_hfp(sys.modules[__name__], h, e, g, '_v%d' % i if len(vs) > 1 else '')
+                            hn, HL, lay, split = vuhfp.emit_hfp(sys.modules[__name__], h, e, g, '_v%d' % i if len(vs) > 1 else '')
                             hnames.append(hn)
                             bodies.append('\n'.join(HL))
+                            if split:
+                                kn, KL, ln, LLL = split
+                                bodies.append('\n'.join(LLL))
+                                bodies.append('\n'.join(KL))
+                            knames.append(split[0] if split else None)
                             kicks.add(g['kick'][0])
                             print(h[:8], 'entry', e, 'branches', br, 'homogeneous fast path, layout %03x' % lay)
                         except (vuhfp.HfpUnsup, vusoa.SoaUnsup) as ex:
@@ -1654,7 +1659,7 @@ def main():
                 funcs.append('\n'.join(d))
             else:
                 name = names[0]
-            hname, hkick = 'NULL', 0
+            hname, hkick, kname = 'NULL', 0, 'NULL'
             if hnames and len(kicks) == 1:
                 hkick = kicks.pop()
                 if len(vs) > 1 or len(hnames) > 1:
@@ -1664,10 +1669,19 @@ def main():
                         d.append('    if ((r = %s(out)) != 0) return r;' % nm)
                     d += ['    return 0;', '}']
                     funcs.append('\n'.join(d))
-                else:
+                if (len(vs) > 1 or len(hnames) > 1) and None not in knames:
+                    # (the worker's split the same way: the first variant whose checks pass, as hfn would take)
+                    kname = 'vk_%s_%d' % (h[:16], e)
+                    d = ['static uint32_t %s(VuJob *j) {' % kname, '    uint32_t r;']
+                    for nm in knames:
+                        d.append('    if ((r = %s(j)) != 0) return r;' % nm)
+                    d += ['    return 0;', '}']
+                    funcs.append('\n'.join(d))
+                elif len(vs) <= 1 and len(hnames) <= 1:
                     hname = hnames[0]
+                    kname = knames[0] or 'NULL'
             lf, li, la = sym.entry_live
-            table.append((pd['start'], h, e, name, sum(1 << r for r in lf), sum(1 << r for r in li), hname, hkick))
+            table.append((pd['start'], h, e, name, sum(1 << r for r in lf), sum(1 << r for r in li), hname, hkick, kname))
     # VUSPLIT=k: the functions in k more files beside out (out_p1.c ...: compiled in parallel), out keeping the table
     nsplit = int(os.environ.get('VUSPLIT', '0'))
     groups, cur = [], []
@@ -1695,8 +1709,8 @@ def main():
             names = set()
             for i, pt in enumerate(parts):
                 txt = '\n\n'.join(pt)
-                txt = re.sub(r'^static uint32_t (v[nh]_\w+)\(', r'uint32_t \1(', txt, flags=re.M)
-                names |= set(re.findall(r'^uint32_t (v[nh]_\w+)\((void|uint8_t \*out)\)', txt, flags=re.M))
+                txt = re.sub(r'^static uint32_t (v[nhkl]_\w+)\(', r'uint32_t \1(', txt, flags=re.M)
+                names |= set(re.findall(r'^uint32_t (v[nhkl]_\w+)\((void|uint8_t \*out|VuJob \*j|const VuJob \*j, uint8_t \*out)\)', txt, flags=re.M))
                 with open('%s_p%d.c' % (out[:-2], i + 1), 'w') as g:
                     g.write(head)
                     g.write(txt)
@@ -1706,8 +1720,8 @@ def main():
         else:
             f.write('\n\n'.join(x for gr in groups for x in gr))
         f.write('\n\nconst VuNativeProg gVu1Native[] = {\n')
-        for st, h, e, name, mf, mi, hname, hkick in table:
-            f.write('    {0x%x, 0x%sull, %d, %s, 0x%08xu, 0x%04xu, %s, %du},\n' % (st, h, e, name, mf, mi, hname, hkick))
+        for st, h, e, name, mf, mi, hname, hkick, kname in table:
+            f.write('    {0x%x, 0x%sull, %d, %s, 0x%08xu, 0x%04xu, %s, %du, %s},\n' % (st, h, e, name, mf, mi, hname, hkick, kname))
         f.write('};\nconst int gVu1NativeCount = %d;\n' % len(table))
     for l in SOA_LOG:
         print('one vertex at a time only:', l)

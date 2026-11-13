@@ -1856,6 +1856,20 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 memcpy(&hq, (const uint8_t *)(q + 2) + 4, 4);
                 memcpy(&hf, (const uint8_t *)(q + 2) + 8, 4);
                 if (2 + hq <= qwc) {
+                    /* (a block the VU worker fills: until it has) */
+                    uint32_t *ready = (uint32_t *)((uint8_t *)(q + 2) + 12);
+                    if (!__atomic_load_n(ready, __ATOMIC_ACQUIRE)) {
+                        uint8_t w = g_gs_where;
+                        g_gs_where = GSW_VUWAIT;
+                        while (!__atomic_load_n(ready, __ATOMIC_ACQUIRE)) {
+#if defined(__arm__)
+                            __asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+                            __asm__ volatile("pause");
+#endif
+                        }
+                        g_gs_where = w;
+                    }
                     const uint8_t *next = (const uint8_t *)(q + 2 * (2 + hq));   /* (the block after this one) */
                     __builtin_prefetch(next);
                     __builtin_prefetch(next + 32);

@@ -109,7 +109,7 @@ const char *Port_GetEnv(const char *name);
 #define IW_HV_MAGIC_HI 0x48565F424C4F434Bull
 
 /* where the GS and draw threads are, as one-byte stores the profiler thread samples (kernel.c's fnprof_thread) */
-enum { GSW_IDLE, GSW_GIF, GSW_HV, GSW_PACKED, GSW_STATE, GSW_TEX, GSW_UPLOAD, GSW_PEND, GSW_LIST, GSW_N };
+enum { GSW_IDLE, GSW_GIF, GSW_HV, GSW_PACKED, GSW_STATE, GSW_TEX, GSW_UPLOAD, GSW_PEND, GSW_LIST, GSW_VUWAIT, GSW_N };
 enum { DRW_IDLE, DRW_VIF, DRW_UNPACK, DRW_VU, DRW_PROG, DRW_STAGE, DRW_WAIT, DRW_N };
 extern volatile uint8_t g_gs_where, g_draw_where;
 

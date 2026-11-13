@@ -2008,6 +2008,8 @@ void GsGpu_FrameEnd(void) {
 }
 
 unsigned GsGpu_Frame(void) { return s_frame; }
+/* lists waiting for the render thread or being drawn (the VU worker, on its core, then sleeps between batches) */
+int GsGpu_RenderPending(void) { return __atomic_load_n(&s_qn, __ATOMIC_RELAXED) > 0; }
 int GsGpu_Ready(void) { return s_ready; }
 
 /* the rest of the back-end interface the front end knows */
