@@ -1050,6 +1050,22 @@ static int nat_call(uint32_t pc) {
     }
 #endif
     uint32_t r = np->fn();
+#ifndef PLATFORM_VITA
+    {   /* IW_VU_NATIVE_STATS: which batch entries fall back how often */
+        static int st = -1;
+        static unsigned fb[256], all[256];
+        if (st < 0) st = getenv("IW_VU_NATIVE_STATS") != NULL;
+        if (st) {
+            all[i & 255]++;
+            if (!r) fb[i & 255]++;
+            static unsigned tick;
+            if (++tick % 200000 == 0)
+                for (int j = 0; j < gVu1NativeCount && j < 256; j++)
+                    if (all[j] > 2000)
+                        rt_log("native: %016llx entry %u: %u of %u fell back", (unsigned long long)gVu1Native[j].hash, gVu1Native[j].entry, fb[j], all[j]);
+        }
+    }
+#endif
     if (!r) {
         sNatFall++;
         return 0;

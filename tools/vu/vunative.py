@@ -912,7 +912,9 @@ def notc(a):
     return op('(!{0})', (a,), 'i')
 
 # ------------------------------------------------------------------------------------------------ batches
-ASSUME = {13: 3}   # the list path's triangle counter at a batch's start (always so: count % 3 == 0)
+# the list path's triangle counter (vi13) at a batch's start: tried as data first; when the run branches on it vertex
+# after vertex, as one of the values it has in the game (3: whole triangles; some programs start at 1 or 0)
+VI13_TRIES = (None, 3, 1, 2, 0)
 
 def input_ref(n, N):
     """(vertex, slot) of a load of the batch's vertex data, or None"""
@@ -1002,10 +1004,10 @@ def batch_level(c):
         return all(w(a) for a in n.args)
     return w(c)
 
-def run(sym, entry, N, branches=()):
+def run(sym, entry, N, branches=(), assume=None):
     global N0
     N0 = N
-    st = sym.run_batch(entry, 0, ASSUME, branches)
+    st = sym.run_batch(entry, 0, assume, branches)
     return st, list(sym.fallback), list(sym.preconds)
 
 class Batch:
@@ -1155,29 +1157,45 @@ class Gen:
         return r
 
 def gen_variants(sym, h, entry):
-    """the batch entry's variants: one per way the batch-level branches (the header's flags) can go"""
-    out = []
-    todo = [()]
-    while todo:
-        br = todo.pop(0)
+    """the batch entry's variants: one per way the batch-level branches (the header's flags) can go, and per value
+    of the list counter when the batch depends on it"""
+    best = None
+    for v13 in VI13_TRIES:
+        assume = None if v13 is None else {13: v13}
+        out = []
+        todo = [()]
         try:
-            g = gen_batch(sym, h, entry, br)
-        except NeedAssume:
-            if len(br) >= 3:
-                raise Unsup('too many batch-level branches')
-            todo += [br + (False,), br + (True,)]
-            continue
+            while todo:
+                br = todo.pop(0)
+                try:
+                    g = gen_batch(sym, h, entry, br, assume)
+                except NeedAssume:
+                    if len(br) >= 3:
+                        raise Unsup('too many batch-level branches')
+                    todo += [br + (False,), br + (True,)]
+                    continue
+                except Unsup as e:
+                    out.append((br, None, str(e)))
+                    continue
+                out.append((br, g, None))
         except Unsup as e:
-            out.append((br, None, str(e)))
+            out = [((), None, str(e))]
+        if v13 is None:
+            if any(g for _, g, _ in out):
+                return out
+            best = out
             continue
-        out.append((br, g, None))
-    return out
+        # (with the counter given: the values that work, all of them, tried in turn at run time)
+        good = [x for x in out if x[1] is not None]
+        if good:
+            best = (best if best and any(g for _, g, _ in best) else []) + good
+    return best or [((), None, 'nothing')]
 
-def gen_batch(sym, h, entry, branches=()):
+def gen_batch(sym, h, entry, branches=(), assume=None):
     """the batch continuation at entry, worked out from two runs (9 and 12 vertices); raises Unsup"""
-    sA, fA, pA = run(sym, entry, 9, branches)
+    sA, fA, pA = run(sym, entry, 9, branches, assume)
     bA = Batch(sA, fA, 9)
-    sB, fB, pB = run(sym, entry, 12, branches)
+    sB, fB, pB = run(sym, entry, 12, branches, assume)
     bB = Batch(sB, fB, 12)
     if [(canon(c, 0, {}, 9), b) for c, b in pA] != [(canon(c, 0, {}, 12), b) for c, b in pB]:
         raise Unsup('batch-level branches differ between runs')
@@ -1261,7 +1279,7 @@ def gen_batch(sym, h, entry, branches=()):
                 raise Unsup('live vi%d affine' % r)
             per = (cb - ca) // 3
             v = node('aff', None, (), 'i', (ca - per * 9, xa, na + per))
-            if (ca - per * 9, xa, na + per) == (ASSUME.get(r), 0, 0):
+            if assume and (ca - per * 9, xa, na + per) == (assume.get(r), 0, 0):
                 continue    # (as it was: the assumption holds again)
             outs.append(('vi', r, v))
             continue
@@ -1280,7 +1298,7 @@ def gen_batch(sym, h, entry, branches=()):
         if canon(sA.acc, 8, {}, 9) != canon(sB.acc, 11, {}, 12):
             raise Unsup('live ACC')
         outs.append(('acc', 0, sA.acc))
-    return dict(bA=bA, pat=pat, fixed=fixed, kick=kk, outs=outs, next=sA.ended, pre=pA)
+    return dict(bA=bA, pat=pat, fixed=fixed, kick=kk, outs=outs, next=sA.ended, pre=pA, assume=assume or {})
 
 def emit_batch(h, entry, g, suffix=''):
     bA = g['bA']
@@ -1425,7 +1443,7 @@ def emit_batch(h, entry, g, suffix=''):
         elif rgn == 'MAC': w('    const uint32_t R_MAC = gVu1.mac;')
     for c in sorted(CONSTS):
         w('    const v4sf M%d = LDQ(VUMEM(%d));' % (c, c))
-    for r_, v in ASSUME.items():
+    for r_, v in g['assume'].items():
         w('    if (gVu1.vi[%d] != %d) return 0;' % (r_, v))
     for l in pre_lines:
         w('    ' + l)
