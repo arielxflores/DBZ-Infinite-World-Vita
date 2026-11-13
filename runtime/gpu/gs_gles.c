@@ -2284,6 +2284,74 @@ static void prof_presented(void) {
 #endif
 }
 
+/* ---- A draw whose blending leaves the target as it was: the start screen fades its layers in and out, and a
+   layer at alpha 0 (blended by its alpha) was still drawn over the whole screen, six of its twenty-odd layers at
+   times. Left out when nothing else could tell: no alpha test; its alpha (which the GPU writes into the target) read
+   by nothing after it in the list (no blend by the destination's alpha on that target, no draw from it with the
+   texture's alpha); its depth (if it writes depth) passed by every later depth-tested draw on that target anyway.
+   IW_NOOP_DRAWS=0: drawn. ---- */
+volatile uint32_t g_rt_noop;
+static int noop_draw(const List *L, uint32_t i) {
+    static int on = -1;
+    if (on < 0)
+        on = getenv("IW_NOOP_DRAWS") ? atoi(getenv("IW_NOOP_DRAWS")) : 1;
+    const Op *o = &L->op[i];
+    if (!on || o->kind != OP_DRAW || o->hv || (on == 2 && (s_rframe & 1)))   /* (2: every other list, to compare) */
+        return 0;
+    const DState *d = &L->st[o->state];
+    if (!d->abe || d->ate || d->bd != 1)
+        return 0;
+    uint32_t n = o->indexed ? o->icount : o->count;
+    float zmax = -1e30f;
+    if (d->ba != d->bb) {   /* (A - B) * C + Cd: C must be 0 */
+        if (d->bc == 2) {
+            if (d->fix != 0)
+                return 0;
+        } else if (d->bc == 0) {   /* the source's alpha: the vertices' alpha 0, and no texture alpha in it */
+            if (d->tex != -1 && d->tfx != 0 && d->tcc)
+                return 0;
+        } else
+            return 0;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+        if (d->ba != d->bb && d->bc == 0 && v->a != 0)
+            return 0;
+        if (v->z > zmax)
+            zmax = v->z;
+    }
+    int writes_z = !d->zmsk, writes_a = !d->mask_a;
+    int tgt = -2 - (int)d->fbp;
+    for (uint32_t j = i + 1; j < L->nop; j++) {
+        const Op *oj = &L->op[j];
+        if (oj->kind == OP_COPY_TO_TARGET && (uint32_t)oj->slot == d->fbp)
+            return 0;   /* (pixels written into it from memory: keep it simple) */
+        if (oj->kind != OP_DRAW)
+            continue;
+        const DState *dj = &L->st[oj->state];
+        if (writes_a && dj->tex == tgt && dj->tcc)
+            return 0;   /* (its alpha read as a texture's) */
+        if (dj->fbp != d->fbp)
+            continue;
+        if (writes_a && dj->abe && dj->bc == 1)
+            return 0;   /* (its alpha read by a blend) */
+        if (writes_z && dj->ztst != 1) {
+            if (oj->hv)
+                return 0;
+            uint32_t nj = oj->indexed ? oj->icount : oj->count;
+            float zmin = 1e30f;
+            for (uint32_t k = 0; k < nj; k++) {
+                const V *v = oj->indexed ? &L->v[L->ix[oj->ifirst + k]] : &L->v[oj->first + k];
+                if (v->z < zmin)
+                    zmin = v->z;
+            }
+            if (!((dj->ztst == 2 && zmin >= zmax) || (dj->ztst == 3 && zmin > zmax)))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
@@ -2396,6 +2464,10 @@ static void draw_list(List *L) {
 #endif
         if (deflicker_pass(L, i)) {
             g_rt_deflicker++;
+            continue;
+        }
+        if (noop_draw(L, i)) {
+            g_rt_noop++;
             continue;
         }
         {   /* the draw's vertices with and without their box (the fragment program variant, below) */
@@ -2589,15 +2661,19 @@ static void draw_list(List *L) {
             if (every == -2)
                 every = getenv("IW_GPU_AREA") ? atoi(getenv("IW_GPU_AREA")) : 0;
             if (every > 0 && s_rframe % (unsigned)every == 0 && !o->hv) {
-                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
-                uint32_t n = o->indexed ? o->icount : o->count;
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e30f, z1 = -1e30f;
+                uint32_t n = o->indexed ? o->icount : o->count, a1 = 0;
                 for (uint32_t k = 0; k < n; k++) {
                     const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
                     if (v->x < x0) x0 = v->x;
                     if (v->x > x1) x1 = v->x;
                     if (v->y < y0) y0 = v->y;
                     if (v->y > y1) y1 = v->y;
+                    if (v->z < z0) z0 = v->z;
+                    if (v->z > z1) z1 = v->z;
+                    if (v->a > a1) a1 = v->a;
                 }
+                rt_log("area: list %u op %u: z %.6f-%.6f, alpha up to %u", s_rframe, i, z0, z1, a1);
                 const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
                 rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
                        s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe,

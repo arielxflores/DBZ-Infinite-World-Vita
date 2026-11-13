@@ -119,7 +119,10 @@ void plat_present_picture(const uint32_t *rgba, int w, int h) {
     static int from = -1;   /* IW_SHOW_FROM=n: from the n-th shown picture on */
     if (from < 0)
         from = getenv("IW_SHOW_FROM") ? atoi(getenv("IW_SHOW_FROM")) : 0;
-    int dump = every > 0 && count % every == 0 && count >= from;
+    static int to = -1;   /* IW_SHOW_TO=n: up to the n-th */
+    if (to < 0)
+        to = getenv("IW_SHOW_TO") ? atoi(getenv("IW_SHOW_TO")) : 0x7FFFFFFF;
+    int dump = every > 0 && count % every == 0 && count >= from && count <= to;
     count++;
     if (latest && count % 10 == 0)
         dump = 2;
@@ -284,7 +287,10 @@ void plat_gl_present(int w, int h) {
     static int from = -1;   /* IW_SHOW_FROM=n: from the n-th shown picture on */
     if (from < 0)
         from = getenv("IW_SHOW_FROM") ? atoi(getenv("IW_SHOW_FROM")) : 0;
-    int dump = every > 0 && count % every == 0 && count >= from;
+    static int to = -1;   /* IW_SHOW_TO=n: up to the n-th */
+    if (to < 0)
+        to = getenv("IW_SHOW_TO") ? atoi(getenv("IW_SHOW_TO")) : 0x7FFFFFFF;
+    int dump = every > 0 && count % every == 0 && count >= from && count <= to;
     count++;
     if (latest && count % 10 == 0)
         dump = 2;
