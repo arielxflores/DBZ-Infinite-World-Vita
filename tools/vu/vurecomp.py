@@ -188,6 +188,120 @@ class Prog:
                     work.append((q, min(d + 1, 4)))
         return rel
 
+    # ---------------------------------------------------------------- the Q and clipping pipelines, at compile time
+    def pipe_kind(self, pc):
+        lo, hi = self.at(pc)
+        r = set()
+        if hi != 0x2FF:
+            op, fd, bc = hi & 0x3F, (hi >> 6) & 31, hi & 3
+            if op < 0x3C:
+                if op in (0x1C, 0x20, 0x21, 0x24, 0x25): r.add('qread')
+            else:
+                sp = (fd << 2) | bc
+                if sp in (0x1C, 0x20, 0x21, 0x24, 0x25): r.add('qread')
+                if sp == 0x1F: r.add('clip')
+        if not (hi & 0x80000000):
+            lop = lo >> 25
+            if lop in (0x10, 0x12, 0x13, 0x1C): r.add('cread')
+            if lop == 0x11: r.add('cset')
+            if lop == 0x40 and (lo & 0x3F) >= 0x3C:
+                sp = (((lo >> 6) & 31) << 2) | (lo & 3)
+                if sp in (0x38, 0x39): r.add('div')
+                if sp == 0x3A: r.add('rsqrt')
+                if sp == 0x3B: r.add('waitq')
+        return r
+
+    @staticmethod
+    def q_next(k, st, commit):
+        """Q state at the next instruction: (d, L, early) = the last DIV was d instructions before, latency L, and its
+        result was already put in Q for another path's sake (commit: Q_ = QP_ at this instruction); (99, 0, False)
+        settled"""
+        if 'div' in k: return (1, 7, False)
+        if 'rsqrt' in k: return (1, 13, False)
+        if 'waitq' in k: return (99, 0, False)
+        if st[0] < st[1]: return (st[0] + 1, st[1], st[2] or commit)
+        return (99, 0, False)
+
+    @staticmethod
+    def c_next(k, st):
+        """clipping state at the next instruction: the CLIPs of the last three instructions (bit 0 the latest)"""
+        if 'cset' in k: return 0
+        return ((st << 1) | (1 if 'clip' in k else 0)) & 7
+
+    def pipelines(self):
+        """The pipelines' states at the start of each instruction, over every path from the entry points (the start,
+        and after an end: MSCNT). At an entry both are settled (the prologue settles what the previous program left:
+        nothing reads Q or the flags early enough for that to show). Each state must be the same on every path where
+        it matters: a read, a DIV, an end; else the program is left to the interpreter."""
+        n = self.end()
+        self.pk = {pc: self.pipe_kind(pc) for pc in range(self.start, n)}
+        self.entries = {self.start} | {pc + 2 for pc in range(self.start, n) if self.at(pc)[1] & 0x40000000 and self.inside(pc + 2)}
+        qin = {pc: set() for pc in range(self.start, n)}
+        cin = {pc: set() for pc in range(self.start, n)}
+        for e in self.entries:
+            qin[e].add((99, 0, False)); cin[e].add(0)
+        commit = lambda pc: any(x[0] == x[1] for x in qin[pc])
+        work = list(self.entries)
+        while work:
+            pc = work.pop()
+            for t in self.succ_all(pc):
+                qn = {self.q_next(self.pk[pc], x, commit(pc)) for x in qin[pc]}
+                cn = {self.c_next(self.pk[pc], x) for x in cin[pc]}
+                if not (qn <= qin[t] and cn <= cin[t]):
+                    qin[t] |= qn; cin[t] |= cn
+                    work.append(t)
+        self.qin, self.cin = qin, cin
+        for pc in range(self.start, n):
+            k, Q, C = self.pk[pc], qin[pc], cin[pc]
+            if not Q:
+                continue
+            settled = {x[0] >= x[1] for x in Q}
+            # (a result arriving on one path and not yet on another is put in Q for both: no one may look before
+            # the other's arrives)
+            early = any(x[0] < x[1] and (x[2] or commit(pc)) for x in Q)
+            if k & {'qread', 'div', 'rsqrt'} and (len(settled) > 1 or early):
+                raise Unsupported('Q differs by path at %d' % pc)
+            if 'cread' in k and len({bin(x).count('1') for x in C}) > 1:
+                raise Unsupported('clipping flags differ by path at %d' % pc)
+
+    def succ_all(self, pc):
+        """the instructions that can run right after pc (in the program; an end goes nowhere)"""
+        out = set()
+        if self.at(pc)[1] & 0x40000000:
+            if pc + 1 < self.end():
+                out.add(pc + 1)    # the end's delay slot
+            return out
+        prev = pc - 1
+        if prev >= self.start and self.at(prev)[1] & 0x40000000:
+            return out     # the delay slot of the end
+        if prev >= self.start:
+            k = self.lower_kind(prev)
+            if k:
+                if k[0] == 'branch':
+                    if self.inside(k[1]): out.add(k[1])
+                    if not k[3] and pc + 1 < self.end(): out.add(pc + 1)
+                else:
+                    out |= self.labels
+                return out
+        if pc + 1 < self.end():
+            out.add(pc + 1)
+        return out
+
+    def exit_state(self, last):
+        """(Q ready in how many cycles after the last one, or 0; the clipping results still on their way, bit d = d
+        instructions before the last) when the program stops after instruction last"""
+        cm = any(x[0] == x[1] for x in self.qin[last])
+        Q = {self.q_next(self.pk[last], x, cm) for x in self.qin[last]}
+        C = {((x << 1) | (1 if 'clip' in self.pk[last] else 0)) & 15 for x in self.cin[last]}
+        qr = {(x[1] + 1 - x[0]) if x[0] <= x[1] else 0 for x in Q}
+        if len(qr) > 1 or len(C) > 1 or any(x[2] for x in Q if x[0] <= x[1]):
+            raise Unsupported('pipeline state at the end differs by path (after %d)' % last)
+        return (qr.pop() if qr else 0), (C.pop() if C else 0)
+
+    def exit_code(self, last):
+        qr, cp = self.exit_state(last)
+        return 'QRX_ = %du; CPX_ = %du;' % (qr, cp)
+
     # ---------------------------------------------------------------- upper instruction
     def upper(self, pc):
         """(code computing r, commit statements)"""
@@ -199,7 +313,7 @@ class Prog:
         op, bc = hi & 0x3F, hi & 3
         A, B = V(fs), V(ft)
         BCv = 'BC(%s, %d)' % (B, bc)
-        Q, I = 'SPL(gVu1.q)', 'SPL(I)'
+        Q, I = 'SPL(Q_)', 'SPL(I)'
         reads_q = False
         target = None
         m = dest
@@ -209,20 +323,21 @@ class Prog:
             target = 'fd'
             g = op >> 2
             if op < 0x1C:
-                expr = ['CL(%s + %s)', 'CL(%s - %s)', 'CL(ACC + %s * %s)', 'CL(ACC - %s * %s)', 'VMAX(%s, %s)',
-                        'VMIN(%s, %s)', 'CL(%s * %s)'][g] % (A, BCv)
+                expr = ['CLN(%s + %s)' % (A, BCv), 'CLN(%s - %s)' % (A, BCv), 'CLN(MADDB(ACC, %s, %s, %d))' % (A, B, bc),
+                        'CLN(MSUBB(ACC, %s, %s, %d))' % (A, B, bc), 'VMAX(%s, %s)' % (A, BCv), 'VMIN(%s, %s)' % (A, BCv),
+                        'CLN(MULB(%s, %s, %d))' % (A, B, bc)][g]
             elif op == 0x2E:
-                expr = 'CL(ACC - SH(%s, 1, 2, 0, 3) * SH(%s, 2, 0, 1, 3))' % (A, B)
+                expr = 'CLN(ACC - SH(%s, 1, 2, 0, 3) * SH(%s, 2, 0, 1, 3))' % (A, B)
                 m = 0xE
             else:
                 if op in (0x1C, 0x20, 0x21, 0x24, 0x25):
                     reads_q = True
-                t = {0x1C: 'CL(%s * %s)' % (A, Q), 0x1D: 'VMAX(%s, %s)' % (A, I), 0x1E: 'CL(%s * %s)' % (A, I),
-                     0x1F: 'VMIN(%s, %s)' % (A, I), 0x20: 'CL(%s + %s)' % (A, Q), 0x21: 'CL(ACC + %s * %s)' % (A, Q),
-                     0x22: 'CL(%s + %s)' % (A, I), 0x23: 'CL(ACC + %s * %s)' % (A, I), 0x24: 'CL(%s - %s)' % (A, Q),
-                     0x25: 'CL(ACC - %s * %s)' % (A, Q), 0x26: 'CL(%s - %s)' % (A, I), 0x27: 'CL(ACC - %s * %s)' % (A, I),
-                     0x28: 'CL(%s + %s)' % (A, B), 0x29: 'CL(ACC + %s * %s)' % (A, B), 0x2A: 'CL(%s * %s)' % (A, B),
-                     0x2B: 'VMAX(%s, %s)' % (A, B), 0x2C: 'CL(%s - %s)' % (A, B), 0x2D: 'CL(ACC - %s * %s)' % (A, B),
+                t = {0x1C: 'CL(MULS(%s, Q_))' % A, 0x1D: 'VMAX(%s, %s)' % (A, I), 0x1E: 'CL(MULS(%s, I))' % A,
+                     0x1F: 'VMIN(%s, %s)' % (A, I), 0x20: 'CL(%s + %s)' % (A, Q), 0x21: 'CL(MADDS(ACC, %s, Q_))' % A,
+                     0x22: 'CL(%s + %s)' % (A, I), 0x23: 'CL(MADDS(ACC, %s, I))' % A, 0x24: 'CL(%s - %s)' % (A, Q),
+                     0x25: 'CL(MSUBS(ACC, %s, Q_))' % A, 0x26: 'CL(%s - %s)' % (A, I), 0x27: 'CL(MSUBS(ACC, %s, I))' % A,
+                     0x28: 'CLN(%s + %s)' % (A, B), 0x29: 'CLN(ACC + %s * %s)' % (A, B), 0x2A: 'CLN(%s * %s)' % (A, B),
+                     0x2B: 'VMAX(%s, %s)' % (A, B), 0x2C: 'CLN(%s - %s)' % (A, B), 0x2D: 'CLN(ACC - %s * %s)' % (A, B),
                      0x2F: 'VMIN(%s, %s)' % (A, B)}
                 if op not in t:
                     raise Unsupported('upper %02x at %d' % (op, pc))
@@ -232,40 +347,40 @@ class Prog:
             target = 'acc'
             g = sp >> 2
             if sp < 0x10:
-                expr = ['CL(%s + %s)', 'CL(%s - %s)', 'CL(ACC + %s * %s)', 'CL(ACC - %s * %s)'][g] % (A, BCv)
+                expr = ['CLN(%s + %s)' % (A, BCv), 'CLN(%s - %s)' % (A, BCv), 'CLN(MADDB(ACC, %s, %s, %d))' % (A, B, bc),
+                        'CLN(MSUBB(ACC, %s, %s, %d))' % (A, B, bc)][g]
             elif 0x10 <= sp <= 0x13:   # ITOF
-                k = ['1.0f', '(1.0f / 16.0f)', '(1.0f / 4096.0f)', '(1.0f / 32768.0f)'][sp - 0x10]
-                expr = '(__builtin_convertvector((v4si)%s, v4sf) * %s)' % (A, k)
+                expr = 'ITOF%d(%s)' % ([0, 4, 12, 15][sp - 0x10], A)
                 target = 'ft'
             elif 0x14 <= sp <= 0x17:   # FTOI
-                k = ['1.0', '16.0', '4096.0', '32768.0'][sp - 0x14]
-                expr = 'FTOI(%s, %s)' % (A, k)
+                expr = 'FTOI%d(%s)' % ([0, 4, 12, 15][sp - 0x14], A)
                 target = 'ft'
             elif 0x18 <= sp <= 0x1B:
-                expr = 'CL(%s * %s)' % (A, BCv)
+                expr = 'CLN(MULB(%s, %s, %d))' % (A, B, bc)
             elif sp == 0x1C:
-                reads_q = True; expr = 'CL(%s * %s)' % (A, Q)
+                reads_q = True; expr = 'CL(MULS(%s, Q_))' % A
             elif sp == 0x1D:
                 expr = '((v4sf)((v4su)%s & 0x7FFFFFFFu))' % A
                 target = 'ft'
             elif sp == 0x1E:
-                expr = 'CL(%s * %s)' % (A, I)
+                expr = 'CL(MULS(%s, I))' % A
             elif sp == 0x1F:    # CLIP
-                return (['{ float w_ = fabsf(%s); uint32_t f_ = (%s > w_) | (%s < -w_) << 1 | (%s > w_) << 2 | (%s < -w_) << 3 | (%s > w_) << 4 | (%s < -w_) << 5;'
-                         ' vu_clip_sync(cyc); vu_clip_push(cyc, f_); }' % (lane(ft, 3), lane(fs, 0), lane(fs, 0), lane(fs, 1),
-                                                                         lane(fs, 1), lane(fs, 2), lane(fs, 2))], [])
+                self.uses_clip = True
+                return (['CH_ = CH_ << 6 | CLIPF(%s, %s);' % (V(fs), V(ft))], [])
             elif sp in (0x20, 0x21, 0x24, 0x25):
                 reads_q = True
-                expr = {0x20: 'CL(%s + %s)', 0x21: 'CL(ACC + %s * %s)', 0x24: 'CL(%s - %s)', 0x25: 'CL(ACC - %s * %s)'}[sp] % (A, Q)
+                expr = {0x20: 'CL(%s + %s)' % (A, Q), 0x21: 'CL(MADDS(ACC, %s, Q_))' % A, 0x24: 'CL(%s - %s)' % (A, Q),
+                        0x25: 'CL(MSUBS(ACC, %s, Q_))' % A}[sp]
             elif sp in (0x22, 0x23, 0x26, 0x27):
-                expr = {0x22: 'CL(%s + %s)', 0x23: 'CL(ACC + %s * %s)', 0x26: 'CL(%s - %s)', 0x27: 'CL(ACC - %s * %s)'}[sp] % (A, I)
-            elif sp == 0x28: expr = 'CL(%s + %s)' % (A, B)
-            elif sp == 0x29: expr = 'CL(ACC + %s * %s)' % (A, B)
-            elif sp == 0x2A: expr = 'CL(%s * %s)' % (A, B)
-            elif sp == 0x2C: expr = 'CL(%s - %s)' % (A, B)
-            elif sp == 0x2D: expr = 'CL(ACC - %s * %s)' % (A, B)
+                expr = {0x22: 'CL(%s + %s)' % (A, I), 0x23: 'CL(MADDS(ACC, %s, I))' % A, 0x26: 'CL(%s - %s)' % (A, I),
+                        0x27: 'CL(MSUBS(ACC, %s, I))' % A}[sp]
+            elif sp == 0x28: expr = 'CLN(%s + %s)' % (A, B)
+            elif sp == 0x29: expr = 'CLN(ACC + %s * %s)' % (A, B)
+            elif sp == 0x2A: expr = 'CLN(%s * %s)' % (A, B)
+            elif sp == 0x2C: expr = 'CLN(%s - %s)' % (A, B)
+            elif sp == 0x2D: expr = 'CLN(ACC - %s * %s)' % (A, B)
             elif sp == 0x2E:   # OPMULA
-                expr = 'CL(SH(%s, 1, 2, 0, 3) * SH(%s, 2, 0, 1, 3))' % (A, B)
+                expr = 'CLN(SH(%s, 1, 2, 0, 3) * SH(%s, 2, 0, 1, 3))' % (A, B)
                 m = 0xE
             elif sp == 0x2F:
                 return [], []
@@ -273,8 +388,6 @@ class Prog:
                 raise Unsupported('upper special %02x at %d' % (sp, pc))
         if m == 0:
             return [], []
-        if reads_q:
-            code.append('vu_q_sync(cyc);')
         code.append('r = %s;' % expr)
         if pc in self.mac_ops:
             code.append('{ Reg t_; memcpy(&t_, &r, 16); vu_mac_sync(cyc); vu_mac_push(cyc, &t_, %d); }' % m)
@@ -329,11 +442,15 @@ class Prog:
             code.append('}')
         elif lop == 0x08: setvi(it, '%s + %du' % (Vi(is_), imm15))
         elif lop == 0x09: setvi(it, '%s - %du' % (Vi(is_), imm15))
-        elif lop == 0x10: code.append('vu_clip_sync(cyc);'); setvi(1, '(gVu1.clip & 0xFFFFFFu) == 0x%xu' % (lo & 0xFFFFFF))
-        elif lop == 0x11: code.append('vu_clip_sync(cyc); gVu1.clip = gVu1.clipLatest = 0x%xu; gVu1.clipCount = 0;' % (lo & 0xFFFFFF))
-        elif lop == 0x12: code.append('vu_clip_sync(cyc);'); setvi(1, '(gVu1.clip & 0x%xu) != 0' % (lo & 0xFFFFFF))
-        elif lop == 0x13: code.append('vu_clip_sync(cyc);'); setvi(1, '((gVu1.clip | 0x%xu) & 0xFFFFFFu) == 0xFFFFFFu' % (lo & 0xFFFFFF))
-        elif lop == 0x1C: code.append('vu_clip_sync(cyc);'); setvi(it, 'gVu1.clip & 0xFFFu')
+        elif lop in (0x10, 0x11, 0x12, 0x13, 0x1C):
+            self.uses_clip = True
+            kpend = bin(next(iter(self.cin[pc]))).count('1') + (1 if 'clip' in self.pk[pc] else 0) if self.cin[pc] else 0
+            CV = 'CVIS(%d)' % kpend
+            if lop == 0x10: setvi(1, '%s == 0x%xu' % (CV, lo & 0xFFFFFF))
+            elif lop == 0x11: code.append('CH_ = 0x%xu;' % (lo & 0xFFFFFF))
+            elif lop == 0x12: setvi(1, '(%s & 0x%xu) != 0' % (CV, lo & 0xFFFFFF))
+            elif lop == 0x13: setvi(1, '((%s | 0x%xu) & 0xFFFFFFu) == 0xFFFFFFu' % (CV, lo & 0xFFFFFF))
+            else: setvi(it, '%s & 0xFFFu' % CV)
         elif lop == 0x14: code.append('vu_mac_sync(cyc);'); setvi(1, '(((gVu1.mac >> 16) & 0x3F) | gVu1.statusSticky) == 0x%xu' % (lo & 0xFFF))
         elif lop == 0x15: code.append('gVu1.statusSticky = 0x%xu;' % (lo & 0xFC0))
         elif lop == 0x16: code.append('vu_mac_sync(cyc);'); setvi(it, '(((gVu1.mac >> 16) & 0x3F) | gVu1.statusSticky) & 0x%xu' % (((lo >> 10) & 0x800) | (lo & 0x7FF)))
@@ -382,16 +499,13 @@ class Prog:
                     setvi(it, '%s - 1' % Vi(it))
                     store_q(is_, Vi(it))
                 elif sp == 0x38:   # DIV
-                    code.append('vu_q_sync(cyc); { float d_ = %s, n_ = %s; gVu1.qPending = d_ != 0.0f ? vu_clampf(n_ / d_) : '
-                                '((n_ < 0.0f) != (d_ < 0.0f) || (n_ < 0.0f && d_ == 0.0f) ? -3.4028235e38f : 3.4028235e38f); gVu1.qReady = cyc + 7; }'
-                                % (lane(it, ftf), lane(is_, fsf)))
+                    code.append('QP_ = VDIV(%s, %d, %s, %d);' % (V(is_), fsf, V(it), ftf))
                 elif sp == 0x39:   # SQRT
-                    code.append('vu_q_sync(cyc); gVu1.qPending = sqrtf(fabsf(%s)); gVu1.qReady = cyc + 7;' % lane(it, ftf))
+                    code.append('QP_ = sqrtf(fabsf(%s));' % lane(it, ftf))
                 elif sp == 0x3A:   # RSQRT
-                    code.append('vu_q_sync(cyc); { float d_ = sqrtf(fabsf(%s)); gVu1.qPending = d_ != 0.0f ? vu_clampf(%s / d_) : 3.4028235e38f; gVu1.qReady = cyc + 13; }'
-                                % (lane(it, ftf), lane(is_, fsf)))
+                    code.append('QP_ = VRSQRT(%s, %d, %s, %d);' % (V(is_), fsf, V(it), ftf))
                 elif sp == 0x3B:   # WAITQ
-                    code.append('if (gVu1.qReady != 0) { gVu1.q = gVu1.qPending; gVu1.qReady = 0; }')
+                    code.append('Q_ = QP_;')
                 elif sp == 0x3C:   # MTIR
                     setvi(it, 'f2u(%s)' % lane(is_, fsf))
                 elif sp == 0x3D:   # MFIR
@@ -421,6 +535,8 @@ class Prog:
     def body(self, pc):
         lo, hi = self.at(pc)
         out = ['/* %d: %08x %08x */ cyc++;' % (pc, hi, lo)]
+        if any(x[0] == x[1] for x in self.qin.get(pc, ())):
+            out.append('Q_ = QP_;')
         if hi & 0x80000000:
             out.append('I = u2f(0x%08xu);' % lo)
         ucode, commit = self.upper(pc)
@@ -430,6 +546,8 @@ class Prog:
 
     def emit(self):
         self.analyse()
+        self.pipelines()
+        self.uses_clip = any(k & {'clip', 'cread', 'cset'} for k in self.pk.values())
         L = []
         w = L.append
         regs_f, regs_i = set(), set()
@@ -441,6 +559,10 @@ class Prog:
                     regs_f.add(r); regs_i.add(r & 15)
         regs_f.discard(0); regs_i.discard(0)
         w('static uint32_t vp_%s(uint32_t pc) {' % self.name)
+        w('    switch (pc) {')
+        w('    %s break;' % ' '.join('case %d:' % e for e in sorted(self.entries)))
+        w('    default: return VU_REC_INTERP | pc;   /* (not an entry point: the pipelines are only known from those) */')
+        w('    }')
         for r in sorted(regs_f):
             w('    v4sf V%d = LDQ((const uint8_t *)&gVu1.vf[%d]);' % (r, r))
         for r in sorted(regs_i):
@@ -448,7 +570,11 @@ class Prog:
         w('    v4sf ACC = LDQ((const uint8_t *)&gVu1.acc), r;')
         w('    float I = gVu1.i;')
         w('    uint32_t cyc = gVu1.cycle, next = 0, bt = 0, jt = 0;')
-        w('    (void)r; (void)bt; (void)jt;')
+        w('    float Q_ = gVu1.qReady ? gVu1.qPending : gVu1.q, QP_ = gVu1.qPending;   /* settled at the entry */')
+        w('    uint32_t QRX_ = 0, CPX_ = 0;')
+        if self.uses_clip:
+            w('    uint64_t CH_ = gVu1.clipLatest;   /* the clipping results so far, six bits each, the latest lowest */')
+        w('    (void)r; (void)bt; (void)jt; (void)QRX_; (void)CPX_;')
         w('dispatch:')
         w('    switch (pc) {')
         for l in sorted(self.labels):
@@ -466,11 +592,11 @@ class Prog:
         def link_code(lk):
             return ('i%d = %du;' % (lk[0] & 15, lk[1])) if lk and lk[0] & 15 else ''
 
-        def goto(t):
+        def goto(t, last):
             if self.inside(t):
                 gotos.add(t)
                 return 'goto L%d;' % t
-            return '{ next = VU_REC_INTERP | %d; goto out; }' % t
+            return '{ %s next = VU_REC_INTERP | %d; goto out; }' % (self.exit_code(last), t)
 
         body_at = len(L)
         pc = self.start
@@ -489,7 +615,7 @@ class Prog:
                         lk = br2[3] if br2[0] == 'cond' else br2[2]
                         if lk: w('        ' + link_code(lk))
                     w('    }')
-                w('    next = %d; goto out;' % ((pc + 2) & 0x7FF))
+                w('    %s next = %d; goto out;' % (self.exit_code(pc + 1 if pc + 1 < self.end() else pc), (pc + 2) & 0x7FF))
             elif br:
                 if br[0] == 'cond':
                     if br[1] != '1':
@@ -502,27 +628,35 @@ class Prog:
                     w('    {')
                     emit_instr(pc + 1, '        ')
                     w('    }')
+                last = pc + 1 if pc + 1 < self.end() else pc
                 if br[0] == 'cond':
                     if br[1] == '1':
-                        w('    ' + goto(br[2]))
+                        w('    ' + goto(br[2], last))
                     else:
-                        w('    if (bt) ' + goto(br[2]))
-                        w('    ' + goto(pc + 2))
+                        w('    if (bt) ' + goto(br[2], last))
+                        w('    ' + goto(pc + 2, last))
                 else:
-                    w('    pc = jt; goto dispatch;')
+                    w('    %s pc = jt; goto dispatch;' % self.exit_code(last))
             pc += 1
-        w('    next = VU_REC_INTERP | %d;' % (self.end() & 0x7FF))
+        w('    %s next = VU_REC_INTERP | %d;' % (self.exit_code(self.end() - 1), self.end() & 0x7FF))
         # labels: only where something jumps
         used = self.labels | gotos
         for k in range(body_at, len(L)):
             if L[k].startswith('@L'):
                 t = int(L[k][2:])
                 L[k] = ('L%d:' % t) if t in used else ''
+        # the registers the program writes go back
+        wf, wi = set(), set()
+        for k in range(body_at, len(L)):
+            wf |= {int(x) for x in re.findall(r'\bV(\d+) = ', L[k])}
+            wi |= {int(x) for x in re.findall(r'\bi(\d+) = ', L[k])}
         w('out:')
-        w('    vu_q_sync(cyc);')
-        for r in sorted(regs_f):
+        w('    gVu1.q = Q_; gVu1.qPending = QP_; gVu1.qReady = QRX_ ? cyc + QRX_ : 0;')
+        if self.uses_clip:
+            w('    vu_clip_put(cyc, CH_, CPX_);')
+        for r in sorted(regs_f & wf):
             w('    STQ((uint8_t *)&gVu1.vf[%d], V%d);' % (r, r))
-        for r in sorted(regs_i):
+        for r in sorted(regs_i & wi):
             w('    gVu1.vi[%d] = (uint16_t)i%d;' % (r, r))
         w('    STQ((uint8_t *)&gVu1.acc, ACC);')
         w('    gVu1.i = I; gVu1.cycle = cyc;')
@@ -546,29 +680,62 @@ typedef int32_t v4si __attribute__((vector_size(16)));
 /* No infinities (nor NaNs): the largest finite value instead, as the interpreter's clampf. On the Vita NEON's
    min / max (this file is built with -funsafe-math-optimizations, so that GCC uses NEON for the float vectors at
    all), on the PC SSE's. A NaN, which the VU never makes from clamped values, becomes a large value either way. */
+#if defined(VU_NOCLAMP)
+#define CL(x) (x)
+#endif
+/* Results are only clamped where an overflow can come from: products with Q (1 / a w near 0) and I. Elsewhere the
+   values are vertex data and matrices; an infinity converts (FTOI) to the same saturated integer as the clamped
+   largest value would. VU_FULLCLAMP: clamp everything, as the interpreter does. */
+#if defined(VU_FULLCLAMP)
+#define CLN(x) CL(x)
+#else
+#define CLN(x) (x)
+#endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#if !defined(VU_NOCLAMP)
 static inline v4sf CL(v4sf x) {
     return (v4sf)vminq_f32(vmaxq_f32((float32x4_t)x, vdupq_n_f32(-3.40282347e38f)), vdupq_n_f32(3.40282347e38f));
 }
+#endif
 static inline v4sf bc0(v4sf v) { return (v4sf)vdupq_lane_f32(vget_low_f32((float32x4_t)v), 0); }
 static inline v4sf bc1(v4sf v) { return (v4sf)vdupq_lane_f32(vget_low_f32((float32x4_t)v), 1); }
 static inline v4sf bc2(v4sf v) { return (v4sf)vdupq_lane_f32(vget_high_f32((float32x4_t)v), 0); }
 static inline v4sf bc3(v4sf v) { return (v4sf)vdupq_lane_f32(vget_high_f32((float32x4_t)v), 1); }
 #define BC(v, n) bc##n(v)
+/* multiplies by one field of a register (or by Q / I): NEON's by-scalar forms, no broadcast first */
+#define HALF_(b, n) ((n) < 2 ? vget_low_f32((float32x4_t)(b)) : vget_high_f32((float32x4_t)(b)))
+#define MULB(a, b, n) ((v4sf)vmulq_lane_f32((float32x4_t)(a), HALF_(b, n), (n) & 1))
+#define MADDB(acc, a, b, n) ((v4sf)vmlaq_lane_f32((float32x4_t)(acc), (float32x4_t)(a), HALF_(b, n), (n) & 1))
+#define MSUBB(acc, a, b, n) ((v4sf)vmlsq_lane_f32((float32x4_t)(acc), (float32x4_t)(a), HALF_(b, n), (n) & 1))
+#define MULS(a, s) ((v4sf)vmulq_n_f32((float32x4_t)(a), (s)))
+#define MADDS(acc, a, s) ((v4sf)vmlaq_n_f32((float32x4_t)(acc), (float32x4_t)(a), (s)))
+#define MSUBS(acc, a, s) ((v4sf)vmlsq_n_f32((float32x4_t)(acc), (float32x4_t)(a), (s)))
 #elif defined(__SSE__)
 #include <xmmintrin.h>
+#if !defined(VU_NOCLAMP)
 static inline v4sf CL(v4sf x) {
     return (v4sf)_mm_min_ps(_mm_max_ps((__m128)x, _mm_set1_ps(-3.40282347e38f)), _mm_set1_ps(3.40282347e38f));
 }
+#endif
 #define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
 #else
+#if !defined(VU_NOCLAMP)
 static inline v4sf CL(v4sf x) {
     v4su u = (v4su)x;
     v4su e = (v4su)((u & 0x7F800000u) == 0x7F800000u);
     return (v4sf)((e & ((u & 0x80000000u) | 0x7F7FFFFFu)) | (~e & u));
 }
+#endif
 #define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
+#endif
+#if !defined(__ARM_NEON)
+#define MULB(a, b, n) ((a) * BC(b, n))
+#define MADDB(acc, a, b, n) ((acc) + (a) * BC(b, n))
+#define MSUBB(acc, a, b, n) ((acc) - (a) * BC(b, n))
+#define MULS(a, s) ((a) * SPL(s))
+#define MADDS(acc, a, s) ((acc) + (a) * SPL(s))
+#define MSUBS(acc, a, s) ((acc) - (a) * SPL(s))
 #endif
 static inline uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -578,10 +745,106 @@ static inline v4sf LDQ(const uint8_t *p) { v4sf v; memcpy(&v, p, 16); return v; 
 static inline void STQ(uint8_t *p, v4sf v) { memcpy(p, &v, 16); }
 static inline v4sf VMAX(v4sf a, v4sf b) { return SEL((v4su)(a > b), a, b); }
 static inline v4sf VMIN(v4sf a, v4sf b) { return SEL((v4su)(a < b), a, b); }
+#define VU_MAXF 3.40282347e38f
+
+#if defined(__ARM_NEON)
+/* NEON's conversions are the VU's: truncating, saturating, the fixed point scale built in */
+#define FTOI0(a) ((v4sf)vcvtq_s32_f32((float32x4_t)(a)))
+#define FTOI4(a) ((v4sf)vcvtq_n_s32_f32((float32x4_t)(a), 4))
+#define FTOI12(a) ((v4sf)vcvtq_n_s32_f32((float32x4_t)(a), 12))
+#define FTOI15(a) ((v4sf)vcvtq_n_s32_f32((float32x4_t)(a), 15))
+#define ITOF0(a) ((v4sf)vcvtq_f32_s32((int32x4_t)(a)))
+#define ITOF4(a) ((v4sf)vcvtq_n_f32_s32((int32x4_t)(a), 4))
+#define ITOF12(a) ((v4sf)vcvtq_n_f32_s32((int32x4_t)(a), 12))
+#define ITOF15(a) ((v4sf)vcvtq_n_f32_s32((int32x4_t)(a), 15))
+/* CLIP: the six flags from vector compares, one move to the integer side */
+static inline uint32_t CLIPF(v4sf a, v4sf b) {
+    float32x4_t w = vabsq_f32(vdupq_lane_f32(vget_high_f32((float32x4_t)b), 1));
+    uint32x4_t gt = vcgtq_f32((float32x4_t)a, w), lt = vcltq_f32((float32x4_t)a, vnegq_f32(w));
+    uint32x4_t bits = vorrq_u32(vandq_u32(gt, ((uint32x4_t){1, 4, 16, 0})), vandq_u32(lt, ((uint32x4_t){2, 8, 32, 0})));
+    uint32x2_t s = vpadd_u32(vget_low_u32(bits), vget_high_u32(bits));
+    return vget_lane_u32(vpadd_u32(s, s), 0);
+}
+static inline float32x2_t vu_lane2(v4sf v, int c) {
+    float32x2_t h = c < 2 ? vget_low_f32((float32x4_t)v) : vget_high_f32((float32x4_t)v);
+    return (c & 1) ? vdup_lane_f32(h, 1) : vdup_lane_f32(h, 0);
+}
+/* DIV / RSQRT without compares on the integer side: a zero divisor gives the largest value with the sign of the
+   numerator, anything else is clamped */
+static inline float vu_divsel(float32x2_t n, float32x2_t d, float q) {
+    float32x2_t qv = vmin_f32(vmax_f32(vdup_n_f32(q), vdup_n_f32(-VU_MAXF)), vdup_n_f32(VU_MAXF));
+    float32x2_t sp = vbsl_f32(vclt_f32(n, vdup_n_f32(0.0f)), vdup_n_f32(-VU_MAXF), vdup_n_f32(VU_MAXF));
+    return vget_lane_f32(vbsl_f32(vceq_f32(d, vdup_n_f32(0.0f)), sp, qv), 0);
+}
+static inline float vu_div(v4sf vn, int cn, v4sf vd, int cd) {
+    float32x2_t n = vu_lane2(vn, cn), d = vu_lane2(vd, cd);
+    return vu_divsel(n, d, vget_lane_f32(n, 0) / vget_lane_f32(d, 0));
+}
+static inline float vu_rsqrt(v4sf vn, int cn, v4sf vd, int cd) {
+    float32x2_t n = vu_lane2(vn, cn), d = vu_lane2(vd, cd);
+    float r = sqrtf(fabsf(vget_lane_f32(d, 0)));
+    return vu_divsel(vdup_n_f32(1.0f), vdup_n_f32(r), vget_lane_f32(n, 0) / r);
+}
+#define VDIV(n, cn, d, cd) vu_div((n), (cn), (d), (cd))
+#define VRSQRT(n, cn, d, cd) vu_rsqrt((n), (cn), (d), (cd))
+#else
 static inline int32_t ftoi1(double v) { return v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v; }
 static inline v4sf FTOI(v4sf a, double k) {
     v4si r = {ftoi1((double)a[0] * k), ftoi1((double)a[1] * k), ftoi1((double)a[2] * k), ftoi1((double)a[3] * k)};
     return (v4sf)r;
+}
+#define FTOI0(a) FTOI((a), 1.0)
+#define FTOI4(a) FTOI((a), 16.0)
+#define FTOI12(a) FTOI((a), 4096.0)
+#define FTOI15(a) FTOI((a), 32768.0)
+#define ITOF0(a) (__builtin_convertvector((v4si)(a), v4sf))
+#define ITOF4(a) (__builtin_convertvector((v4si)(a), v4sf) * (1.0f / 16.0f))
+#define ITOF12(a) (__builtin_convertvector((v4si)(a), v4sf) * (1.0f / 4096.0f))
+#define ITOF15(a) (__builtin_convertvector((v4si)(a), v4sf) * (1.0f / 32768.0f))
+#if defined(__SSE__)
+static inline uint32_t CLIPF(v4sf a, v4sf b) {
+    __m128 w = _mm_andnot_ps(_mm_set1_ps(-0.0f), _mm_shuffle_ps((__m128)b, (__m128)b, 0xFF));
+    uint32_t gt = (uint32_t)_mm_movemask_ps(_mm_cmpgt_ps((__m128)a, w));
+    uint32_t lt = (uint32_t)_mm_movemask_ps(_mm_cmplt_ps((__m128)a, _mm_xor_ps(w, _mm_set1_ps(-0.0f))));
+    return (gt & 1) | (lt & 1) << 1 | (gt & 2) << 1 | (lt & 2) << 2 | (gt & 4) << 2 | (lt & 4) << 3;
+}
+#else
+static inline uint32_t CLIPF(v4sf a, v4sf b) {
+    float w = fabsf(b[3]);
+    return (a[0] > w) | (a[0] < -w) << 1 | (a[1] > w) << 2 | (a[1] < -w) << 3 | (a[2] > w) << 4 | (a[2] < -w) << 5;
+}
+#endif
+static inline float vu_div(float n, float d) {
+    return d != 0.0f ? vu_clampf(n / d) : ((n < 0.0f) != (d < 0.0f) || (n < 0.0f && d == 0.0f) ? -VU_MAXF : VU_MAXF);
+}
+static inline float vu_rsqrt(float n, float d) {
+    float r = sqrtf(fabsf(d));
+    return r != 0.0f ? vu_clampf(n / r) : VU_MAXF;
+}
+#define VDIV(n, cn, d, cd) vu_div((n)[cn], (d)[cd])
+#define VRSQRT(n, cn, d, cd) vu_rsqrt((n)[cn], (d)[cd])
+#endif
+
+/* the pipelines (tools/vu/vurecomp.py works out when results arrive): Q_ the Q register, QP_ the result on its way;
+   CH_ every clipping result so far, and CVIS(k) the flags as seen with the latest k results still on their way */
+#define CVIS(k) ((uint32_t)(CH_ >> (6 * (k))) & 0xFFFFFFu)
+/* the clipping results still on their way at the end (bit d: made d instructions before the last), for whatever runs
+   next */
+static void vu_clip_put(uint32_t cyc, uint64_t h, uint32_t pat) {
+    int k = 0, j;
+    for (int d = 0; d < 4; d++) k += (pat >> d) & 1;
+    gVu1.clipLatest = (uint32_t)h & 0xFFFFFFu;
+    gVu1.clip = (uint32_t)(h >> (6 * k)) & 0xFFFFFFu;
+    gVu1.clipHead = 0;
+    gVu1.clipCount = k;
+    j = k - 1;
+    for (int d = 3; d >= 0; d--) {
+        if ((pat >> d) & 1) {
+            gVu1.clipQueue[k - 1 - j].cycle = cyc - (uint32_t)d + 4;
+            gVu1.clipQueue[k - 1 - j].value = (uint32_t)(h >> (6 * j)) & 0xFFFFFFu;
+            j--;
+        }
+    }
 }
 '''
 

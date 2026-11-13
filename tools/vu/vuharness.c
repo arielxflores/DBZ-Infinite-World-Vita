@@ -20,12 +20,12 @@ void rt_log(const char *fmt, ...) {
     va_end(ap);
     putchar('\n');
 }
-void rt_log_once(const char *key, const char *fmt, ...) {
+int rt_log_once(const char *key, const char *fmt, ...) {
     static char seen[256][64];
     static int n;
     for (int i = 0; i < n; i++)
         if (!strcmp(seen[i], key))
-            return;
+            return 0;
     if (n < 256)
         snprintf(seen[n++], 64, "%s", key);
     va_list ap;
@@ -33,6 +33,7 @@ void rt_log_once(const char *key, const char *fmt, ...) {
     vprintf(fmt, ap);
     va_end(ap);
     putchar('\n');
+    return 1;
 }
 
 #include "../../runtime/gsref/gs_vu1.c"
@@ -73,7 +74,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "state size %u in the file, %u here\n", sz, (unsigned)sizeof(VuState));
         return 1;
     }
-    int repeat = argc > 2 ? atoi(argv[2]) : 0;
+    int native = argc > 2 && !strcmp(argv[2], "native");
+    int nativerun = argc > 2 && !strcmp(argv[2], "nativerun");   /* the native loops only, once per call (counting) */
+    int repeat = argc > 2 && !native && !nativerun ? atoi(argv[2]) : 0;
     static VuState recs[2000];
     static uint32_t pcs[2000];
     int n = 0;
@@ -81,6 +84,36 @@ int main(int argc, char **argv) {
         n++;
     fclose(f);
     printf("%d calls\n", n);
+    if (nativerun) {
+        int used = 0, lim = argc > 3 ? atoi(argv[3]) : n;
+        memcpy(&gVu1, &recs[0], sizeof gVu1);
+        rec_call(pcs[0]);
+        sKickMute = 1;
+        for (int i = 0; i < n && i < lim; i++) {
+            memcpy(&gVu1, &recs[i], sizeof gVu1);
+            sRecDirty = 1;
+            rec_match();
+            sRecDirty = 0;
+            int k = sNatAt[pcs[i] & 0x7FF];
+            if (k >= 0 && gVu1Native[k].fn())
+                used++;
+        }
+        rt_log("native loops run: %d", used);
+        return 0;
+    }
+    if (native) {
+        /* the native batch loops against the compiled programs, both built as for the Vita */
+        setenv("IW_VU_NATIVE_CHECK", "1", 1);
+        int used = 0;
+        for (int i = 0; i < n; i++) {
+            memcpy(&gVu1, &recs[i], sizeof gVu1);
+            sRecDirty = 1;
+            if (sRecOn < 0) { rec_call(pcs[i]); memcpy(&gVu1, &recs[i], sizeof gVu1); sRecDirty = 1; }
+            used += nat_call(pcs[i]);
+        }
+        rt_log("VU1 native check: %d calls, %d native, %u compared, %u differed, %u fell back", n, used, sNatChecks, sNatBad, sNatFall);
+        return sNatBad != 0;
+    }
     if (!repeat) {
         setenv("IW_VU_CHECK", "1", 1);
         for (int i = 0; i < n; i++) {

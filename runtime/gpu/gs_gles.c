@@ -1620,6 +1620,28 @@ void GsGpu_FrameEnd(void) {
     s_last_disp_fbp = L->disp_fbp;
     L->has_display = target_find(L->disp_fbp) >= 0;
     L->present = drew;
+    {   /* IW_LIST_LOG=n: the first n lists' make-up (which buffers they drew into), for finding pictures cut in two */
+        static int ll = -1, nl;
+#ifdef PLATFORM_VITA
+        if (ll < 0) ll = getenv("IW_LIST_LOG") ? atoi(getenv("IW_LIST_LOG")) : 1500;   /* (the intro's lists: flicker hunting) */
+#else
+        if (ll < 0) ll = getenv("IW_LIST_LOG") ? atoi(getenv("IW_LIST_LOG")) : 0;
+#endif
+        if (nl < ll) {
+            char b[400]; int o = 0;
+            uint32_t lastfbp = ~0u; int runs = 0;
+            for (uint32_t i = 0; i < L->nop && o < 360; i++) {
+                const Op *op = &L->op[i];
+                uint32_t f = op->kind == OP_DRAW ? L->st[op->state].fbp : op->kind == OP_COPY_TO_TARGET ? (uint32_t)op->slot : ~1u;
+                if (f == ~1u) continue;
+                if (f != lastfbp) { o += snprintf(b + o, sizeof b - o, " %03x", f); lastfbp = f; runs++; }
+                else if (o < 358) { b[o++] = '+'; b[o] = 0; }
+            }
+            b[o] = 0;
+            rt_log("list %u: disp %03x present %d:%s", s_frame, L->disp_fbp, drew, o ? b : " (nothing)");
+            nl++;
+        }
+    }
     L->frame = s_frame;
     extern volatile int g_perf_where;
     int was = g_perf_where;
@@ -1627,7 +1649,7 @@ void GsGpu_FrameEnd(void) {
         g_perf_where = 3;   /* PERF_GPUWAIT */
     plat_mutex_lock(s_mx);
     static int maxq = -1;
-    if (maxq < 0) maxq = getenv("IW_LISTS2") ? 1 : NLISTS - 1;
+    if (maxq < 0) maxq = getenv("IW_LISTS3") ? NLISTS - 1 : 1;   /* (one list ahead of the render thread, as before 35) */
     if (s_qn >= maxq) {   /* (the next list to fill must be drawn already) */
         uint64_t w0 = rt_now_us();
         while (s_qn >= maxq)

@@ -282,6 +282,19 @@ void plat_gl_present(int w, int h) {
     count++;
     if (latest && count % 10 == 0)
         dump = 2;
+    static int stats = -1;   /* IW_SHOW_STATS=1: each shown picture's mean brightness in the log (flicker hunting) */
+    if (stats < 0)
+        stats = getenv("IW_SHOW_STATS") != NULL;
+    if (stats) {
+        static uint8_t *sp;
+        if (!sp) sp = malloc((size_t)w * h * 4);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, sp);
+        uint64_t sum = 0;
+        for (int i = 0; i < w * h; i += 7)
+            sum += sp[i * 4] + sp[i * 4 + 1] + sp[i * 4 + 2];
+        extern void rt_log(const char *fmt, ...);
+        rt_log("shown %u: brightness %.1f", g_frame_count, (double)sum / ((w * h + 6) / 7) / 3.0);
+    }
     if (!dump)
         return;
     uint8_t *px = malloc((size_t)w * h * 4);

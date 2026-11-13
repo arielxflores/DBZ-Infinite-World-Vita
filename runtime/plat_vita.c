@@ -375,10 +375,14 @@ static void plat_copy_init(void) {
         for (int z = 4; z >= 0 && dm[z] > bc[z] * 1.25; z--)
             s_dmac_min = sizes[z];
     }
-    char line[640];
-    snprintf(line, sizeof line, "Vita: DMA engine copies %s; MB/s memcpy / sceClibMemcpy / DMA by size: 2K %.0f/%.0f/%.0f 4K %.0f/%.0f/%.0f 8K %.0f/%.0f/%.0f 16K %.0f/%.0f/%.0f 64K %.0f/%.0f/%.0f; %s; copies of %u bytes or more go to the DMA engine",
+    char line[640], dm_s[64];
+    if (s_dmac_min)
+        snprintf(dm_s, sizeof dm_s, "the DMA engine for copies of %u bytes or more", (unsigned)s_dmac_min);
+    else
+        snprintf(dm_s, sizeof dm_s, "the DMA engine not used");
+    snprintf(line, sizeof line, "Vita: DMA engine copies %s; MB/s memcpy / sceClibMemcpy / DMA by size: 2K %.0f/%.0f/%.0f 4K %.0f/%.0f/%.0f 8K %.0f/%.0f/%.0f 16K %.0f/%.0f/%.0f 64K %.0f/%.0f/%.0f; %s, %s",
              ok ? "right" : "WRONG", mc[0], cl[0], dm[0], mc[1], cl[1], dm[1], mc[2], cl[2], dm[2], mc[3], cl[3], dm[3], mc[4], cl[4], dm[4],
-             s_clib ? "sceClibMemcpy for the others" : "memcpy for the others", (unsigned)s_dmac_min);
+             s_clib ? "sceClibMemcpy for the others" : "memcpy for the others", dm_s);
     rt_log("%s", line);
     snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "%s\n", line);
     free(src);

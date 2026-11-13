@@ -447,8 +447,15 @@ int gs_ref_vif1(const uint32_t *w, uint32_t n) {
 void gs_dma_begin(int ch) {
     if (s_dma_zc < 0) {
         const char *e = getenv("IW_DMA_COPY");
+#ifdef PLATFORM_VITA
+        /* (references by default on the Vita: copying the game's 3-4 MB of DMA data a frame cost its thread
+           ~14 ms a picture and the memory bus as much again, on a CPU whose memcpy does 200 MB/s; the game then
+           waits for the draw thread at its next transfer instead) */
+        s_dma_zc = !(e && atoi(e) != 0);
+#else
         s_dma_zc = e && atoi(e) == 0;   /* (copies by default: the game waits for each transfer, so references
                                           make it wait for the draw thread's VU1 work, chain by chain) */
+#endif
         e = getenv("IW_DMA_CHECK");
         s_dma_check = e && atoi(e) != 0;
         e = getenv("IW_DMA_EARLY");   /* (testing) references, but the transfer ends at once as with copies */
