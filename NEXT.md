@@ -42,6 +42,18 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
 
+## r115h-k (build 115-116), 2026-10-29 morning
+
+- r115h: the pace v2 reset took the delay uncapped (405 ms): the render thread held each swap, the GS thread waited
+  for it, the game crawled (drawn steps 3.5-6.3 s). Build 116 holds the picture in vitaGL's display callback instead
+  (the render thread goes on), its delay the 4th latest of the last 32 pictures' readiness (+2 ms, at most 120).
+- r115h: a disc read of 44 KB took 1549 ms at the fight's end (the 2 s stall where no thread ran: the read was done
+  in the EE's thread, which holds the one EE); fights read 19-45 chunks of 220-330 KB a period, 34 ms each, 86 ms/s
+  of the game's thread. Build 116: libcdvd's sceCdRead (no wait, an end function) on a thread of its own.
+- r115i IW_AB=gqpf: drawn 20.1 off / 19.4 on, the draw thread's waits for the GS thread lower off: off by default
+  (build 117). r115j the VU worker by turns (IW_VU_RP=0): worse (17.5-19.1 against 19.5-22.3), the worker 68% of
+  core 0. r115k IW_AB=l2pf: no difference (it read 220-660 MB/s in r115i): off by default (build 117).
+
 ## Queued for the Vita (builds 109-115, waiting on the device link: queue/*.hold, rename to .req in order)
 
 - r115a: psp2prof 155-175 s (the fight's middle), the pace A/B (v2), timeline windows at 186/194/197 s (the fight's end).
