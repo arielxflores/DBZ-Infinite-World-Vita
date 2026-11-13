@@ -719,23 +719,32 @@ static void state_for_cached(int ctx, DState *d) {
        a picture; the 45 KB table's lines were mostly out of the first-level cache by the time a state came back) */
     /* (and each one's texture slot, with the uploads and the slots given out as they were then: while neither has
        changed since, texture_slot would find the same one) */
-    static struct { SKey k; DState d; int slot; unsigned useq, sseq; } mru[4];
+    /* (the key's hash looked at before the key itself, and the order kept as indices: a host fight's GS thread spent
+       ~2% of its instructions comparing keys of states that were not the one, and moving the entries to the front) */
+    uint64_t h = k.prim * 0x9E3779B97F4A7C15ull;
+    {
+        const uint64_t *w = (const uint64_t *)&k;
+        for (unsigned i = 1; i < sizeof k / 8; i++)
+            h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
+    }
+    static struct { SKey k; uint64_t h; DState d; int slot; unsigned useq, sseq; } mru[4];
+    static uint8_t ord[4] = {0, 1, 2, 3};
     static int mru_n;
     int j;
     for (j = 0; j < mru_n; j++)
-        if (memcmp(&mru[j].k, &k, sizeof k) == 0)
+        if (mru[ord[j]].h == h && memcmp(&mru[ord[j]].k, &k, sizeof k) == 0)
             break;
     if (j < mru_n) {
+        uint8_t e = ord[j];
         if (j) {   /* (to the front) */
-            __typeof__(mru[0]) t = mru[j];
-            memmove(&mru[1], &mru[0], sizeof mru[0] * (size_t)j);
-            mru[0] = t;
+            memmove(&ord[1], &ord[0], (size_t)j);
+            ord[0] = e;
         }
-        *d = mru[0].d;
+        *d = mru[e].d;
         g_gs_state_mru++;
         if (d->tex >= 0) {
-            if (mru[0].useq == gGsUploadSeq && mru[0].sseq == s_slot_seq && mru[0].slot >= 0) {
-                d->tex = mru[0].slot;
+            if (mru[e].useq == gGsUploadSeq && mru[e].sseq == s_slot_seq && mru[e].slot >= 0) {
+                d->tex = mru[e].slot;
                 s_slots[d->tex].last_frame = s_frame;
                 gGpuTexHits++;
                 g_gs_slot_memo++;
@@ -756,18 +765,14 @@ static void state_for_cached(int ctx, DState *d) {
                 g_gs_where = GSW_TEX;
                 d->tex = texture_slot(k.tex0, k.texa);
                 g_gs_where = GSW_STATE;
-                mru[0].slot = d->tex;
-                mru[0].useq = gGsUploadSeq;
-                mru[0].sseq = s_slot_seq;
+                mru[e].slot = d->tex;
+                mru[e].useq = gGsUploadSeq;
+                mru[e].sseq = s_slot_seq;
             }
         }
         g_gs_state_hits++;
         return;
     }
-    uint64_t h = k.prim * 0x9E3779B97F4A7C15ull;
-    const uint64_t *w = (const uint64_t *)&k;
-    for (unsigned i = 1; i < sizeof k / 8; i++)
-        h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
     unsigned idx = (unsigned)(h >> 56);
     int hit = s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0;
     if (!hit) {
@@ -783,13 +788,18 @@ static void state_for_cached(int ctx, DState *d) {
             g_gs_where = GSW_STATE;
         }
     }
-    memmove(&mru[1], &mru[0], sizeof mru[0] * 3);
-    mru[0].k = k;
-    mru[0].d = *d;
-    mru[0].slot = d->tex >= 0 ? d->tex : -1;
-    mru[0].useq = gGsUploadSeq;
-    mru[0].sseq = s_slot_seq;
-    if (mru_n < 4) mru_n++;
+    {   /* (into the least recent entry, which goes to the front) */
+        uint8_t e = ord[3];
+        memmove(&ord[1], &ord[0], 3);
+        ord[0] = e;
+        mru[e].k = k;
+        mru[e].h = h;
+        mru[e].d = *d;
+        mru[e].slot = d->tex >= 0 ? d->tex : -1;
+        mru[e].useq = gGsUploadSeq;
+        mru[e].sseq = s_slot_seq;
+        if (mru_n < 4) mru_n++;
+    }
     if (!hit)
         return;
     g_gs_state_hits++;

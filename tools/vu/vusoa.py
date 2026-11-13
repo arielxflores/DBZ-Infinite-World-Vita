@@ -596,6 +596,9 @@ PRELUDE = r"""
 /* ---- four vertices at once (tools/vu/vusoa.py): field c of four vertices in one vector ---- */
 #define SPLU(x) ((v4su){(x), (x), (x), (x)})
 extern int g_vu_soa;
+/* (gs_vu1.c: set by the draw thread around a batch: the four at a time layout's writers put one vertex after another
+   instead, the layout the GPU draws from) */
+extern int g_hv_aos;
 extern volatile uint32_t g_ab_mask;   /* (IW_AB=tail, bit 16: the last vertices one at a time) */   /* the four-period loops on (1) or off (0): gs_vu1.c (IW_VU_SOA) */
 #if defined(__ARM_NEON)
 /* four quadwords to four fields and back: a 4 x 4 transpose (two VTRNs, two VSWPs) */

@@ -1707,6 +1707,38 @@ static uint32_t poison_run(const VuNativeProg *np, uint8_t *out) {
     return rk;
 }
 #endif
+/* ---- one vertex after another from the fast path (IW_HV_AOS=0: off; IW_AB=hvaos). The four at a time loops wrote
+   their vertices field by field (hv_put4s / hv_puts), and the GS thread made records of them (hv_from_soa, the
+   ADC bits a byte at a time): ~30% of the GS thread in a host fight's instruction counts (callgrind), now the
+   pipeline's slowest. The writers put the records themselves (hv_put4's transposes: a few instructions per four
+   vertices on the draw thread). Not with the VU worker (its jobs run the same writers on another thread). ---- */
+int g_hv_aos;
+static int s_hv_aos = -1;
+static inline int hv_aos_want(void) {
+    if (s_hv_aos < 0) {
+        s_hv_aos = !(getenv("IW_HV_AOS") && atoi(getenv("IW_HV_AOS")) == 0);
+        rt_log("VU1: the fast path's vertices %s", s_hv_aos ? "one after another (IW_HV_AOS=0: four at a time, made records by the GS thread)" :
+               "four at a time (IW_HV_AOS=0)");
+    }
+    extern int g_vu_wk_mode;
+    extern volatile int g_vu_wk_active;
+    extern volatile uint32_t g_ab_mask2;
+    return s_hv_aos && !(g_vu_wk_mode && g_vu_wk_active) && !(g_ab_mask2 & 16u)
+#ifndef PLATFORM_VITA
+           && g_vu_poison <= 0
+#endif
+        ;
+}
+/* (after the fast path wrote with g_hv_aos set: the block's flags as one vertex after another, the records moved to
+   the buffer's start if the loop's groups began at a slot offset) */
+static inline uint32_t hv_aos_fix(uint8_t *buf, uint32_t n, uint32_t flags) {
+    if (!(flags & HV_SOA))
+        return flags;
+    uint32_t soff = (flags >> 3) & 3u;
+    if (soff)
+        memmove(buf, buf + 36u * soff, 36u * n);
+    return flags & ~(HV_SOA | (3u << 3));
+}
 static int hfp_call(const VuNativeProg *np) {
     g_draw_where = DRW_HFPSET;
     uint32_t top = vu.top & 0x3FF, n;
@@ -1721,11 +1753,16 @@ static int hfp_call(const VuNativeProg *np) {
            thread gets their ADC bits and where they are */
         static uint8_t sc[(96 + 6) / 4 * 144] __attribute__((aligned(64)));
         g_draw_where = DRW_HFP;
+        int aos = hv_aos_want();
+        g_hv_aos = aos;
         r = np->hfn(sc);
+        g_hv_aos = 0;
         g_draw_where = DRW_VU;
         if (!r)
             return 0;
         flags = hv_flags(r);
+        if (aos)
+            flags = hv_aos_fix(sc, n, flags);
         uint32_t base, end;
         void *dst = gpu_arena_take(n, &base, &end);
         if (dst) {
@@ -1758,6 +1795,7 @@ static int hfp_call(const VuNativeProg *np) {
     } else {
         /* (room for either layout: hv_block.h) */
         uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
+        int aos = 0;
         d = gs_stage_reserve(48 + (room > room4 ? room : room4));
         g_draw_where = DRW_HFP;
         static int warm = -1;
@@ -1794,7 +1832,55 @@ static int hfp_call(const VuNativeProg *np) {
                 r = poison_run(np, d + 48);
             else
 #endif
-            r = np->hfn(d + 48);
+            {
+                aos = hv_aos_want();
+#ifndef PLATFORM_VITA
+                static int achk = -1;
+                if (achk < 0) achk = getenv("IW_HV_AOS_CHECK") != NULL;
+                if (aos && achk) {   /* (PC: the batch run both ways from the same state, the vertices compared) */
+                    static uint8_t sregs[offsetof(VuState, mem)], smem[0x4000], stail[sizeof(VuState) - offsetof(VuState, top)];
+                    static uint8_t soa[(96 + 6) / 4 * 144 + 64];
+                    static uint64_t nchk, nbad, nverts;
+                    memcpy(sregs, &vu, sizeof sregs);
+                    memcpy(smem, vu.mem, sizeof smem);
+                    memcpy(stail, &vu.top, sizeof stail);
+                    uint32_t r0 = np->hfn(soa);
+                    memcpy(&vu, sregs, sizeof sregs);
+                    memcpy(vu.mem, smem, sizeof smem);
+                    memcpy(&vu.top, stail, sizeof stail);
+                    g_hv_aos = 1;
+                    r = np->hfn(d + 48);
+                    g_hv_aos = 0;
+                    if (r != r0) {
+                        if (nbad++ < 20) rt_log("hv aos check: return %08x against %08x", r, r0);
+                    } else if (r) {
+                        uint32_t f0 = hv_flags(r0), f1 = hv_aos_fix(d + 48, n, hv_flags(r));
+                        for (uint32_t v = 0; v < n; v++) {
+                            uint32_t w0[9], w1[9];
+                            hv_vertex(soa, f0, v, w0);
+                            hv_vertex(d + 48, f1, v, w1);
+                            if (memcmp(w0, w1, 36)) {
+                                if (nbad++ < 20)
+                                    rt_log("hv aos check: vertex %u of %u differs (flags %x): %08x %08x %08x %08x / %08x %08x %08x %08x", v, n, f0,
+                                           w0[0], w0[1], w0[7], w0[8], w1[0], w1[1], w1[7], w1[8]);
+                                break;
+                            }
+                        }
+                        /* (the records are in place now: the flags fixed once more below must see them as such) */
+                        r &= ~0x38000000u;
+                        nverts += n;
+                    }
+                    if ((++nchk & 0xFFFF) == 0)
+                        rt_log("hv aos check: %llu batches, %llu vertices, %llu differ", (unsigned long long)nchk, (unsigned long long)nverts,
+                               (unsigned long long)nbad);
+                } else
+#endif
+                {
+                g_hv_aos = aos;
+                r = np->hfn(d + 48);
+                g_hv_aos = 0;
+                }
+            }
         }
         g_draw_where = DRW_HFPPOST;
         if (!r) {
@@ -1802,6 +1888,8 @@ static int hfp_call(const VuNativeProg *np) {
             return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
         }
         flags = hv_flags(r);
+        if (aos)
+            flags = hv_aos_fix(d + 48, n, flags);
         data = hv_bytes(n, flags);
 #ifndef PLATFORM_VITA
         if (g_vu_poison > 0)
@@ -2375,7 +2463,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }

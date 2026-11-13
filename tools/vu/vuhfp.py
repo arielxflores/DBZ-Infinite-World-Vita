@@ -672,6 +672,10 @@ static inline __attribute__((always_inline)) void hv_put4(uint8_t *o, int stride
 static inline __attribute__((always_inline)) void hv_put4s(uint8_t *o, v4sf px, v4sf py, v4sf pz, v4sf pw,
                                                             v4sf sx, v4sf sy, v4sf sz, v4sf cr, v4sf cg, v4sf cb,
                                                             v4sf ca, v4su fogw) {
+    if (g_hv_aos) {   /* (the draw thread asked for one vertex after another: no conversion on the GS thread) */
+        hv_put4(o, 36, px, py, pz, pw, sx, sy, sz, cr, cg, cb, ca, fogw);
+        return;
+    }
     sz = SEL((v4su)(sz == SPL(0.0f)), SPL(1.0f), sz);
     v4su col = ((v4su)cr & 0xFFu) | (((v4su)cg & 0xFFu) << 8) | (((v4su)cb & 0xFFu) << 16) | ((v4su)ca << 24);
     v4su f = ((fogw >> 4) & 0xFFu) | (((fogw >> 15) & 1u) << 8);
@@ -688,7 +692,12 @@ static inline __attribute__((always_inline)) void hv_put4s(uint8_t *o, v4sf px, 
 #endif
 }
 /* the SoA layout: one vertex, at its slot */
+static inline void hv_put(uint8_t *o, v4sf pos, v4sf st, v4sf rgba, uint32_t fogw);
 static inline void hv_puts(uint8_t *out, uint32_t slot, v4sf pos, v4sf st, v4sf rgba, uint32_t fogw) {
+    if (g_hv_aos) {
+        hv_put(out + 36u * slot, pos, st, rgba, fogw);
+        return;
+    }
     uint8_t *b = out + 144u * (slot >> 2) + 4u * (slot & 3u);
     uint32_t f = ((fogw >> 4) & 0xFFu) | ((fogw >> 15) & 1u) << 8;
     st = SEL(((v4su)(st == SPL(0.0f)) & ((v4su){0u, 0u, ~0u, 0u})), SPL(1.0f), st);
