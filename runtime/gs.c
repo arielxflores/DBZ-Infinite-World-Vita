@@ -666,11 +666,14 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
 #ifndef PLATFORM_VITA
     {   /* (tests) IW_TEST_DRAW_MS=n: a fight's frame that ran VU1 programs (a drawn one) takes n ms more on the draw
            thread, as slow as the Vita's */
-        static int dms = -1;
+        static int dms = -1, dall;
         static uint32_t vc0;
-        if (dms < 0) dms = getenv("IW_TEST_DRAW_MS") ? atoi(getenv("IW_TEST_DRAW_MS")) : 0;
+        if (dms < 0) {
+            dms = getenv("IW_TEST_DRAW_MS") ? atoi(getenv("IW_TEST_DRAW_MS")) : 0;
+            dall = getenv("IW_TEST_DRAW_ALL") != NULL;   /* (outside fights too: character select) */
+        }
         extern int g_in_fight;
-        if (dms > 0 && g_in_fight && g_perf_vu1_calls - vc0 > 200) {
+        if (dms > 0 && (g_in_fight || dall) && g_perf_vu1_calls - vc0 > 200) {
             struct timespec ts = {0, (long)dms * 1000000L};
             nanosleep(&ts, NULL);
         }
@@ -1430,9 +1433,9 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
                draw tasks write, and the next drawn step's draw tasks wait for the draw thread to have read) */
             dmin = getenv("IW_DEC_HYB_MIN") ? atoi(getenv("IW_DEC_HYB_MIN")) : 64;
         }
-        extern int g_dec_active;
-        if (g_dec_active) {
-            /* (the decimation's: what lies in the game's packet buffer (gp-0x77d0 to gp-0x77cc), which every step
+        extern int g_dec_active, g_menu_async;
+        if (g_dec_active || g_menu_async) {
+            /* (the decimation's (and character select's, tasks.c): what lies in the game's packet buffer (gp-0x77d0 to gp-0x77cc), which every step
                rewrites from its start, the undrawn ones too (their overlays, the drawing environment), copied;
                the rest (the skinned vertices, the models, the blocks the draw tasks write) by reference: nothing
                else writes it before the next drawn step's draw tasks, which wait for the draw thread) */
@@ -2106,6 +2109,71 @@ static uint64_t s_tok_sent;            /* picture bytes sent whole, counting on 
 static int s_tok_on = -1;
 volatile uint32_t g_tok_n, g_tok_full;
 volatile uint64_t g_tok_bytes;
+/* (the token's hash without hashing every byte again: a picture uploaded from the same place with the same length
+   and the same sample of its bytes (every 8th 32-byte block, and its last 32 bytes) has the hash it had then.
+   Character select uploads 1.8 MB of its pictures a picture, all again (3200 uploads a second of 4-64 KB, under the
+   sparse hash's 256 KB): their hashing was the draw thread's biggest part on the host (22%). A picture whose new
+   bytes all miss the sample would keep its old texture: the game's changes (a character's pictures loaded in place
+   of another's, a line of text drawn again) change most blocks. IW_TOK_FP=0: every byte hashed; IW_TOK_FP_CHECK=1
+   (PC): hashed anyway, and a sample that missed a change logged) */
+#define TFP_N 2048
+static struct { uint32_t off, len, fp, pad; uint64_t h; } s_tfp[TFP_N];
+static int s_tfp_on = -1, s_tfp_chk;
+volatile uint32_t g_tfp_hits, g_tfp_miss;
+static uint32_t tok_fp(const uint8_t *p, uint32_t n) {
+    uint32_t a = 2166136261u ^ n, b = 0x9E3779B1u;
+    uint32_t nb = n / 32;
+    for (uint32_t k = 0; k < nb; k += 8) {
+        const uint8_t *q = p + k * 32;
+        __builtin_prefetch(q + 8 * 256);
+        uint32_t w[8];
+        memcpy(w, q, 32);
+        a = (a ^ w[0] ^ w[2] ^ w[4] ^ w[6]) * 16777619u;
+        b = (b ^ w[1] ^ w[3] ^ w[5] ^ w[7]) * 0x85EBCA77u;
+        a ^= (w[0] + w[1] * 3u + w[2] * 5u + w[3] * 7u) ^ (w[4] * 11u + w[5] * 13u + w[6] * 17u + w[7] * 19u);
+    }
+    uint32_t w[8];
+    memcpy(w, p + n - 32, 32);
+    for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
+    return a ^ (b * 0xC2B2AE3Du);
+}
+static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
+    if (s_tfp_on < 0) {
+        s_tfp_on = !(getenv("IW_TOK_FP") && atoi(getenv("IW_TOK_FP")) == 0);
+#ifndef PLATFORM_VITA
+        s_tfp_chk = getenv("IW_TOK_FP_CHECK") != NULL;
+#endif
+    }
+    const uint8_t *base = NULL;
+    if (img >= g_ram && img + bytes <= g_ram + IW_RAM_SIZE) base = g_ram;
+    else if (s_shadow && img >= s_shadow && img + bytes <= s_shadow + IW_RAM_SIZE) base = s_shadow;
+    if (!s_tfp_on || !base || bytes < 64)
+        return Gs_TokenHash(img, bytes);
+    uint32_t off = (uint32_t)(img - base), fp = tok_fp(img, bytes);
+    uint32_t k = ((off >> 4) * 2654435761u ^ bytes) & (TFP_N - 1);
+    if (s_tfp[k].off == off && s_tfp[k].len == bytes && s_tfp[k].fp == fp && s_tfp[k].h) {
+        g_tfp_hits++;
+#ifndef PLATFORM_VITA
+        if (s_tfp_chk) {
+            uint64_t h = Gs_TokenHash(img, bytes);
+            if (h != s_tfp[k].h) {
+                static unsigned bad;
+                if (bad++ < 50) rt_log("token sample check: the bytes at %08x (%u) changed, the sample did not", off, bytes);
+                s_tfp[k].h = h;
+                return h;
+            }
+        }
+#endif
+        return s_tfp[k].h;
+    }
+    g_tfp_miss++;
+    uint64_t h = Gs_TokenHash(img, bytes);
+    s_tfp[k].off = off;
+    s_tfp[k].len = bytes;
+    s_tfp[k].fp = fp;
+    s_tfp[k].h = h;
+    return h;
+}
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     struct { uint32_t left, flg, total; } st = {s_gscan.left, s_gscan.flg, s_gscan.total};   /* (the walk before this run) */
     gif_scan(p, qwc);
@@ -2120,7 +2188,8 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     extern uint8_t *g_cpool;
     extern uint32_t g_cpool_size;
     int still = (p >= g_ram && p + qwc * 16 <= g_ram + IW_RAM_SIZE) ||   /* (the bytes lie still: the game's memory, */
-                (g_cpool && p >= g_cpool && p + qwc * 16 <= g_cpool + g_cpool_size);   /* or the copier's pool) */
+                (g_cpool && p >= g_cpool && p + qwc * 16 <= g_cpool + g_cpool_size) ||   /* the copier's pool, */
+                (s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE);   /* or the mirror) */
     if (!s_tok_on || (g_ab_mask & 4) || !still) {
         stage_raw(p, qwc);
         if (st.flg == 2 || s_gscan.flg == 2)
@@ -2145,7 +2214,7 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
             /* a whole picture's bytes */
             const uint8_t *img = p + q * 16;
             uint32_t bytes = n * 16;
-            uint64_t h = Gs_TokenHash(img, bytes);
+            uint64_t h = tok_hash(img, bytes);
             uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 52) & (TOKS_N - 1);
             if (img > run)
                 stage_raw(run, (uint32_t)(img - run) / 16);
@@ -2568,10 +2637,13 @@ static void pic_start(void) {
         rt_log("GS: picture skip %s (at most %d in a row%s%s)", s_pic_on ? "on" : "off (IW_PICSKIP=0)", s_pic_max,
                s_pic_unpack ? ", their unpacks left out" : "", s_pic_force >= 0 ? ", forced (IW_PICSKIP_FORCE)" : "");
     }
-    extern int g_dec_active;
+    extern int g_dec_active, g_menu_async;
     if (!s_pic_on || !g_gs_threaded)
         return;
-    if ((g_ab_mask & 256) || g_dec_active) {   /* (IW_AB=picskip: off every other period; the decimation in charge) */
+    /* (and not in character select's steps in step with the draw thread, tasks.c: there the game's waits are the
+       mirror's, and skipping pictures traded drawn ones for steps: host, the draw thread 20 ms slower a picture
+       (IW_TEST_DRAW_MS): 51 steps a second, 25.5 drawn, against 44 all drawn) */
+    if ((g_ab_mask & 256) || g_dec_active || g_menu_async) {   /* (IW_AB=picskip: off every other period; the decimation in charge) */
         if (s_pic_skipping) {
             gs_stage_skip(0);
             gVuSkipFrame = 0;

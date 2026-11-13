@@ -1012,12 +1012,13 @@ static void perf_report_fn(void) {
         extern volatile uint64_t g_ee_wait_pipe_us;
         static uint32_t f0, a0, pd0, ps0;
         static uint64_t pw0;
-        extern volatile uint32_t g_md_dropped, g_md_drawn;
-        static uint32_t md0, mw0;
-        rt_log("frame: the game's pictures %.1f/s, %.1f/s of them drawn, %.1f/s skipped; the EE waited for the draw thread %.0f ms/s; FRAME set %.0f/s through EE packets, %.0f/s in all; character select's steps %.1f/s dropped, %.1f/s drawn",
+        extern volatile uint32_t g_md_dropped, g_md_drawn, g_ma_steps;
+        static uint32_t md0, mw0, ma0;
+        rt_log("frame: the game's pictures %.1f/s, %.1f/s of them drawn, %.1f/s skipped; the EE waited for the draw thread %.0f ms/s; FRAME set %.0f/s through EE packets, %.0f/s in all; character select's steps %.1f/s dropped, %.1f/s drawn, %.1f/s in step with the draw thread",
                (g_pic_drawn + g_pic_skipped - pd0 - ps0) / s, (g_pic_drawn - pd0) / s, (g_pic_skipped - ps0) / s,
                (g_ee_wait_pipe_us - pw0) / 1000.0 / s, (g_frame_sets_p23 - f0) / s, (g_frame_sets_all - a0) / s,
-               (g_md_dropped - md0) / s, (g_md_drawn - mw0) / s);
+               (g_md_dropped - md0) / s, (g_md_drawn - mw0) / s, (g_ma_steps - ma0) / s);
+        ma0 = g_ma_steps;
         md0 = g_md_dropped;
         mw0 = g_md_drawn;
         f0 = g_frame_sets_p23;
@@ -1073,13 +1074,15 @@ static void perf_report_fn(void) {
             extern volatile uint32_t g_tok_n, g_tok_full;
             extern volatile uint64_t g_tok_bytes;
             extern unsigned gGsTokHits, gGsTokMiss, gGsTokRegs;
-            static uint32_t tn0, tf0;
+            extern volatile uint32_t g_tfp_hits, g_tfp_miss;
+            static uint32_t tn0, tf0, fh0, fm0;
             static uint64_t tb0;
             static unsigned th0, tm0, tr0;
             if (g_tok_n != tn0 || g_tok_full != tf0)
-                rt_log("upload tokens: %.0f/s (%.0f KB/s not sent), %.0f/s sent whole; at the GS: %.0f/s from the pool, %.0f/s read again, %.0f/s remembered",
+                rt_log("upload tokens: %.0f/s (%.0f KB/s not sent), %.0f/s sent whole; at the GS: %.0f/s from the pool, %.0f/s read again, %.0f/s remembered; hashes known by a sample %.0f/s, worked out %.0f/s",
                        (g_tok_n - tn0) / s, (double)(g_tok_bytes - tb0) / 1024.0 / s, (g_tok_full - tf0) / s, (gGsTokHits - th0) / s,
-                       (gGsTokMiss - tm0) / s, (gGsTokRegs - tr0) / s);
+                       (gGsTokMiss - tm0) / s, (gGsTokRegs - tr0) / s, (g_tfp_hits - fh0) / s, (g_tfp_miss - fm0) / s);
+            fh0 = g_tfp_hits; fm0 = g_tfp_miss;
             tn0 = g_tok_n; tf0 = g_tok_full; tb0 = g_tok_bytes; th0 = gGsTokHits; tm0 = gGsTokMiss; tr0 = gGsTokRegs;
         }
         sh0 = gGsUploadsShared;

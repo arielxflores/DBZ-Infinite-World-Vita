@@ -78,6 +78,19 @@ Updated 2026-11-03, build 149.
   step waits for its transfers to end before the next vertical blank, a picture's draw thread time (~17-20 ms) and
   the step's own (~9 ms) in series, so most steps take two blanks. What would help: the step's transfers ending
   before the draw thread has worked them (copied), or dropping by the 60 Hz clock with two drops in a row allowed.
+- Build 154, character select in step with the draw thread (tasks.c, IW_MENU_ASYNC=1 default, IW_AB=masync): its
+  transfers end at once as a decimated fight's (gs.c dma_ref's packet buffer rule: gp-0x77d0..gp-0x77cc copied,
+  0x7af980-0x8af980 here, the rest by reference), and each step begins by copying to the mirror what the draw thread
+  has not read yet of the last one (gs_dq_shadow, which waits for the one before). The picture skip is off there.
+  Host, the draw thread made 20 ms slower a drawn picture (IW_TEST_DRAW_MS=20 IW_TEST_DRAW_ALL=1, GPU_NULL): 30 steps
+  a second (every other blank) against 44 with all drawn (51 with the picture skip, 25.5 drawn). Pictures the same.
+- Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
+  the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
+  KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host
+  perf). IW_TOK_FP_CHECK=1 (host) hashes anyway and logs a sample that missed a change: none through the menus,
+  character select with the cursor moving, stage select and a fight (99% known by the sample). IW_TOK_FP=0: off.
+  The rest of the draw thread there (host perf): vif 19% (75% of it the stall on each VIF code's load: the stream is
+  memory-bound), the GS thread's wakes 14%, memmove 7%, VU1 programs' uploads (7236/s, none the same again).
 - Build 153, the fights' music stuttering (r147a-r152a, host an83/an87 too, later in a fight): its stream comes in
   16 KB chunks (85 ms) and only ~10 a second (40.8k samples/s for 48k, 130 underruns a period). cri.c handed a chunk
   back to the EE only once played; with the stream's IOP buffer one chunk, each waited a DTX round and the EE's refill

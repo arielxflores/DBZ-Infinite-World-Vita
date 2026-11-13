@@ -27,6 +27,8 @@ extern volatile int g_dec_drop;           /* (hw.c) an undrawn step's transfers 
 uint32_t g_cur_task;                      /* (tests) the task running */
 volatile uint32_t g_dec_drawn, g_dec_undrawn;
 volatile uint32_t g_md_dropped, g_md_drawn;   /* (the perf report) character select's steps dropped / drawn */
+int g_menu_async;                             /* (gs.c) character select's transfers ending at once */
+volatile uint32_t g_ma_steps;                 /* (the perf report) its steps so */
 static uint32_t s_md_scene_step;              /* the last step its "# MODEL #" task ran */
 static int s_dec_on = -1, s_dec_max = 5, s_step_draw = 1, s_dec_run, s_dec_async = 1, s_dec_waited;
 void gs_dec_frame_end(void);
@@ -311,8 +313,33 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                     gs_fight_end_sync();
             }
             g_dec_active = active;
+            /* Character select (its "# MODEL #" task seen last step), in step with the draw thread: its transfers
+               end at once as a decimated fight's do (gs.c dma_ref: what lies in the game's packet buffer copied, the
+               rest by reference), and as each step begins what the draw thread has not read yet of the last one is
+               copied to the mirror (gs_dq_shadow: the one before it waited for), so the game goes on with its next
+               step while the draw thread works the last one. r152a: nothing there was saturated (the draw thread
+               64%, the game 39%, the EE idle 75%), each step waiting for the draw thread to be through its
+               transfers before its flip: a picture's draw thread time and the step's own in series, 38 steps a
+               second. IW_MENU_ASYNC=0: not; IW_AB=masync: not every other period. */
+            {
+                static int ma_on = -1, ma_was;
+                if (ma_on < 0) ma_on = getenv("IW_MENU_ASYNC") ? atoi(getenv("IW_MENU_ASYNC")) : 1;
+                extern volatile uint32_t g_ab_mask2;
+                int ma = ma_on && !active && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 256u);
+                if (ma_was && !ma)
+                    gs_dq_wait(gs_dq_mark());   /* (the draw thread done with what it referenced: the game writes as it likes again) */
+                if (ma) {
+                    uint32_t mk = gs_dq_mark();
+                    if (!gs_dq_reached(mk) && !gs_dq_shadow(mk))
+                        gs_dq_wait(mk);
+                    g_ma_steps++;
+                }
+                ma_was = ma;
+                g_menu_async = ma;
+                async |= ma;
+            }
             gs_dec_hybrid(async);
-            s_dec_async_now = async;
+            s_dec_async_now = async && active;
             /* (async: the draw thread done with the last picture; with the mirror, with the one before it, the last
                one's rest copied when this step's draw tasks begin, IW_AB=dshadow: not every other period) */
             int sh = async && s_dec_shadow && !(g_ab_mask & 32768u);
