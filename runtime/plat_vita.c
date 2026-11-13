@@ -759,7 +759,7 @@ void plat_init(void) {
     /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */
     SceUID fd = sceIoOpen("ux0:data/iw/env.txt", SCE_O_RDONLY, 0);
     if (fd >= 0) {
-        char buf[2048];
+        static char buf[8192];   /* (IW_PAD_SEQ scripts run long) */
         int n = sceIoRead(fd, buf, sizeof buf - 1);
         sceIoClose(fd);
         if (n > 0) {

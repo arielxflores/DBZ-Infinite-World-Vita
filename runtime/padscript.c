@@ -56,25 +56,79 @@ static uint32_t ps_buttons(const char *sc, size_t len) {
 
 /* IW_PAD_SEQ="?2da2e0,+20,start,?2da070,+30,cross,...": a script run in order, each item once the last is done:
      ?fn      wait for a task with that function (hex) in the game's task list   !fn  wait for none
+     #path=v  wait till a word in memory is v (#path!v: is not); path: hex address or gp-off (the game's gp), then
+              ':off' steps that read a pointer there and add off ("#gp-7064:330!0": the word at *(gp-0x7064)+0x330);
+              #path<f, #path>f: a float there below / above f (decimal)
      +n       wait n of the game's steps (its task list's runs: ~60 a second, fewer when the game runs slow)
-     buttons  down, cross, down+cross, ... held 6 steps (button:n for n), then 6 steps released;
-              button*k: k times; button/fn (button/!fn): pressed every 30 steps till the task is there (gone)
+     buttons  down, cross, down+cross, ... held 6 steps (button:n for n), then 6 steps released; button*k: k times
+     button/cond  held (6 steps, or :n) every 30 steps till the condition (?fn, !fn, #path=v, #path!v; the ? may
+              be left out) holds
+     [ ... ]  the items between again and again
    Each item's start goes to the log with the frame and the game's task list (a run's log shows where each press
    landed). For screens whose timing differs between runs and machines (loads, the attract loop). */
-typedef struct { uint8_t kind; uint32_t arg, bits, hold, times; } PsItem;   /* kind: 0 wait task, 1 wait no task, 2 frames, 3 press, 4/5 press till task / no task */
+typedef struct { uint8_t type, neg; uint32_t path[4], np, val; } PsCond;   /* type: 0 task, 1 memory word, 2 / 3 float below / above */
+typedef struct { uint8_t kind; PsCond c; uint32_t arg, bits, hold, times; } PsItem;   /* kind: 0 wait, 2 steps, 3 press, 4 press till, 6/7 loop */
+static const char *ps_cond_parse(const char *q, PsCond *c) {
+    memset(c, 0, sizeof *c);
+    if (*q == '#') {
+        c->type = 1;
+        q++;
+        while (c->np < 4) {
+            uint32_t kernel_main_gp(void);
+            if (c->np == 0 && !strncmp(q, "gp-", 3)) {
+                c->path[c->np++] = 0x80000000u | (uint32_t)strtoul(q + 3, (char **)&q, 16);   /* (gp-relative) */
+            } else
+                c->path[c->np++] = (uint32_t)strtoul(q, (char **)&q, 16);
+            if (*q != ':') break;
+            q++;
+        }
+        if (*q == '<' || *q == '>') {   /* a float below / above a (decimal) value */
+            c->type = *q == '<' ? 2 : 3;
+            float f = strtof(q + 1, (char **)&q);
+            memcpy(&c->val, &f, 4);
+            return q;
+        }
+        c->neg = *q == '!';
+        if (*q == '=' || *q == '!') q++;
+        c->val = (uint32_t)strtoul(q, (char **)&q, 16);
+    } else {
+        c->neg = *q == '!';
+        if (*q == '?' || *q == '!') q++;
+        c->path[0] = (uint32_t)strtoul(q, (char **)&q, 16);
+    }
+    return q;
+}
+static int ps_cond(const PsCond *c) {
+    if (c->type == 0)
+        return ps_task_present(c->path[0]) != c->neg;
+    uint32_t kernel_main_gp(void);
+    uint32_t a = c->path[0] & 0x80000000u ? kernel_main_gp() - (c->path[0] & 0x7FFFFFFFu) : c->path[0];
+    for (uint32_t i = 1; i < c->np; i++)
+        a = ps_w(a) + c->path[i];
+    if (c->type >= 2) {
+        uint32_t w = ps_w(a);
+        float f, v;
+        memcpy(&f, &w, 4);
+        memcpy(&v, &c->val, 4);
+        return c->type == 2 ? f < v : f > v;
+    }
+    return (ps_w(a) == c->val) != c->neg;
+}
 static uint32_t pad_seq_buttons(void) {
-    static int init, n, cur;
+    static int init, n, cur, loop_at, loops;
     static PsItem it[512];
-    static uint32_t t0, done_presses, phase;   /* phase: 0 not started, 1 held, 2 released */
+    static uint32_t t0, phase;
     if (!init) {
         init = 1;
         const char *sc = getenv("IW_PAD_SEQ");
         while (sc && *sc && n < 512) {
             size_t len = strcspn(sc, ",");
             PsItem x = {0};
-            if (*sc == '?' || *sc == '!') {
-                x.kind = *sc == '?' ? 0 : 1;
-                x.arg = (uint32_t)strtoul(sc + 1, NULL, 16);
+            if (*sc == '[' || *sc == ']') {   /* a loop: ] goes back to the item after the last [ */
+                x.kind = *sc == '[' ? 6 : 7;
+            } else if (*sc == '?' || *sc == '!' || *sc == '#') {
+                x.kind = 0;
+                ps_cond_parse(sc, &x.c);
             } else if (*sc == '+') {
                 x.kind = 2;
                 x.arg = (uint32_t)strtoul(sc + 1, NULL, 10);
@@ -88,10 +142,8 @@ static uint32_t pad_seq_buttons(void) {
                 while (q < sc + len) {
                     if (*q == ':') x.hold = (uint32_t)strtoul(q + 1, (char **)&q, 10);
                     else if (*q == '*') x.times = (uint32_t)strtoul(q + 1, (char **)&q, 10);
-                    else if (*q == '/') {   /* button/fn, button/!fn: pressed now and then till the task is there (gone) */
-                        x.kind = q[1] == '!' ? 5 : 4;
-                        x.arg = (uint32_t)strtoul(q + (q[1] == '!' ? 2 : 1), (char **)&q, 16);
-                    } else q++;
+                    else if (*q == '/') { x.kind = 4; q = ps_cond_parse(q + 1, &x.c); }
+                    else q++;
                 }
                 if (!x.hold) x.hold = 1;
                 if (!x.times) x.times = 1;
@@ -107,25 +159,28 @@ static uint32_t pad_seq_buttons(void) {
         if (phase == 0) {
             char tl[600];
             ps_task_list(tl, sizeof tl);
-            rt_log("pad seq: item %d (%c%x) at frame %u, step %u; tasks: %s", cur, "?!+buU"[x->kind],
-                   x->kind >= 3 ? x->bits : x->arg, (unsigned)g_frame_count, (unsigned)g_task_steps, tl);
+            if (x->kind < 6)
+                rt_log("pad seq: item %d (%c%x) at frame %u, step %u, loop %d; tasks: %s", cur, "w?+bp"[x->kind],
+                       x->kind >= 3 ? x->bits : x->kind == 2 ? x->arg : x->c.path[x->c.np ? x->c.np - 1 : 0],
+                       (unsigned)g_frame_count, (unsigned)g_task_steps, loops, tl);
             phase = 1;
             t0 = g_task_steps;
-            done_presses = 0;
         }
-        if (x->kind == 0 || x->kind == 1) {
-            if (ps_task_present(x->arg) == (x->kind == 0)) { cur++; phase = 0; continue; }
+        if (x->kind == 6) { loop_at = cur + 1; cur++; phase = 0; continue; }
+        if (x->kind == 7) { cur = loop_at; phase = 0; loops++; continue; }
+        if (x->kind == 0) {
+            if (ps_cond(&x->c)) { cur++; phase = 0; continue; }
             return 0;
         }
         if (x->kind == 2) {
             if (g_task_steps - t0 >= x->arg) { cur++; phase = 0; continue; }
             return 0;
         }
-        if (x->kind >= 4) {   /* pressed (8 frames in 30) till the task is there / gone */
-            if (ps_task_present(x->arg) == (x->kind == 4)) { cur++; phase = 0; continue; }
-            return (g_task_steps - t0) % 30 < 6 ? x->bits : 0;
+        if (x->kind == 4) {   /* held (hold steps in 30) till the condition holds */
+            if (ps_cond(&x->c)) { cur++; phase = 0; continue; }
+            return (g_task_steps - t0) % (x->hold > 24 ? x->hold + 6 : 30) < x->hold ? x->bits : 0;
         }
-        /* a press: held, then released as long, x->times times */
+        /* a press: held, then released 6 steps, x->times times */
         uint32_t el = g_task_steps - t0, per = x->hold + 6;
         if (el >= per * x->times) { cur++; phase = 0; continue; }
         return el % per < x->hold ? x->bits : 0;
@@ -190,7 +245,27 @@ static uint32_t pad_script_timed(void) {
             char line[128];
             if (!fgets(line, sizeof line, cf) || !strchr(line, '\n'))
                 line[0] = 0;   /* (nothing new, or a line not written whole yet) */
-            if (!strncmp(line, "tasks", 5)) {   /* "tasks": the game's task list, to the log */
+            if (!strncmp(line, "peek ", 5)) {   /* "peek gp-7064 358 ..": words, each path step a pointer read (PC) */
+                cmdpos = ftell(cf);
+                uint32_t kernel_main_gp(void);
+                char *q = line + 5;
+                uint32_t a = 0;
+                int first = 1;
+                char out[256];
+                int o = 0;
+                while (*q && *q != '\n') {
+                    while (*q == ' ') q++;
+                    if (!*q || *q == '\n') break;
+                    uint32_t v;
+                    if (!strncmp(q, "gp-", 3)) { v = kernel_main_gp() - (uint32_t)strtoul(q + 3, &q, 16); }
+                    else v = (uint32_t)strtoul(q, &q, 16);
+                    a = first ? v : ps_w(a) + v;
+                    first = 0;
+                }
+                for (int k = 0; k < 4; k++) o += snprintf(out + o, sizeof out - o, " %08x", ps_w(a + 4u * k));
+                fprintf(stderr, "pad cmd at frame %u: peek %08x:%s\n", (unsigned)g_frame_count, a, out);
+                line[0] = 0;
+            } else if (!strncmp(line, "tasks", 5)) {   /* "tasks": the game's task list, to the log */
                 cmdpos = ftell(cf);
                 char tl[1200];
                 ps_task_list(tl, sizeof tl);
