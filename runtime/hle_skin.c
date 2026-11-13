@@ -118,8 +118,19 @@ static void matrix_node(uint8_t *m, Mat *M, uint32_t a1, VV vf8, int trans, int 
 }
 
 /* the vertices of one bone group (0x139334): t1 position + normal pairs at t2, t4 positions at t5 */
+volatile uint32_t g_skin_verts, g_skin_groups;   /* (counted for the perf report) */
+#ifndef PLATFORM_VITA
+uint16_t *g_skin_mark;   /* IW_HFP_STATS (PC): per 256 bytes of main memory, the skinning count it was last written in */
+static inline void skin_mark(uint32_t a) {
+    if (g_skin_mark) g_skin_mark[(a & 0x1FFFFFF) >> 8] = (uint16_t)(g_skin_groups >> 6 | 1);
+}
+#else
+#define skin_mark(a) ((void)0)
+#endif
 static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
     uint32_t t1 = LW(m, a3 + 4), t2 = LW(m, a3 + 8), t4 = LW(m, a3 + 12), t5 = LW(m, a3 + 16);
+    g_skin_verts += t1 + t4;
+    g_skin_groups++;
     VV base = VMULB(M->c[3], VF0, 3);   /* mulaw acc, vf31, vf00 */
     for (; t1; t1--, t2 += 32) {
         VV p = ld(m, t2), n = ld(m, t2 + 16);
@@ -132,6 +143,7 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
         VV on = VMADDB(a, M->c[2], n, 2);
         st(m, at, op);
         st(m, at + 16, on);
+        skin_mark(at);
     }
     for (; t4; t4--, t5 += 16) {
         VV p = ld(m, t5);
@@ -139,6 +151,7 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
         VV a = VMADDB(base, M->c[0], p, 0);
         a = VMADDB(a, M->c[1], p, 1);
         st(m, at, VMADDB(a, M->c[2], p, 2));
+        skin_mark(at);
     }
 }
 

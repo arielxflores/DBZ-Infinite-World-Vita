@@ -402,6 +402,20 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
         }
     }
 #endif
+#ifndef PLATFORM_VITA
+    {   /* IW_HFP_STATS: was this data written by the characters' skinning lately (hle_skin.c)? */
+        extern uint16_t *g_skin_mark;
+        extern volatile uint32_t g_skin_groups;
+        extern uint8_t *g_ram;
+        extern int g_hfp_skinned;
+        uintptr_t a = (uintptr_t)data - (uintptr_t)g_ram;
+        if (g_skin_mark && a < (32u << 20)) {
+            uint16_t mk = g_skin_mark[a >> 8], now = (uint16_t)(g_skin_groups >> 6 | 1);
+            if (mk && (uint16_t)(now - mk) < 64)
+                g_hfp_skinned = 1;
+        }
+    }
+#endif
     if ((n++ & 15) == 0) {
         uint64_t rt_now_us(void);
         uint64_t t0 = rt_now_us();
@@ -1144,6 +1158,7 @@ static int hfp_on(void) {
 }
 /* the VU worker (gs.c) */
 static unsigned sHfpPosted;
+int g_hfp_skinned;   /* (IW_HFP_STATS, PC: an unpack since the last batch had data from the characters' skinning) */
 
 /* the batch through its fast path: its vertices into the GS thread's stream as a block, then what its packet has
    after them (the program's closing tags); 1 done, 0 not (nothing changed) */
@@ -1177,6 +1192,31 @@ static int hfp_call(const VuNativeProg *np) {
         GsVu1_Kick(ka + 1 + n * nreg);
     }
     sHfpCalls++;
+#ifndef PLATFORM_VITA
+    {   /* IW_HFP_STATS (PC): the fast path's vertices by program entry */
+        static int st = -1;
+        static uint64_t nv[256], nb[256], tot, sk[256], skb[256];
+        extern uint16_t *g_skin_mark;
+        if (st < 0) {
+            st = getenv("IW_HFP_STATS") != NULL;
+            if (st) g_skin_mark = calloc(1u << 17, 2);
+        }
+        if (st) {
+            int i = (int)(np - gVu1Native) & 255;
+            nv[i] += n; nb[i]++; tot += n;
+            if (g_hfp_skinned) { sk[i] += n; skb[i]++; }
+            g_hfp_skinned = 0;
+            static unsigned tick;
+            if (++tick % 300000 == 0) {
+                for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
+                    if (nv[j] * 100 >= tot)
+                        rt_log("hfp: %016llx entry %u: %.1f%% of the vertices (%llu batches, %.1f vertices each; skinned data in %.0f%% of the batches)", (unsigned long long)gVu1Native[j].hash,
+                               gVu1Native[j].entry, nv[j] * 100.0 / tot, (unsigned long long)nb[j], (double)nv[j] / nb[j], skb[j] * 100.0 / nb[j]);
+                rt_log("hfp: ---");
+            }
+        }
+    }
+#endif
     vu.pc = r & 0x7FF;
     return 1;
 }

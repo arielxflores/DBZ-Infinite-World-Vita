@@ -486,6 +486,16 @@ static void perf_sample(void) {
            (gGpuTexDecodes - dec0) / s, (gGpuTexHits - hit0) / s, (gGpuTexById - id0) / s, (gGpuTexHashed - ha0) / s,
            (gGsUploadsSkipped + gGsUploadsWritten - us0 - uw0) / s, pics > 0 ? (double)(gGsUploadBytes - ub0) / 1024.0 / s / pics : 0.0,
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
+    {   /* the characters' skinning (hle_skin.c) against the vertices drawn: how much of the VU1 work is theirs */
+        extern volatile uint32_t g_skin_verts, g_skin_groups;
+        static uint32_t sv0, sg0, pv0;
+        if (pics > 0)
+            rt_log("skin: %.0f vertices skinned per picture in %.0f bone groups; %.0f vertices drawn per picture",
+                   (g_skin_verts - sv0) / s / pics, (g_skin_groups - sg0) / s / pics, (g_perf_verts - pv0) / s / pics);
+        sv0 = g_skin_verts;
+        sg0 = g_skin_groups;
+        pv0 = g_perf_verts;
+    }
     {   /* the GS thread's uploads: how many shared bytes already in the pool, how much was copied, time in them */
         extern unsigned gGsUploadsShared;
         extern uint64_t gGsUploadCopied, gGsXferUs;
