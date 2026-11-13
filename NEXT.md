@@ -79,7 +79,11 @@ Updated 2026-11-10, build 169.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
-## After 170 (2026-11-10 night): strips run together, reads without the division
+## Build 171 (2026-11-10 night): strips run together, reads without the division
+
+iw-vita-171c.vpk (md5 0d4cf112), iw-vita-171p.vpk (IW_PLAY, md5 5508c56e), APP_VER 01.71; PGO profile still 169's.
+Rounds (supersede r170*): r171a fight IW_AB=hvco, r171b IW_AB=qw1, r171c IW_AB=hvmerge (each with IW_GPU_PROF=120),
+r171d IW_VU_WORKER=2, r171e character / stage select, r171f / r171g psp2prof 0x2 / 0x4.
 
 - Where a fight's batches go (host, IW_HFP_STATS and a count by target): the four character programs' strip
   continuations (6fcc31fd_150, d8bfbb85_180, 9d7b9307_150, 19b3e9d3_160) ~60% of the batches at ~9 vertices each (a
