@@ -64,6 +64,13 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   handler (1.5 a delivery), the reschedule ~0.3 us; ~6000 a second. Build 140: the DMA queue's two DMAC handlers
   (0x13ba90, 0x13bc50) natively (kernel.c hle_dmah, IW_HLE_DMAH=0 / IW_AB=dmah; host IW_DMAH_CHECK=1: 524k
   compared, none differ), and the handler scan only over the slots in use.
+- 2026-11-03: build 140 built (iw-140.elf, vpk md5 73c43a0f, LiveArea in it). Build 141 = 140's objects linked
+  with vitaGL e119b3e (2026-11-02: uniform fast paths, glUseProgram dirty flags, matrix ops, per-FBO MSAA; our patch
+  rebased: tools/vitagl/vitagl-iw-e119b3e.patch, the custom_shaders.c part now upstream; built in /root/vitaGL-new
+  into build/vitagl-new; make ... VITAGL_DIR=build/vitagl-new), vpk md5 79967d6e. NOTE build/vita-nofn/iw.elf is
+  141's now: a plain make would not relink it with the old vitaGL (touch build/vitagl/libvitaGL.a first).
+  Queue files ready in the scratchpad (queue140/: r140a gs0, r140b gsswap, r140c gsalone, r140d dmah, r140e dmah +
+  IW_HV_DIRECT=1, r141a dmah): the user's Desktop folder looked empty (moved?), not uploaded yet.
 - PAUSED here (21:30, the user asked to stop for the usage limit). Build 140's sources are committed but NOT built
   for the Vita yet (iwcpu.h changed: the whole gen-usa rebuilds, ~30 min on this container's 2 cores). Next:
   make vita (nofn), save build/elfs/iw-140.elf, upload as iw-vita-140.vpk (unique staged name, check the md5),
