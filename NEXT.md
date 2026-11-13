@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29, build 102.
+Updated 2026-10-29, build 115.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,18 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Queued for the Vita (builds 109-115, waiting on the device link: queue/*.hold, rename to .req in order)
+
+- r115a: psp2prof 155-175 s (the fight's middle), the pace A/B (v2), timeline windows at 186/194/197 s (the fight's end).
+- r115b IW_AB=gqpf (the GS queue's PLDW read-ahead, r108a: half of gs_stage_reserve stalled after it), r115c the VU
+  worker by turns with IW_VU_RP=0 (it keeps core 0), r115d the GS queue 128 / 256 KB by turns, r115e IW_AB=l2pf,
+  r115f IW_AB=l2dd (the prefetcher's dedup), r115g IW_HV_DIRECT=1 (the arena is cached memory now).
+- Since 108: rec_match / nat_match on compact tables; the upload compare skipped for an A B A B piece; the GS
+  thread's last four draw states first, with their texture slots; the draw queue kept whole after a big entry; the
+  32-bit clock read; the scheduler's loop over the slots in use; disc read stats ("disc reads:").
+- r109a (prof cores 0xF) froze the Vita at the game's launch (no route to host), and the link has kept an
+  "uncertain command" since: the agent's serve needs a restart on the PC. Profile with the default cores (0x7).
 
 ## r108a (build 108): the profile, the pace, the fight's end
 
