@@ -89,6 +89,10 @@ iw-vita-188n.vpk (188p with the fourth core left to the system, md5 66810ea8), A
   test of the fourth core (the shell's: its PS button handling and the quick menu run there; ours has the GS
   thread at 160, busy 60-75% in a fight, the sound, the timer and the blanks' thread). Also wanted: 187p's log of
   that fight (iwlog.sh 187p: a "back after ... away" line would say the clocks were set while the menu was up).
+  187p's log: no such line; in the fight our threads kept the fourth core 72-97% busy (gs 56-79%, sound 6-11%,
+  timer 3-4%), on the title 12-19%. iw-vita-188q.vpk (md5 014ffccb): 188p with the GS thread at priority 191, the
+  lowest, on the fourth core (-DIW_GS_PRIO_LOW), so that the shell's threads take the core when they have work: if
+  188n and 188q both keep the quick menu, 188q's way keeps the core for the game.
 - The user: "Controller" over the Vita picture and in Pan's line as "Controls", in the lettering the words have
   (tools/replace/controls.py -> runtime/upload_replace_ctl.h). Pan's "Adjust the controller / buttons to your
   liking." becomes "Adjust the controls / to your liking." with the game's own letters moved at upload time (the
