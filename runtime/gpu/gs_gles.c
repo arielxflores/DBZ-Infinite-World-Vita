@@ -347,6 +347,7 @@ typedef struct Slot {
     int used;
     int patched;             /* tex_patch.c knows it (decoded again when its setting changes) */
     int vita;                /* the Options' Vita picture (upload_replace.c): drawn moved, pad_shift */
+    uint16_t pw, ph;         /* the picture uploaded into it whole, from its corner (0: not known): put_box's edges */
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
@@ -476,6 +477,11 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
         extern uint64_t Gs_TextureUploadHash(uint64_t t0);
         extern int pad_pic_hash(uint64_t h);
         s->vita = bits == 8 && pad_pic_hash(Gs_TextureUploadHash(t0));
+        extern int Gs_TextureUploadSize(uint64_t t0, uint32_t *w, uint32_t *h);
+        uint32_t uw, uh;
+        Gs_TextureUploadSize(t0, &uw, &uh);
+        s->pw = (uint16_t)(uw <= tw ? uw : 0);
+        s->ph = (uint16_t)(uh <= th ? uh : 0);
     }
     s_slot_seq++;
     s->w = tw;
@@ -1312,8 +1318,52 @@ static void put_box(V *v, int n, const DrawCtx *dc) {
        target's texels are the scaled pixels.) */
     int tgt = dc->ti <= -2 && dc->ti != TEX_MOVIE;
     float tw = dc->tw * (tgt ? s_rsx : 1.0f), th = dc->th * (tgt ? s_rsy : 1.0f);
-    float b[4] = {(ceilf(s0 * tw - 0.5f) + 0.5f) / tw, (ceilf(t0 * th - 0.5f) + 0.5f) / th,
-                  (floorf(s1 * tw - 0.5f) + 0.5f) / tw, (floorf(t1 * th - 0.5f) + 0.5f) / th};
+    /* An outermost texel is in when the GS's own sample there (bilinear, at those outermost pixel centres) takes a
+       quarter of it or more (build 180; before, only a texel the sample sat on whole, IW_BOX_EDGE=1): the game's 2D
+       pictures are mostly drawn from half a texel in (u 0.5 to w - 0.5), and the GS's outermost pixels read their
+       edge texels by half, so a letter standing on a picture's edge showed on the PS2 and was cut here (the "c" of
+       "configuration" in the Controller page's help: its left stroke in column 0, gone). A texel of the picture beside
+       one the coordinates reach a little past (under a quarter) stays out. */
+    static float edge = -1.0f;
+    if (edge < 0.0f)
+        edge = getenv("IW_BOX_EDGE") ? (float)atof(getenv("IW_BOX_EDGE")) : 0.25f;
+    float p0 = s0 * tw - 0.5f, q0 = floorf(p0), f0 = p0 - q0, p1 = s1 * tw - 0.5f, q1 = floorf(p1), f1 = p1 - q1;
+    float r0 = t0 * th - 0.5f, k0 = floorf(r0), g0 = r0 - k0, r1 = t1 * th - 0.5f, k1 = floorf(r1), g1 = r1 - k1;
+    /* (only a texel of the picture itself: inside the one uploaded whole into the texture from its corner; where
+       that is not known, or for a render target, the rule before. A texel past the picture's own edge is often
+       whatever was in GS memory there: the fight's timer, 72 x 72 in a 128 x 128 texture drawn to u 72.5, had a
+       dotted frame) */
+    float pw = 0.0f, ph = 0.0f;
+    if (dc->ti >= 0 && !tgt) {
+        pw = s_slots[dc->ti].pw;
+        ph = s_slots[dc->ti].ph;
+    }
+    float b[4] = {(f0 == 0.0f || (1.0f - f0 >= edge && q0 >= 0.0f && q0 < pw) ? q0 + 0.5f : q0 + 1.5f) / tw,
+                  (g0 == 0.0f || (1.0f - g0 >= edge && k0 >= 0.0f && k0 < ph) ? k0 + 0.5f : k0 + 1.5f) / th,
+                  (f1 > 0.0f && f1 >= edge && q1 + 1.0f >= 0.0f && q1 + 1.0f < pw ? q1 + 1.5f : q1 + 0.5f) / tw,
+                  (g1 > 0.0f && g1 >= edge && k1 + 1.0f >= 0.0f && k1 + 1.0f < ph ? k1 + 1.5f : k1 + 0.5f) / th};
+#ifdef IW_PC_DEBUG
+    if (getenv("IW_BOX_EDGE_LOG") && g_task_steps >= (uint32_t)atoi(getenv("IW_BOX_EDGE_LOG"))) {   /* (the boxes the edge rule
+                                                                                     widened, from that step: each once) */
+        float ob[4] = {(ceilf(s0 * tw - 0.5f) + 0.5f) / tw, (ceilf(t0 * th - 0.5f) + 0.5f) / th,
+                       (floorf(s1 * tw - 0.5f) + 0.5f) / tw, (floorf(t1 * th - 0.5f) + 0.5f) / th};
+        if (ob[0] != b[0] || ob[1] != b[1] || ob[2] != b[2] || ob[3] != b[3]) {
+            static uint64_t seen[4096];
+            static unsigned nseen;
+            uint64_t key = (gGs.tex0[0] & 0x3FFFFFFFFFull) ^ ((uint64_t)(uint32_t)(s0 * tw * 16) << 20) ^
+                           ((uint64_t)(uint32_t)(t1 * th * 16) << 40) ^ (uint64_t)(uint32_t)((x1 - x0) * 16) * 0x9E3779B97F4A7C15ull;
+            unsigned h = (unsigned)(key * 0x9E3779B97F4A7C15ull >> 52), k = 0;
+            while (k < 4096 && seen[(h + k) & 4095] && seen[(h + k) & 4095] != key) k++;
+            if (k < 4096 && !seen[(h + k) & 4095] && nseen < 2000) {
+                seen[(h + k) & 4095] = key;
+                nseen++;
+                rt_log("box edge: ti %d %gx%g xy %.1f,%.1f-%.1f,%.1f st(texels) %.2f,%.2f-%.2f,%.2f sides %c%c%c%c step %u", dc->ti,
+                       dc->tw, dc->th, x0, y0, x1, y1, s0 * tw, t0 * th, s1 * tw, t1 * th, ob[0] != b[0] ? 'L' : '-',
+                       ob[1] != b[1] ? 'T' : '-', ob[2] != b[2] ? 'R' : '-', ob[3] != b[3] ? 'B' : '-', g_task_steps);
+            }
+        }
+    }
+#endif
     if (b[0] > b[2]) b[0] = b[2] = (s0 + s1) * 0.5f;
     if (b[1] > b[3]) b[1] = b[3] = (t0 + t1) * 0.5f;
     for (int k = 0; k < n; k++) {
@@ -1455,6 +1505,18 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
     case 6: {
         /* a sprite: two corners; colour and depth of the second */
         GsVertex a = gv[0], b = gv[1];
+#ifdef IW_PC_DEBUG
+        {   /* IW_SPRITE_LOG=tbp (hex, PC): the sprites drawn from the texture there, as the game sends them */
+            static int lt = -2;
+            if (lt == -2) lt = getenv("IW_SPRITE_LOG") ? (int)strtoul(getenv("IW_SPRITE_LOG"), NULL, 16) : -1;
+            if (lt >= 0 && (int)(gGs.tex0[ctx] & 0x3FFF) == lt) {
+                static unsigned nlog;
+                if (tw >= 128.0f && nlog++ < 200)
+                    rt_log("sprite %x: xy %.2f,%.2f - %.2f,%.2f fst %d uv %.2f,%.2f - %.2f,%.2f st %.4f,%.4f - %.4f,%.4f tex %gx%g step %u",
+                           lt, a.x, a.y, b.x, b.y, fst, a.u / 16.0f, a.v / 16.0f, b.u / 16.0f, b.v / 16.0f, a.s, a.t, b.s, b.t, tw, th, g_task_steps);
+            }
+        }
+#endif
         GsVertex c1 = a, c2 = b;   /* (x of a, y of b) and (x of b, y of a) */
         c1.y = b.y; c1.v = b.v; c1.t = b.t;
         c2.y = a.y; c2.v = a.v; c2.t = a.t;

@@ -79,6 +79,36 @@ Updated 2026-11-11, build 177.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Build 180 (2026-11-12): the Square Mash label and help in the game's lettering; edge texels kept
+
+iw-vita-180c.vpk (md5 75f0bb02), iw-vita-180p.vpk (IW_PLAY, md5 7fb23789), APP_VER 01.80. Rounds r180a-h = r179a-h
+on 180c (r179 superseded).
+
+- The user (179p): "Square Mash" more pixelated than "Config." above it; its help line's black text bolder than
+  Pan's other help lines; letters still cut (the "c" of "configuration" in "Set the controller configuration to
+  Type A.").
+- The label (tools/replace/labels.py, rewritten): the word drawn the way the game's lettering is made, Nunito Black
+  (OFL, tools/replace/fonts) at the game's cap height (13 rows: "Config." drawn so is 73 wide, the game's 72), the
+  palette's fill gradient 10 -> 5, a 1.7-pixel outline in 0, a cream ring and the soft halo, 8x over and taken down
+  as premultiplied colours, each pixel the nearest palette entry (in-between greens and creams at its edges, as the
+  game's). 179's was thresholded into five entries: jagged.
+- The help line: "Square instead / of the stick." in Liberation Sans Regular at 24 px squeezed to 0.71 (both measured
+  from the game's own "Set the controller / configuration to Type A."), emboldened a little (the game's ink summed
+  over a line, as much). The help palettes are black at alphas in no order (2 full, 4 = 124/128, ..., 1 = 52, 0
+  clear): each pixel's coverage now picks the index of the nearest alpha; 179 took 3-15 as lighter and lighter (it
+  is not): bold and blotchy. Palettes come from IW_TEX_PROBE on the Controller page (2ec0 / 3f3b the label, 2e40 /
+  3ec8 the help) and are labels.py's inputs; nothing of the game's is in the header.
+- The cut "c": the help pictures are drawn from u 0.5 (the 180 x 52 one at 0.86 to 1), and the "c" stands in column
+  0. put_box (gs_gles.c) kept only texels the GS's outermost samples sat on whole, so column 0 (read by 42% there)
+  was never read: its left stroke gone. Now an outermost texel is in when the GS's sample takes a quarter of it or
+  more (IW_BOX_EDGE=threshold; 1 = before) and it lies inside the picture uploaded whole into the texture from its
+  corner (Slot pw / ph from gs_core.c Gs_TextureUploadSize; unknown, or a render target: the rule before). Without
+  that bound the fight's timer (72 x 72 in a 128 x 128 texture, drawn to u 72.5) got a dotted frame from texel 72.
+  Host IW_BOX_EDGE_LOG=step logs the boxes the rule widened (most of the game's 2D pictures: half-texel insets). Host
+  shots: menus, Options, Controller page, select screens, loading, the fight's HUD: no lines; the "c" whole.
+- Host debug: IW_SPRITE_LOG=tbp (sprites drawn from that texture, as sent), IW_PAD_LOG=1 (the Vita picture's place
+  and the Options' task functions).
+
 ## Build 179 (2026-11-12): the Vita picture glides with the game's own slide
 
 iw-vita-179c.vpk (md5 32e4fb01), iw-vita-179p.vpk (IW_PLAY, md5 381da86b), APP_VER 01.79. Rounds r179a-h = r178a-h

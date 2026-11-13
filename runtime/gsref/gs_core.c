@@ -1704,6 +1704,20 @@ uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
 
 /* the hash of the upload TEX0's picture came from whole (as gs_core.c had it after upload_replace.c: the changed
    picture's), 0 when not one upload's (the GPU back end: the Options' Vita picture, moved where drawn) */
+/* the size of the picture TEX0's texture came from, when one upload put it at the texture's corner whole (0: not
+   known; the GPU back end's boxes take in a picture's own edge texels only) */
+int Gs_TextureUploadSize(uint64_t t0, uint32_t *w, uint32_t *h) {
+    uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
+    uint32_t seq = sBlockWriter[tbp & 0x3FFF];
+    const UpRec *r = &sUpLog[seq % UPLOG];
+    if (seq && r->seq == seq && r->dbp == tbp && r->dbw == tbw && r->dpsm == psm && r->x == 0 && r->y == 0) {
+        *w = r->w;
+        *h = r->h;
+        return 1;
+    }
+    *w = *h = 0;
+    return 0;
+}
 uint64_t Gs_TextureUploadHash(uint64_t t0) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t seq = sBlockWriter[tbp & 0x3FFF];
