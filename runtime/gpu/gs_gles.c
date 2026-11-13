@@ -328,8 +328,13 @@ static void state_for(int ctx, DState *d) {
             uint32_t tw = 1u << ((tex0 >> 26) & 15), th = 1u << ((tex0 >> 30) & 15);
             t = 0;
             d->tex = TEX_MOVIE;
+#ifdef PLATFORM_VITA
+            d->tsu = (float)tw / (float)movie_pot((uint32_t)g_movie_w);   /* (the copy's power-of-two planes) */
+            d->tsv = (float)th / (float)movie_pot((uint32_t)g_movie_h);
+#else
             d->tsu = (float)tw / (float)g_movie_w;
             d->tsv = (float)th / (float)g_movie_h;
+#endif
             d->tov = 0;
         }
         /* a render target as texture: its base exactly, else whole page rows inside one */

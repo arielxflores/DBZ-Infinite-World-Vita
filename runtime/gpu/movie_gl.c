@@ -210,12 +210,16 @@ void movie_render_begin(void) {
         if (sceAvPlayerGetVideoData(s_pl, &fi) && fi.pData) {
             int k = (s_idx + 1) % COPIES;
             int w = (int)fi.details.video.width, h = (int)fi.details.video.height;
-            uint32_t size = (uint32_t)w * (uint32_t)h * 3u / 2u;
-            /* The picture is copied out of the player's buffer: the player decodes ahead into a buffer as soon as
-               the next picture has been fetched, while the GPU (a frame or two behind the render thread) may still
-               be drawing from it, which mixed the colours of later pictures into this one. The copies go round
-               COPIES buffers of our own, one picture each, and only a new picture takes one. */
-            if (size > s_copy_size) {
+            /* The picture is copied out of the player's buffer into one of ours, laid out for the GPU's YUV
+               sampling: the GPU finds the colour plane after a luma plane of power-of-two size (512 rows for the
+               448-row movies; taking the colours from 64 rows into them shifted every colour up by 128 lines and
+               read past the plane's end for the bottom 128), so the copy's planes are power-of-two in both
+               directions, the picture in their top-left corner, the rest black. The copies also outlive the
+               player's buffer, which it decodes ahead into while the GPU may still be drawing a frame or two
+               behind. COPIES of them go round, one per new picture. */
+            uint32_t tw = movie_pot((uint32_t)w), th = movie_pot((uint32_t)h);
+            uint32_t size = tw * th * 3u / 2u;
+            if (size != s_copy_size) {
                 if (s_copy_size) {
                     glFinish();
                     for (int i = 0; i < COPIES; i++)
@@ -228,25 +232,43 @@ void movie_render_begin(void) {
                     if (!s_copy[i])
                         s_copy[i] = vglAlloc(size, VGL_MEM_RAM);
                     ok = s_copy[i] != NULL;
+                    if (ok) {   /* black around the picture: luma 0, colour 128 */
+                        memset(s_copy[i], 0, tw * th);
+                        memset(s_copy[i] + tw * th, 128, tw * th / 2);
+                    }
                 }
                 if (ok)
                     s_copy_size = size;
                 else
                     rt_log("movie: no memory for the picture copies (%u bytes each)", size);
             }
+            const uint8_t *src = fi.pData;
             const void *pic = fi.pData;
-            if (s_copy_size >= size) {
-                if (sceDmacMemcpy(s_copy[k], fi.pData, size) < 0)
-                    memcpy(s_copy[k], fi.pData, size);
-                pic = s_copy[k];
+            uint32_t gw = (uint32_t)w, gh = (uint32_t)h;
+            if (s_copy_size == size) {
+                uint8_t *dst = s_copy[k];
+                if (tw == (uint32_t)w) {   /* rows the same width: each plane in one go */
+                    if (sceDmacMemcpy(dst, src, (uint32_t)w * h) < 0)
+                        memcpy(dst, src, (size_t)w * h);
+                    if (sceDmacMemcpy(dst + tw * th, src + w * h, (uint32_t)w * h / 2) < 0)
+                        memcpy(dst + tw * th, src + w * h, (size_t)w * h / 2);
+                } else {
+                    for (int y = 0; y < h; y++)
+                        memcpy(dst + (uint32_t)y * tw, src + (size_t)y * w, (size_t)w);
+                    for (int y = 0; y < h / 2; y++)
+                        memcpy(dst + tw * th + (uint32_t)y * tw, src + (size_t)w * h + (size_t)y * w, (size_t)w);
+                }
+                pic = dst;
+                gw = tw;
+                gh = th;
             }
-            sceGxmTextureInitLinear(s_gxm[k], pic, SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, (unsigned)w, (unsigned)h, 0);
+            sceGxmTextureInitLinear(s_gxm[k], pic, SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, gw, gh, 0);
             sceGxmTextureSetMinFilter(s_gxm[k], SCE_GXM_TEXTURE_FILTER_LINEAR);
             sceGxmTextureSetMagFilter(s_gxm[k], SCE_GXM_TEXTURE_FILTER_LINEAR);
             s_idx = k;
             if (!s_frames_seen++)
-                rt_log("movie: first picture %dx%d after %u ms (%s)", w, h, (unsigned)((rt_now_us() - s_open_us) / 1000),
-                       pic == fi.pData ? "drawn from the player's buffer" : "copied");
+                rt_log("movie: first picture %dx%d after %u ms (%s %ux%u)", w, h, (unsigned)((rt_now_us() - s_open_us) / 1000),
+                       pic == fi.pData ? "drawn from the player's buffer," : "copied into", gw, gh);
             g_movie.w = w;
             g_movie.h = h;
             g_movie.time_ms = (uint32_t)fi.timeStamp;

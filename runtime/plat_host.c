@@ -81,7 +81,21 @@ void plat_log_write(const char *s, size_t n) {
     }
 }
 
+/* IW_FAKE_VSYNC=<us>: a display with vertical blanks every <us> (testing the PS2 blanks kept in step with it) */
+static void fake_vsync(void *arg) {
+    uint64_t per = (uint64_t)(uintptr_t)arg, t = plat_time_us();
+    for (;;) {
+        t += per;
+        uint64_t now = plat_time_us();
+        if (t > now)
+            usleep((useconds_t)(t - now));
+        g_plat_vblank_us = plat_time_us();
+    }
+}
+int plat_vsync_report(char *buf, int n, uint64_t wall_us) { (void)buf; (void)n; (void)wall_us; return 0; }
 void plat_init(void) {
+    if (getenv("IW_FAKE_VSYNC"))
+        plat_thread_create("vsync", fake_vsync, (void *)(uintptr_t)atoi(getenv("IW_FAKE_VSYNC")), 64, 0);
     const char *d = getenv("IW_DATA");
     if (d)
         snprintf(s_data, sizeof s_data, "%s", d);

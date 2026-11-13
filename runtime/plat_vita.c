@@ -161,12 +161,30 @@ uint64_t plat_time_us(void) { return sceKernelGetProcessTimeWide(); }
    so that the game finishes a frame once per refresh, in time for it */
 #include <psp2/display.h>
 volatile uint64_t g_plat_vblank_us;
+static volatile uint32_t s_vbl_n, s_vbl_min = ~0u, s_vbl_max;
 static void vsync_thread(void *arg) {
     (void)arg;
     for (;;) {
         sceDisplayWaitVblankStart();
-        g_plat_vblank_us = sceKernelGetProcessTimeWide();
+        uint64_t t = sceKernelGetProcessTimeWide(), d = t - g_plat_vblank_us;
+        if (g_plat_vblank_us && d < 1000000) {
+            if (d < s_vbl_min) s_vbl_min = (uint32_t)d;
+            if (d > s_vbl_max) s_vbl_max = (uint32_t)d;
+        }
+        g_plat_vblank_us = t;
+        s_vbl_n++;
     }
+}
+/* (the perf report: the display's blanks since the last report) */
+int plat_vsync_report(char *buf, int n, uint64_t wall_us) {
+    static uint32_t n0;
+    uint32_t c = s_vbl_n;
+    int k = snprintf(buf, n, "display: %.1f vertical blanks/s (%u-%u us apart)", wall_us ? (c - n0) * 1e6 / (double)wall_us : 0.0,
+                     s_vbl_min == ~0u ? 0 : s_vbl_min, s_vbl_max);
+    n0 = c;
+    s_vbl_min = ~0u;
+    s_vbl_max = 0;
+    return k;
 }
 void plat_sleep_us(uint32_t us) { sceKernelDelayThread(us); }
 const char *plat_data_dir(void) { return "ux0:data/iw"; }

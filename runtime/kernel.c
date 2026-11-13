@@ -477,6 +477,9 @@ static void perf_sample(void) {
         char cb[512];
         if (plat_cpu_report(cb, sizeof cb, now - t0) > 0)
             rt_log("%s", cb);
+        int plat_vsync_report(char *buf, int n, uint64_t wall_us);
+        if (plat_vsync_report(cb, sizeof cb, now - t0) > 0)
+            rt_log("%s", cb);
         int kernel_threads_report(char *buf, int n), ipu_report(char *buf, int n), cri_report(char *buf, int n);
         char tb[768];
         if (kernel_threads_report(tb, sizeof tb) > 0)
@@ -543,14 +546,18 @@ static void timer_thread(void *arg) {
                 kernel_vblank(0);
                 next += period - 1400;
                 /* in step with the display's own blanks when it has them (the Vita): the game's frames then come
-                   once per refresh instead of drifting against it (two in one refresh make the second wait) */
+                   once per refresh instead of drifting against it (two in one refresh make the second wait). A
+                   phase-locked loop: the blank moves at most 1 ms a frame towards the display's nearest one, so the
+                   rate stays the video rate whatever the display's timestamps look like */
                 extern volatile uint64_t g_plat_vblank_us;
                 uint64_t lr = g_plat_vblank_us, pt = plat_time_us();
                 if (lr && pt - lr < 100000) {
-                    uint64_t n2 = lr;
-                    while (n2 < pt + 2000)
-                        n2 += period;
-                    next = n2 - s_start_us;
+                    int64_t free_abs = (int64_t)(next + s_start_us);
+                    int64_t k = (free_abs - (int64_t)lr + (int64_t)period / 2) / (int64_t)period;
+                    int64_t e = (int64_t)lr + k * (int64_t)period - free_abs;   /* -period/2 .. period/2 */
+                    if (e > 1000) e = 1000;
+                    if (e < -1000) e = -1000;
+                    next = (uint64_t)((int64_t)next + e);
                 }
                 phase = 0;
             }
