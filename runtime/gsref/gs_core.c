@@ -40,6 +40,8 @@ typedef struct Target {
 
 GsState gGs;
 uint32_t gGsPageGen[512];
+unsigned gGsStateSerial = 1; /* bumped when anything the GPU back end's draw state reads changes */
+unsigned gGsUploadSeq = 1;   /* bumped when GS memory is written (uploads, palette paints) */
 unsigned gGsFbUploads; /* bit 0 / 1: pixels were uploaded into display buffer 0 / 0x70 since the back end last looked */
 unsigned gGsFrame;
 #define gs gGs
@@ -364,7 +366,7 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
     int bits = Gs_PsmBits(psm);
     uint32_t clut[256];
     gs.texa = texa;
-    if (bits == 8) {
+    if (bits == 8) {   /* (8H too) */
         for (uint32_t c = 0; c < 256; c++) {
             uint32_t k = (c & 0xE7) | ((c & 8) << 1) | ((c & 0x10) >> 1);
             clut[c] = Gs_Expand(vram_rw(cbp, 1, cpsm, k & 15, k >> 4, 0, 0), cpsm);
@@ -373,12 +375,77 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
         for (uint32_t c = 0; c < 16; c++)
             clut[c] = Gs_Expand(vram_rw(cbp, 1, cpsm, c & 7, c >> 3, 0, 0), cpsm);
     }
-    for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++) {
-            uint32_t c = vram_rw(tbp, tbw, psm, x, y, 0, 0);
-            out[y * w + x] = bits > 8 ? Gs_Expand(c, psm) : clut[c & (bits == 8 ? 255 : 15)];
+    /* the common formats a row at a time with the transfer's tables (the same addresses as vram_rw) */
+    const uint8_t *vram8 = (const uint8_t *)sVram;
+    const uint16_t *vram16 = (const uint16_t *)sVram;
+    uint32_t bw = tbw ? tbw : 1;
+    if (psm == 0x13) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint16_t *in = sIn8[y & 63];
+            uint32_t base = (tbp + (y >> 6) * 32 * (bw >> 1)) << 8;
+            uint32_t *o = out + y * w;
+            for (uint32_t x = 0; x < w; x++)
+                o[x] = clut[vram8[(base + ((x >> 7) << 13) + in[x & 127]) & 0x3FFFFF]];
         }
+    } else if (psm == 0x14) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint16_t *in = sIn4[y & 127];
+            uint32_t base = (tbp + (y >> 7) * 32 * (bw >> 1)) << 9;
+            uint32_t *o = out + y * w;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t a = base + ((x >> 7) << 14) + in[x & 127];
+                o[x] = clut[(vram8[(a >> 1) & 0x3FFFFF] >> ((a & 1) * 4)) & 15];
+            }
+        }
+    } else if (psm == 0x00 || psm == 0x01 || psm == 0x1B || psm == 0x24 || psm == 0x2C) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint16_t *in = sIn32[y & 31];
+            uint32_t base = (tbp + (y >> 5) * 32 * bw) << 6;
+            uint32_t *o = out + y * w;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t c = sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF];
+                switch (psm) {
+                case 0x00: o[x] = c; break;
+                case 0x01: o[x] = Gs_Expand(c & 0xFFFFFF, psm); break;
+                case 0x1B: o[x] = clut[c >> 24]; break;
+                case 0x24: o[x] = clut[(c >> 24) & 15]; break;
+                default: o[x] = clut[c >> 28]; break;
+                }
+            }
+        }
+    } else if (psm == 0x02 || psm == 0x0A) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint16_t *in = sIn16[psm == 0x0A][y & 63];
+            uint32_t base = (tbp + (y >> 6) * 32 * bw) << 7;
+            uint32_t *o = out + y * w;
+            for (uint32_t x = 0; x < w; x++)
+                o[x] = Gs_Expand(vram16[(base + ((x >> 6) << 12) + in[x & 63]) & 0x1FFFFF], psm);
+        }
+    } else {
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t c = vram_rw(tbp, tbw, psm, x, y, 0, 0);
+                out[y * w + x] = bits > 8 ? Gs_Expand(c, psm) : clut[c & (bits == 8 ? 255 : 15)];
+            }
+    }
     gs.texa = keep;
+}
+
+/* a hash of n 8 KB pages of GS memory from page p (texture caching by content) */
+uint64_t Gs_PagesHash(uint32_t p, uint32_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t k = 0; k < n; k++) {
+        const uint64_t *w = (const uint64_t *)&sVram[((p + k) & 511) * 2048];
+        uint64_t a = 0, b = 0, c = 0, d = 0;
+        for (int i = 0; i < 1024; i += 4) {   /* four lanes: the multiplies overlap */
+            a = (a ^ w[i]) * 0x9E3779B97F4A7C15ull;
+            b = (b ^ w[i + 1]) * 0xC2B2AE3D27D4EB4Full;
+            c = (c ^ w[i + 2]) * 0x165667B19E3779F9ull;
+            d = (d ^ w[i + 3]) * 0x27D4EB2F165667C5ull;
+        }
+        h = (h ^ a ^ (b << 1) ^ (c << 2) ^ (d << 3)) * 1099511628211ull;
+    }
+    return h;
 }
 
 /* ------------------------------------------------------------------------------------------------ pixels */
@@ -712,6 +779,8 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick, uint32_t f) {
                 draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]);
                 gGsPageGen[fb]++;
                 gGsPageGen[(fb + 1) & 511]++;
+                gGsStateSerial++;
+                gGsUploadSeq++;
             } else if (kick) {
                 if (sGpu) { GsGpu_Draw(6, ctx, gs.vtx); } else { draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]); }
             }
@@ -869,14 +938,21 @@ static void transfer_data(const uint8_t *p, uint32_t bytes) {
         for (i = first; i <= last; i++) {
             gGsPageGen[i & 511]++;
         }
+        gGsStateSerial++;
+        gGsUploadSeq++;
     }
 }
 
 /* PRMODECONT.AC = 1: the attributes (shading, texturing, fogging, blending, ...) are PRIM's own; AC = 0: they come
    from PRMODE and PRIM only gives the primitive type. The game switches to PRMODE for its shadow passes. */
 static void prim_update(void) {
-    gs.prim = (gs.prmodecont & 1) ? gs.primRaw : (gs.primRaw & 7) | (gs.prmode & 0x7F8);
+    uint64_t p = (gs.prmodecont & 1) ? gs.primRaw : (gs.primRaw & 7) | (gs.prmode & 0x7F8);
+    if (p != gs.prim) {
+        gs.prim = p;
+        gGsStateSerial++;
+    }
 }
+#define SETR(field, value) do { uint64_t v_ = (value); if ((field) != v_) { (field) = v_; gGsStateSerial++; } } while (0)
 
 static void reg_write(uint32_t addr, uint64_t d) {
     sStat[4]++;
@@ -891,24 +967,24 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x03: gs.uv = d; break;
     case 0x04: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)((d >> 32) & 0xFFFFFF), 1, (uint32_t)(d >> 56)); break;
     case 0x05: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 1, (uint32_t)(gs.fog >> 56)); break;
-    case 0x06: case 0x07: gs.tex0[addr - 6] = d; break;
-    case 0x08: case 0x09: gs.clamp[addr - 8] = d; break;
+    case 0x06: case 0x07: SETR(gs.tex0[addr - 6], d); break;
+    case 0x08: case 0x09: SETR(gs.clamp[addr - 8], d); break;
     case 0x0A: gs.fog = d; break;
     case 0x0C: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)((d >> 32) & 0xFFFFFF), 0, (uint32_t)(d >> 56)); break;
     case 0x0D: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 0, (uint32_t)(gs.fog >> 56)); break;
-    case 0x3D: gs.fogcol = d; break;
-    case 0x14: case 0x15: gs.tex1[addr - 0x14] = d; break;
-    case 0x16: case 0x17: gs.tex0[addr - 0x16] = (gs.tex0[addr - 0x16] & ~0x1FFFFFE003F00000ull) | (d & 0x1FFFFFE003F00000ull); break; /* TEX2: PSM and CLUT fields */
+    case 0x3D: SETR(gs.fogcol, d); break;
+    case 0x14: case 0x15: SETR(gs.tex1[addr - 0x14], d); break;
+    case 0x16: case 0x17: SETR(gs.tex0[addr - 0x16], (gs.tex0[addr - 0x16] & ~0x1FFFFFE003F00000ull) | (d & 0x1FFFFFE003F00000ull)); break; /* TEX2: PSM and CLUT fields */
     case 0x18: case 0x19: gs.xyoffset[addr - 0x18] = d; break;
     case 0x1A: gs.prmodecont = d; prim_update(); break;
     case 0x1B: gs.prmode = d; prim_update(); break;
-    case 0x3B: gs.texa = d; break;
-    case 0x40: case 0x41: gs.scissor[addr - 0x40] = d; break;
-    case 0x42: case 0x43: gs.alpha[addr - 0x42] = d; break;
-    case 0x47: case 0x48: gs.test[addr - 0x47] = d; break;
-    case 0x4A: case 0x4B: gs.fba[addr - 0x4A] = d & 1; break;
-    case 0x4C: case 0x4D: gs.frame[addr - 0x4C] = d; break;
-    case 0x4E: case 0x4F: gs.zbuf[addr - 0x4E] = d; break;
+    case 0x3B: SETR(gs.texa, d); break;
+    case 0x40: case 0x41: SETR(gs.scissor[addr - 0x40], d); break;
+    case 0x42: case 0x43: SETR(gs.alpha[addr - 0x42], d); break;
+    case 0x47: case 0x48: SETR(gs.test[addr - 0x47], d); break;
+    case 0x4A: case 0x4B: SETR(gs.fba[addr - 0x4A], d & 1); break;
+    case 0x4C: case 0x4D: SETR(gs.frame[addr - 0x4C], d); break;
+    case 0x4E: case 0x4F: SETR(gs.zbuf[addr - 0x4E], d); break;
     case 0x50: gs.bitbltbuf = d; break;
     case 0x51: gs.trxpos = d; break;
     case 0x52: gs.trxreg = d; break;

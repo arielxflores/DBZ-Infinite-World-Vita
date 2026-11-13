@@ -328,11 +328,16 @@ static void perf_sample(void) {
     if (!tot)
         tot = 1;
     double pics = (g_perf_pictures - pic0) / s;
-    rt_log("perf: %.1f vblanks/s, %.1f pictures/s, %.1f lists/s | EE thread: game %u%%, GS %u%%, VU1 %u%% (%.1f ms per picture), waiting for the GPU %u%%, idle %u%% | draw thread busy %u%% | render thread busy %u%%",
+    extern unsigned gGpuTexDecodes, gGpuTexHits;
+    static unsigned dec0, hit0;
+    rt_log("perf: %.1f vblanks/s, %.1f pictures/s, %.1f lists/s | EE thread: game %u%%, GS %u%%, VU1 %u%% (%.1f ms per picture), waiting for the GPU %u%%, idle %u%% | draw thread busy %u%% | render thread busy %u%% | textures decoded %.0f/s (%.0f reused)",
            (g_frame_count - vbl0) / s, pics, (g_perf_lists - lists0) / s,
            n[PERF_GAME] * 100 / tot, n[PERF_GS] * 100 / tot, n[PERF_VU1] * 100 / tot,
            pics > 0 ? (double)(g_perf_vu1_us - vu0) / 1000.0 / s / pics : 0.0, n[PERF_GPUWAIT] * 100 / tot,
-           n[PERF_N] * 100 / tot, (unsigned)((g_perf_draw_us - d0) / 10000 / s), (unsigned)((g_perf_render_us - r0) / 10000 / s));
+           n[PERF_N] * 100 / tot, (unsigned)((g_perf_draw_us - d0) / 10000 / s), (unsigned)((g_perf_render_us - r0) / 10000 / s),
+           (gGpuTexDecodes - dec0) / s, (gGpuTexHits - hit0) / s);
+    dec0 = gGpuTexDecodes;
+    hit0 = gGpuTexHits;
     memset(n, 0, sizeof n);
     t0 = now;
     vbl0 = g_frame_count;

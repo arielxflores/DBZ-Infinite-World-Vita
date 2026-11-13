@@ -111,27 +111,39 @@ static int s_ready;
 #define SLOTS 1024
 typedef struct Slot {
     uint64_t key_tex0, key_texa;
-    uint32_t gen;            /* sum of the page generations it was decoded at */
+    uint32_t gen;            /* sum of the page generations it was last checked at */
+    unsigned upseq;          /* gGsUploadSeq when it was last checked: nothing written to GS memory since */
+    uint64_t chash;          /* hash of the GS memory it was decoded from (texture and palette pages) */
     uint32_t w, h;
     uint32_t last_frame;
     int used;
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
+unsigned gGpuTexDecodes, gGpuTexHits;
+uint64_t Gs_PagesHash(uint32_t p, uint32_t n);
 
-static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, uint32_t cbp) {
+static uint32_t tex_pages(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, uint32_t *first) {
     int bits = Gs_PsmBits(psm);
     uint32_t rowbytes = (tbw ? tbw : 1) * 64 * (uint32_t)bits / 8;
-    uint32_t first = tbp / 32, last = tbp / 32 + (h * rowbytes + 8191) / 8192 + 1;
+    uint32_t n = (h * rowbytes + 8191) / 8192 + 1;
+    *first = tbp / 32;
+    return n > 64 ? 64 : n;
+}
+
+static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, uint32_t cbp) {
+    uint32_t first, n = tex_pages(tbp, tbw, psm, h, &first);
     uint32_t sum = 0;
-    for (uint32_t p = first; p <= last && p < first + 64; p++)
+    for (uint32_t p = first; p < first + n; p++)
         sum = sum * 31 + gGsPageGen[p & 511];
-    if (bits <= 8)
+    if (Gs_PsmBits(psm) <= 8)
         sum = sum * 31 + gGsPageGen[(cbp / 32) & 511];
     return sum;
 }
 
-/* the texture slot for TEX0 (decoded now if new or changed); records the upload */
+/* the texture slot for TEX0 (decoded now if new or changed); records the upload. The game uploads many textures
+   again in every frame, often several into the same place in turn: when GS memory changed under a texture, its
+   content hash finds a slot already decoded from the same bytes before anything is decoded again. */
 static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
@@ -140,18 +152,44 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     uint64_t key = t0 & 0x07FFFFFFFFFFFFFFull & ~(3ull << 34);   /* without TCC / TFX (shader state) */
     int bits = Gs_PsmBits(psm);
     uint64_t ktexa = (bits == 24 || bits == 16 || (bits <= 8 && ((t0 >> 51) & 15) != 0)) ? texa : 0;
-    uint32_t gen = page_gen_sum(tbp, tbw, psm, th, cbp);
     uint32_t h = (uint32_t)(key ^ (key >> 29) ^ ktexa) % SLOTS;
+    int same_key = -1;
+    for (int k = 0; k < 16; k++) {   /* nothing written to GS memory since this one was checked */
+        Slot *s = &s_slots[(h + (uint32_t)k) % SLOTS];
+        if (s->used && s->upseq == gGsUploadSeq && s->key_tex0 == key && s->key_texa == ktexa) {
+            s->last_frame = s_frame;
+            gGpuTexHits++;
+            return (int)((h + (uint32_t)k) % SLOTS);
+        }
+    }
+    uint32_t gen = page_gen_sum(tbp, tbw, psm, th, cbp);
+    for (int k = 0; k < 16; k++) {
+        Slot *s = &s_slots[(h + (uint32_t)k) % SLOTS];
+        if (s->used && s->key_tex0 == key && s->key_texa == ktexa && s->gen == gen) {
+            s->last_frame = s_frame;
+            s->upseq = gGsUploadSeq;
+            gGpuTexHits++;
+            return (int)((h + (uint32_t)k) % SLOTS);
+        }
+    }
+    /* GS memory changed: by content */
+    uint32_t first, n = tex_pages(tbp, tbw, psm, th, &first);
+    uint64_t ch = Gs_PagesHash(first, n);
+    if (bits <= 8)
+        ch = (ch ^ Gs_PagesHash(cbp / 32, 1)) * 1099511628211ull;
     int free_slot = -1, oldest = -1;
     for (int k = 0; k < 16; k++) {
         int i = (int)((h + (uint32_t)k) % SLOTS);
         Slot *s = &s_slots[i];
         if (s->used && s->key_tex0 == key && s->key_texa == ktexa) {
-            s->last_frame = s_frame;
-            if (s->gen == gen)
+            if (s->chash == ch) {
+                s->gen = gen;
+                s->upseq = gGsUploadSeq;
+                s->last_frame = s_frame;
+                gGpuTexHits++;
                 return i;
-            free_slot = i;   /* same texture, new contents */
-            break;
+            }
+            same_key = i;
         }
         if (!s->used && free_slot < 0)
             free_slot = i;
@@ -159,12 +197,14 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
             oldest = i;
     }
     if (free_slot < 0)
-        free_slot = oldest;
+        free_slot = (oldest >= 0 && s_slots[oldest].last_frame != s_frame) ? oldest : (same_key >= 0 ? same_key : oldest);
     Slot *s = &s_slots[free_slot];
     s->used = 1;
     s->key_tex0 = key;
     s->key_texa = ktexa;
     s->gen = gen;
+    s->upseq = gGsUploadSeq;
+    s->chash = ch;
     s->w = tw;
     s->h = th;
     s->last_frame = s_frame;
@@ -178,6 +218,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->h = th;
     o->pixels = malloc((size_t)tw * th * 4);
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
+    gGpuTexDecodes++;
     return free_slot;
 }
 
@@ -204,8 +245,10 @@ static int target_find(uint32_t fbp) {
 static int target_note(uint32_t fbp, uint32_t fbw) {
     int i = target_find(fbp);
     if (i >= 0) {
-        if (fbw > s_tgt[i].fbw)
+        if (fbw > s_tgt[i].fbw) {
             s_tgt[i].fbw = fbw;
+            gGsStateSerial++;
+        }
         s_tgt[i].last_frame = s_frame;
         return i;
     }
@@ -222,6 +265,7 @@ static int target_note(uint32_t fbp, uint32_t fbw) {
     s_tgt[i].fbp = fbp;
     s_tgt[i].fbw = fbw ? fbw : 10;
     s_tgt[i].last_frame = s_frame;
+    gGsStateSerial++;   /* textures at this address now come from the target */
     return i;
 }
 
@@ -342,9 +386,23 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
     if (!s_ready)
         return;
     List *L = &s_lists[s_fill];
+    /* the draw state only when something it reads changed (gGsStateSerial): not for every primitive */
+    static DState cached[2];
+    static unsigned cached_serial[2], cached_list[2];
     DState d;
-    state_for(ctx, &d);
-    target_note(d.fbp, d.fbw);
+    if (cached_serial[ctx & 1] == gGsStateSerial && cached_list[ctx & 1] == s_frame) {
+        d = cached[ctx & 1];
+    } else {
+        unsigned before = gGsStateSerial;
+        state_for(ctx, &d);
+        if (target_note(d.fbp, d.fbw) < 0 || before != gGsStateSerial) {
+            cached_serial[ctx & 1] = 0;
+        } else {
+            cached[ctx & 1] = d;
+            cached_serial[ctx & 1] = gGsStateSerial;
+            cached_list[ctx & 1] = s_frame;
+        }
+    }
     if (!s_have_cur || memcmp(&d, &s_cur, sizeof d) != 0) {
         GROW(L->st, L->nst, L->cap_st, DState);
         L->st[L->nst++] = d;
