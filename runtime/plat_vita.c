@@ -112,7 +112,7 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
        (a smaller number) than the guest threads (160, as the main thread) */
     /* (the VU worker above the render thread on their core: render mostly waits for the GPU, and a batch the
        worker has started holds up the GS thread until it is done) */
-    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") ? 200 : 160;
+    int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") ? 190 : 160;
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);

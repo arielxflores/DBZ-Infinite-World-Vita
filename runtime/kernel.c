@@ -773,14 +773,14 @@ static void perf_sample(void) {
             pb0 = g_cq_pool_bytes; pw0 = g_cq_pool_wait_us;
         }
         {   /* the L2 prefetcher (gs.c, IW_L2PF) */
-            extern volatile uint64_t g_l2pf_bytes;
+            extern volatile uint64_t g_l2pf_bytes, g_l2pf_seq_bytes;
             extern volatile uint32_t g_l2pf_behind;
-            static uint64_t lb0;
+            static uint64_t lb0, ls0;
             static uint32_t lh0;
             if (g_l2pf_bytes != lb0 || g_l2pf_behind != lh0)
-                rt_log("l2pf: %.0f KB/s read ahead of the draw thread, overtaken by it %.0f/s",
-                       (double)(g_l2pf_bytes - lb0) / 1024.0 / s, (g_l2pf_behind - lh0) / s);
-            lb0 = g_l2pf_bytes; lh0 = g_l2pf_behind;
+                rt_log("l2pf: %.0f KB/s read ahead of the draw thread (and %.0f KB/s after the last reference), overtaken by it %.0f/s",
+                       (double)(g_l2pf_bytes - lb0) / 1024.0 / s, (double)(g_l2pf_seq_bytes - ls0) / 1024.0 / s, (g_l2pf_behind - lh0) / s);
+            lb0 = g_l2pf_bytes; lh0 = g_l2pf_behind; ls0 = g_l2pf_seq_bytes;
         }
         {   /* VIF1 transfers ended early, their tails copied (gs.c, IW_DMA_TAIL_KB) */
             extern volatile uint32_t g_dtail_early, g_dtail_plain;
@@ -890,6 +890,15 @@ static void perf_sample(void) {
             rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s, SIGNAL %.0f/s; IMR %04x", (g_csr_reads - cr0) / s,
                    (g_csr_finish - cf0) / s, (g_csr_signal - cs0) / s, (unsigned)kernel_gs_imr());
             cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal;
+        }
+        if (s_main_gp) {   /* the game's flip (its vertical blank handler, 0x142800): every reload + 1 blanks at most */
+            uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);
+            int32_t reload, count, mask;
+            memcpy(&reload, g_ram + g - 0x761c, 4);
+            memcpy(&count, g_ram + g - 0x7618, 4);
+            memcpy(&mask, g_ram + g - 0x75f8, 4);
+            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u)", reload + 1, count, mask,
+                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)));
         }
         int kernel_idle_report(char *buf, int n, uint64_t wall_us);
         if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)

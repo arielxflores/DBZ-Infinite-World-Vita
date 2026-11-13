@@ -394,6 +394,7 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
 
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     tr_ev('r', (uint8_t)kind, kind == Q_VIF1REF || kind == Q_GIFREF ? ((const DmaRef *)p)->bytes : bytes);
+    if (kind == Q_VIF1REF) tr_ev('R', 0, ((const DmaRef *)p)->off);
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
     case Q_GIF: GsRef_Gif(p, bytes / 16); break;
@@ -527,6 +528,7 @@ static int dtail_entry(const QHead *h, uint32_t t) {
         if (h->kind == Q_VIF1REF && s_dtail_i < s_dtail_n && s_dtail_rpos[s_dtail_i] == t) {
             const DmaRef *r = (const DmaRef *)(h + 1);
             tr_ev('r', (uint8_t)Q_VIF1REF, r->bytes);
+            tr_ev('R', 1, r->off);
             GsRef_Vif1((const uint32_t *)(s_dtail_buf + s_dtail_roff[s_dtail_i]), r->bytes / 4);
             s_dtail_i++;
             return 1;
@@ -962,6 +964,7 @@ extern volatile uint32_t g_ab_mask;
 static int s_l2pf = -1;
 volatile uint64_t g_l2pf_bytes;           /* (the perf report) data read ahead */
 volatile uint32_t g_l2pf_behind;          /* times the draw thread got there first */
+volatile uint64_t g_l2pf_seq_bytes;       /* read after the last reference (IW_L2PF_SEQ_KB) */
 static volatile uint32_t s_l2pf_sink;
 static void l2pf_touch(const uint8_t *p, uint32_t n) {
     const uint8_t *e = p + n;
@@ -982,6 +985,10 @@ static void l2pf_thread(void *arg) {
     uint32_t eh = 0, et = 0, out = 0, pos = 0;
     const char *e = getenv("IW_L2PF_KB");
     uint32_t limit = (e ? (uint32_t)atoi(e) : 256) << 10;
+    /* IW_L2PF_SEQ_KB: with nothing queued, the memory after the last reference read too (the game writes its packets
+       one after another: the next transfer's are likely there, before it is kicked) */
+    e = getenv("IW_L2PF_SEQ_KB");
+    uint32_t seq_lim = (e ? (uint32_t)atoi(e) : 0) << 10, seq_at = 0, seq_base = 0, seq_done = 0;
     int idle = 0;
     for (;;) {
         if (s_cq_on || (g_ab_mask & 32)) {
@@ -1001,6 +1008,13 @@ static void l2pf_thread(void *arg) {
             g_l2pf_behind++;
         }
         uint32_t head = __atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE);
+        if (pos == head && seq_done < seq_lim && seq_at && seq_at + 4096 <= IW_RAM_SIZE && !(g_ab_mask & 128)) {
+            l2pf_touch(g_ram + seq_at, 4096);
+            g_l2pf_seq_bytes += 4096;
+            seq_at += 4096;
+            seq_done += 4096;
+            continue;
+        }
         if (pos == head || out >= limit || eh - et >= L2PF_N) {
             if (++idle < 2000) {
                 __asm__ volatile("" ::: "memory");
@@ -1032,6 +1046,16 @@ static void l2pf_thread(void *arg) {
             if (r.bytes <= (1u << 20) && r.off < IW_RAM_SIZE && r.off + r.bytes <= IW_RAM_SIZE) {
                 l2pf_touch(g_ram + r.off, r.bytes);
                 g_l2pf_bytes += r.bytes;
+                {   /* (inside what was read on already: as far past it as that went; else read on from its end) */
+                    uint32_t end = (r.off + r.bytes + 31) & ~31u;
+                    if (r.off >= seq_base && end <= seq_at)
+                        seq_done = seq_at - end;
+                    else {
+                        seq_base = r.off;
+                        seq_at = end;
+                        seq_done = 0;
+                    }
+                }
                 epos[eh % L2PF_N] = next;
                 ebytes[eh % L2PF_N] = r.bytes;
                 out += r.bytes;
@@ -1043,7 +1067,11 @@ static void l2pf_thread(void *arg) {
 }
 static void l2pf_start(void) {
     const char *e = getenv("IW_L2PF");
+#ifdef PLATFORM_VITA
+    s_l2pf = e ? atoi(e) != 0 : 1;   /* (r75ab: a fight's pictures drawn 11% more often with it) */
+#else
     s_l2pf = e ? atoi(e) != 0 : 0;
+#endif
     if (s_l2pf) {
         plat_thread_create("l2pf", l2pf_thread, NULL, 64, 0);
         rt_log("DMA: the VIF1 data read into the L2 ahead of the draw thread (IW_L2PF, %s KB ahead)",
