@@ -304,7 +304,21 @@ uint32_t GsVu1_UnpackWords(uint32_t cmd, uint32_t num) {
     return (n * bits + 31) / 32;
 }
 
+/* (the time in unpacks, one in 16 timed: the perf report's vu1 line) */
+static uint64_t sUnpackUs;
+static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
 void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
+    static unsigned n;
+    if ((n++ & 15) == 0) {
+        uint64_t rt_now_us(void);
+        uint64_t t0 = rt_now_us();
+        unpack_body(cmd, num, imm, data);
+        sUnpackUs += (rt_now_us() - t0) * 16;
+        return;
+    }
+    unpack_body(cmd, num, imm, data);
+}
+static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, masked = (cmd >> 4) & 1, usn = (imm >> 14) & 1;
     uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), n = num ? num : 256;
     uint32_t cl = vu.cl ? vu.cl : 1, wl = vu.wl ? vu.wl : 1, cyc = 0, bitpos = 0, k, c;
@@ -988,11 +1002,7 @@ static int sHfpMode = -1;   /* IW_VU_HFP: 0 off, 1 on, 2 on and off by perf repo
 static int hfp_on(void) {
     if (g_vu_hfp < 0) {
         const char *e = getenv("IW_VU_HFP");
-#ifdef PLATFORM_VITA
-        sHfpMode = e ? atoi(e) : 2;   /* (for now: both ways by turns, to compare them on the device) */
-#else
         sHfpMode = e ? atoi(e) : 1;
-#endif
         if (!g_gs_split || !Gs_GpuOn())
             sHfpMode = 0;
         g_vu_hfp = sHfpMode != 0;
@@ -1332,6 +1342,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
 #endif
         g_vu_soa = sSoaMode != 0;
     }
+    int gs_dma_report_toggle(void);
+    int dma_was = gs_dma_report_toggle();
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;
@@ -1340,6 +1352,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static unsigned hf0;
     unsigned hfc = sHfpCalls - hf0;
     hf0 = sHfpCalls;
+    static uint64_t un0;
+    double unms = (double)(sUnpackUs - un0) / 1000.0 / secs;
+    un0 = sUnpackUs;
     static uint32_t c0[VSTAT_N], q0[VSTAT_N];
     static uint64_t u0[VSTAT_N];
     uint32_t dc[VSTAT_N], dq[VSTAT_N];
@@ -1353,8 +1368,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     }
     if (!total)
         return 0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs (%s, homogeneous fast path %s: %.0f batches/s):", (double)total / 1000.0 / secs,
-                       soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs);
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s; VIF1 data %s):", (double)total / 1000.0 / secs,
+                       unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs,
+                       dma_was ? "by reference" : "copied");
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;
         for (int i = 0; i < VSTAT_N; i++)

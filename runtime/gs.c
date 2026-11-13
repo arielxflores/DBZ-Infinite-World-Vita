@@ -272,6 +272,17 @@ extern int gsSkipFrame, gVuSkipFrame;
    data, checked when the draw thread gets to it (with IW_DMA_EARLY=1, transfers that end at once as with copies:
    the game rewrites a tenth of its packets right after, so references need the real ends). ---- */
 static int s_dma_zc = -1, s_dma_check, s_dma_early, s_dma_ch = -1, s_dma_refs;
+static int s_dma_gif_refs, s_dma_mode;
+/* the perf report: VIF1 data by reference in the period that ended; IW_DMA_COPY=3: the other way in the next one */
+int gs_dma_report_toggle(void) {
+    if (s_dma_zc < 0)
+        return 0;   /* (not set up yet: no transfer so far) */
+    int was = s_dma_zc > 0;
+    if (s_dma_mode == 3)
+        s_dma_zc = !was;
+    return was;
+}   /* GIF (PATH3) data by reference too (IW_DMA_COPY=0); IW_DMA_COPY=2: VIF1 only (the
+                                vertical blank handler's sceGsPutDrawEnv polls the GIF channel: it must end at once) */
 static uint32_t s_dma_outstanding[3];
 volatile uint64_t g_dma_zc_bytes;
 void dma_end_signal(int ch, int str_off);
@@ -453,12 +464,19 @@ void gs_dma_begin(int ch) {
            until it ends: run by the timer thread while the game's threads all wait, that stopped the timer
            thread, and with it the vertical blanks, for most of each frame; on the Vita the game went from 57 to
            17 pictures a second in the intro, 1-2 in the title screen) */
-        s_dma_zc = e && atoi(e) == 0;
+#ifdef PLATFORM_VITA
+        s_dma_mode = e ? atoi(e) : 3;   /* (for now: VIF1 data by reference and copied by turns, to compare them) */
+#else
+        s_dma_mode = e ? atoi(e) : 1;
+#endif
+        s_dma_zc = s_dma_mode == 0 || s_dma_mode == 2 || s_dma_mode == 3;
+        s_dma_gif_refs = s_dma_mode == 0;
         e = getenv("IW_DMA_CHECK");
         s_dma_check = e && atoi(e) != 0;
         e = getenv("IW_DMA_EARLY");   /* (testing) references, but the transfer ends at once as with copies */
         s_dma_early = e && atoi(e) != 0;
-        rt_log("DMA: the VIF1 / GIF channels' data %s", s_dma_zc ? "passed by reference (the channel busy until the draw thread has it)" : "copied");
+        rt_log("DMA: the VIF1 / GIF channels' data %s", !s_dma_zc ? "copied" : s_dma_gif_refs ? "passed by reference (the channel busy until the draw thread has it)" :
+               "VIF1's passed by reference (the channel busy until the draw thread has it), GIF's copied");
     }
     s_dma_ch = ch;
     s_dma_refs = 0;
@@ -671,7 +689,7 @@ void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path) {
     if (s_ref) {
         ref_frame_check();
         s_ref_drawn = 1;
-        if (!(s_dma_ch == 2 && path == 3 && dma_ref(Q_GIFREF, data, qwc * 16)))
+        if (!(s_dma_ch == 2 && path == 3 && s_dma_gif_refs && dma_ref(Q_GIFREF, data, qwc * 16)))
             ref_submit(Q_GIF, data, qwc * 16);
     }
 #endif

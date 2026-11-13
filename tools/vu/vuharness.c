@@ -60,6 +60,7 @@ static uint8_t sStageBuf[0x4000];
 uint8_t *gs_stage_reserve(uint32_t bytes) { (void)bytes; return sStageBuf; }
 void gs_stage_commit(void) {}
 int Gs_GpuOn(void) { return 0; }
+int gs_dma_report_toggle(void) { return 0; }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
