@@ -366,6 +366,29 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         }
     }
     g_cur_task = target;
+    /* The pause's picture: the step after Start (Battle_PauseLeave_ 0x209370 makes the task) the frame copy task
+       (Gs_DrawFrameCopyQuadTimed_, priority 0, its countdown at +0x30 run out) draws the last picture, still in the
+       draw buffer (070), into the buffer after it (0e0), which the pause menu then shows behind itself
+       (Gs_DrawFrameCopyQuad). An undrawn step's transfers are dropped: the copy with them, and the pause showed
+       whatever the stage intro had last left there (the stage, nobody in it). That step is drawn. */
+    if (target == 0x27f5a0u && g_dec_active && !s_step_draw && (int32_t)gw(m, node + 0x30u) <= 0) {
+        gs_dq_wait(s_dec_mark);   /* (the draw thread done with the last picture: its packets are written again) */
+        s_step_draw = 1;
+        g_dec_step_draw = 1;
+        g_dec_drop = 0;
+        s_dec_waited = 1;
+        s_dec_run = 0;
+        s_dec_prev_draw = 1;
+        s_dec_start_next = gs_dq_mark();
+        {
+            void gs_frame_stamp(uint64_t us);
+            uint64_t kernel_dec_nominal_us(void);
+            gs_frame_stamp(kernel_dec_nominal_us());
+        }
+        g_dec_undrawn--;
+        g_dec_drawn++;
+        rt_log("tasks: the pause's frame copy at step %u: the step drawn", g_task_steps);
+    }
     if (g_dec_active && task_skippable(m, target, node)) {
         if (!s_step_draw)
             return;

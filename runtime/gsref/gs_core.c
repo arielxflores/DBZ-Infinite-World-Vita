@@ -977,6 +977,17 @@ static void transfer_begin(void) {
                         sRead.w, sRead.h, sRead.sbp);
         }
     }
+    if ((gs.trxdir & 3) == 2) {   /* (local -> local: not done; logged) */
+        extern int rt_log_once(const char *key, const char *fmt, ...);
+        char key[64];
+        snprintf(key, sizeof key, "l2l%llx%llx%llx", (unsigned long long)gs.bitbltbuf, (unsigned long long)gs.trxpos,
+                 (unsigned long long)gs.trxreg);
+        rt_log_once(key, "GS: local -> local copy: sbp %04x sbw %u spsm %02x -> dbp %04x dbw %u dpsm %02x, from %u,%u to %u,%u size %ux%u",
+                    (unsigned)(gs.bitbltbuf & 0x3FFF), (unsigned)((gs.bitbltbuf >> 16) & 0x3F), (unsigned)((gs.bitbltbuf >> 24) & 0x3F),
+                    (unsigned)((gs.bitbltbuf >> 32) & 0x3FFF), (unsigned)((gs.bitbltbuf >> 48) & 0x3F), (unsigned)((gs.bitbltbuf >> 56) & 0x3F),
+                    (unsigned)(gs.trxpos & 0x7FF), (unsigned)((gs.trxpos >> 16) & 0x7FF), (unsigned)((gs.trxpos >> 32) & 0x7FF),
+                    (unsigned)((gs.trxpos >> 48) & 0x7FF), (unsigned)(gs.trxreg & 0xFFF), (unsigned)((gs.trxreg >> 32) & 0xFFF));
+    }
     if (DUMPING && (gs.trxdir & 3) != 0) {
         fprintf(stderr, "  transfer dir %u: sbp %04x sbw %u spsm %02x -> dbp %04x dbw %u dpsm %02x, from %u,%u to %u,%u size %ux%u\n",
                 (unsigned)(gs.trxdir & 3), (unsigned)(gs.bitbltbuf & 0x3FFF), (unsigned)((gs.bitbltbuf >> 16) & 0x3F),

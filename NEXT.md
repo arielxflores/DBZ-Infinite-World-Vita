@@ -43,6 +43,18 @@ Updated 2026-11-03, build 149.
   page of both buffers in each state worked out, in a shared map: build 150 marks only when the buffers change, in
   32-page words, from a copy of its own. The intro's waiting reads were all "setting unknown" (10.8/s): the scan's
   1 KB budget had reset the setting; build 150 answers those as the last read when that was of GPU pages.
+- Build 151: the pause showed the stage alone from another camera, no fighters or gauges. Start in a fight
+  (Battle_PauseLeave_ 0x209370, really the pause's start) sets battle+0x10000-0x73eb and makes a priority-0 task,
+  Gs_DrawFrameCopyQuadTimed_ (0x27f5a0, countdown at +0x30), that the next step copies the displayed picture (000)
+  into the buffer after the draw buffer (0e0, gp-0x753c holds its byte address); the pause menu
+  (VsMode_PauseMenuMiscGraphicRender 0x24c950 -> Gs_DrawFrameCopyQuad 0x27f780) draws 0e0 behind itself, dimmed.
+  The copy's step was usually undrawn (its transfers dropped): 0e0 still had the stage intro's last picture (the
+  intro draws its effect there). tasks.c draws that step. Host IW_TGT_LOG=1 logs the targets each list draws into
+  and from, when they change.
+- LiveArea / boot: sce_sys/pic0.png (the system's picture while the app starts, 8-bit palette like BT3's) and the
+  same picture in the app (vita/boot.z, zlib RGBA 960x544, plat_vita.c) until the game's first picture; both from
+  bg0 + frame1 (tools/vita/bootimg.py). template.xml content-rev 2 and APP_VER (Makefile, the build's number) so
+  that an install over the last one is taken as an update and the LiveArea read again.
 
 ## The render decimation (build 90): the fight at full speed
 

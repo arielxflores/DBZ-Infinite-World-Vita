@@ -269,6 +269,7 @@ static SceUID s_logfd = -1;
 static char s_lines[TEXT_LINES][120];
 static int s_nlines;
 static volatile int s_text_dirty;
+static volatile int s_boot_text;     /* the text log shown over the boot picture (a FATAL message) */
 
 /* (the file written by a thread of its own, from a ring: each sceIoWrite to the memory card took milliseconds, and a
    line logged from the timer, draw or GS thread held it up that long; IW_LOG_SYNC=1: written at once) */
@@ -392,13 +393,55 @@ void plat_log_write(const char *s, size_t n) {
     }
     strcpy(s_lines[s_nlines++], line);
     s_text_dirty = 1;
+    if (!strncmp(line, "FATAL", 5))
+        s_boot_text = 1;   /* (what went wrong shown over the boot picture) */
 }
 
 static volatile uint64_t s_picture_time;   /* when the game last put a picture up */
 
+/* ---- The boot picture (as the Tenkaichi 3 and Conduit 2 ports have it): the LiveArea's sky and logo, the same
+   picture as the system's splash (sce_sys/pic0.png, tools/vita/bootimg.py), from the start until the game's first
+   picture (gs_gles.c draws it once the GL has the screen). The text log stays under it: shown on a FATAL message,
+   or with IW_BOOT_TEXT=1 (env.txt). ---- */
+#include <zlib.h>
+static uint32_t *s_boot_px;          /* 960 x 544 RGBA */
+static void boot_load(void) {
+    SceUID fd = sceIoOpen("app0:boot.z", SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return;
+    int n = (int)sceIoLseek(fd, 0, SCE_SEEK_END);
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    uint8_t *z = n > 0 ? malloc((size_t)n) : NULL;
+    if (z && sceIoRead(fd, z, (SceSize)n) == n) {
+        uLongf out = 960u * 544u * 4u;
+        s_boot_px = malloc(out);
+        if (s_boot_px && (uncompress((Bytef *)s_boot_px, &out, z, (uLong)n) != Z_OK || out != 960u * 544u * 4u)) {
+            free(s_boot_px);
+            s_boot_px = NULL;
+        }
+    }
+    free(z);
+    sceIoClose(fd);
+    void *psvDebugScreenBase(void);
+    uint32_t *fb = psvDebugScreenBase();
+    if (s_boot_px && fb)
+        memcpy(fb, s_boot_px, 960u * 544u * 4u);   /* (the text screen's frame buffer: 960 wide, RGBA bytes) */
+}
+const uint32_t *plat_boot_image(void) { return s_boot_px; }
+void plat_boot_done(void) {
+    free(s_boot_px);
+    s_boot_px = NULL;
+}
+
 void plat_present_text(void) {
     if (!s_text_dirty)
         return;
+    {
+        static int env = -1;
+        if (env < 0) env = getenv("IW_BOOT_TEXT") && atoi(getenv("IW_BOOT_TEXT")) != 0;
+        if (s_boot_px && !s_boot_text && !env)
+            return;   /* (the boot picture up: no log over it) */
+    }
     s_text_dirty = 0;
     if (plat_time_us() - s_picture_time < 1000000) {
         /* a picture is up: only the last lines, at the top */
@@ -824,6 +867,7 @@ void plat_init(void) {
     sceIoRename("ux0:data/iw/log.txt", "ux0:data/iw/log-prev.txt");
     s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     psvDebugScreenInit();
+    boot_load();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);   /* (L2 / R2: plat_pad_buttons) */
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),

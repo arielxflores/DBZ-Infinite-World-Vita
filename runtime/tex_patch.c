@@ -3,9 +3,10 @@
  * stick-turning prompt (the HUD's grey analog stick on a yellow star, bottom corners, LeverSpriteDraw_ 0x25c9a0) shows
  * a Square button instead while Square mashing is on (qte.c). The button is drawn here (ours, in the style of the
  * game's quick-time buttons: seen at an angle, the pink square lying on its top); the game's star stays around it.
- * The stick's 8 frames (its turn) become the button pushed down and coming up: a mashing. Known by the decoded texture's size and the hash of the rows the game's picture fills
- * (FNV-1a over the RGBA words; host IW_TEX_PATCH_LOG=1 logs those of every texture of that size). A change of the
- * setting has the texture decoded again (gs_gles.c Slot.patched). IW_NO_TEX_PATCH=1: as the game has it.
+ * The stick's 8 frames (its turn) become the button pushed down and coming up: a mashing. Known by the decoded
+ * texture's size and the hash of its stick cells' alpha (FNV-1a; host IW_TEX_PATCH_LOG=1 logs it for every texture of
+ * that size). A change of the setting has the texture decoded again (gs_gles.c Slot.patched). IW_NO_TEX_PATCH=1: as
+ * the game has it.
  */
 #include <math.h>
 #include <stdlib.h>
@@ -16,14 +17,16 @@ int qte_square_shown(void);   /* qte.c: the first player's setting (prompts foll
 
 typedef struct {
     uint32_t w, h;
-    uint16_t hy0, hy1;             /* the rows hashed (the picture uploaded; below it, whatever GS memory holds) */
-    uint64_t hash;                 /* their decoded pixels' hash */
+    uint16_t hx1, hy1;             /* the part hashed, from 0,0 (the stick's cells: beside and below them, other
+                                      pictures and whatever GS memory holds, not the same from one fight to the next) */
+    uint64_t hash;                 /* its decoded pixels' alpha, hashed (the colours could differ with the palette) */
     uint16_t cw, ch, cols, cells;  /* the stick's animation: cells of cw x ch, cols a row, from 0,0 */
 } TexPatch;
 /* the HUD picture (256 x 256, 8-bit, the fight's): the stick turning in 8 cells of 60 x 48, 4 a row, then the star,
-   the "V" */
+   the "V" (build 149/150 hashed whole rows: their last 16 columns are another picture's, and a fight of the
+   player's own kept its stick: when tired, getting up) */
 static const TexPatch k_tex_patch[] = {
-    {256, 256, 0, 96, 0x6fbee8f0fda39952ull, 60, 48, 4, 8},
+    {256, 256, 240, 96, 0x980268986ce26a1dull, 60, 48, 4, 8},
     {0, 0, 0, 0, 0, 0, 0, 0, 0}};
 
 static inline uint32_t mix(uint32_t a, uint32_t b, float t) {   /* RGBA (GS alpha, 0x80 opaque) a..b by t */
@@ -118,9 +121,10 @@ int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th) {
         if (t->w != tw || t->h != th)
             continue;
         uint64_t hh = 1469598103934665603ull;
-        for (uint32_t k = t->hy0 * tw; k < t->hy1 * tw; k++) hh = (hh ^ px[k]) * 1099511628211ull;
+        for (uint32_t y = 0; y < t->hy1; y++)
+            for (uint32_t x = 0; x < t->hx1; x++) hh = (hh ^ (px[y * tw + x] >> 24)) * 1099511628211ull;
 #ifndef PLATFORM_VITA
-        if (getenv("IW_TEX_PATCH_LOG")) rt_log("tex patch: %ux%u rows %u-%u hash %016llx", tw, th, t->hy0, t->hy1, (unsigned long long)hh);
+        if (getenv("IW_TEX_PATCH_LOG")) rt_log("tex patch: %ux%u %ux%u hash %016llx", tw, th, t->hx1, t->hy1, (unsigned long long)hh);
 #endif
         if (hh != t->hash)
             continue;

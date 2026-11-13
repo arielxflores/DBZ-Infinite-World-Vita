@@ -1064,16 +1064,20 @@ static void put_box(V *v, int n, const DrawCtx *dc) {
    over its width, the same picture to the eye). Its fragment program then reads the texture with the coordinates
    as they come from the vertices (a read the GPU starts before the program runs, not one the program asks for after
    working the coordinates out: the start screen's layers, sprites covering the screen many times over, were most of
-   the GPU's time in those instructions). Sprites under 8 pixels across (a letter of a font) keep the box. */
+   the GPU's time in those instructions). Sprites under 16 pixels across (a letter of a font, stage select's
+   twinkling stars) keep the box: the line out to the edges reaches past it there by half a screen pixel's worth of
+   texels, and a pixel row more at an edge than worked out here (the Vita drew one: the stars' 64x64 picture, the star
+   in its top left 24x24 and solid pictures right of and below it, minified 2:1, a bright line under or beside a star
+   now and then) reads the picture beside. For the same reason a minified sprite's edges are kept inside the box. */
 static int s_box_bake = -1;
-static void sprite_bake_box(V *q) {
+static void sprite_bake_box(V *q, const DrawCtx *dc) {
     if (s_box_bake < 0)
         s_box_bake = !(getenv("IW_BOX_BAKE") && atoi(getenv("IW_BOX_BAKE")) == 0);
     extern volatile uint32_t g_ab_mask;
     if (!s_box_bake || !q[0].pad[0] || (s_box_bake == 2 && (s_frame & 1)) || (g_ab_mask & 8))   /* (2: every other list) */
         return;
     float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
-    if (fabsf(x1 - x0) < 8.0f || fabsf(y1 - y0) < 8.0f)
+    if (fabsf(x1 - x0) < 16.0f || fabsf(y1 - y0) < 16.0f)
         return;
     const float *b = q[0].box;
     /* at the outermost pixel centres drawn (half a pixel of the screen in from the edges, in GS pixels) */
@@ -1089,6 +1093,18 @@ static void sprite_bake_box(V *q) {
     float wx = (x1 - x0) - 2.0f * hx, wy = (y1 - y0) - 2.0f * hy;
     float ns0 = sa - (sb - sa) / wx * hx, ns1 = sb + (sb - sa) / wx * hx;
     float nt0 = ta - (tb - ta) / wy * hy, nt1 = tb + (tb - ta) / wy * hy;
+    {   /* minified (more than a texel a screen pixel): the edges themselves inside the box */
+        int tgt = dc->ti <= -2 && dc->ti != TEX_MOVIE;
+        float tw = dc->tw * (tgt ? s_rsx : 1.0f), th = dc->th * (tgt ? s_rsy : 1.0f);
+        if (fabsf(ks) * tw > s_rsx) {
+            ns0 = ns0 < b[0] ? b[0] : ns0 > b[2] ? b[2] : ns0;
+            ns1 = ns1 < b[0] ? b[0] : ns1 > b[2] ? b[2] : ns1;
+        }
+        if (fabsf(kt) * th > s_rsy) {
+            nt0 = nt0 < b[1] ? b[1] : nt0 > b[3] ? b[3] : nt0;
+            nt1 = nt1 < b[1] ? b[1] : nt1 > b[3] ? b[3] : nt1;
+        }
+    }
     for (int j = 0; j < 6; j++) {
         q[j].s = q[j].x == x0 ? ns0 : ns1;
         q[j].t = q[j].y == y0 ? nt0 : nt1;
@@ -1185,7 +1201,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         }
         if (ti != -1) {
             put_box(q, 6, &dc);   /* (its edge texels sampled at their centres: no line of the next one along an edge) */
-            sprite_bake_box(q);
+            sprite_bake_box(q, &dc);
         }
         o->count += 6;
         break;
@@ -2528,6 +2544,45 @@ static int noop_draw(const List *L, uint32_t i) {
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
+#ifndef PLATFORM_VITA
+    {   /* IW_TGT_LOG=1 (PC): the targets each list draws into and the targets it draws from, when that changes */
+        static int on = -1;
+        static char last[256];
+        if (on < 0) on = getenv("IW_TGT_LOG") != NULL;
+        if (on) {
+            uint32_t into[8], from[8], ni = 0, nf = 0, ninto[8] = {0};
+            for (uint32_t i = 0; i < L->nop; i++) {
+                const Op *o = &L->op[i];
+                if (o->kind != OP_DRAW) continue;
+                const DState *d = &L->st[o->state];
+                uint32_t k = 0;
+                for (; k < ni && into[k] != d->fbp; k++) ;
+                if (k == ni && ni < 8) into[ni++] = d->fbp;
+                if (k < 8) ninto[k]++;
+                if (d->tex <= -2) {
+                    uint32_t f = (uint32_t)(-2 - d->tex), j = 0;
+                    for (; j < nf && from[j] != f; j++) ;
+                    if (j == nf && nf < 8) from[nf++] = f;
+                }
+            }
+            char buf[256];
+            int o = snprintf(buf, sizeof buf, "into");
+            for (uint32_t k = 0; k < ni; k++) o += snprintf(buf + o, sizeof buf - o, " %03x(%u)", into[k], ninto[k] > 99 ? 99 : ninto[k]);
+            o += snprintf(buf + o, sizeof buf - o, " from");
+            for (uint32_t k = 0; k < nf; k++) o += snprintf(buf + o, sizeof buf - o, " %03x", from[k]);
+            /* (the op counts change all the time: compared without them) */
+            char key[256];
+            int ko = snprintf(key, sizeof key, "i");
+            for (uint32_t k = 0; k < ni; k++) ko += snprintf(key + ko, sizeof key - ko, " %03x", into[k]);
+            ko += snprintf(key + ko, sizeof key - ko, " f");
+            for (uint32_t k = 0; k < nf; k++) ko += snprintf(key + ko, sizeof key - ko, " %03x", from[k]);
+            if (strcmp(key, last)) {
+                strcpy(last, key);
+                rt_log("targets: list %u step %u vb %u: %s", s_rframe, g_task_steps, g_frame_count, buf);
+            }
+        }
+    }
+#endif
     /* every vertex of the frame, once */
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nv * sizeof(V)), L->v, GL_STREAM_DRAW);
@@ -2865,10 +2920,10 @@ static void draw_list(List *L) {
                 }
                 rt_log("area: list %u op %u: z %.6f-%.6f, alpha up to %u", s_rframe, i, z0, z1, a1);
                 const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
-                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
+                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u linear %u wrap %u%u",
                        s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe,
                        d->ba, d->bb, d->bc, d->bd, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->afail, d->ztst, d->zmsk,
-                       d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a);
+                       d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a, d->linear, d->wrap_s, d->wrap_t);
                 if (getenv("IW_GPU_AREA_V"))
                     for (uint32_t k = 0; k < n && k < 96; k++) {
                         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
@@ -2893,6 +2948,8 @@ static void draw_list(List *L) {
 /* The frame buffer on screen: across the screen (16:9, wide.c) or 4:3 in the middle of it, upside down (GS row 0 is at the bottom of the
    target). The picture of the last list that completed one is kept (s_shown) and shown again after lists that did
    not: the display is swapped after every list (vitaGL frees a frame's buffers at the swap). */
+static void boot_draw(void);
+static void boot_gone(void);
 static GLuint s_shown_tex, s_shown_fbo;
 static GLuint s_shown_fbo_id(void) { return s_shown_fbo; }
 static int s_shown_ok;
@@ -3060,6 +3117,9 @@ static void present(List *L) {
             /* (the target is the same way up as s_shown was: its first row at the bottom of the screen's -1..1) */
             blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, t->tex, -dw, dw, 1, -1, lu0, lu1, lv0, lv1);
             t->param = 0;
+            boot_gone();
+        } else {
+            boot_draw();
         }
         pace_before_swap(s_present_nominal);
         plat_gl_present(s_screen_w, s_screen_h);
@@ -3090,9 +3150,48 @@ static void present(List *L) {
         int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
         blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
+        boot_gone();
+    } else {
+        boot_draw();
     }
     pace_before_swap(s_present_nominal);
     plat_gl_present(s_screen_w, s_screen_h);
+}
+
+/* (the Vita) the boot picture (plat_vita.c) on the screen until the game's first picture: drawn as soon as the GL
+   has the screen and at each showing before that picture; let go once it is up */
+static GLuint s_boot_tex;
+static int s_boot_gone;
+static void boot_draw(void) {
+#ifdef PLATFORM_VITA
+    extern const uint32_t *plat_boot_image(void);
+    if (s_boot_gone || !s_blit_prog)
+        return;
+    if (!s_boot_tex) {
+        const uint32_t *px = plat_boot_image();
+        if (!px) {
+            s_boot_gone = 1;
+            return;
+        }
+        glGenTextures(1, &s_boot_tex);
+        glBindTexture(GL_TEXTURE_2D, s_boot_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 960, 544, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    }
+    blit_with(s_blit_prog, s_boot_tex, -1, 1, 1, -1, 0, 1, 0, 1);
+#endif
+}
+static void boot_gone(void) {
+#ifdef PLATFORM_VITA
+    if (s_boot_gone)
+        return;
+    s_boot_gone = 1;
+    if (s_boot_tex) {
+        glDeleteTextures(1, &s_boot_tex);
+        s_boot_tex = 0;
+    }
+    extern void plat_boot_done(void);
+    plat_boot_done();
+#endif
 }
 
 /* vertex positions to clip space, per draw, with the size of its target (on the render thread) */
@@ -3114,6 +3213,15 @@ static void render_thread(void *arg) {
     if (!no_shaders) {   /* (vitaGL crashes looking up uniforms in program 0) */
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
+    for (int k = 0; k < 2; k++) {   /* (the boot picture while the programs below are built: both screen buffers) */
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, s_screen_w, s_screen_h);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        boot_draw();
+        if (!s_boot_tex) break;
+        plat_gl_present(s_screen_w, s_screen_h);
+    }
     {   /* the colour grade (k_grade_fs): IW_SATURATION, IW_CONTRAST, IW_BRIGHTNESS, IW_BLACK, IW_GAMMA; IW_GRADE=0 none.
            Set beside the BT3 port's screens (its captures on the Vita against this port's, fights and menus: CIELAB
            lightness spread, darkest and brightest few percent, chroma): this port's fights the flatter, their

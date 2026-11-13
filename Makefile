@@ -3,7 +3,7 @@ GEN := gen-usa
 RT := runtime
 GEN_SRC := $(wildcard $(GEN)/code_*.c) $(GEN)/table.c
 RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)/mmi.c $(RT)/vu0.c \
-             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c $(RT)/padscript.c $(RT)/movie.c $(RT)/hle_libc.c $(RT)/hle_skin.c $(RT)/wide.c $(RT)/upload_replace.c $(RT)/trace.c $(RT)/tasks.c $(RT)/plyworker.c
+             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c $(RT)/padscript.c $(RT)/movie.c $(RT)/hle_libc.c $(RT)/hle_skin.c $(RT)/wide.c $(RT)/upload_replace.c $(RT)/trace.c $(RT)/tasks.c $(RT)/plyworker.c $(RT)/qte.c $(RT)/tex_patch.c
 
 HOST_DIR := build/host
 HOST_CC := gcc
@@ -15,7 +15,7 @@ HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_h
 
 host: $(HOST_DIR)/iw
 $(HOST_DIR)/iw: $(HOST_OBJS)
-	$(HOST_CC) -Wl,--wrap=F_002383a0 -o $@ $^ -lEGL -lGLESv2 -lpthread -lm
+	$(HOST_CC) -Wl,--wrap=F_002383a0 -Wl,--wrap=F_00203470 -o $@ $^ -lEGL -lGLESv2 -lpthread -lm
 $(HOST_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
@@ -50,7 +50,7 @@ VITAGL_DIR := build/vitagl
 VITA_LIBS := $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub \
              -lSceKernelDmacMgr_stub -lSceIme_stub -lSceDisplay_stub -lSceGxm_stub -lSceSysmodule_stub -lSceCtrl_stub -lSceCommonDialog_stub \
              -lSceAppUtil_stub -lSceAppMgr_stub -lScePower_stub -lSceKernelThreadMgr_stub -lSceLibKernel_stub \
-             -lSceIofilemgr_stub -lSceAudio_stub -lSceAvPlayer_stub -lSceTouch_stub -lSceProcessmgr_stub -lstdc++ -lpthread -lm -lc
+             -lSceIofilemgr_stub -lSceAudio_stub -lSceAvPlayer_stub -lSceTouch_stub -lSceProcessmgr_stub -lstdc++ -lpthread -lz -lm -lc
 
 vita: $(VITA_DIR)/iw.vpk
 # (__sce_headroom: room between the code and data segments for what vita-elf-create appends to the code one)
@@ -61,13 +61,13 @@ VITA_GCCLIB := $(firstword $(wildcard $(VITASDK)/lib/gcc/arm-vita-eabi/*))
 ifeq ($(VITA_LD),lld)
 VITA_LINK = $(VITA_CLANG) --target=armv7a-none-eabihf --sysroot=$(VITASDK)/arm-vita-eabi -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
   -fuse-ld=lld -nostdlib -no-pie -Wl,-q -Wl,-z,nocopyreloc -Wl,-z,norelro -Wl,-z,max-page-size=4096 -Wl,--no-eh-frame-hdr \
-  -Wl,--no-rosegment -Wl,--pic-veneer -Wl,--gc-sections -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0 \
+  -Wl,--no-rosegment -Wl,--pic-veneer -Wl,--gc-sections -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470 \
   $(VITA_LTO_LDFLAGS) \
   -o $@ $(VITASDK)/arm-vita-eabi/lib/crt0.o $(VITA_GCCLIB)/crti.o $(VITA_GCCLIB)/crtbegin.o $(VITA_OBJS) \
   $(VITA_GCCLIB)/crtend.o $(VITA_GCCLIB)/crtn.o -T tools/vita/ldscript-lld.ld $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -L$(VITA_GCCLIB) -L$(VITASDK)/arm-vita-eabi/lib \
   -Wl,--start-group $(VITA_LIBS) -lgcc -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceSysmem_stub -lSceKernelModulemgr_stub -Wl,--end-group
 else
-VITA_LINK = $(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0 -o $@ $(VITA_OBJS) $(VITA_LIBS)
+VITA_LINK = $(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470 -o $@ $(VITA_OBJS) $(VITA_LIBS)
 endif
 ifneq ($(VITA_LTO),)
 VITA_CFLAGS += -flto=thin
@@ -79,6 +79,8 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-elf-create $< $(VITA_DIR)/iw.velf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
+# (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
+APP_VER ?= 01.51
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
@@ -86,9 +88,11 @@ VPK_ASSETS := -a $(VITA_ICON)=sce_sys/icon0.png \
               -a $(VITA_LA)/template.xml=sce_sys/livearea/contents/template.xml \
               -a $(VITA_LA)/bg0.png=sce_sys/livearea/contents/bg0.png \
               -a $(VITA_LA)/frame1.png=sce_sys/livearea/contents/frame1.png \
-              -a $(VITA_LA)/startup.png=sce_sys/livearea/contents/startup.png
-$(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*)
-	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -d ATTRIBUTE2=12 "DBZ Infinite World" $(VITA_DIR)/param.sfo
+              -a $(VITA_LA)/startup.png=sce_sys/livearea/contents/startup.png \
+              -a vita/sce_sys/pic0.png=sce_sys/pic0.png \
+              -a vita/boot.z=boot.z
+$(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*) vita/sce_sys/pic0.png vita/boot.z
+	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -s APP_VER=$(APP_VER) -d ATTRIBUTE2=12 "DBZ Infinite World" $(VITA_DIR)/param.sfo
 	$(VITASDK)/bin/vita-pack-vpk -s $(VITA_DIR)/param.sfo -b $(VITA_DIR)/eboot.bin $(VPK_ASSETS) $@
 $(VITA_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h
 	@mkdir -p $(dir $@)
