@@ -1,0 +1,2 @@
+# addresses the game reaches through a pointer that are not the start of a function in the map
+00173398

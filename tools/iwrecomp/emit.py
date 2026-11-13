@@ -1,0 +1,1465 @@
+"""iwrecomp: static recompiler from R5900 machine code to C, written for a 32-bit ARM target (PS Vita).
+
+  python3 emit.py <elf> <functions.csv> <outdir> [--hle hle.txt] [--files N]
+
+Design (see runtime/iwcpu.h):
+  * one C function per guest function:  void F_xxxxxxxx(CPU *restrict c, uint8_t *restrict m)
+  * guest GPRs are C locals (rN = bits 0-31, hN = bits 32-63) for the duration of a function; FPRs are float
+    locals; LO/HI likewise. They are stored back to c at calls, returns, syscalls and interrupt checks (only
+    the ones written since the last store: a forward "dirty" analysis), and read again after a call.
+  * calls are C calls, jr $ra is a C return, branches are gotos, switch tables are C switches;
+    jumps out of the function are tail calls.
+  * bits 64-127 of the GPRs (MMI, lq / sq) and the VU0 registers stay in c.
+"""
+import collections
+import csv
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from r5900 import decode, has_delay_slot, REG  # noqa: E402
+
+TEXT_BASE = 0x100000
+ELF_OFF = 0x80
+
+LO, HI = 32, 33          # register numbers used for LO / HI in the dirty analysis
+FBASE = 64               # FPR n is "register" 64 + n in the dirty analysis
+FACC, FCOND = 96, 97
+
+
+class Program:
+    def __init__(self, elf_path):
+        self.data = open(elf_path, 'rb').read()
+        # one PT_LOAD at 0x100000 (file offset 0x80); the rest is bss
+        self.filesz = 0x39c600
+        self.end = TEXT_BASE + self.filesz
+
+    def word(self, a):
+        o = a - TEXT_BASE + ELF_OFF
+        if a < TEXT_BASE or a + 4 > self.end:
+            return 0
+        return struct.unpack_from('<I', self.data, o)[0]
+
+
+# ------------------------------------------------------------------------------------------------ analysis
+
+def regs_of(i):
+    """(reads, writes) of an instruction, as sets of 'register numbers' (GPR 0-31, LO/HI 32/33, FPR 64+,
+    FACC 96, FCOND 97). Register 0 is never included."""
+    r, w = set(), set()
+    o, k = i.op, i.kind
+    rs, rt, rd = i.rs, i.rt, i.rd
+    if k == 'nop' or k == 'sync' or k == 'cache':
+        pass
+    elif k == 'alu':
+        if o in ('lui',):
+            w.add(rt)
+        elif o in ('addiu', 'addi', 'daddiu', 'daddi', 'slti', 'sltiu', 'andi', 'ori', 'xori'):
+            r.add(rs)
+            w.add(rt)
+        elif o in ('sll', 'srl', 'sra', 'dsll', 'dsrl', 'dsra', 'dsll32', 'dsrl32', 'dsra32'):
+            r.add(rt)
+            w.add(rd)
+        elif o in ('mult', 'multu'):
+            r |= {rs, rt}
+            w |= {LO, HI, rd}
+        elif o in ('div', 'divu'):
+            r |= {rs, rt}
+            w |= {LO, HI}
+        elif o in ('mfhi',):
+            r.add(HI)
+            w.add(rd)
+        elif o in ('mflo',):
+            r.add(LO)
+            w.add(rd)
+        elif o == 'mthi':
+            r.add(rs)
+            w.add(HI)
+        elif o == 'mtlo':
+            r.add(rs)
+            w.add(LO)
+        elif o == 'mfsa':
+            w.add(rd)
+        elif o in ('mtsa', 'mtsab', 'mtsah'):
+            r.add(rs)
+        elif o in ('movz', 'movn'):
+            r |= {rs, rt, rd}
+            w.add(rd)
+        else:  # three-register ALU
+            r |= {rs, rt}
+            w.add(rd)
+    elif k == 'mmi':
+        if o in ('madd', 'maddu'):
+            r |= {rs, rt, LO, HI}
+            w |= {LO, HI, rd}
+        elif o in ('mfhi1', 'mflo1', 'pmfhl', 'pmfhi', 'pmflo', 'pmfhl'):
+            r |= {LO, HI}
+            w.add(rd)
+        elif o in ('mthi1', 'mtlo1', 'pmthi', 'pmtlo', 'pmthl'):
+            r.add(rs)
+            r |= {LO, HI}
+            w |= {LO, HI}
+        elif o in ('mult1', 'multu1', 'madd1', 'maddu1', 'pmultw', 'pmultuw', 'pmulth', 'pmaddw', 'pmadduw',
+                   'pmaddh', 'pmsubw', 'pmsubh', 'phmadh', 'phmsbh'):
+            r |= {rs, rt, LO, HI}
+            w |= {LO, HI, rd}
+        elif o in ('div1', 'divu1', 'pdivw', 'pdivuw', 'pdivbw'):
+            r |= {rs, rt, LO, HI}
+            w |= {LO, HI}
+        else:
+            r |= {rs, rt}
+            if o == 'qfsrv':
+                pass
+            w.add(rd)
+    elif k == 'load':
+        r.add(rs)
+        if o == 'lwc1':
+            w.add(FBASE + rt)
+        elif o == 'lqc2':
+            pass
+        else:
+            if o in ('lwl', 'lwr', 'ldl', 'ldr'):
+                r.add(rt)
+            w.add(rt)
+    elif k == 'store':
+        r.add(rs)
+        if o == 'swc1':
+            r.add(FBASE + rt)
+        elif o == 'sqc2':
+            pass
+        else:
+            r.add(rt)
+    elif k == 'branch':
+        if o.startswith('bc1'):
+            r.add(FCOND)
+        elif o.startswith('bc0') or o.startswith('bc2'):
+            pass
+        else:
+            r |= {rs, rt} if o in ('beq', 'bne', 'beql', 'bnel') else {rs}
+        if i.link:
+            w.add(31)
+    elif k == 'jump':
+        pass
+    elif k == 'call':
+        w.add(31)
+    elif k == 'jr':
+        r.add(rs)
+    elif k == 'jalr':
+        r.add(rs)
+        w.add(rd)
+    elif k == 'fpu':
+        if o == 'mfc1':
+            r.add(FBASE + i.fs)
+            w.add(rt)
+        elif o == 'mtc1':
+            r.add(rt)
+            w.add(FBASE + i.fs)
+        elif o == 'cfc1':
+            r.add(FCOND)
+            w.add(rt)
+        elif o == 'ctc1':
+            r.add(rt)
+            w.add(FCOND)
+        elif o.startswith('c.'):
+            r |= {FBASE + i.fs, FBASE + i.ft}
+            w.add(FCOND)
+        elif o in ('adda.s', 'suba.s', 'mula.s'):
+            r |= {FBASE + i.fs, FBASE + i.ft}
+            w.add(FACC)
+        elif o in ('madda.s', 'msuba.s'):
+            r |= {FBASE + i.fs, FBASE + i.ft, FACC}
+            w.add(FACC)
+        elif o in ('madd.s', 'msub.s'):
+            r |= {FBASE + i.fs, FBASE + i.ft, FACC}
+            w.add(FBASE + i.fd)
+        elif o in ('sqrt.s',):
+            r.add(FBASE + i.ft)
+            w.add(FBASE + i.fd)
+        elif o in ('abs.s', 'mov.s', 'neg.s', 'cvt.w.s', 'cvt.s.w'):
+            r.add(FBASE + i.fs)
+            w.add(FBASE + i.fd)
+        else:  # add sub mul div rsqrt max min
+            r |= {FBASE + i.fs, FBASE + i.ft}
+            w.add(FBASE + i.fd)
+    elif k == 'vu':
+        if o == 'qmfc2' or o == 'cfc2':
+            w.add(rt)
+        elif o == 'qmtc2' or o == 'ctc2':
+            r.add(rt)
+    elif k == 'cop0':
+        if o == 'mfc0':
+            w.add(rt)
+        elif o == 'mtc0':
+            r.add(rt)
+    elif k == 'syscall':
+        pass
+    r.discard(0)
+    w.discard(0)
+    return r, w
+
+
+class Func:
+    def __init__(self, name, start, end):
+        self.name = name
+        self.start = start
+        self.end = end
+        self.insns = {}
+        self.order = []
+        self.is_entry = False
+
+
+def cname(addr):
+    return 'F_%08x' % addr
+
+
+# ------------------------------------------------------------------------------------------------ emitter
+
+def R(n):
+    return '0u' if n == 0 else 'r%d' % n
+
+
+def H(n):
+    return '0u' if n == 0 else 'h%d' % n
+
+
+def V64(n):
+    return '0ull' if n == 0 else 'U64(r%d, h%d)' % (n, n)
+
+
+def F(n):
+    return 'f%d' % n
+
+
+def imm32(v):
+    return '0x%xu' % (v & 0xFFFFFFFF)
+
+
+class Emitter:
+    def __init__(self, prog, funcs, hle, entries):
+        self.prog = prog
+        self.funcs = funcs                # start -> Func
+        self.hle = hle                    # addr -> runtime function name
+        self.entries = entries            # set of all callable addresses (function starts + entries)
+        self.missing = collections.Counter()
+        self.jtables = 0
+        self.unresolved_jr = []
+        self.stats = collections.Counter()
+        self.tables_found = []
+
+    # -- small helpers --------------------------------------------------------------------------------------
+    def set32(self, d, expr, out):
+        """d = sign-extended 32-bit result"""
+        if d == 0:
+            out.append('(void)(%s);' % expr)
+            return
+        out.append('r%d = %s; h%d = SX(r%d);' % (d, expr, d, d))
+
+    def set64(self, d, expr, out):
+        if d == 0:
+            out.append('(void)(%s);' % expr)
+            return
+        out.append('{ uint64_t t_ = %s; r%d = (uint32_t)t_; h%d = (uint32_t)(t_ >> 32); }' % (expr, d, d))
+
+    def addr(self, i):
+        if i.rs == 0:
+            return imm32(i.imm)
+        if i.imm == 0:
+            return R(i.rs)
+        return '(%s + %s)' % (R(i.rs), imm32(i.imm))
+
+    # -- the body of one instruction (not control flow) -----------------------------------------------------
+    def insn(self, i, out, fn):
+        o, k = i.op, i.kind
+        rs, rt, rd, sa = i.rs, i.rt, i.rd, i.sa
+        e = out.append
+        if k in ('nop', 'sync', 'cache'):
+            return
+        if k == 'alu':
+            if o == 'lui':
+                if rt:
+                    e('r%d = %s; h%d = %s;' % (rt, imm32(i.uimm << 16), rt, '0xffffffffu' if i.uimm & 0x8000 else '0u'))
+            elif o in ('addiu', 'addi'):
+                self.set32(rt, '%s + %s' % (R(rs), imm32(i.imm)), out)
+            elif o in ('daddiu', 'daddi'):
+                self.set64(rt, '%s + (uint64_t)(int64_t)%d' % (V64(rs), i.imm), out)
+            elif o == 'slti':
+                if rt:
+                    e('r%d = (int64_t)%s < (int64_t)%d; h%d = 0;' % (rt, V64(rs), i.imm, rt))
+            elif o == 'sltiu':
+                if rt:
+                    e('r%d = %s < (uint64_t)(int64_t)%d; h%d = 0;' % (rt, V64(rs), i.imm, rt))
+            elif o == 'andi':
+                if rt:
+                    e('r%d = %s & 0x%xu; h%d = 0;' % (rt, R(rs), i.uimm, rt))
+            elif o == 'ori':
+                if rt:
+                    e('r%d = %s | 0x%xu; h%d = %s;' % (rt, R(rs), i.uimm, rt, H(rs)))
+            elif o == 'xori':
+                if rt:
+                    e('r%d = %s ^ 0x%xu; h%d = %s;' % (rt, R(rs), i.uimm, rt, H(rs)))
+            elif o in ('addu', 'add'):
+                self.set32(rd, '%s + %s' % (R(rs), R(rt)), out)
+            elif o in ('subu', 'sub'):
+                self.set32(rd, '%s - %s' % (R(rs), R(rt)), out)
+            elif o in ('daddu', 'dadd', 'or'):
+                if rd == 0:
+                    return
+                if rt == 0 or rs == 0:
+                    s = rs if rt == 0 else rt
+                    e('r%d = %s; h%d = %s;' % (rd, R(s), rd, H(s)))
+                elif o == 'or':
+                    e('r%d = %s | %s; h%d = %s | %s;' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+                else:
+                    self.set64(rd, '%s + %s' % (V64(rs), V64(rt)), out)
+            elif o in ('dsubu', 'dsub'):
+                if rs == 0:
+                    self.set64(rd, '0ull - %s' % V64(rt), out)
+                else:
+                    self.set64(rd, '%s - %s' % (V64(rs), V64(rt)), out)
+            elif o == 'and':
+                if rd:
+                    e('r%d = %s & %s; h%d = %s & %s;' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+            elif o == 'xor':
+                if rd:
+                    e('r%d = %s ^ %s; h%d = %s ^ %s;' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+            elif o == 'nor':
+                if rd:
+                    e('r%d = ~(%s | %s); h%d = ~(%s | %s);' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
+            elif o == 'slt':
+                if rd:
+                    e('r%d = (int64_t)%s < (int64_t)%s; h%d = 0;' % (rd, V64(rs), V64(rt), rd))
+            elif o == 'sltu':
+                if rd:
+                    e('r%d = %s < %s; h%d = 0;' % (rd, V64(rs), V64(rt), rd))
+            elif o == 'sll':
+                self.set32(rd, '%s << %d' % (R(rt), sa), out)
+            elif o == 'srl':
+                self.set32(rd, '%s >> %d' % (R(rt), sa), out)
+            elif o == 'sra':
+                self.set32(rd, '(uint32_t)((int32_t)%s >> %d)' % (R(rt), sa), out)
+            elif o == 'sllv':
+                self.set32(rd, '%s << (%s & 31)' % (R(rt), R(rs)), out)
+            elif o == 'srlv':
+                self.set32(rd, '%s >> (%s & 31)' % (R(rt), R(rs)), out)
+            elif o == 'srav':
+                self.set32(rd, '(uint32_t)((int32_t)%s >> (%s & 31))' % (R(rt), R(rs)), out)
+            elif o in ('dsll', 'dsll32'):
+                n = sa + (32 if o == 'dsll32' else 0)
+                if rd == 0:
+                    return
+                if n == 32:
+                    e('h%d = %s; r%d = 0;' % (rd, R(rt), rd))
+                elif n > 32:
+                    e('h%d = %s << %d; r%d = 0;' % (rd, R(rt), n - 32, rd))
+                elif n == 0:
+                    e('r%d = %s; h%d = %s;' % (rd, R(rt), rd, H(rt)))
+                else:
+                    self.set64(rd, '%s << %d' % (V64(rt), n), out)
+            elif o in ('dsrl', 'dsrl32'):
+                n = sa + (32 if o == 'dsrl32' else 0)
+                if rd == 0:
+                    return
+                if n == 32:
+                    e('r%d = %s; h%d = 0;' % (rd, H(rt), rd))
+                elif n > 32:
+                    e('r%d = %s >> %d; h%d = 0;' % (rd, H(rt), n - 32, rd))
+                elif n == 0:
+                    e('r%d = %s; h%d = %s;' % (rd, R(rt), rd, H(rt)))
+                else:
+                    self.set64(rd, '%s >> %d' % (V64(rt), n), out)
+            elif o in ('dsra', 'dsra32'):
+                n = sa + (32 if o == 'dsra32' else 0)
+                if rd == 0:
+                    return
+                if n == 32:
+                    e('r%d = %s; h%d = SX(r%d);' % (rd, H(rt), rd, rd))
+                elif n > 32:
+                    e('r%d = (uint32_t)((int32_t)%s >> %d); h%d = SX(r%d);' % (rd, H(rt), n - 32, rd, rd))
+                elif n == 0:
+                    e('r%d = %s; h%d = %s;' % (rd, R(rt), rd, H(rt)))
+                else:
+                    self.set64(rd, '(uint64_t)((int64_t)%s >> %d)' % (V64(rt), n), out)
+            elif o == 'dsllv':
+                self.set64(rd, '%s << (%s & 63)' % (V64(rt), R(rs)), out)
+            elif o == 'dsrlv':
+                self.set64(rd, '%s >> (%s & 63)' % (V64(rt), R(rs)), out)
+            elif o == 'dsrav':
+                self.set64(rd, '(uint64_t)((int64_t)%s >> (%s & 63))' % (V64(rt), R(rs)), out)
+            elif o in ('movz', 'movn'):
+                if rd:
+                    cond = '(%s | %s) %s 0' % (R(rt), H(rt), '==' if o == 'movz' else '!=')
+                    e('if (%s) { r%d = %s; h%d = %s; }' % (cond, rd, R(rs), rd, H(rs)))
+            elif o in ('mult', 'multu'):
+                if o == 'mult':
+                    e('{ int64_t p_ = (int64_t)(int32_t)%s * (int32_t)%s; lo = (uint32_t)p_; hi = (uint32_t)((uint64_t)p_ >> 32); }' % (R(rs), R(rt)))
+                else:
+                    e('{ uint64_t p_ = (uint64_t)%s * %s; lo = (uint32_t)p_; hi = (uint32_t)(p_ >> 32); }' % (R(rs), R(rt)))
+                e('loh = SX(lo); hih = SX(hi);')
+                if rd:
+                    e('r%d = lo; h%d = loh;' % (rd, rd))
+            elif o == 'div':
+                e('{ int32_t n_ = (int32_t)%s, d_ = (int32_t)%s;' % (R(rs), R(rt)))
+                e('  if (d_ == 0) { lo = n_ < 0 ? 1u : 0xffffffffu; hi = (uint32_t)n_; }')
+                e('  else if (n_ == (int32_t)0x80000000 && d_ == -1) { lo = 0x80000000u; hi = 0; }')
+                e('  else { lo = (uint32_t)(n_ / d_); hi = (uint32_t)(n_ % d_); }')
+                e('  loh = SX(lo); hih = SX(hi); }')
+            elif o == 'divu':
+                e('{ uint32_t n_ = %s, d_ = %s;' % (R(rs), R(rt)))
+                e('  if (d_ == 0) { lo = 0xffffffffu; hi = n_; } else { lo = n_ / d_; hi = n_ % d_; }')
+                e('  loh = SX(lo); hih = SX(hi); }')
+            elif o == 'mfhi':
+                if rd:
+                    e('r%d = hi; h%d = hih;' % (rd, rd))
+            elif o == 'mflo':
+                if rd:
+                    e('r%d = lo; h%d = loh;' % (rd, rd))
+            elif o == 'mthi':
+                e('hi = %s; hih = %s;' % (R(rs), H(rs)))
+            elif o == 'mtlo':
+                e('lo = %s; loh = %s;' % (R(rs), H(rs)))
+            elif o == 'mfsa':
+                if rd:
+                    e('r%d = c->sa; h%d = 0;' % (rd, rd))
+            elif o == 'mtsa':
+                e('c->sa = %s;' % R(rs))
+            elif o == 'mtsab':
+                e('c->sa = ((%s ^ %du) & 15u) << 3;' % (R(rs), i.uimm & 15))
+            elif o == 'mtsah':
+                e('c->sa = ((%s ^ %du) & 7u) << 4;' % (R(rs), i.uimm & 7))
+            else:
+                self.unimpl(i, out)
+            return
+        if k == 'load':
+            a = self.addr(i)
+            if o == 'lb':
+                self.set32(rt, 'LB(m, %s)' % a, out)
+            elif o == 'lbu':
+                if rt:
+                    e('r%d = LBU(m, %s); h%d = 0;' % (rt, a, rt))
+                else:
+                    e('(void)LBU(m, %s);' % a)
+            elif o == 'lh':
+                self.set32(rt, 'LH(m, %s)' % a, out)
+            elif o == 'lhu':
+                if rt:
+                    e('r%d = LHU(m, %s); h%d = 0;' % (rt, a, rt))
+            elif o == 'lw':
+                self.set32(rt, 'LW(m, %s)' % a, out)
+            elif o == 'lwu':
+                if rt:
+                    e('r%d = LW(m, %s); h%d = 0;' % (rt, a, rt))
+            elif o == 'ld':
+                self.set64(rt, 'LD(m, %s)' % a, out)
+            elif o == 'lq':
+                if rt:
+                    e('{ Q q_; LQ(m, %s, &q_); r%d = q_.w[0]; h%d = q_.w[1]; c->r[%d].d[1] = q_.d[1]; }' % (a, rt, rt, rt))
+                else:
+                    e('{ Q q_; LQ(m, %s, &q_); }' % a)
+            elif o == 'lwl':
+                if rt:
+                    e('r%d = LWL(m, %s, %s); h%d = SX(r%d);' % (rt, a, R(rt), rt, rt))
+            elif o == 'lwr':
+                if rt:
+                    e('{ uint32_t a_ = %s; r%d = LWR(m, a_, %s); if ((a_ & 3) == 0) h%d = SX(r%d); }' % (a, rt, R(rt), rt, rt))
+            elif o == 'ldl':
+                self.set64(rt, 'LDL(m, %s, %s)' % (a, V64(rt)), out)
+            elif o == 'ldr':
+                self.set64(rt, 'LDR(m, %s, %s)' % (a, V64(rt)), out)
+            elif o == 'lwc1':
+                e('f%d = LWC1(m, %s);' % (rt, a))
+            elif o == 'lqc2':
+                if rt:
+                    e('LQ(m, %s, &c->vf[%d]);' % (a, rt))
+                else:
+                    e('{ Q q_; LQ(m, %s, &q_); }' % a)
+            else:
+                self.unimpl(i, out)
+            return
+        if k == 'store':
+            a = self.addr(i)
+            if o == 'sb':
+                e('SB(m, %s, %s);' % (a, R(rt)))
+            elif o == 'sh':
+                e('SH(m, %s, %s);' % (a, R(rt)))
+            elif o == 'sw':
+                e('SW(m, %s, %s);' % (a, R(rt)))
+            elif o == 'sd':
+                e('SD(m, %s, %s);' % (a, V64(rt)))
+            elif o == 'sq':
+                if rt == 0:
+                    e('{ static const Q z_; SQ(m, %s, &z_); }' % a)
+                else:
+                    e('{ Q q_; q_.w[0] = r%d; q_.w[1] = h%d; q_.d[1] = c->r[%d].d[1]; SQ(m, %s, &q_); }' % (rt, rt, rt, a))
+            elif o == 'swl':
+                e('SWL(m, %s, %s);' % (a, R(rt)))
+            elif o == 'swr':
+                e('SWR(m, %s, %s);' % (a, R(rt)))
+            elif o == 'sdl':
+                e('SDL(m, %s, %s);' % (a, V64(rt)))
+            elif o == 'sdr':
+                e('SDR(m, %s, %s);' % (a, V64(rt)))
+            elif o == 'swc1':
+                e('SWC1(m, %s, f%d);' % (a, rt))
+            elif o == 'sqc2':
+                e('SQ(m, %s, &c->vf[%d]);' % (a, rt))
+            else:
+                self.unimpl(i, out)
+            return
+        if k == 'fpu':
+            self.fpu(i, out)
+            return
+        if k == 'mmi':
+            self.mmi(i, out)
+            return
+        if k == 'vu':
+            self.vu(i, out)
+            return
+        if k == 'cop0':
+            if o == 'mfc0':
+                if rt:
+                    e('r%d = iw_mfc0(c, %d); h%d = SX(r%d);' % (rt, rd, rt, rt))
+            elif o == 'mtc0':
+                e('iw_mtc0(c, %d, %s);' % (rd, R(rt)))
+            else:
+                e('iw_cop0(c, m, 0x%08xu, 0x%08xu);' % (i.pc, i.word))
+            return
+        if k == 'break':
+            e('iw_break(c, m, 0x%08xu, %du);' % (i.pc, (i.word >> 6) & 0xFFFFF))
+            return
+        if k == 'trap':
+            return
+        self.unimpl(i, out)
+
+    def unimpl(self, i, out):
+        self.stats['unimpl:' + i.op] += 1
+        out.append('iw_unimpl(c, m, 0x%08xu, 0x%08xu); /* %s */' % (i.pc, i.word, i.op))
+
+    # -- FPU ---------------------------------------------------------------------------------------------------
+    def fpu(self, i, out):
+        o = i.op
+        e = out.append
+        fs, ft, fd, rt = i.fs, i.ft, i.fd, i.rt
+        if o == 'mfc1':
+            self.set32(rt, 'F2I(f%d)' % fs, out)
+        elif o == 'mtc1':
+            e('f%d = I2F(%s);' % (fs, R(rt)))
+        elif o == 'cfc1':
+            self.set32(rt, '(c->fcr31 & ~0x800000u) | (fcond ? 0x800000u : 0u)' if fs == 31 else '0x2e00u', out)
+        elif o == 'ctc1':
+            if fs == 31:
+                e('c->fcr31 = %s; fcond = (%s >> 23) & 1;' % (R(rt), R(rt)))
+        elif o == 'add.s':
+            e('f%d = f%d + f%d;' % (fd, fs, ft))
+        elif o == 'sub.s':
+            e('f%d = f%d - f%d;' % (fd, fs, ft))
+        elif o == 'mul.s':
+            e('f%d = f%d * f%d;' % (fd, fs, ft))
+        elif o == 'div.s':
+            e('f%d = FDIV(f%d, f%d);' % (fd, fs, ft))
+        elif o == 'sqrt.s':
+            e('f%d = FSQRT(f%d);' % (fd, ft))
+        elif o == 'rsqrt.s':
+            e('f%d = FRSQRT(f%d, f%d);' % (fd, fs, ft))
+        elif o == 'abs.s':
+            e('f%d = fabsf(f%d);' % (fd, fs))
+        elif o == 'mov.s':
+            e('f%d = f%d;' % (fd, fs))
+        elif o == 'neg.s':
+            e('f%d = -f%d;' % (fd, fs))
+        elif o == 'adda.s':
+            e('facc = f%d + f%d;' % (fs, ft))
+        elif o == 'suba.s':
+            e('facc = f%d - f%d;' % (fs, ft))
+        elif o == 'mula.s':
+            e('facc = f%d * f%d;' % (fs, ft))
+        elif o == 'madda.s':
+            e('facc = facc + f%d * f%d;' % (fs, ft))
+        elif o == 'msuba.s':
+            e('facc = facc - f%d * f%d;' % (fs, ft))
+        elif o == 'madd.s':
+            e('f%d = facc + f%d * f%d;' % (fd, fs, ft))
+        elif o == 'msub.s':
+            e('f%d = facc - f%d * f%d;' % (fd, fs, ft))
+        elif o == 'max.s':
+            e('f%d = FMAX(f%d, f%d);' % (fd, fs, ft))
+        elif o == 'min.s':
+            e('f%d = FMIN(f%d, f%d);' % (fd, fs, ft))
+        elif o == 'cvt.w.s':
+            e('f%d = I2F(CVTWS(f%d));' % (fd, fs))
+        elif o == 'cvt.s.w':
+            e('f%d = (float)(int32_t)F2I(f%d);' % (fd, fs))
+        elif o == 'c.f.s':
+            e('fcond = 0;')
+        elif o == 'c.eq.s':
+            e('fcond = f%d == f%d;' % (fs, ft))
+        elif o == 'c.lt.s':
+            e('fcond = f%d < f%d;' % (fs, ft))
+        elif o == 'c.le.s':
+            e('fcond = f%d <= f%d;' % (fs, ft))
+        else:
+            self.unimpl(i, out)
+
+    # -- MMI ---------------------------------------------------------------------------------------------------
+    def mmi(self, i, out):
+        o = i.op
+        e = out.append
+        rs, rt, rd, sa = i.rs, i.rt, i.rd, i.sa
+        # pipeline-1 multiply / divide and HI/LO pair moves: on the full LO / HI words in c
+        if o in ('mult1', 'multu1'):
+            sgn = o == 'mult1'
+            e('{ %s p_ = (%s)(%s)%s * (%s)%s;' % ('int64_t' if sgn else 'uint64_t', 'int64_t' if sgn else 'uint64_t',
+                                                  'int32_t' if sgn else 'uint32_t', R(rs), 'int32_t' if sgn else 'uint32_t', R(rt)))
+            e('  c->lo.d[1] = (uint64_t)(int64_t)(int32_t)(uint32_t)p_; c->hi.d[1] = (uint64_t)(int64_t)(int32_t)(uint32_t)((uint64_t)p_ >> 32);')
+            if rd:
+                e('  r%d = (uint32_t)p_; h%d = SX(r%d);' % (rd, rd, rd))
+            e('}')
+        elif o in ('div1', 'divu1'):
+            if o == 'div1':
+                e('{ int32_t n_ = (int32_t)%s, d_ = (int32_t)%s; uint32_t q_, r_;' % (R(rs), R(rt)))
+                e('  if (d_ == 0) { q_ = n_ < 0 ? 1u : 0xffffffffu; r_ = (uint32_t)n_; }')
+                e('  else if (n_ == (int32_t)0x80000000 && d_ == -1) { q_ = 0x80000000u; r_ = 0; }')
+                e('  else { q_ = (uint32_t)(n_ / d_); r_ = (uint32_t)(n_ % d_); }')
+            else:
+                e('{ uint32_t n_ = %s, d_ = %s, q_, r_;' % (R(rs), R(rt)))
+                e('  if (d_ == 0) { q_ = 0xffffffffu; r_ = n_; } else { q_ = n_ / d_; r_ = n_ %% d_; }')
+            e('  c->lo.d[1] = (uint64_t)(int64_t)(int32_t)q_; c->hi.d[1] = (uint64_t)(int64_t)(int32_t)r_; }')
+        elif o in ('madd', 'maddu', 'madd1', 'maddu1'):
+            sgn = o in ('madd', 'madd1')
+            if o in ('madd', 'maddu'):
+                acc = 'U64(lo, hi)'
+            else:
+                acc = 'U64(c->lo.w[2], c->hi.w[2])'
+            if sgn:
+                e('{ uint64_t p_ = %s + (uint64_t)((int64_t)(int32_t)%s * (int32_t)%s);' % (acc, R(rs), R(rt)))
+            else:
+                e('{ uint64_t p_ = %s + (uint64_t)%s * %s;' % (acc, R(rs), R(rt)))
+            if o in ('madd', 'maddu'):
+                e('  lo = (uint32_t)p_; hi = (uint32_t)(p_ >> 32); loh = SX(lo); hih = SX(hi);')
+            else:
+                e('  c->lo.d[1] = (uint64_t)(int64_t)(int32_t)(uint32_t)p_; c->hi.d[1] = (uint64_t)(int64_t)(int32_t)(uint32_t)(p_ >> 32);')
+            if rd:
+                e('  r%d = (uint32_t)p_; h%d = SX(r%d);' % (rd, rd, rd))
+            e('}')
+        elif o == 'mfhi1':
+            if rd:
+                e('r%d = c->hi.w[2]; h%d = c->hi.w[3];' % (rd, rd))
+        elif o == 'mflo1':
+            if rd:
+                e('r%d = c->lo.w[2]; h%d = c->lo.w[3];' % (rd, rd))
+        elif o == 'mthi1':
+            e('c->hi.w[2] = %s; c->hi.w[3] = %s;' % (R(rs), H(rs)))
+        elif o == 'mtlo1':
+            e('c->lo.w[2] = %s; c->lo.w[3] = %s;' % (R(rs), H(rs)))
+        elif o == 'pcpyld':
+            # rd.d[1] = rs.d[0], rd.d[0] = rt.d[0]
+            if rd:
+                e('{ uint64_t s_ = %s; r%d = %s; h%d = %s; c->r[%d].d[1] = s_; }' % (V64(rs), rd, R(rt), rd, H(rt), rd))
+        elif o == 'pcpyud':
+            # rd.d[0] = rs.d[1], rd.d[1] = rt.d[1]
+            if rd:
+                e('{ uint64_t s_ = c->r[%d].d[1], t_ = c->r[%d].d[1]; r%d = (uint32_t)s_; h%d = (uint32_t)(s_ >> 32); c->r[%d].d[1] = t_; }'
+                  % (rs, rt, rd, rd, rd))
+        elif o == 'padduw' and rs == 0 and rt == 0:
+            if rd:
+                e('r%d = 0; h%d = 0; c->r[%d].d[1] = 0;' % (rd, rd, rd))
+        elif o in ('pand', 'por', 'pxor', 'pnor'):
+            if rd:
+                op = {'pand': '&', 'por': '|', 'pxor': '^', 'pnor': '|'}[o]
+                neg = '~' if o == 'pnor' else ''
+                e('r%d = %s(%s %s %s); h%d = %s(%s %s %s); c->r[%d].d[1] = %s(c->r[%d].d[1] %s c->r[%d].d[1]);'
+                  % (rd, neg, R(rs), op, R(rt), rd, neg, H(rs), op, H(rt), rd, neg, rs, op, rt))
+        elif o in ('psllh', 'psrlh', 'psrah', 'psllw', 'psrlw', 'psraw'):
+            if rd == 0:
+                return
+            half = o.endswith('h')
+            n = (sa & 15) if half else (sa & 31)
+            e('{ Q t_, d_; t_.w[0] = %s; t_.w[1] = %s; t_.d[1] = c->r[%d].d[1];' % (R(rt), H(rt), rt))
+            if half:
+                op = {'psllh': '(uint16_t)(t_.h[k_] << %d)', 'psrlh': '(uint16_t)(t_.h[k_] >> %d)',
+                      'psrah': '(uint16_t)(t_.sh[k_] >> %d)'}[o] % n
+                e('  for (int k_ = 0; k_ < 8; k_++) d_.h[k_] = %s;' % op)
+            else:
+                op = {'psllw': '(t_.w[k_] << %d)', 'psrlw': '(t_.w[k_] >> %d)',
+                      'psraw': '(uint32_t)(t_.sw[k_] >> %d)'}[o] % n
+                e('  for (int k_ = 0; k_ < 4; k_++) d_.w[k_] = %s;' % op)
+            e('  r%d = d_.w[0]; h%d = d_.w[1]; c->r[%d].d[1] = d_.d[1]; }' % (rd, rd, rd))
+        else:
+            # everything else: through the generic helper, on full 128-bit values
+            e('{ Q s_, t_, d_;')
+            e('  s_.w[0] = %s; s_.w[1] = %s; s_.d[1] = c->r[%d].d[1];' % (R(rs), H(rs), rs))
+            e('  t_.w[0] = %s; t_.w[1] = %s; t_.d[1] = c->r[%d].d[1];' % (R(rt), H(rt), rt))
+            if o in ('pmfhl', 'pmthl', 'pmfhi', 'pmflo', 'pmthi', 'pmtlo', 'pmultw', 'pmultuw', 'pmulth',
+                     'pmaddw', 'pmadduw', 'pmaddh', 'pmsubw', 'pmsubh', 'phmadh', 'phmsbh', 'pdivw', 'pdivuw',
+                     'pdivbw'):
+                # these use the full LO / HI: bring the pipeline-0 halves into c first and take them back after
+                e('  c->lo.w[0] = lo; c->lo.w[1] = loh; c->hi.w[0] = hi; c->hi.w[1] = hih;')
+                e('  d_.w[0] = %s; d_.w[1] = %s; d_.d[1] = c->r[%d].d[1];' % (R(rd), H(rd), rd))
+                e('  mmi_op(c, MMI_%s, %d, &d_, &s_, &t_);' % (o.upper(), sa))
+                e('  lo = c->lo.w[0]; loh = c->lo.w[1]; hi = c->hi.w[0]; hih = c->hi.w[1];')
+            else:
+                e('  d_.w[0] = %s; d_.w[1] = %s; d_.d[1] = c->r[%d].d[1];' % (R(rd), H(rd), rd))
+                e('  mmi_op(c, MMI_%s, %d, &d_, &s_, &t_);' % (o.upper(), sa))
+            if rd:
+                e('  r%d = d_.w[0]; h%d = d_.w[1]; c->r[%d].d[1] = d_.d[1];' % (rd, rd, rd))
+            e('}')
+            self.stats['mmi:' + o] += 1
+
+    # -- COP2 (VU0 macro mode) ---------------------------------------------------------------------------------
+    def vu(self, i, out):
+        o = i.op
+        e = out.append
+        w = i.word
+        ft, fs, fd = (w >> 16) & 31, (w >> 11) & 31, (w >> 6) & 31
+        dest = (w >> 21) & 15
+        comps = [n for n in range(4) if dest & (8 >> n)]
+        if o == 'qmfc2':
+            rt = i.rt
+            if rt:
+                e('r%d = c->vf[%d].w[0]; h%d = c->vf[%d].w[1]; c->r[%d].d[1] = c->vf[%d].d[1];' % (rt, fs, rt, fs, rt, fs))
+            return
+        if o == 'qmtc2':
+            if fs:
+                e('c->vf[%d].w[0] = %s; c->vf[%d].w[1] = %s; c->vf[%d].d[1] = c->r[%d].d[1];' % (fs, R(i.rt), fs, H(i.rt), fs, i.rt))
+            return
+        if o == 'cfc2':
+            self.set32(i.rt, 'iw_cfc2(c, %d)' % fs, out)
+            return
+        if o == 'ctc2':
+            e('iw_ctc2(c, m, %d, %s);' % (fs, R(i.rt)))
+            return
+        if o in ('vcallms', 'vcallmsr'):
+            e('iw_vu0_callms(c, m, %s);' % ('%du' % (((w >> 6) & 0x7FFF) * 8) if o == 'vcallms' else 'c->vi[27] * 8u'))
+            return
+        if o in ('vnop', 'vwaitq'):
+            return
+        # operand helpers
+        def VF(r, n):
+            return 'c->vf[%d].f[%d]' % (r, n)
+
+        def bcast(name):
+            return 'xyzw'.index(name[-1])
+
+        base = o
+        # accumulate forms write ACC
+        if o in ('vmove', 'vmr32', 'vabs'):
+            if ft == 0:
+                return
+            e('{ Q t_ = c->vf[%d];' % fs)
+            for n in comps:
+                if o == 'vmove':
+                    e('  c->vf[%d].f[%d] = t_.f[%d];' % (ft, n, n))
+                elif o == 'vmr32':
+                    e('  c->vf[%d].f[%d] = t_.f[%d];' % (ft, n, (n + 1) & 3))
+                else:
+                    e('  c->vf[%d].f[%d] = fabsf(t_.f[%d]);' % (ft, n, n))
+            e('}')
+            return
+        if o.startswith('vitof') or o.startswith('vftoi'):
+            if ft == 0:
+                return
+            sh = int(o[5:])
+            scale = float(1 << sh)
+            e('{ Q t_ = c->vf[%d];' % fs)
+            for n in comps:
+                if o.startswith('vitof'):
+                    e('  c->vf[%d].f[%d] = (float)t_.sw[%d] * (1.0f / %.1ff);' % (ft, n, n, scale))
+                else:
+                    e('  c->vf[%d].w[%d] = CVTWS(t_.f[%d] * %.1ff);' % (ft, n, n, scale))
+            e('}')
+            return
+        if o in ('vdiv', 'vsqrt', 'vrsqrt'):
+            fsf = (w >> 21) & 3
+            ftf = (w >> 23) & 3
+            if o == 'vdiv':
+                e('c->vq = FDIV(c->vf[%d].f[%d], c->vf[%d].f[%d]);' % (fs, fsf, ft, ftf))
+            elif o == 'vsqrt':
+                e('c->vq = FSQRT(c->vf[%d].f[%d]);' % (ft, ftf))
+            else:
+                e('c->vq = FRSQRT(c->vf[%d].f[%d], c->vf[%d].f[%d]);' % (fs, fsf, ft, ftf))
+            return
+        if o == 'vclipw':
+            e('iw_vclip(c, %d, %d);' % (fs, ft))
+            return
+        if o in ('viadd', 'visub', 'viand', 'vior'):
+            idd, iss, itt = (w >> 6) & 15, (w >> 11) & 15, (w >> 16) & 15
+            op = {'viadd': '+', 'visub': '-', 'viand': '&', 'vior': '|'}[o]
+            if idd:
+                e('c->vi[%d] = (c->vi[%d] %s c->vi[%d]) & 0xffffu;' % (idd, iss, op, itt))
+            return
+        if o == 'viaddi':
+            itt, iss = (w >> 16) & 15, (w >> 11) & 15
+            imm5 = (w >> 6) & 31
+            if imm5 & 16:
+                imm5 -= 32
+            if itt:
+                e('c->vi[%d] = (c->vi[%d] + (%d)) & 0xffffu;' % (itt, iss, imm5))
+            return
+        if o in ('vmtir', 'vmfir', 'vilwr', 'viswr', 'vlqi', 'vsqi', 'vlqd', 'vsqd', 'vrnext', 'vrget', 'vrinit',
+                 'vrxor'):
+            e('iw_vu0_misc(c, m, 0x%08xu);' % w)
+            self.stats['vu:' + o] += 1
+            return
+        # arithmetic: vadd / vsub / vmul / vmadd / vmsub / vmax / vmini (+ bc / q / i) and their -a forms
+        name = o[1:]
+        if o == 'vopmula':
+            e('{ Q s_ = c->vf[%d], t_ = c->vf[%d];' % (fs, ft))
+            e('  c->vacc.f[0] = s_.f[1] * t_.f[2]; c->vacc.f[1] = s_.f[2] * t_.f[0]; c->vacc.f[2] = s_.f[0] * t_.f[1]; }')
+            return
+        if o == 'vopmsub':
+            if fd == 0:
+                return
+            e('{ Q s_ = c->vf[%d], t_ = c->vf[%d];' % (fs, ft))
+            e('  c->vf[%d].f[0] = c->vacc.f[0] - s_.f[1] * t_.f[2];' % fd)
+            e('  c->vf[%d].f[1] = c->vacc.f[1] - s_.f[2] * t_.f[0];' % fd)
+            e('  c->vf[%d].f[2] = c->vacc.f[2] - s_.f[0] * t_.f[1]; }' % fd)
+            return
+        kind = rest = None
+        acc_out = False
+        for pre, kd, acc in (('madda', 'madd', True), ('msuba', 'msub', True), ('adda', 'add', True),
+                             ('suba', 'sub', True), ('mula', 'mul', True), ('madd', 'madd', False),
+                             ('msub', 'msub', False), ('add', 'add', False), ('sub', 'sub', False),
+                             ('mul', 'mul', False), ('max', 'max', False), ('mini', 'mini', False)):
+            if name.startswith(pre) and name[len(pre):] in ('', 'x', 'y', 'z', 'w', 'q', 'i'):
+                kind, rest, acc_out = kd, name[len(pre):], acc
+                break
+        if kind is None:
+            self.unimpl(i, out)
+            return
+        if rest == '':
+            second = lambda n: 't_.f[%d]' % n
+        elif rest in ('x', 'y', 'z', 'w'):
+            b = 'xyzw'.index(rest)
+            second = lambda n, b=b: 't_.f[%d]' % b
+        elif rest == 'q':
+            second = lambda n: 'c->vq'
+        elif rest == 'i':
+            second = lambda n: 'c->vI'
+        else:
+            self.unimpl(i, out)
+            return
+        dst = 'c->vacc' if acc_out else 'c->vf[%d]' % fd
+        if not acc_out and fd == 0:
+            return
+        e('{ Q s_ = c->vf[%d], t_ = c->vf[%d], a_ = c->vacc;' % (fs, ft))
+        e('  (void)t_; (void)a_;')
+        for n in comps:
+            sv = 's_.f[%d]' % n
+            tv = second(n)
+            if kind == 'add':
+                ex = '%s + %s' % (sv, tv)
+            elif kind == 'sub':
+                ex = '%s - %s' % (sv, tv)
+            elif kind == 'mul':
+                ex = '%s * %s' % (sv, tv)
+            elif kind == 'madd':
+                ex = 'a_.f[%d] + %s * %s' % (n, sv, tv)
+            elif kind == 'msub':
+                ex = 'a_.f[%d] - %s * %s' % (n, sv, tv)
+            elif kind == 'max':
+                ex = 'FMAX(%s, %s)' % (sv, tv)
+            elif kind == 'mini':
+                ex = 'FMIN(%s, %s)' % (sv, tv)
+            e('  %s.f[%d] = %s;' % (dst, n, ex))
+        e('}')
+
+    # -- one function ------------------------------------------------------------------------------------------
+    def function(self, fn, out):
+        prog = self.prog
+        start, end = fn.start, fn.end
+        insns = {}
+        pc = start
+        while pc < end:
+            insns[pc] = decode(prog.word(pc), pc)
+            pc += 4
+        # a delay slot hanging over the end
+        last = insns.get(end - 4)
+        if last is not None and has_delay_slot(last):
+            insns[end] = decode(prog.word(end), end)
+        # nodes: every instruction that is not a delay slot
+        ds_of = set()
+        for a in sorted(insns):
+            i = insns[a]
+            if a in ds_of:
+                continue
+            if has_delay_slot(i):
+                ds_of.add(a + 4)
+        nodes = [a for a in sorted(insns) if a not in ds_of and a < end]
+        labels = set()
+        jtab = {}            # jr pc -> list of targets
+        succ = {}
+        exits = set()
+        for a in nodes:
+            i = insns[a]
+            s = []
+            nxt = a + 8 if has_delay_slot(i) else a + 4
+            if i.kind == 'branch':
+                t = i.branch_target
+                if start <= t < end:
+                    s.append(t)
+                    labels.add(t)
+                s.append(nxt)
+            elif i.kind == 'jump':
+                t = i.target
+                if start <= t < end:
+                    s.append(t)
+                    labels.add(t)
+            elif i.kind == 'jr':
+                if i.rs != 31:
+                    targets = self.find_jump_table(insns, a, start, end)
+                    if targets:
+                        jtab[a] = targets
+                        for t in set(targets):
+                            if start <= t < end:
+                                s.append(t)
+                                labels.add(t)
+                    else:
+                        self.unresolved_jr.append((fn.name, a))
+            elif i.kind in ('call', 'jalr', 'syscall'):
+                s.append(nxt)
+            elif i.kind == 'break':
+                s.append(nxt)
+            elif i.kind == 'cop0' and i.op == 'eret':
+                pass
+            else:
+                s.append(nxt)
+            succ[a] = [x for x in s if x < end or x == end]
+        # labels for targets that are delay slots: handled by emitting the delay slot again after the branch
+        node_set = set(nodes)
+        bad_labels = [t for t in labels if t not in node_set and t in insns]
+        # registers
+        used = set()
+        for a, i in insns.items():
+            r, w = regs_of(i)
+            used |= r | w
+        gprs = sorted(x for x in used if 0 < x < 32)
+        fprs = sorted(x - FBASE for x in used if FBASE <= x < FBASE + 32)
+        uses_lohi = LO in used or HI in used
+        uses_facc = FACC in used
+        uses_fcond = FCOND in used
+        # dirty analysis (forward, may): set of registers written since the last store-back
+        def written(i):
+            return regs_of(i)[1]
+        dirty_in = {a: None for a in nodes}
+        if nodes:
+            dirty_in[nodes[0]] = frozenset()
+        work = collections.deque([nodes[0]] if nodes else [])
+        if nodes and nodes[0] != start:
+            pass
+        # every label and the start can be entered with nothing dirty; seed all nodes reachable
+        dirty_out = {}
+        while work:
+            a = work.popleft()
+            i = insns[a]
+            d = set(dirty_in[a])
+            if i.kind in ('call', 'jalr', 'syscall'):
+                d = set()     # stored before the call, reloaded after
+            else:
+                d |= written(i)
+                if has_delay_slot(i) and (a + 4) in insns:
+                    d |= written(insns[a + 4])
+            d = frozenset(d)
+            dirty_out[a] = d
+            for s in succ.get(a, []):
+                if s not in dirty_in:
+                    continue
+                old = dirty_in[s]
+                new = d if old is None else (old | d)
+                if new != old:
+                    dirty_in[s] = new
+                    work.append(s)
+        # unreachable nodes (no path from the start): assume everything dirty
+        alld = frozenset(set(gprs) | {FBASE + f for f in fprs} | ({LO, HI} if uses_lohi else set()) |
+                         ({FACC} if uses_facc else set()) | ({FCOND} if uses_fcond else set()))
+        for a in nodes:
+            if dirty_in[a] is None:
+                dirty_in[a] = alld
+
+        def store(regs):
+            parts = []
+            for x in sorted(regs):
+                if 0 < x < 32:
+                    parts.append('c->r[%d].w[0] = r%d; c->r[%d].w[1] = h%d;' % (x, x, x, x))
+                elif x == LO:
+                    parts.append('c->lo.w[0] = lo; c->lo.w[1] = loh;')
+                elif x == HI:
+                    parts.append('c->hi.w[0] = hi; c->hi.w[1] = hih;')
+                elif FBASE <= x < FBASE + 32:
+                    parts.append('c->f[%d] = f%d;' % (x - FBASE, x - FBASE))
+                elif x == FACC:
+                    parts.append('c->facc = facc;')
+                elif x == FCOND:
+                    parts.append('c->fcond = fcond;')
+            return ' '.join(parts)
+
+        def reload():
+            parts = ['r%d = c->r[%d].w[0]; h%d = c->r[%d].w[1];' % (x, x, x, x) for x in gprs]
+            parts += ['f%d = c->f[%d];' % (x, x) for x in fprs]
+            if uses_lohi:
+                parts.append('lo = c->lo.w[0]; loh = c->lo.w[1]; hi = c->hi.w[0]; hih = c->hi.w[1];')
+            if uses_facc:
+                parts.append('facc = c->facc;')
+            if uses_fcond:
+                parts.append('fcond = c->fcond;')
+            return ' '.join(parts)
+
+        def call_target(t):
+            """C expression calling guest address t"""
+            if t in self.hle:
+                return '%s(c, m);' % self.hle[t]
+            if t in self.entries:
+                return '%s(c, m);' % cname(t)
+            self.missing[t] += 1
+            return 'iw_call(c, m, 0x%08xu, 0x%08xu);' % (t, 0)
+
+        e = out.append
+        e('/* %s  %08x-%08x */' % (fn.name, start, end))
+        e('void %s(CPU *restrict c, uint8_t *restrict m) {' % cname(start))
+        if gprs:
+            e('  uint32_t ' + ', '.join('r%d = c->r[%d].w[0], h%d = c->r[%d].w[1]' % (x, x, x, x) for x in gprs) + ';')
+        if fprs:
+            e('  float ' + ', '.join('f%d = c->f[%d]' % (x, x) for x in fprs) + ';')
+        if uses_lohi:
+            e('  uint32_t lo = c->lo.w[0], loh = c->lo.w[1], hi = c->hi.w[0], hih = c->hi.w[1];')
+        if uses_facc:
+            e('  float facc = c->facc;')
+        if uses_fcond:
+            e('  uint32_t fcond = c->fcond;')
+
+        def body(i, sink):
+            self.insn(i, sink, fn)
+
+        def tail_jump(t, dirty, sink):
+            st = store(dirty)
+            sink.append('  { %s %s return; }' % (st, call_target(t)))
+
+        def irq_check(dirty, sink):
+            sink.append('  if (IW_UNLIKELY(iw_pending)) { %s iw_irq(c, m); %s }' % (store(dirty), reload()))
+
+        for a in nodes:
+            i = insns[a]
+            if a in labels:
+                e('L_%x:;' % a)
+            d_in = dirty_in[a]
+            ds = insns.get(a + 4) if has_delay_slot(i) else None
+            ds_lines = []
+            if ds is not None:
+                if has_delay_slot(ds):
+                    ds_lines.append('/* branch in delay slot at %08x */' % ds.pc)
+                else:
+                    body(ds, ds_lines)
+            k = i.kind
+            dsw = written(ds) if ds is not None else set()
+            if k == 'branch':
+                cond = self.branch_cond(i)
+                t = i.branch_target
+                inside = start <= t < end
+                backward = inside and t <= a
+                d_taken = set(d_in) | dsw | ({31} if i.link else set())
+                if i.link:
+                    # bltzal / bgezal: a call when taken
+                    e('  { int b_ = %s; r31 = 0x%xu; h31 = 0;' % (cond, a + 8))
+                    if i.likely:
+                        e('  if (b_) {')
+                        for l in ds_lines:
+                            e('    ' + l)
+                        e('    %s %s %s' % (store(d_taken), call_target(t), reload()))
+                        e('  } }')
+                    else:
+                        for l in ds_lines:
+                            e('    ' + l)
+                        e('  if (b_) { %s %s %s } }' % (store(d_taken), call_target(t), reload()))
+                    continue
+                if i.likely:
+                    e('  if (%s) {' % cond)
+                    for l in ds_lines:
+                        e('    ' + l)
+                    if inside:
+                        if backward:
+                            irq_check(d_taken, out)
+                        e('    goto L_%x;' % t)
+                    else:
+                        tail_jump(t, d_taken, out)
+                    e('  }')
+                else:
+                    e('  { int b_ = %s;' % cond)
+                    for l in ds_lines:
+                        e('    ' + l)
+                    if inside:
+                        if backward:
+                            e('  if (b_) {')
+                            irq_check(d_taken, out)
+                            e('    goto L_%x; } }' % t)
+                        else:
+                            e('  if (b_) goto L_%x; }' % t)
+                    else:
+                        e('  if (b_) {')
+                        tail_jump(t, d_taken, out)
+                        e('  } }')
+                if (a + 4) in labels:
+                    # something branches into this delay slot: run it again on that path
+                    e('  goto L_%x;' % (a + 8))
+                    e('L_%x:;' % (a + 4))
+                    for l in ds_lines:
+                        e('  ' + l)
+                    labels.add(a + 8)
+                    if (a + 8) not in node_set and (a + 8) >= end:
+                        pass
+                continue
+            if k == 'jump':
+                t = i.target
+                for l in ds_lines:
+                    e('  ' + l)
+                if start <= t < end:
+                    if t <= a:
+                        irq_check(set(d_in) | dsw, out)
+                    e('  goto L_%x;' % t)
+                else:
+                    tail_jump(t, set(d_in) | dsw, out)
+                continue
+            if k == 'call':
+                e('  r31 = 0x%xu; h31 = 0;' % (a + 8))
+                for l in ds_lines:
+                    e('  ' + l)
+                e('  %s c->pc = 0x%xu; %s %s' % (store(set(d_in) | dsw | {31}), a, call_target(i.target), reload()))
+                continue
+            if k == 'jalr':
+                e('  { uint32_t t_ = %s;' % R(i.rs))
+                if i.rd:
+                    e('  r%d = 0x%xu; h%d = 0;' % (i.rd, a + 8, i.rd))
+                for l in ds_lines:
+                    e('  ' + l)
+                e('  %s iw_call(c, m, t_, 0x%xu); %s }' % (store(set(d_in) | dsw | ({i.rd} - {0})), a, reload()))
+                continue
+            if k == 'jr':
+                d = set(d_in) | dsw
+                if i.rs == 31:
+                    for l in ds_lines:
+                        e('  ' + l)
+                    e('  %s return;' % store(d))
+                    continue
+                e('  { uint32_t t_ = %s;' % R(i.rs))
+                for l in ds_lines:
+                    e('  ' + l)
+                if a in jtab:
+                    self.jtables += 1
+                    targets = jtab[a]
+                    e('  switch (t_) {')
+                    for t in sorted(set(targets)):
+                        if start <= t < end:
+                            e('    case 0x%xu: goto L_%x;' % (t, t))
+                    e('  }')
+                e('  %s iw_call(c, m, t_, 0x%xu); return; }' % (store(d), a))
+                continue
+            if k == 'syscall':
+                e('  %s c->pc = 0x%xu; iw_syscall(c, m, 0x%xu); %s' % (store(set(d_in)), a, a, reload()))
+                continue
+            if k == 'cop0' and i.op == 'eret':
+                e('  iw_cop0(c, m, 0x%08xu, 0x%08xu); %s return;  /* eret: back to (Error)EPC, here the caller */' % (a, i.word, store(set(d_in))))
+                continue
+            body(i, out_lines := [])
+            for l in out_lines:
+                e('  ' + l)
+        # falling off the end
+        lastnode = nodes[-1] if nodes else None
+        if lastnode is not None:
+            li = insns[lastnode]
+            falls = li.kind not in ('jump', 'jr') and li.op != 'eret' and not (li.kind == 'branch' and li.op in ('beq',) and li.rs == 0 and li.rt == 0)
+            nxt = lastnode + (8 if has_delay_slot(li) else 4)
+            dd = set(dirty_out.get(lastnode, alld))
+            if nxt in labels and nxt >= end:
+                e('L_%x:;' % nxt)
+                falls = True
+            if falls:
+                e('  /* falls through to %08x */' % nxt)
+                e('  { %s %s return; }' % (store(alld), call_target(nxt)))
+        if not nodes:
+            e('  return;')
+        e('}')
+        e('')
+
+    def branch_cond(self, i):
+        o = i.op
+        rs, rt = i.rs, i.rt
+        if o in ('beq', 'beql'):
+            if rs == rt:
+                return '1'
+            if rt == 0:
+                return '(%s | %s) == 0' % (R(rs), H(rs))
+            if rs == 0:
+                return '(%s | %s) == 0' % (R(rt), H(rt))
+            return '(%s == %s && %s == %s)' % (R(rs), R(rt), H(rs), H(rt))
+        if o in ('bne', 'bnel'):
+            if rs == rt:
+                return '0'
+            if rt == 0:
+                return '(%s | %s) != 0' % (R(rs), H(rs))
+            if rs == 0:
+                return '(%s | %s) != 0' % (R(rt), H(rt))
+            return '(%s != %s || %s != %s)' % (R(rs), R(rt), H(rs), H(rt))
+        if o in ('blez', 'blezl'):
+            return '(int64_t)%s <= 0' % V64(rs)
+        if o in ('bgtz', 'bgtzl'):
+            return '(int64_t)%s > 0' % V64(rs)
+        if o in ('bltz', 'bltzl', 'bltzal', 'bltzall'):
+            return '(int32_t)%s < 0' % H(rs)
+        if o in ('bgez', 'bgezl', 'bgezal', 'bgezall'):
+            return '(int32_t)%s >= 0' % H(rs)
+        if o in ('bc1t', 'bc1tl'):
+            return 'fcond'
+        if o in ('bc1f', 'bc1fl'):
+            return '!fcond'
+        if o in ('bc0t', 'bc0tl'):
+            return 'iw_cpcond0(c)'
+        if o in ('bc0f', 'bc0fl'):
+            return '!iw_cpcond0(c)'
+        if o in ('bc2t', 'bc2tl'):
+            return '0'
+        if o in ('bc2f', 'bc2fl'):
+            return '1'
+        raise ValueError(o)
+
+    def find_jump_table(self, insns, jr_pc, start, end):
+        """Switch tables: evaluate the block before the jr with constants (lui / addiu / ori, $gp) and
+        'constant + unknown index' values, to find the table address in   lw rX, k(base); jr rX.
+        The number of entries comes from a preceding sltiu bound when there is one."""
+        GP = 0x4a3df0
+        jr = insns[jr_pc]
+        first = jr_pc
+        while first - 4 >= start and first - 4 >= jr_pc - 80:
+            i = insns.get(first - 4)
+            if i is None or i.kind in ('branch', 'jump', 'jr', 'call', 'jalr'):
+                break
+            first -= 4
+        val = {0: ('c', 0), 28: ('c', GP)}
+        table = None
+        for pc in range(first, jr_pc, 4):
+            i = insns[pc]
+            o = i.op
+            def g(r):
+                return val.get(r, ('u', 0))
+            if o == 'lui':
+                val[i.rt] = ('c', i.uimm << 16)
+            elif o in ('addiu', 'daddiu'):
+                k, v = g(i.rs)
+                val[i.rt] = (k, (v + i.imm) & 0xFFFFFFFF) if k in ('c', 'b') else ('u', 0)
+            elif o == 'ori':
+                k, v = g(i.rs)
+                val[i.rt] = ('c', v | i.uimm) if k == 'c' else ('u', 0)
+            elif o in ('addu', 'daddu'):
+                (k1, v1), (k2, v2) = g(i.rs), g(i.rt)
+                if k1 == 'c' and k2 == 'c':
+                    val[i.rd] = ('c', (v1 + v2) & 0xFFFFFFFF)
+                elif k1 == 'c' and k2 == 'u':
+                    val[i.rd] = ('b', v1)
+                elif k2 == 'c' and k1 == 'u':
+                    val[i.rd] = ('b', v2)
+                else:
+                    val[i.rd] = ('u', 0)
+            elif o == 'lw':
+                k, v = g(i.rs)
+                if k == 'b' and i.rt == jr.rs or (k == 'b'):
+                    val[i.rt] = ('t', (v + i.imm) & 0xFFFFFFFF)
+                else:
+                    val[i.rt] = ('u', 0)
+            else:
+                _, w = regs_of(i)
+                for r in w:
+                    if r < 32:
+                        val[r] = ('u', 0)
+        k, table = val.get(jr.rs, ('u', 0))
+        if k != 't':
+            return None
+        # bound
+        count = None
+        pc = first - 4
+        while pc >= start and pc >= first - 24:
+            i = insns.get(pc)
+            if i is not None and i.op == 'sltiu':
+                count = i.uimm
+                break
+            pc -= 4
+        targets = []
+        for n in range(count if count is not None else 1024):
+            t = self.prog.word(table + 4 * n)
+            if count is None and (not (start <= t < end) or t & 3):
+                break
+            targets.append(t)
+        self.tables_found.append((jr_pc, table, len(targets), count is not None))
+        return targets or None
+
+
+def load_functions(path):
+    rows = list(csv.DictReader(open(path)))
+    fns = {}
+    for r in rows:
+        s = int(r['Start'], 16)
+        e = int(r['End'], 16)
+        if e <= s:
+            continue
+        fns[s] = Func(r['Name'], s, e)
+    return fns
+
+
+def load_hle(path):
+    hle = {}
+    if path and os.path.exists(path):
+        for line in open(path):
+            line = line.split('#')[0].strip()
+            if not line:
+                continue
+            a, n = line.split()
+            hle[int(a, 16)] = n
+    return hle
+
+
+def write_if_changed(path, text):
+    """leave unchanged files alone, so that make only rebuilds what changed"""
+    try:
+        if open(path).read() == text:
+            return False
+    except OSError:
+        pass
+    with open(path, 'w') as f:
+        f.write(text)
+    return True
+
+
+def main():
+    elf, fcsv, outdir = sys.argv[1:4]
+    nfiles = 64
+    hle_path = None
+    args = sys.argv[4:]
+    while args:
+        if args[0] == '--hle':
+            hle_path = args[1]
+            args = args[2:]
+        elif args[0] == '--files':
+            nfiles = int(args[1])
+            args = args[2:]
+        else:
+            raise SystemExit('unknown argument ' + args[0])
+    prog = Program(elf)
+    funcs = load_functions(fcsv)
+    hle = load_hle(hle_path)
+    starts = sorted(funcs)
+    # extra entry points: targets of jal / j / branches that leave their function and are not function starts
+    owner = {}
+    for s in starts:
+        owner[s] = funcs[s]
+    import bisect
+
+    def containing(a):
+        k = bisect.bisect_right(starts, a) - 1
+        if k >= 0:
+            f = funcs[starts[k]]
+            if f.start <= a < f.end:
+                return f
+        return None
+
+    entries = set(starts)
+    added = []
+
+    def outside_targets(f):
+        res = set()
+        for pc in range(f.start, f.end, 4):
+            i = decode(prog.word(pc), pc)
+            t = None
+            if i.kind == 'call':
+                t = i.target
+            elif i.kind == 'jump':
+                t = i.target if not (f.start <= i.target < f.end) else None
+            elif i.kind == 'branch':
+                t = i.branch_target if not (f.start <= i.branch_target < f.end) else None
+            if t is not None and TEXT_BASE <= t < prog.end:
+                res.add(t)
+        # falling through the end (past a delay slot that hangs over the end)
+        last = decode(prog.word(f.end - 4), f.end - 4)
+        prev = decode(prog.word(f.end - 8), f.end - 8) if f.end - 8 >= f.start else None
+        if not (last.kind in ('jr', 'jump') or (prev is not None and prev.kind in ('jr', 'jump')) or last.op == 'eret'):
+            res.add(f.end + 4 if has_delay_slot(last) else f.end)
+        return res
+
+    extra = os.path.join(os.path.dirname(os.path.abspath(fcsv)), 'config', 'entries.txt')
+    if os.path.exists(extra):
+        for line in open(extra):
+            line = line.split('#')[0].strip()
+            if line:
+                t = int(line, 16)
+                cf = containing(t)
+                if cf is not None and t not in entries:
+                    ef = Func('%s+%x' % (cf.name, t - cf.start), t, cf.end)
+                    ef.is_entry = True
+                    funcs[t] = ef
+                    entries.add(t)
+                    added.append(t)
+    work = [funcs[s] for s in sorted(funcs)]
+    while work:
+        f = work.pop()
+        for t in outside_targets(f):
+            if t in entries:
+                continue
+            cf = containing(t)
+            if cf is None:
+                continue
+            ef = Func('%s+%x' % (cf.name, t - cf.start), t, cf.end)
+            ef.is_entry = True
+            funcs[t] = ef
+            entries.add(t)
+            added.append(t)
+            work.append(ef)
+    pending = added
+    em = Emitter(prog, funcs, hle, entries)
+    os.makedirs(outdir, exist_ok=True)
+    allf = sorted(funcs)
+    # files by fixed address ranges, so that a change only rewrites the files it touches
+    span = (0x382700 - TEXT_BASE + nfiles - 1) // nfiles
+    groups = [[] for _ in range(nfiles)]
+    for s_ in allf:
+        groups[min((s_ - TEXT_BASE) // span, nfiles - 1)].append(s_)
+    groups = [g for g in groups if g]
+    hdr = os.path.join(outdir, 'iwfuncs.h')
+    import io
+    with io.StringIO() as h:
+        h.write('/* generated by tools/iwrecomp/emit.py */\n#include "iwcpu.h"\nextern volatile uint32_t iw_pending;\n')
+        h.write('uint32_t iw_cfc2(CPU *c, int r);\nvoid iw_ctc2(CPU *c, uint8_t *m, int r, uint32_t v);\n')
+        h.write('void iw_vclip(CPU *c, int fs, int ft);\nvoid iw_vu0_misc(CPU *c, uint8_t *m, uint32_t w);\nint iw_cpcond0(CPU *c);\n')
+        h.write('#include "mmi_ops.h"\n')
+        for s in allf:
+            h.write('void %s(CPU *restrict c, uint8_t *restrict m);\n' % cname(s))
+        for n in sorted(set(hle.values())):
+            h.write('void %s(CPU *restrict c, uint8_t *restrict m);\n' % n)
+        write_if_changed(hdr, h.getvalue())
+    for gi, g in enumerate(groups):
+        lines = ['/* generated by tools/iwrecomp/emit.py */', '#include "iwfuncs.h"', '']
+        for s in g:
+            em.function(funcs[s], lines)
+        write_if_changed(os.path.join(outdir, 'code_%03d.c' % gi), '\n'.join(lines))
+    # the table of entry points, for indirect calls
+    with io.StringIO() as f:
+        f.write('/* generated by tools/iwrecomp/emit.py */\n#include "iwfuncs.h"\n')
+        f.write('const uint32_t iw_fn_count = %d;\n' % len(allf))
+        f.write('const uint32_t iw_fn_addr[] = {\n')
+        for s in allf:
+            f.write('0x%08xu,\n' % s)
+        f.write('};\nconst GuestFn iw_fn_ptr[] = {\n')
+        for s in allf:
+            f.write('%s,\n' % (hle[s] if s in hle else cname(s)))
+        f.write('};\n')
+        f.write('const char *const iw_fn_name[] = {\n')
+        for s in allf:
+            f.write('"%s",\n' % funcs[s].name.replace('"', ''))
+        f.write('};\n')
+        write_if_changed(os.path.join(outdir, 'table.c'), f.getvalue())
+    print('functions %d (entries added %d), files %d, jump tables %d, unresolved jr %d, missing targets %d'
+          % (len(allf), len(pending), len(groups), em.jtables, len(em.unresolved_jr), len(em.missing)))
+    for k, v in sorted(em.stats.items()):
+        print('  %s %d' % (k, v))
+    if em.unresolved_jr:
+        print('unresolved jr:', ' '.join('%s@%x' % x for x in em.unresolved_jr[:40]))
+    if em.missing:
+        print('missing:', ' '.join('%x' % x for x in list(em.missing)[:40]))
+
+
+if __name__ == '__main__':
+    main()

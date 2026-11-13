@@ -1,0 +1,1020 @@
+/*
+ * The EE kernel, high level: threads, semaphores, interrupt handlers, alarms and the other system calls.
+ *
+ * Guest threads are host threads, but only one of them runs guest code at a time (the "current" one), as on
+ * the single EE core: the others wait on their own condition variable. A switch happens only inside a system
+ * call (WaitSema, SleepThread, StartThread of a more urgent thread ...) or when interrupts are delivered.
+ *
+ * Interrupts (VBLANK start / end, DMA ends, alarms) are raised by the timer thread. While a guest thread runs,
+ * they are delivered at its next safe point (the recompiled code checks iw_pending at loop back-edges; system
+ * calls check too). When every guest thread is waiting, the timer thread runs the handlers itself.
+ * Handlers run with their own register set and stack, as the kernel does.
+ */
+#include <setjmp.h>
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+
+volatile uint32_t iw_pending;
+uint32_t g_frame_count;
+
+enum { TS_FREE, TS_DORMANT, TS_READY, TS_RUN, TS_WAIT, TS_SUSPEND, TS_WAITSUSPEND };
+enum { WT_NONE, WT_SLEEP, WT_SEMA, WT_JOIN };
+
+#define MAX_THREADS 64
+#define MAX_SEMAS 256
+#define MAX_HANDLERS 64
+#define MAX_ALARMS 64
+
+typedef struct GThread {
+    int status;
+    int prio, init_prio;
+    uint32_t entry, stack, stack_size, gp, attr, option;
+    uint32_t arg;
+    int wait_type, wait_id;
+    int wakeup_count;
+    int suspend_count;
+    uint64_t ready_seq;           /* order in its ready queue */
+    int run_gen;                  /* bumped at every StartThread: a running host loop restarts */
+    int wait_result;
+    CPU cpu;
+    PlatCond *cond;
+    PlatThread *host;
+    uint32_t status_addr;         /* the guest's ee_thread_t */
+    int restart;                  /* when next scheduled, start again from the entry point */
+    jmp_buf jb;
+} GThread;
+
+typedef struct GSema {
+    int used;
+    int count, max_count, init_count, attr, option;
+    int waiting;
+} GSema;
+
+typedef struct Handler {
+    int used;
+    int kind;   /* 0 INTC, 1 DMAC */
+    int cause;
+    uint32_t func, arg, gp;
+    int enabled;
+} Handler;
+
+typedef struct Alarm {
+    int used;
+    uint64_t due_us;
+    uint32_t func, arg, time;
+} Alarm;
+
+static PlatMutex *K;
+static GThread s_threads[MAX_THREADS];
+static GSema s_semas[MAX_SEMAS];
+static Handler s_handlers[MAX_HANDLERS];
+static Alarm s_alarms[MAX_ALARMS];
+static int s_current;            /* running thread id, 0 = none (idle) */
+static uint64_t s_seq;
+static int s_int_enabled = 1;    /* COP0 Status.EIE */
+static int s_in_irq;
+static int s_dispatch_disabled;
+static uint32_t s_heap_start, s_heap_end;
+static uint32_t s_main_gp;
+static uint32_t s_vsync_flag_addr, s_vsync_csr_addr;
+static uint32_t s_gs_imr = 0x7F00;
+static CPU s_irq_cpu;
+static uint32_t s_irq_stack_top;
+static PlatCond *s_idle_cond;
+static uint32_t s_irq_bits;      /* raised INTC lines */
+static uint32_t s_dmac_bits;     /* raised DMA channels */
+static uint64_t s_start_us;
+
+#define IRQ_STACK_SIZE 0x8000u
+
+uint64_t rt_now_us(void) { return plat_time_us() - s_start_us; }
+
+CPU *kernel_current(void) { return s_current ? &s_threads[s_current].cpu : NULL; }
+
+static int cur_id(void) { return s_current; }
+
+/* ------------------------------------------------------------------------------------------------ scheduling */
+
+static int pick_next(void) {
+    int best = 0;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        GThread *t = &s_threads[i];
+        if (t->status != TS_READY)
+            continue;
+        if (!best || t->prio < s_threads[best].prio ||
+            (t->prio == s_threads[best].prio && t->ready_seq < s_threads[best].ready_seq))
+            best = i;
+    }
+    return best;
+}
+
+static void make_ready(int id) {
+    s_threads[id].status = TS_READY;
+    s_threads[id].ready_seq = ++s_seq;
+}
+
+/* With K held, on the host thread of `self` (or of the timer when self == 0): give the EE to the most urgent
+   ready thread and, if that is not self, wait until self is chosen again. */
+static void reschedule(int self) {
+    if (s_in_irq && self)
+        return;                  /* inside an interrupt handler: after it */
+    if (s_dispatch_disabled && self && s_threads[self].status == TS_RUN)
+        return;
+    int next = pick_next();
+    if (self && s_threads[self].status == TS_RUN) {
+        if (!next || s_threads[next].prio >= s_threads[self].prio)
+            return;              /* nobody more urgent */
+        make_ready(self);        /* preempted: back of its queue (good enough) */
+        s_threads[self].ready_seq = 0;   /* ... but first among its priority */
+    }
+    if (next) {
+        s_current = next;
+        s_threads[next].status = TS_RUN;
+        plat_cond_signal(s_threads[next].cond);
+    } else {
+        s_current = 0;
+        plat_cond_broadcast(s_idle_cond);
+    }
+    if (!self)
+        return;
+    while (s_current != self)
+        plat_cond_wait(s_threads[self].cond, K);
+    if (s_threads[self].restart && self != 1)
+        longjmp(s_threads[self].jb, 1);
+}
+
+/* block the current thread (status already set to TS_WAIT) */
+static int block_current(void) {
+    int self = cur_id();
+    reschedule(self);
+    return s_threads[self].wait_result;
+}
+
+/* ------------------------------------------------------------------------------------------------ interrupts */
+
+static void run_handlers_locked(int kind, int cause) {
+    for (int i = 0; i < MAX_HANDLERS; i++) {
+        Handler *h = &s_handlers[i];
+        if (!h->used || !h->enabled || h->kind != kind || h->cause != cause)
+            continue;
+        uint32_t args[3] = {(uint32_t)cause, h->arg, 0};
+        s_irq_cpu.r[28].w[0] = h->gp ? h->gp : s_main_gp;
+        s_irq_cpu.r[28].w[1] = 0;
+        s_irq_cpu.r[29].w[0] = s_irq_stack_top;
+        s_irq_cpu.r[29].w[1] = 0;
+        plat_mutex_unlock(K);
+        guest_call(&s_irq_cpu, h->func, 3, args);
+        plat_mutex_lock(K);
+    }
+}
+
+static void run_alarms_locked(void) {
+    uint64_t now = rt_now_us();
+    for (int i = 0; i < MAX_ALARMS; i++) {
+        Alarm *a = &s_alarms[i];
+        if (!a->used || a->due_us > now)
+            continue;
+        a->used = 0;
+        uint32_t args[3] = {(uint32_t)i, a->time, a->arg};
+        s_irq_cpu.r[28].w[0] = s_main_gp;
+        s_irq_cpu.r[29].w[0] = s_irq_stack_top;
+        plat_mutex_unlock(K);
+        guest_call(&s_irq_cpu, a->func, 3, args);
+        plat_mutex_lock(K);
+    }
+}
+
+/* callbacks the IOP side wants run on the EE (RPC end functions, CD callbacks): in interrupt context */
+#define MAX_CBS 64
+static struct { uint32_t func, a[3]; } s_cbs[MAX_CBS];
+static int s_ncbs;
+
+void kernel_queue_cb(uint32_t func, uint32_t x, uint32_t y, uint32_t z) {
+    plat_mutex_lock(K);
+    if (s_ncbs < MAX_CBS) {
+        s_cbs[s_ncbs].func = func;
+        s_cbs[s_ncbs].a[0] = x;
+        s_cbs[s_ncbs].a[1] = y;
+        s_cbs[s_ncbs].a[2] = z;
+        s_ncbs++;
+    } else
+        rt_log("callback queue full");
+    iw_pending = 1;
+    if (!s_current)
+        plat_cond_broadcast(s_idle_cond);
+    plat_mutex_unlock(K);
+}
+
+static void run_cbs_locked(void) {
+    while (s_ncbs > 0) {
+        uint32_t func = s_cbs[0].func, a[3] = {s_cbs[0].a[0], s_cbs[0].a[1], s_cbs[0].a[2]};
+        memmove(s_cbs, s_cbs + 1, sizeof s_cbs[0] * (size_t)(s_ncbs - 1));
+        s_ncbs--;
+        s_irq_cpu.r[28].w[0] = s_main_gp;
+        s_irq_cpu.r[29].w[0] = s_irq_stack_top;
+        plat_mutex_unlock(K);
+        guest_call(&s_irq_cpu, func, 3, a);
+        plat_mutex_lock(K);
+    }
+}
+
+static int alarm_due(void) {
+    uint64_t now = rt_now_us();
+    for (int i = 0; i < MAX_ALARMS; i++)
+        if (s_alarms[i].used && s_alarms[i].due_us <= now)
+            return 1;
+    return 0;
+}
+
+/* With K held: run everything pending. */
+static void deliver_locked(void) {
+    if (s_in_irq || !s_int_enabled)
+        return;
+    s_in_irq = 1;
+    for (;;) {
+        uint32_t intc = s_irq_bits & g_intc_mask;
+        uint32_t dmac = s_dmac_bits;
+        int alarms = alarm_due();
+        if (!intc && !dmac && !alarms && !s_ncbs)
+            break;
+        s_irq_bits &= ~intc;
+        s_dmac_bits = 0;
+        for (int line = 0; line < 15; line++)
+            if (intc & (1u << line))
+                run_handlers_locked(0, line);
+        for (int ch = 0; ch < 16; ch++)
+            if (dmac & (1u << ch))
+                run_handlers_locked(1, ch);
+        if (alarms)
+            run_alarms_locked();
+        run_cbs_locked();
+    }
+    s_in_irq = 0;
+    iw_pending = 0;
+}
+
+/* safe point in recompiled code */
+void iw_irq(CPU *c, uint8_t *m) {
+    (void)c;
+    (void)m;
+    if (s_in_irq)
+        return;
+    plat_mutex_lock(K);
+    deliver_locked();
+    reschedule(cur_id());
+    plat_mutex_unlock(K);
+}
+
+void kernel_raise_intc(int line) {
+    plat_mutex_lock(K);
+    s_irq_bits |= 1u << line;
+    g_intc_stat |= 1u << line;
+    if (g_intc_mask & (1u << line))
+        iw_pending = 1;
+    if (!s_current)
+        plat_cond_broadcast(s_idle_cond);
+    plat_mutex_unlock(K);
+}
+
+void kernel_raise_dmac(int ch) {
+    plat_mutex_lock(K);
+    s_dmac_bits |= 1u << ch;
+    iw_pending = 1;
+    if (!s_current)
+        plat_cond_broadcast(s_idle_cond);
+    plat_mutex_unlock(K);
+}
+
+void kernel_vblank(int start) {
+    if (start) {
+        g_frame_count++;
+        gs_vblank();
+        if (s_vsync_flag_addr) {
+            g_w32(s_vsync_flag_addr, 1);
+            if (s_vsync_csr_addr) {
+                uint32_t csr = gs_priv_read32(0x12001000);
+                g_w32(s_vsync_csr_addr, csr);
+                g_w32(s_vsync_csr_addr + 4, 0);
+            }
+        }
+    }
+    kernel_raise_intc(start ? 2 : 3);
+}
+
+/* the timer thread: VBLANK start / end at the PAL rate, alarms; runs handlers when the EE is idle */
+static void timer_thread(void *arg) {
+    (void)arg;
+    const uint64_t period = 20000;   /* 50 Hz */
+    uint64_t next = rt_now_us() + period;
+    int phase = 0;
+    for (;;) {
+        uint64_t now = rt_now_us();
+        if (now < next) {
+            uint64_t d = next - now;
+            plat_sleep_us((uint32_t)(d > 2000 ? 2000 : d));
+        } else {
+            if (phase == 0) {
+                kernel_vblank(1);
+                next += 1400;     /* vertical blank lasts ~1.4 ms */
+                phase = 1;
+            } else {
+                kernel_vblank(0);
+                next += period - 1400;
+                phase = 0;
+            }
+            if (rt_now_us() > next + 100000)
+                next = rt_now_us() + 1000;   /* we were stopped (debugger): do not catch up */
+        }
+        plat_mutex_lock(K);
+        if (alarm_due())
+            iw_pending = 1;
+        if (!s_current && iw_pending) {
+            deliver_locked();
+            if (!s_current)
+                reschedule(0);
+        }
+        plat_mutex_unlock(K);
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ threads */
+
+static void exit_current_locked(void);
+
+static void thread_host(void *p) {
+    int id = (int)(intptr_t)p;
+    GThread *t = &s_threads[id];
+    plat_mutex_lock(K);
+    setjmp(t->jb);   /* K is held here, also after a longjmp */
+    for (;;) {
+        while (s_current != id)
+            plat_cond_wait(t->cond, K);
+        t->restart = 0;
+        CPU *c = &t->cpu;
+        memset(c->r, 0, sizeof c->r);
+        c->r[28].w[0] = t->gp;
+        c->r[29].w[0] = (t->stack + t->stack_size - 0x40) & ~15u;
+        c->thread = (uint32_t)id;
+        c->vf[0].f[3] = 1.0f;
+        plat_mutex_unlock(K);
+        uint32_t a = t->arg;
+        LOGV("thread %d starts at %08x (%s) arg %08x prio %d", id, t->entry, guest_fn_name(t->entry), a, t->prio);
+        guest_call(c, t->entry, 1, &a);
+        plat_mutex_lock(K);
+        LOGV("thread %d returned", id);
+        exit_current_locked();
+    }
+}
+
+static void exit_current_locked(void) {
+    int id = cur_id();
+    if (id == 1)
+        rt_fatal("the main thread exited");
+    s_threads[id].status = TS_DORMANT;
+    s_threads[id].restart = 1;
+    reschedule(id);   /* comes back (by longjmp) when started again */
+}
+
+static int thread_alloc(void) {
+    for (int i = 2; i < MAX_THREADS; i++)
+        if (s_threads[i].status == TS_FREE)
+            return i;
+    return -1;
+}
+
+/* ------------------------------------------------------------------------------------------------ system calls */
+
+static uint32_t a0(CPU *c) { return c->r[4].w[0]; }
+static uint32_t a1(CPU *c) { return c->r[5].w[0]; }
+static uint32_t a2(CPU *c) { return c->r[6].w[0]; }
+static uint32_t a3(CPU *c) { return c->r[7].w[0]; }
+static uint32_t t0(CPU *c) { return c->r[8].w[0]; }
+
+static int add_handler(int kind, int cause, uint32_t func, int next, uint32_t arg) {
+    (void)next;
+    for (int i = 1; i < MAX_HANDLERS; i++) {
+        if (!s_handlers[i].used) {
+            s_handlers[i] = (Handler){1, kind, cause, func, arg, s_main_gp, 1};
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void thread_status_to_guest(int id, uint32_t addr) {
+    GThread *t = &s_threads[id];
+    uint8_t *p = gptr(addr);
+    if (!p)
+        return;
+    static const uint32_t st[] = {0, 0x10, 0x02, 0x01, 0x04, 0x08, 0x0c};
+    uint32_t w[12] = {st[t->status], t->entry, t->stack, t->stack_size, t->gp, (uint32_t)t->init_prio,
+                      (uint32_t)t->prio, t->attr, t->option, (uint32_t)t->wait_type, (uint32_t)t->wait_id,
+                      (uint32_t)t->wakeup_count};
+    memcpy(p, w, sizeof w);
+}
+
+static void osd_config(uint32_t addr) {
+    /* screen 4:3, language English, time zone 0 (GMT) */
+    uint32_t v = (0u << 0) | (0u << 1) | (1u << 4) | (0u << 21);
+    g_w32(addr, v);
+}
+
+void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
+    (void)m;
+    int32_t n = (int32_t)c->r[3].w[0];
+    int num = n < 0 ? -n : n;
+    uint32_t ret = 0;
+    plat_mutex_lock(K);
+    switch (num) {
+    case 0x02: /* SetGsCrt */
+        gs_set_crt((int)a0(c), (int)a1(c), (int)a2(c));
+        break;
+    case 0x04: /* Exit */
+        rt_log("Exit(%d) from %08x", (int)a0(c), pc);
+        plat_mutex_unlock(K);
+        rt_fatal("the game called Exit");
+    case 0x10: /* AddIntcHandler */
+        ret = (uint32_t)add_handler(0, (int)a0(c), a1(c), (int)a2(c), a3(c));
+        LOGV("AddIntcHandler(%d, %08x %s) -> %d", (int)a0(c), a1(c), guest_fn_name(a1(c)), (int)ret);
+        break;
+    case 0x11: /* RemoveIntcHandler */
+    case 0x13: /* RemoveDmacHandler */
+        if (a1(c) < MAX_HANDLERS)
+            s_handlers[a1(c)].used = 0;
+        break;
+    case 0x12: /* AddDmacHandler */
+        ret = (uint32_t)add_handler(1, (int)a0(c), a1(c), (int)a2(c), a3(c));
+        LOGV("AddDmacHandler(%d, %08x %s) -> %d", (int)a0(c), a1(c), guest_fn_name(a1(c)), (int)ret);
+        break;
+    case 0x14: case 0x1a: /* EnableIntc */
+        g_intc_mask |= 1u << (a0(c) & 15);
+        ret = 1;
+        break;
+    case 0x15: case 0x1b: /* DisableIntc */
+        g_intc_mask &= ~(1u << (a0(c) & 15));
+        ret = 1;
+        break;
+    case 0x16: case 0x1c: /* EnableDmac */
+    case 0x17: case 0x1d: /* DisableDmac */
+        ret = 1;
+        break;
+    case 0x18: case 0x1e: { /* SetAlarm(time in hsyncs, handler, arg) */
+        ret = (uint32_t)-1;
+        for (int i = 0; i < MAX_ALARMS; i++) {
+            if (!s_alarms[i].used) {
+                s_alarms[i] = (Alarm){1, rt_now_us() + (uint64_t)(a0(c) & 0xFFFF) * 64u, a1(c), a2(c), a0(c)};
+                ret = (uint32_t)i;
+                break;
+            }
+        }
+        break;
+    }
+    case 0x19: case 0x1f: /* ReleaseAlarm */
+        if (a0(c) < MAX_ALARMS)
+            s_alarms[a0(c)].used = 0;
+        break;
+    case 0x20: { /* CreateThread(ee_thread_t *) */
+        uint32_t p = a0(c);
+        int id = thread_alloc();
+        if (id < 0) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        GThread *t = &s_threads[id];
+        t->status = TS_DORMANT;
+        t->entry = g_r32(p + 4);
+        t->stack = g_r32(p + 8);
+        t->stack_size = g_r32(p + 12);
+        t->gp = g_r32(p + 16);
+        t->init_prio = t->prio = (int)g_r32(p + 20);
+        t->attr = g_r32(p + 28);
+        t->option = g_r32(p + 32);
+        t->wakeup_count = 0;
+        t->status_addr = p;
+        if (!t->cond)
+            t->cond = plat_cond_create();
+        if (!t->host) {
+            char name[32];
+            snprintf(name, sizeof name, "ee%d", id);
+            t->host = plat_thread_create(name, thread_host, (void *)(intptr_t)id, 256, 0);
+        }
+        LOGV("CreateThread -> %d entry %08x (%s) stack %08x+%x prio %d", id, t->entry, guest_fn_name(t->entry),
+             t->stack, t->stack_size, t->prio);
+        ret = (uint32_t)id;
+        break;
+    }
+    case 0x21: /* DeleteThread */
+        if (a0(c) < MAX_THREADS && s_threads[a0(c)].status == TS_DORMANT)
+            s_threads[a0(c)].status = TS_FREE;   /* the host thread stays (reused) */
+        break;
+    case 0x22: { /* StartThread(id, arg) */
+        int id = (int)a0(c);
+        if (id <= 0 || id >= MAX_THREADS || s_threads[id].status != TS_DORMANT) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        GThread *t = &s_threads[id];
+        t->arg = a1(c);
+        t->prio = t->init_prio;
+        t->run_gen++;
+        make_ready(id);
+        ret = (uint32_t)id;
+        set_ret(c, ret);
+        reschedule(cur_id());
+        plat_mutex_unlock(K);
+        return;
+    }
+    case 0x23: /* ExitThread */
+    case 0x24: /* ExitDeleteThread */
+        set_ret(c, 0);
+        exit_current_locked();   /* does not come back */
+        plat_mutex_unlock(K);
+        rt_fatal("ExitThread returned");
+    case 0x25: case 0x26: { /* TerminateThread */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_THREADS && id != cur_id()) {
+            if (s_threads[id].status == TS_WAIT && s_threads[id].wait_type == WT_SEMA)
+                s_semas[s_threads[id].wait_id].waiting--;
+            s_threads[id].status = TS_DORMANT;
+            s_threads[id].restart = 1;
+        }
+        break;
+    }
+    case 0x27: s_dispatch_disabled = 1; break;
+    case 0x28: s_dispatch_disabled = 0; break;
+    case 0x29: case 0x2a: { /* ChangeThreadPriority(id, prio) */
+        int id = (int)a0(c);
+        if (id == 0)
+            id = cur_id();
+        if (id <= 0 || id >= MAX_THREADS) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        ret = (uint32_t)s_threads[id].prio;
+        s_threads[id].prio = (int)a1(c);
+        if (num == 0x29) {
+            set_ret(c, ret);
+            reschedule(cur_id());
+            plat_mutex_unlock(K);
+            return;
+        }
+        break;
+    }
+    case 0x2b: case 0x2c: { /* RotateThreadReadyQueue(prio) */
+        int prio = (int)a0(c);
+        int self = cur_id();
+        if (num == 0x2b && self && s_threads[self].prio == prio && !s_in_irq) {
+            make_ready(self);             /* to the back of its queue */
+            int next = pick_next();
+            if (next != self) {
+                s_current = next;
+                s_threads[next].status = TS_RUN;
+                plat_cond_signal(s_threads[next].cond);
+                while (s_current != self)
+                    plat_cond_wait(s_threads[self].cond, K);
+            } else
+                s_threads[self].status = TS_RUN;
+        } else {
+            for (int i = 1; i < MAX_THREADS; i++)
+                if (s_threads[i].status == TS_READY && s_threads[i].prio == prio) {
+                    s_threads[i].ready_seq = ++s_seq;
+                    break;
+                }
+        }
+        break;
+    }
+    case 0x2d: case 0x2e: { /* ReleaseWaitThread */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_THREADS && s_threads[id].status == TS_WAIT) {
+            if (s_threads[id].wait_type == WT_SEMA)
+                s_semas[s_threads[id].wait_id].waiting--;
+            s_threads[id].wait_result = -418;
+            make_ready(id);
+            if (num == 0x2d) {
+                reschedule(cur_id());
+            } else
+                iw_pending = 1;
+        }
+        break;
+    }
+    case 0x2f: /* GetThreadId */
+        ret = (uint32_t)cur_id();
+        break;
+    case 0x30: case 0x31: { /* ReferThreadStatus(id, info) */
+        int id = (int)a0(c);
+        if (id == 0)
+            id = cur_id();
+        if (id <= 0 || id >= MAX_THREADS || s_threads[id].status == TS_FREE) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        if (a1(c))
+            thread_status_to_guest(id, a1(c));
+        static const uint32_t st[] = {0, 0x10, 0x02, 0x01, 0x04, 0x08, 0x0c};
+        ret = st[s_threads[id].status];
+        break;
+    }
+    case 0x32: { /* SleepThread */
+        int self = cur_id();
+        GThread *t = &s_threads[self];
+        if (t->wakeup_count > 0) {
+            t->wakeup_count--;
+            ret = 0;
+            break;
+        }
+        t->status = TS_WAIT;
+        t->wait_type = WT_SLEEP;
+        t->wait_result = 0;
+        block_current();
+        ret = 0;
+        break;
+    }
+    case 0x33: case 0x34: { /* WakeupThread(id) */
+        int id = (int)a0(c);
+        if (id <= 0 || id >= MAX_THREADS) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        GThread *t = &s_threads[id];
+        if (t->status == TS_WAIT && t->wait_type == WT_SLEEP) {
+            t->wait_type = WT_NONE;
+            make_ready(id);
+            if (num == 0x33) {
+                set_ret(c, 0);
+                reschedule(cur_id());
+                plat_mutex_unlock(K);
+                return;
+            }
+            iw_pending = 1;
+        } else
+            t->wakeup_count++;
+        break;
+    }
+    case 0x35: case 0x36: { /* CancelWakeupThread */
+        int id = (int)a0(c);
+        if (id == 0)
+            id = cur_id();
+        if (id > 0 && id < MAX_THREADS) {
+            ret = (uint32_t)s_threads[id].wakeup_count;
+            s_threads[id].wakeup_count = 0;
+        }
+        break;
+    }
+    case 0x37: case 0x38: { /* SuspendThread */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_THREADS && id != cur_id()) {
+            GThread *t = &s_threads[id];
+            if (t->status == TS_READY)
+                t->status = TS_SUSPEND;
+            else if (t->status == TS_WAIT)
+                t->status = TS_WAITSUSPEND;
+            t->suspend_count++;
+        }
+        break;
+    }
+    case 0x39: case 0x3a: { /* ResumeThread */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_THREADS) {
+            GThread *t = &s_threads[id];
+            if (t->suspend_count > 0 && --t->suspend_count == 0) {
+                if (t->status == TS_SUSPEND)
+                    make_ready(id);
+                else if (t->status == TS_WAITSUSPEND)
+                    t->status = TS_WAIT;
+            }
+            if (num == 0x39) {
+                reschedule(cur_id());
+            }
+        }
+        break;
+    }
+    case 0x3c: { /* SetupThread(gp, stack, stack_size, args, root) -> sp */
+        uint32_t stack = a1(c), size = a2(c);
+        if (stack == 0xFFFFFFFFu)
+            stack = IW_RAM_SIZE - size;
+        s_main_gp = a0(c);
+        GThread *t = &s_threads[1];
+        t->stack = stack;
+        t->stack_size = size;
+        t->gp = a0(c);
+        ret = stack + size - 0x2A0;
+        /* the interrupt stack sits just below the main stack */
+        s_irq_stack_top = stack - 0x40;
+        rt_log("SetupThread: gp %08x stack %08x size %x args %08x -> sp %08x", a0(c), stack, size, a3(c), ret);
+        /* argc / argv for main(): one argument, the executable's name */
+        if (a3(c)) {
+            uint32_t args = a3(c);
+            g_w32(args, 1);                 /* argc */
+            g_w32(args + 4, args + 16);     /* argv[0] */
+            g_w32(args + 8, 0);
+            memcpy(gptr(args + 16), "cdrom0:\\SLES_553.47;1", 22);
+        }
+        break;
+    }
+    case 0x3d: /* SetupHeap(start, size) */
+        s_heap_start = a0(c);
+        s_heap_end = (int32_t)a1(c) < 0 ? s_threads[1].stack - IRQ_STACK_SIZE : a0(c) + a1(c);
+        ret = s_heap_end;
+        rt_log("SetupHeap %08x-%08x", s_heap_start, s_heap_end);
+        break;
+    case 0x3e: /* EndOfHeap */
+        ret = s_heap_end;
+        break;
+    case 0x40: { /* CreateSema(ee_sema_t *) */
+        uint32_t p = a0(c);
+        ret = (uint32_t)-1;
+        for (int i = 1; i < MAX_SEMAS; i++) {
+            if (!s_semas[i].used) {
+                GSema *s = &s_semas[i];
+                memset(s, 0, sizeof *s);
+                s->used = 1;
+                s->max_count = (int)g_r32(p + 4);
+                s->init_count = (int)g_r32(p + 8);
+                s->count = s->init_count;
+                s->attr = (int)g_r32(p + 16);
+                s->option = (int)g_r32(p + 20);
+                ret = (uint32_t)i;
+                break;
+            }
+        }
+        LOGVV("CreateSema(init %d max %d) -> %d", (int)g_r32(p + 8), (int)g_r32(p + 4), (int)ret);
+        break;
+    }
+    case 0x41: { /* DeleteSema */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_SEMAS && s_semas[id].used) {
+            for (int i = 1; i < MAX_THREADS; i++)
+                if (s_threads[i].status == TS_WAIT && s_threads[i].wait_type == WT_SEMA && s_threads[i].wait_id == id) {
+                    s_threads[i].wait_result = -1;
+                    make_ready(i);
+                }
+            s_semas[id].used = 0;
+            ret = (uint32_t)id;
+        } else
+            ret = (uint32_t)-1;
+        break;
+    }
+    case 0x42: case 0x43: { /* SignalSema */
+        int id = (int)a0(c);
+        if (id <= 0 || id >= MAX_SEMAS || !s_semas[id].used) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        GSema *s = &s_semas[id];
+        ret = (uint32_t)id;
+        if (s->waiting > 0) {
+            /* wake the first waiter (by priority, then by order) */
+            int best = 0;
+            for (int i = 1; i < MAX_THREADS; i++) {
+                GThread *t = &s_threads[i];
+                if ((t->status == TS_WAIT || t->status == TS_WAITSUSPEND) && t->wait_type == WT_SEMA && t->wait_id == id)
+                    if (!best || t->prio < s_threads[best].prio)
+                        best = i;
+            }
+            if (best) {
+                s->waiting--;
+                s_threads[best].wait_type = WT_NONE;
+                s_threads[best].wait_result = id;
+                if (s_threads[best].status == TS_WAITSUSPEND)
+                    s_threads[best].status = TS_SUSPEND;
+                else
+                    make_ready(best);
+                if (num == 0x42) {
+                    set_ret(c, ret);
+                    reschedule(cur_id());
+                    plat_mutex_unlock(K);
+                    return;
+                }
+                iw_pending = 1;   /* a reschedule after the handler */
+                break;
+            }
+        }
+        if (s->count < s->max_count || s->max_count <= 0)
+            s->count++;
+        break;
+    }
+    case 0x44: { /* WaitSema */
+        int id = (int)a0(c);
+        if (id <= 0 || id >= MAX_SEMAS || !s_semas[id].used) {
+            ret = (uint32_t)-1;
+            break;
+        }
+        GSema *s = &s_semas[id];
+        if (s->count > 0) {
+            s->count--;
+            ret = (uint32_t)id;
+            break;
+        }
+        int self = cur_id();
+        if (!self) {
+            rt_log("WaitSema(%d) outside a thread", id);
+            ret = (uint32_t)-1;
+            break;
+        }
+        GThread *t = &s_threads[self];
+        t->status = TS_WAIT;
+        t->wait_type = WT_SEMA;
+        t->wait_id = id;
+        s->waiting++;
+        ret = (uint32_t)block_current();
+        break;
+    }
+    case 0x45: case 0x46: { /* PollSema */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_SEMAS && s_semas[id].used && s_semas[id].count > 0) {
+            s_semas[id].count--;
+            ret = (uint32_t)id;
+        } else
+            ret = (uint32_t)-1;
+        break;
+    }
+    case 0x47: case 0x48: { /* ReferSemaStatus(id, info) */
+        int id = (int)a0(c);
+        if (id > 0 && id < MAX_SEMAS && s_semas[id].used) {
+            GSema *s = &s_semas[id];
+            uint32_t p = a1(c);
+            g_w32(p, (uint32_t)s->count);
+            g_w32(p + 4, (uint32_t)s->max_count);
+            g_w32(p + 8, (uint32_t)s->init_count);
+            g_w32(p + 12, (uint32_t)s->waiting);
+            g_w32(p + 16, (uint32_t)s->attr);
+            g_w32(p + 20, (uint32_t)s->option);
+            ret = (uint32_t)id;
+        } else
+            ret = (uint32_t)-1;
+        break;
+    }
+    case 0x4a: /* SetOsdConfigParam */
+    case 0x6e:
+        break;
+    case 0x4b: /* GetOsdConfigParam */
+        osd_config(a0(c));
+        break;
+    case 0x6f: /* GetOsdConfigParam2 */
+        if (gptr(a0(c)))
+            memset(gptr(a0(c)), 0, a1(c) < 256 ? a1(c) : 256);
+        break;
+    case 0x5a: /* QueryBootMode */
+        ret = 0;
+        break;
+    case 0x5c: case 0x5d: { /* EnableIntcHandler / DisableIntcHandler (cause, id) */
+        uint32_t id = a1(c);
+        if (id < MAX_HANDLERS)
+            s_handlers[id].enabled = num == 0x5c;
+        break;
+    }
+    case 0x5e: case 0x5f: {
+        uint32_t id = a1(c);
+        if (id < MAX_HANDLERS)
+            s_handlers[id].enabled = num == 0x5e;
+        break;
+    }
+    case 0x63: case 0x67: /* GetCop0 */
+        ret = iw_mfc0(c, (uint32_t)a0(c));
+        break;
+    case 0x64: case 0x68: /* FlushCache */
+    case 0x61: case 0x62:
+        break;
+    case 0x66: case 0x6a: /* CpuConfig */
+        break;
+    case 0x70: case 0x71: /* GsGetIMR */
+        ret = s_gs_imr;
+        break;
+    case 0x72: case 0x73: /* GsPutIMR */
+        s_gs_imr = a0(c);
+        break;
+    case 0x75: /* SetVSyncFlag(flag, csr) */
+        s_vsync_flag_addr = a0(c);
+        s_vsync_csr_addr = a1(c);
+        break;
+    case 0x77: { /* _print */
+        char buf[256];
+        rt_strncpy_from_guest(buf, a0(c), sizeof buf);
+        rt_log("guest print: %s", buf);
+        break;
+    }
+    case 0x78: case 0x79: /* sceSifDmaStat: done */
+        ret = (uint32_t)-1;
+        break;
+    case 0x7a: case 0x7b: /* sceSifSetDma */
+        ret = 1;
+        rt_log_once("sifsetdma", "sceSifSetDma system call (not handled at a higher level) from %08x", pc);
+        break;
+    case 0x7c: case 0x7d:
+        break;
+    case 0x7e: /* sceSifSetReg */
+        break;
+    case 0x7f: /* sceSifGetReg */
+        ret = 0x60000;   /* SIF initialised */
+        break;
+    case 0x81: /* Deci2Call */
+        ret = (uint32_t)-1;
+        break;
+    case 0x82: case 0x83: /* PSMode, MachineType */
+        ret = 0;
+        break;
+    case 0x84: /* GetMemorySize */
+        ret = IW_RAM_SIZE;
+        break;
+    case 0x6b: /* sceSifStopDma */
+        break;
+    case 0x74: /* SetSyscall: the SDK patching the kernel; the calls it would patch are done here */
+        LOGV("SetSyscall(%u, %08x) ignored", a0(c), a1(c));
+        break;
+    default:
+        rt_log("unhandled system call 0x%x (%d) at %08x in %s", num, (int)n, pc, guest_fn_name(pc));
+        break;
+    }
+    set_ret(c, ret);
+    if (iw_pending && s_current && !s_in_irq) {
+        deliver_locked();
+        reschedule(cur_id());
+    }
+    plat_mutex_unlock(K);
+}
+
+void iw_break(CPU *c, uint8_t *m, uint32_t pc, uint32_t code) {
+    (void)c;
+    (void)m;
+    char key[32];
+    snprintf(key, sizeof key, "brk%08x", pc);
+    rt_log_once(key, "break %u at %08x in %s", code, pc, guest_fn_name(pc));
+}
+
+void iw_unimpl(CPU *c, uint8_t *m, uint32_t pc, uint32_t word) {
+    (void)c;
+    (void)m;
+    char key[32];
+    snprintf(key, sizeof key, "unimpl%08x", pc);
+    rt_log_once(key, "unimplemented instruction %08x at %08x in %s", word, pc, guest_fn_name(pc));
+}
+
+/* ------------------------------------------------------------------------------------------------ COP0 */
+
+static uint32_t s_cop0[32];
+
+uint32_t iw_mfc0(CPU *c, uint32_t reg) {
+    (void)c;
+    switch (reg) {
+    case 9: /* Count: 294.912 MHz */
+        return (uint32_t)(rt_now_us() * 294912ull / 1000ull);
+    case 12: /* Status */
+        return (s_cop0[12] & ~0x10001u) | (s_int_enabled ? 0x10001u : 0u);
+    case 15: /* PRId */
+        return 0x2E20;
+    default:
+        return s_cop0[reg & 31];
+    }
+}
+
+void iw_mtc0(CPU *c, uint32_t reg, uint32_t v) {
+    (void)c;
+    s_cop0[reg & 31] = v;
+}
+
+void iw_cop0(CPU *c, uint8_t *m, uint32_t pc, uint32_t word) {
+    (void)m;
+    uint32_t funct = word & 63;
+    if (funct == 56) {   /* ei */
+        s_int_enabled = 1;
+        if (iw_pending)
+            iw_irq(c, m);
+    } else if (funct == 57) {   /* di */
+        s_int_enabled = 0;
+    } else if (funct == 24) {   /* eret */
+        rt_log_once("eret", "eret at %08x", pc);
+    }
+}
+
+int iw_cpcond0(CPU *c) {
+    (void)c;
+    return 1;   /* DMA transfers finish immediately */
+}
+
+/* ------------------------------------------------------------------------------------------------ start */
+
+void kernel_init(void) {
+    K = plat_mutex_create();
+    s_idle_cond = plat_cond_create();
+    s_start_us = plat_time_us();
+    s_irq_cpu.vf[0].f[3] = 1.0f;
+    g_intc_mask = 0;
+}
+
+void kernel_start_main(uint32_t entry) {
+    GThread *t = &s_threads[1];
+    t->status = TS_RUN;
+    t->prio = t->init_prio = 1;
+    t->cond = plat_cond_create();
+    t->entry = entry;
+    t->cpu.thread = 1;
+    t->cpu.vf[0].f[3] = 1.0f;
+    s_current = 1;
+    plat_thread_create("timer", timer_thread, NULL, 64, 0);
+    GuestFn f = guest_fn(entry);
+    if (!f)
+        rt_fatal("no recompiled code at the entry point %08x", entry);
+    f(&t->cpu, g_ram);
+    rt_log("the main thread returned from the entry point");
+}

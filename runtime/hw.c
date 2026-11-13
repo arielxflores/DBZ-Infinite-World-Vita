@@ -1,0 +1,446 @@
+/*
+ * Everything the recompiled code reaches through an address that is not plain main memory: memory mirrors,
+ * the scratchpad, VU memory, the EE's hardware registers (timers, DMA controller, interrupt controller,
+ * VIF / GIF / IPU) and the GS's privileged registers. DMA transfers run to completion when started.
+ */
+#include <string.h>
+#include "rt.h"
+
+uint32_t g_intc_stat, g_intc_mask;
+
+/* ------------------------------------------------------------------------------------------------ registers */
+
+static uint32_t s_regs[0x10000 / 4];       /* plain storage for 0x10000000-0x1000FFFF */
+#define REG(a) s_regs[((a) & 0xFFFF) >> 2]
+
+/* timers: Tn_COUNT counts from host time since the last write, at the rate MODE selects */
+typedef struct Timer {
+    uint64_t base_us;
+    uint32_t base_count;
+} Timer;
+static Timer s_timer[4];
+
+static uint32_t timer_count(int n) {
+    uint32_t mode = REG(0x10000010 + n * 0x800);
+    uint64_t us = rt_now_us() - s_timer[n].base_us;
+    uint64_t ticks;
+    switch (mode & 3) {
+    case 0: ticks = us * 147456ull / 1000ull; break;           /* BUSCLK 147.456 MHz */
+    case 1: ticks = us * 147456ull / 16000ull; break;
+    case 2: ticks = us * 147456ull / 256000ull; break;
+    default: ticks = us * 15625ull / 1000000ull; break;        /* HBLANK, PAL */
+    }
+    if (!(mode & 0x80))
+        ticks = 0;   /* not counting */
+    return (uint32_t)(s_timer[n].base_count + ticks) & 0xFFFF;
+}
+
+static void timer_write(int n, uint32_t reg, uint32_t v) {
+    if (reg == 0) {   /* COUNT */
+        s_timer[n].base_count = v & 0xFFFF;
+        s_timer[n].base_us = rt_now_us();
+    } else if (reg == 0x10) {   /* MODE */
+        uint32_t c = timer_count(n);
+        REG(0x10000010 + n * 0x800) = v & 0x3FF;
+        s_timer[n].base_count = c;
+        s_timer[n].base_us = rt_now_us();
+    } else {
+        REG(0x10000000 + n * 0x800 + reg) = v;
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ DMA */
+
+#define D_CHCR 0x00
+#define D_MADR 0x10
+#define D_QWC 0x20
+#define D_TADR 0x30
+#define D_ASR0 0x40
+#define D_ASR1 0x50
+#define D_SADR 0x80
+
+static const uint32_t s_dma_base[10] = {0x10008000, 0x10009000, 0x1000A000, 0x1000B000, 0x1000B400,
+                                        0x1000C000, 0x1000C400, 0x1000C800, 0x1000D000, 0x1000D400};
+
+static uint8_t *dma_ptr(uint32_t addr, uint32_t qwc) {
+    if (addr & 0x80000000u)
+        return g_spr + (addr & 0x3FF0);
+    addr &= 0x01FFFFF0u;
+    if (addr + qwc * 16u > IW_RAM_SIZE)
+        return NULL;
+    return g_ram + addr;
+}
+
+static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
+    switch (ch) {
+    case 0:
+        vif0_transfer((const uint32_t *)p, qwc);
+        break;
+    case 1:
+        vif1_transfer((const uint32_t *)p, qwc);
+        break;
+    case 2:
+        gs_gif_packet(p, qwc, 3);
+        break;
+    case 9: { /* to scratchpad */
+        uint32_t sadr = REG(s_dma_base[9] + D_SADR) & 0x3FF0;
+        for (uint32_t i = 0; i < qwc; i++) {
+            memcpy(g_spr + sadr, p + i * 16, 16);
+            sadr = (sadr + 16) & 0x3FF0;
+        }
+        REG(s_dma_base[9] + D_SADR) = sadr;
+        break;
+    }
+    default:
+        rt_log_once("dmato", "DMA to channel %d not handled", ch);
+        break;
+    }
+}
+
+static int s_dma_depth;
+
+void dma_kick(int ch) {
+    uint32_t base = s_dma_base[ch];
+    uint32_t chcr = REG(base + D_CHCR);
+    uint32_t mode = (chcr >> 2) & 3;
+    int tte = (chcr >> 6) & 1;
+    if (s_dma_depth > 4)
+        return;
+    s_dma_depth++;
+    if (ch == 8) {   /* from scratchpad: normal mode */
+        uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
+        uint32_t madr = REG(base + D_MADR);
+        uint32_t sadr = REG(base + D_SADR) & 0x3FF0;
+        uint8_t *dst = dma_ptr(madr, qwc);
+        for (uint32_t i = 0; dst && i < qwc; i++) {
+            memcpy(dst + i * 16, g_spr + sadr, 16);
+            sadr = (sadr + 16) & 0x3FF0;
+        }
+        REG(base + D_MADR) = madr + qwc * 16;
+        REG(base + D_SADR) = sadr;
+        REG(base + D_QWC) = 0;
+    } else if (mode == 0 || ch == 3 || ch == 5) {   /* normal */
+        uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
+        uint32_t madr = REG(base + D_MADR);
+        const uint8_t *p = dma_ptr(madr, qwc);
+        if (ch == 3 || ch == 5) {
+            rt_log_once("dmafrom", "DMA from channel %d (normal) not handled", ch);
+        } else if (p)
+            dma_to(ch, p, qwc);
+        REG(base + D_MADR) = madr + qwc * 16;
+        REG(base + D_QWC) = 0;
+    } else if (mode == 1) {   /* source chain */
+        uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
+        uint32_t madr = REG(base + D_MADR);
+        uint32_t tadr = REG(base + D_TADR);
+        uint32_t asr[2] = {REG(base + D_ASR0), REG(base + D_ASR1)};
+        int sp = (chcr >> 4) & 3;
+        /* a QWC left from before the chain started (refe ...): send it first */
+        if (qwc) {
+            const uint8_t *p = dma_ptr(madr, qwc);
+            if (p)
+                dma_to(ch, p, qwc);
+        }
+        int guard = 0;
+        for (;;) {
+            if (++guard > 100000) {
+                rt_log("DMA %d: chain does not end (tadr %08x)", ch, tadr);
+                break;
+            }
+            const uint8_t *tp = dma_ptr(tadr, 1);
+            if (!tp) {
+                rt_log("DMA %d: bad tag address %08x", ch, tadr);
+                break;
+            }
+            uint64_t tag;
+            memcpy(&tag, tp, 8);
+            uint32_t tqwc = (uint32_t)(tag & 0xFFFF);
+            uint32_t id = (uint32_t)(tag >> 28) & 7;
+            uint32_t addr = (uint32_t)(tag >> 32);
+            int irq = (tag >> 31) & 1;
+            if (tte && (ch == 0 || ch == 1)) {
+                /* the tag's upper 64 bits go to the VIF as two VIF codes */
+                uint32_t w[4];
+                memcpy(w, tp + 8, 8);
+                w[2] = w[3] = 0;
+                if (ch == 1)
+                    vif1_transfer(w, 0);   /* 0: only the two words of the tag */
+                else
+                    vif0_transfer(w, 0);
+            }
+            uint32_t data_addr = 0, next = tadr;
+            int end = 0;
+            switch (id) {
+            case 0: data_addr = addr; end = 1; break;                       /* refe */
+            case 1: data_addr = tadr + 16; next = tadr + 16 + tqwc * 16; break; /* cnt */
+            case 2: data_addr = tadr + 16; next = addr; break;              /* next */
+            case 3: data_addr = addr; next = tadr + 16; break;              /* ref */
+            case 4: data_addr = addr; next = tadr + 16; break;              /* refs */
+            case 5:                                                          /* call */
+                data_addr = tadr + 16;
+                if (sp < 2)
+                    asr[sp++] = tadr + 16 + tqwc * 16;
+                next = addr;
+                break;
+            case 6:                                                          /* ret */
+                data_addr = tadr + 16;
+                if (sp > 0)
+                    next = asr[--sp];
+                else
+                    end = 1;
+                break;
+            case 7: data_addr = tadr + 16; end = 1; break;                  /* end */
+            }
+            if (tqwc) {
+                const uint8_t *p = dma_ptr(data_addr, tqwc);
+                if (p)
+                    dma_to(ch, p, tqwc);
+                else
+                    rt_log_once("dmabad", "DMA %d: bad data address %08x", ch, data_addr);
+            }
+            tadr = next;
+            if (end || (irq && (chcr & 0x80)))
+                break;
+        }
+        REG(base + D_TADR) = tadr;
+        REG(base + D_QWC) = 0;
+        REG(base + D_ASR0) = asr[0];
+        REG(base + D_ASR1) = asr[1];
+    } else {
+        rt_log_once("dmamode", "DMA %d: mode %u not handled", ch, mode);
+    }
+    REG(base + D_CHCR) = chcr & ~0x100u;   /* done */
+    s_dma_depth--;
+    /* D_STAT channel bit; the DMAC interrupt (INTC line 1) when unmasked */
+    uint32_t stat = REG(0x1000E010) | (1u << ch);
+    REG(0x1000E010) = stat;
+    if (stat & (1u << (ch + 16)))
+        kernel_raise_intc(1);
+    kernel_raise_dmac(ch);
+}
+
+/* ------------------------------------------------------------------------------------------------ register access */
+
+uint32_t hw_read32(uint32_t a) {
+    a &= 0x1000FFFF;
+    a |= 0x10000000;
+    if (a < 0x10002000) {
+        int n = (a >> 11) & 3;
+        uint32_t reg = a & 0x7F0;
+        if (reg == 0)
+            return timer_count(n);
+        return REG(a);
+    }
+    switch (a) {
+    case 0x1000F000: return g_intc_stat;
+    case 0x1000F010: return g_intc_mask;
+    case 0x1000E010: return REG(a);
+    case 0x10003020: return 0;   /* GIF_STAT: idle */
+    case 0x10003800: case 0x10003C00: return 0;   /* VIFn_STAT: idle */
+    case 0x1000F520: return REG(a);
+    case 0x1000F590: return REG(a);
+    case 0x1000F200: case 0x1000F210: case 0x1000F220: case 0x1000F230: case 0x1000F240: case 0x1000F260:
+        return REG(a);
+    default:
+        break;
+    }
+    if ((a & 0xFFFF0000) == 0x10000000 && ((a >= 0x10008000 && a < 0x1000E000)))
+        return REG(a);
+    LOGVV("hw read %08x", a);
+    return REG(a);
+}
+
+void hw_write32(uint32_t a, uint32_t v) {
+    a &= 0x1000FFFF;
+    a |= 0x10000000;
+    if (a < 0x10002000) {
+        timer_write((a >> 11) & 3, a & 0x7F0, v);
+        return;
+    }
+    switch (a) {
+    case 0x1000F000: g_intc_stat &= ~v; return;
+    case 0x1000F010: g_intc_mask ^= v; return;
+    case 0x1000E010: {   /* D_STAT: 1 clears a status bit, 1 toggles a mask bit */
+        uint32_t s = REG(a);
+        s &= ~(v & 0xFFFF);
+        s ^= v & 0xFFFF0000u;
+        REG(a) = s;
+        return;
+    }
+    case 0x1000F590: REG(0x1000F520) = v; REG(a) = v; return;   /* D_ENABLEW -> D_ENABLER */
+    default:
+        break;
+    }
+    if (a >= 0x10008000 && a < 0x1000E000) {
+        REG(a) = v;
+        if ((a & 0xFF) == 0) {   /* CHCR */
+            for (int ch = 0; ch < 10; ch++)
+                if (s_dma_base[ch] == a) {
+                    if (v & 0x100)
+                        dma_kick(ch);
+                    break;
+                }
+        }
+        return;
+    }
+    if (a >= 0x10004000 && a < 0x10008000) {
+        rt_log_once("fifo", "write to a FIFO %08x", a);
+        return;
+    }
+    LOGVV("hw write %08x = %08x", a, v);
+    REG(a) = v;
+}
+
+uint64_t hw_read64(uint32_t a) { return hw_read32(a) | ((uint64_t)hw_read32(a + 4) << 32); }
+
+void hw_write64(uint32_t a, uint64_t v) {
+    hw_write32(a, (uint32_t)v);
+    if ((a & 0xF) == 0 && (a >= 0x10008000 && a < 0x1000E000))
+        return;   /* upper half of a DMA register write: ignore */
+    hw_write32(a + 4, (uint32_t)(v >> 32));
+}
+
+void hw_write128(uint32_t a, const Q *v) {
+    if (a == 0x10006000) {   /* GIF FIFO (PATH3 through the FIFO) */
+        gs_gif_packet((const uint8_t *)v, 1, 3);
+        return;
+    }
+    if (a == 0x10005000) {
+        vif1_transfer(v->w, 1);
+        return;
+    }
+    if (a == 0x10004000) {
+        vif0_transfer(v->w, 1);
+        return;
+    }
+    hw_write64(a, v->d[0]);
+}
+
+void hw_init(void) {
+    REG(0x1000E000) = 1;   /* D_CTRL: DMA enabled */
+    REG(0x1000F520) = 0x1201;
+}
+
+/* ------------------------------------------------------------------------------------------------ slow paths */
+
+static uint8_t *mirror(uint32_t a) {
+    uint32_t seg = a >> 28;
+    if (seg == 2 || seg == 3 || seg == 8 || seg == 9 || seg == 0xA || seg == 0xB) {
+        uint32_t o = a & 0x0FFFFFFF;
+        if (o < IW_RAM_SIZE)
+            return g_ram + o;
+    }
+    if ((a & 0xFFFFC000u) == 0x70000000u)
+        return g_spr + (a & 0x3FFF);
+    if ((a & 0xFFFF0000u) == 0x11000000u) {
+        uint32_t o = a & 0xFFFF;
+        if (o < 0x1000) return g_vu0code + o;
+        if (o >= 0x4000 && o < 0x5000) return g_vu0mem + (o - 0x4000);
+        if (o >= 0x8000 && o < 0xC000) return g_vu1code + (o - 0x8000);
+        if (o >= 0xC000) return g_vu1mem + (o - 0xC000);
+    }
+    return NULL;
+}
+
+static void bad(const char *what, uint32_t a) {
+    char key[40];
+    snprintf(key, sizeof key, "%s%08x", what, a & ~0xFu);
+    CPU *c = kernel_current();
+    rt_log_once(key, "%s at unmapped address %08x (pc near %08x)", what, a, c ? c->pc : 0);
+}
+
+uint32_t io_r8(uint32_t a) {
+    uint8_t *p = mirror(a);
+    if (p) return *p;
+    if ((a & 0xFF000000u) == 0x10000000u) return (hw_read32(a & ~3u) >> ((a & 3) * 8)) & 0xFF;
+    bad("read8", a);
+    return 0;
+}
+
+uint32_t io_r16(uint32_t a) {
+    uint8_t *p = mirror(a);
+    if (p) { uint16_t v; memcpy(&v, p, 2); return v; }
+    if ((a & 0xFF000000u) == 0x10000000u) return (hw_read32(a & ~3u) >> ((a & 2) * 8)) & 0xFFFF;
+    bad("read16", a);
+    return 0;
+}
+
+uint32_t io_r32(uint32_t a) {
+    uint8_t *p = mirror(a);
+    if (p) { uint32_t v; memcpy(&v, p, 4); return v; }
+    if ((a & 0xFF000000u) == 0x10000000u) return hw_read32(a);
+    if ((a & 0xFFFFE000u) == 0x12000000u) return gs_priv_read32(a);
+    if ((a & 0xFFC00000u) == 0x1FC00000u) return 0;
+    bad("read32", a);
+    return 0;
+}
+
+uint64_t io_r64(uint32_t a) {
+    uint8_t *p = mirror(a);
+    if (p) { uint64_t v; memcpy(&v, p, 8); return v; }
+    if ((a & 0xFF000000u) == 0x10000000u) return hw_read64(a);
+    if ((a & 0xFFFFE000u) == 0x12000000u) return gs_priv_read32(a) | ((uint64_t)gs_priv_read32(a + 4) << 32);
+    bad("read64", a);
+    return 0;
+}
+
+void io_r128(uint32_t a, Q *out) {
+    uint8_t *p = mirror(a);
+    if (p) { memcpy(out, p, 16); return; }
+    out->d[0] = io_r64(a);
+    out->d[1] = io_r64(a + 8);
+}
+
+void io_w8(uint32_t a, uint32_t v) {
+    uint8_t *p = mirror(a);
+    if (p) { *p = (uint8_t)v; return; }
+    if ((a & 0xFF000000u) == 0x10000000u) {
+        uint32_t w = hw_read32(a & ~3u), sh = (a & 3) * 8;
+        hw_write32(a & ~3u, (w & ~(0xFFu << sh)) | ((v & 0xFF) << sh));
+        return;
+    }
+    bad("write8", a);
+}
+
+void io_w16(uint32_t a, uint32_t v) {
+    uint8_t *p = mirror(a);
+    if (p) { uint16_t h = (uint16_t)v; memcpy(p, &h, 2); return; }
+    if ((a & 0xFF000000u) == 0x10000000u) {
+        uint32_t w = hw_read32(a & ~3u), sh = (a & 2) * 8;
+        hw_write32(a & ~3u, (w & ~(0xFFFFu << sh)) | ((v & 0xFFFF) << sh));
+        return;
+    }
+    bad("write16", a);
+}
+
+void io_w32(uint32_t a, uint32_t v) {
+    uint8_t *p = mirror(a);
+    if (p) { memcpy(p, &v, 4); return; }
+    if ((a & 0xFF000000u) == 0x10000000u) { hw_write32(a, v); return; }
+    if ((a & 0xFFFFE000u) == 0x12000000u) {
+        /* 32-bit writes to the GS registers: keep the other half */
+        uint32_t base = a & ~7u;
+        uint64_t old = gs_priv_read32(base) | ((uint64_t)gs_priv_read32(base + 4) << 32);
+        if (a & 4) old = (old & 0xFFFFFFFFull) | ((uint64_t)v << 32);
+        else old = (old & ~0xFFFFFFFFull) | v;
+        gs_priv_write64(base, old);
+        return;
+    }
+    bad("write32", a);
+}
+
+void io_w64(uint32_t a, uint64_t v) {
+    uint8_t *p = mirror(a);
+    if (p) { memcpy(p, &v, 8); return; }
+    if ((a & 0xFF000000u) == 0x10000000u) { hw_write64(a, v); return; }
+    if ((a & 0xFFFFE000u) == 0x12000000u) { gs_priv_write64(a, v); return; }
+    bad("write64", a);
+}
+
+void io_w128(uint32_t a, const Q *v) {
+    uint8_t *p = mirror(a);
+    if (p) { memcpy(p, v, 16); return; }
+    if ((a & 0xFF000000u) == 0x10000000u) { hw_write128(a, v); return; }
+    if ((a & 0xFFFFE000u) == 0x12000000u) { gs_priv_write64(a, v->d[0]); return; }
+    bad("write128", a);
+}

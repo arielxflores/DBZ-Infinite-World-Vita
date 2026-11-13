@@ -1,0 +1,14 @@
+# game data and everything derived from it stays out of the repository
+SLES_553.47
+gen/
+gen-host/
+gen-next/
+build/
+testdata/
+output/
+*.log
+iw_functions.csv
+iw_functions_text.csv
+iw.toml
+iw_recomp.toml
+analyzer.toml

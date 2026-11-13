@@ -1,0 +1,200 @@
+/*
+ * Platform layer for the PS Vita: kernel threads and lightweight mutexes / condition variables, the log file
+ * and a text screen (VitaSDK's debugScreen) while there is no picture yet, the buttons, the data folder.
+ * Clock: whatever the system runs apps at (no overclock).
+ */
+#include <psp2/ctrl.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
+#include <malloc.h>
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+#include "vita/debugScreen.h"
+
+int _newlib_heap_size_user = 300 * 1024 * 1024;
+unsigned int sceUserMainThreadStackSize = 2 * 1024 * 1024;
+
+struct PlatMutex { SceKernelLwMutexWork m; };
+struct PlatCond { SceKernelLwCondWork c; struct PlatMutex *owner; };
+struct PlatThread { SceUID id; void (*fn)(void *); void *arg; };
+
+static int thread_entry(SceSize len, void *argp) {
+    (void)len;
+    PlatThread *t = *(PlatThread **)argp;
+    t->fn(t->arg);
+    return 0;
+}
+
+PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core) {
+    PlatThread *t = calloc(1, sizeof *t);
+    t->fn = fn;
+    t->arg = arg;
+    int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : SCE_KERNEL_CPU_MASK_USER_ALL;
+    /* the timer must get the CPU even while guest code spins in a polling loop: it runs at a higher priority
+       (a smaller number) than the guest threads (160, as the main thread) */
+    int prio = !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
+    t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
+    if (t->id < 0)
+        rt_fatal("cannot create thread %s (%08x)", name, t->id);
+    sceKernelStartThread(t->id, sizeof t, &t);
+    return t;
+}
+
+PlatMutex *plat_mutex_create(void) {
+    PlatMutex *m = memalign(8, sizeof *m);
+    sceKernelCreateLwMutex(&m->m, "iw", 0, 0, NULL);
+    return m;
+}
+void plat_mutex_lock(PlatMutex *m) { sceKernelLockLwMutex(&m->m, 1, NULL); }
+void plat_mutex_unlock(PlatMutex *m) { sceKernelUnlockLwMutex(&m->m, 1); }
+
+/* LwCond is tied to one LwMutex at creation: create on first use with the mutex it is used with */
+PlatCond *plat_cond_create(void) {
+    PlatCond *c = memalign(8, sizeof *c);
+    memset(c, 0, sizeof *c);
+    return c;
+}
+static void cond_bind(PlatCond *c, PlatMutex *m) {
+    if (!c->owner) {
+        sceKernelCreateLwCond(&c->c, "iwc", 0, &m->m, NULL);
+        c->owner = m;
+    }
+}
+void plat_cond_wait(PlatCond *c, PlatMutex *m) {
+    cond_bind(c, m);
+    sceKernelWaitLwCond(&c->c, NULL);
+}
+int plat_cond_timedwait_us(PlatCond *c, PlatMutex *m, uint32_t us) {
+    cond_bind(c, m);
+    SceUInt32 t = us;
+    return sceKernelWaitLwCond(&c->c, &t) < 0;
+}
+void plat_cond_signal(PlatCond *c) {
+    if (c->owner)
+        sceKernelSignalLwCond(&c->c);
+}
+void plat_cond_broadcast(PlatCond *c) {
+    if (c->owner)
+        sceKernelSignalLwCondAll(&c->c);
+}
+
+uint64_t plat_time_us(void) { return sceKernelGetProcessTimeWide(); }
+void plat_sleep_us(uint32_t us) { sceKernelDelayThread(us); }
+const char *plat_data_dir(void) { return "ux0:data/iw"; }
+
+/* ------------------------------------------------------------------ log: file + the last lines on screen */
+
+static SceUID s_logfd = -1;
+#define TEXT_LINES 30
+static char s_lines[TEXT_LINES][120];
+static int s_nlines;
+static volatile int s_text_dirty;
+
+void plat_log_write(const char *s, size_t n) {
+    if (s_logfd >= 0)
+        sceIoWrite(s_logfd, s, n);
+    char line[120];
+    size_t k = n < sizeof line - 1 ? n : sizeof line - 1;
+    memcpy(line, s, k);
+    line[k] = 0;
+    char *nl = strchr(line, '\n');
+    if (nl)
+        *nl = 0;
+    if (s_nlines == TEXT_LINES) {
+        memmove(s_lines[0], s_lines[1], sizeof s_lines[0] * (TEXT_LINES - 1));
+        s_nlines--;
+    }
+    strcpy(s_lines[s_nlines++], line);
+    s_text_dirty = 1;
+}
+
+void plat_present_text(void) {
+    if (!s_text_dirty)
+        return;
+    s_text_dirty = 0;
+    psvDebugScreenPrintf("\033[H\033[2J");
+    for (int i = 0; i < s_nlines; i++)
+        psvDebugScreenPrintf("%.118s\n", s_lines[i]);
+}
+
+static void screen_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_present_text();
+        sceKernelDelayThread(200000);
+    }
+}
+
+void plat_init(void) {
+    sceIoMkdir("ux0:data/iw", 0777);
+    s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    psvDebugScreenInit();
+    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+    plat_thread_create("screen", screen_thread, NULL, 64, 0);
+    rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
+           scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
+}
+
+/* ------------------------------------------------------------------ buttons (SCE_PAD constants, pressed = 1) */
+
+uint32_t plat_pad_buttons(void) {
+    SceCtrlData d;
+    memset(&d, 0, sizeof d);
+    sceCtrlPeekBufferPositive(0, &d, 1);
+    uint32_t b = 0, v = d.buttons;
+    if (v & SCE_CTRL_SELECT) b |= 0x0100;
+    if (v & SCE_CTRL_START) b |= 0x0800;
+    if (v & SCE_CTRL_UP) b |= 0x1000;
+    if (v & SCE_CTRL_RIGHT) b |= 0x2000;
+    if (v & SCE_CTRL_DOWN) b |= 0x4000;
+    if (v & SCE_CTRL_LEFT) b |= 0x8000;
+    if (v & SCE_CTRL_LTRIGGER) b |= 0x0004;   /* L1 */
+    if (v & SCE_CTRL_RTRIGGER) b |= 0x0008;   /* R1 */
+    if (v & SCE_CTRL_TRIANGLE) b |= 0x0010;
+    if (v & SCE_CTRL_CIRCLE) b |= 0x0020;
+    if (v & SCE_CTRL_CROSS) b |= 0x0040;
+    if (v & SCE_CTRL_SQUARE) b |= 0x0080;
+    /* hold START + SELECT: quit */
+    if ((v & SCE_CTRL_START) && (v & SCE_CTRL_SELECT) && (v & SCE_CTRL_LTRIGGER)) {
+        rt_log("quit (START + SELECT + L)");
+        sceKernelExitProcess(0);
+    }
+    return b;
+}
+
+void plat_pad_sticks(uint8_t out[4]) {
+    SceCtrlData d;
+    memset(&d, 0, sizeof d);
+    sceCtrlPeekBufferPositive(0, &d, 1);
+    out[0] = d.rx;
+    out[1] = d.ry;
+    out[2] = d.lx;
+    out[3] = d.ly;
+}
+
+void *plat_alloc_ram(size_t size) { return memalign(64, size); }
+
+void *plat_file_open(const char *path) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return NULL;
+    SceUID *p = malloc(sizeof *p);
+    *p = fd;
+    return p;
+}
+long plat_file_pread(void *f, void *buf, size_t n, uint64_t off) { return sceIoPread(*(SceUID *)f, buf, n, (SceOff)off); }
+void plat_file_close(void *f) {
+    sceIoClose(*(SceUID *)f);
+    free(f);
+}
+
+int iw_main(int argc, char **argv);
+int main(int argc, char **argv) {
+    iw_main(argc, argv);
+    sceKernelExitProcess(0);
+    return 0;
+}
