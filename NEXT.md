@@ -126,6 +126,15 @@ Updated 2026-11-03, build 149.
   down at once (the same counts as block by block); the texture identity's walk (each texture a draw state reads)
   works its block numbers out the same way. IW_RB_FAST=0: as before; IW_RB_CHECK=1 (PC): both ways compared, none
   different through the menus, character select, stage select and a fight.
+- Build 158, the GS thread's draw states (character select r152a: "draw states" 12% of the GS thread, ~157 worked
+  out a picture; host ~260): the state table's key held whole registers, but character select's sprites each come
+  with their own region clamp (CLAMP's MINU..MAXV, not read by the state), TEST's upper word and FOGCOL hold junk the
+  game leaves there (FOGCOL's upper bits change from draw to draw, read only with FGE anyway). The key keeps only the
+  bits state_for reads (IW_SCACHE_FULLKEY=1: whole), and the table is 1024 entries in pairs (IW_SCACHE_SMALL=1: 256,
+  one way). Host: states worked out 4500-5100/s -> 2200-2350/s; the rest are textures uploaded to another place
+  each picture (TBP moves round a ring in GS memory), whose slot is found by identity anyway. IW_SCACHE_CHECK=1 (PC):
+  each state found also worked out and compared: 500000, none different. IW_TGEN_LOG=1 (PC): the targets'
+  generation moves and the table's misses every 120 lists; IW_SCACHE_LOG=n: n missed keys.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host

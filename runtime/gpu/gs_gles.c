@@ -589,6 +589,7 @@ static int target_find(uint32_t fbp) {
 }
 
 static uint32_t s_tgt_gen;   /* bumped when the render targets change (what textures may come from them) */
+uint32_t g_tgen_why[4];      /* (PC log) wider, new, taller, other */
 static int target_note(uint32_t fbp, uint32_t fbw) {
     int i = target_find(fbp);
     if (i >= 0) {
@@ -596,6 +597,7 @@ static int target_note(uint32_t fbp, uint32_t fbw) {
             s_tgt[i].fbw = fbw;
             gGsStateSerial++;
             s_tgt_gen++;
+            g_tgen_why[0]++;
         }
         s_tgt[i].last_frame = s_frame;
         return i;
@@ -616,6 +618,7 @@ static int target_note(uint32_t fbp, uint32_t fbw) {
     s_tgt[i].drawn_h = 0;
     gGsStateSerial++;   /* textures at this address now come from the target */
     s_tgt_gen++;
+    g_tgen_why[1]++;
     return i;
 }
 
@@ -753,8 +756,30 @@ static void state_for(int ctx, DState *d) {
    on a hit (texture_slot's own memo: the texture's GS memory pages unchanged), render targets as textures through
    their generation. */
 typedef struct SKey { uint64_t prim, frame, zbuf, test, alpha, tex0, tex1, clamp, sc, texa, fogcol; uint32_t ctx, tgen, mtbp, mw, mh, pad; } SKey;
-static struct { SKey k; DState d; int valid; } s_scache[256];
+/* (1024 entries in pairs, by the key's hash: character select draws ~200 states a picture that the 256 entries of
+   one way each had lost again by the next picture, all of them worked out again every picture; IW_SCACHE_SMALL=1:
+   256 entries, one way, as before) */
+#define SCACHE_N 1024
+static struct { SKey k; DState d; uint64_t h; int valid; uint32_t used; } s_scache[SCACHE_N];
 unsigned g_gs_state_hits, g_gs_state_mru, g_gs_slot_memo;
+unsigned g_sc_conflict, g_sc_cold;   /* (PC, IW_TGEN_LOG) */
+#ifndef PLATFORM_VITA
+static void scache_check(int ctx, const DState *d) {
+    static int on = -1;
+    static unsigned n, bad;
+    if (on < 0) on = getenv("IW_SCACHE_CHECK") != NULL;
+    if (!on) return;
+    DState f;
+    state_for(ctx, &f);
+    f.tex = d->tex;   /* (looked up again by the caller) */
+    n++;
+    if (memcmp(&f, d, sizeof f) && bad++ < 20)
+        rt_log("scache check: a state found differs from its working out (prim %llx test %llx alpha %llx tex1 %llx clamp %llx)",
+               (unsigned long long)gGs.prim, (unsigned long long)gGs.test[ctx], (unsigned long long)gGs.alpha[ctx],
+               (unsigned long long)gGs.tex1[ctx], (unsigned long long)gGs.clamp[ctx]);
+    if (n % 500000 == 0) rt_log("scache check: %u states, %u different", n, bad);
+}
+#endif
 static void state_for_cached(int ctx, DState *d) {
     SKey k;
     memset(&k, 0, sizeof k);
@@ -762,6 +787,20 @@ static void state_for_cached(int ctx, DState *d) {
     k.tex0 = gGs.tex0[ctx]; k.tex1 = gGs.tex1[ctx]; k.clamp = gGs.clamp[ctx]; k.sc = gGs.scissor[ctx];
     k.texa = gGs.texa; k.fogcol = gGs.fogcol; k.ctx = (uint32_t)ctx; k.tgen = s_tgt_gen;
     k.mtbp = (uint32_t)g_movie_tbp; k.mw = (uint32_t)g_movie_w; k.mh = (uint32_t)g_movie_h;
+    /* (only the bits state_for reads: character select's sprites each come with their own region clamp (CLAMP's
+       MINU..MAXV, which the state does not use) and TEST's upper word holds whatever the game left there; each such
+       draw's state was worked out again, ~200 a picture. IW_SCACHE_FULLKEY=1: the whole registers, as before;
+       IW_SCACHE_CHECK=1 (PC): each state found worked out again and compared) */
+    static int fullkey = -1;
+    if (fullkey < 0) fullkey = getenv("IW_SCACHE_FULLKEY") != NULL;
+    if (!fullkey) {
+        k.test &= 0x7FFFFull;
+        k.alpha &= 0xFF000000FFull;
+        k.tex1 &= 0x60ull;
+        k.clamp &= 0xFull;
+        k.sc &= 0x07FF07FF07FF07FFull;
+        k.fogcol = (k.prim >> 5) & 1 ? k.fogcol & 0xFFFFFFull : 0;   /* (read only with FGE; its upper bits junk too) */
+    }
     static int off = -1;
     if (off < 0) off = getenv("IW_NO_SCACHE") != NULL;
     if (off) {
@@ -794,6 +833,9 @@ static void state_for_cached(int ctx, DState *d) {
             ord[0] = e;
         }
         *d = mru[e].d;
+#ifndef PLATFORM_VITA
+        scache_check(ctx, d);
+#endif
         g_gs_state_mru++;
         if (d->tex >= 0) {
             if (mru[e].useq == gGsUploadSeq && mru[e].sseq == s_slot_seq && mru[e].slot >= 0) {
@@ -826,15 +868,47 @@ static void state_for_cached(int ctx, DState *d) {
         g_gs_state_hits++;
         return;
     }
-    unsigned idx = (unsigned)(h >> 56);
-    int hit = s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0;
+    static int small = -1;
+    static uint32_t use_clock;
+    if (small < 0) small = getenv("IW_SCACHE_SMALL") != NULL;
+    unsigned idx;
+    int hit;
+    if (small) {
+        idx = (unsigned)(h >> 56);
+        hit = s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0;
+    } else {
+        unsigned i0 = (unsigned)(h >> 54) & (SCACHE_N - 2), i1 = i0 + 1;
+        if (s_scache[i0].valid && s_scache[i0].h == h && memcmp(&s_scache[i0].k, &k, sizeof k) == 0) idx = i0, hit = 1;
+        else if (s_scache[i1].valid && s_scache[i1].h == h && memcmp(&s_scache[i1].k, &k, sizeof k) == 0) idx = i1, hit = 1;
+        else {   /* (into the empty one, else the one used least lately) */
+            hit = 0;
+            idx = !s_scache[i0].valid ? i0 : !s_scache[i1].valid ? i1 : (int32_t)(s_scache[i0].used - s_scache[i1].used) <= 0 ? i0 : i1;
+        }
+        s_scache[idx].used = ++use_clock;
+    }
+#ifndef PLATFORM_VITA
+    if (!hit) { if (s_scache[idx].valid) g_sc_conflict++; else g_sc_cold++; }
+    {   /* (PC, IW_SCACHE_LOG=n: the n misses after the 20000th, their keys) */
+        static int lg = -1; static unsigned nm;
+        if (lg < 0) lg = getenv("IW_SCACHE_LOG") ? atoi(getenv("IW_SCACHE_LOG")) : 0;
+        if (lg && !hit && ++nm > 20000 && nm <= 20000u + (unsigned)lg)
+            rt_log("scache miss: prim %llx frame %llx zbuf %llx test %llx alpha %llx tex0 %llx tex1 %llx clamp %llx sc %llx texa %llx fog %llx ctx %u",
+                   (unsigned long long)k.prim, (unsigned long long)k.frame, (unsigned long long)k.zbuf, (unsigned long long)k.test,
+                   (unsigned long long)k.alpha, (unsigned long long)k.tex0, (unsigned long long)k.tex1, (unsigned long long)k.clamp,
+                   (unsigned long long)k.sc, (unsigned long long)k.texa, (unsigned long long)k.fogcol, k.ctx);
+    }
+#endif
     if (!hit) {
         state_for(ctx, d);   /* (its texture slot looked up in there) */
         s_scache[idx].k = k;
         s_scache[idx].d = *d;
+        s_scache[idx].h = h;
         s_scache[idx].valid = 1;
     } else {
         *d = s_scache[idx].d;
+#ifndef PLATFORM_VITA
+        scache_check(ctx, d);
+#endif
         if (d->tex >= 0) {   /* (the texture slot looked up again, its pages may have changed) */
             g_gs_where = GSW_TEX;
             d->tex = texture_slot(k.tex0, k.texa);
@@ -959,6 +1033,7 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
                 s_tgt[ti].drawn_h = dh;
                 gGsStateSerial++;   /* textures below the old extent may now come from the target */
                 s_tgt_gen++;
+                g_tgen_why[2]++;
             }
         }
         if (ti < 0 || before != gGsStateSerial) {
@@ -3613,6 +3688,20 @@ volatile uint64_t g_gs_wait_render_us;   /* the GS thread waiting for the render
 
 /* the end of a frame on the game thread: hand the list over (waiting for the previous one to be drawn) */
 void GsGpu_FrameEnd(void) {
+#ifndef PLATFORM_VITA
+    {   /* (PC, IW_TGEN_LOG=1: how often the targets' generation moves, and why) */
+        static int on = -1;
+        static uint32_t g0, n;
+        if (on < 0) on = getenv("IW_TGEN_LOG") != NULL;
+        if (on && ++n % 120 == 0) {
+            rt_log("targets: generation +%u in 120 lists (wider %u, new %u, taller %u); state table misses: %u over another state, %u empty",
+                   s_tgt_gen - g0, g_tgen_why[0], g_tgen_why[1], g_tgen_why[2], g_sc_conflict, g_sc_cold);
+            g_sc_conflict = g_sc_cold = 0;
+            memset(g_tgen_why, 0, sizeof g_tgen_why);
+            g0 = s_tgt_gen;
+        }
+    }
+#endif
     if (!s_ready)
         return;
     List *L = &s_lists[s_fill];
