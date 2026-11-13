@@ -122,6 +122,10 @@ profile host with them out (IW_PGO_GEN), and take the profile again.
   big references (2-20 KB of hle_skin's output with their own UNPACK / MSCNT codes between the strips, TTE NOPs), so
   the per-strip work is vif's decode inside one stream: a "strip at once" path keyed on the tags' codes never matched
   and was taken out again.
+- The clang PGO build's VU code checked under qemu (tools/vu/harness_clang.sh: the compiled programs and native loops
+  built by clang-18 with the profile, as 166c; tools/vu/harness.sh OUT=vuh-gcc the same by gcc): a dump of 2000 fight
+  calls (host IW_VU_NATIVE=0 IW_VU_REC_DUMP=file IW_VU_REC_DUMP_FRAME=9000; the dump now copies micro memory's pieces
+  in first), "native": 433 native batches against the compiled programs, none different, for both compilers.
 - Host A/B (scratchpad abshots.sh): menus the same to the pixel; fights with the decimation on diverge between runs
   (the AI: which steps are drawn changes what the game's random numbers are used for), so the picture check is with
   IW_DECIMATE=0 (ab162d).

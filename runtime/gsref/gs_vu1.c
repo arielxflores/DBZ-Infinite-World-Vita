@@ -461,6 +461,7 @@ static int rec_call(uint32_t pc) {
                 }
                 extern uint32_t g_frame_count;
                 if (df && g_frame_count >= skip && dc++ % (getenv("IW_VU_REC_DUMP_EVERY") ? atoi(getenv("IW_VU_REC_DUMP_EVERY")) : 53) == 0) {
+                    micro_sync();   /* (micro memory whole for the harness, which finds the programs by it) */
                     fwrite(&pc, 4, 1, df);
                     fwrite(&vu, sizeof vu, 1, df);
                     if (++dn == 2000) {
@@ -632,12 +633,17 @@ static inline uint64_t upmemo_bits(uint32_t lo, uint32_t hi) {
 static void upmemo_forget(uint32_t lo, uint32_t hi) {
     if (!(sUpMemoCover & upmemo_bits(lo, hi)))
         return;
+    /* (the entries left kept together: a fight's few from the game's image, not the menus' 64 slots, looked at) */
     uint64_t cover = 0;
+    uint32_t n = 0;
     for (uint32_t k = 0; k < sUpMemoN; k++) {
-        if (sUpMemo[k].lo < hi && lo < sUpMemo[k].hi)
-            sUpMemo[k].hi = sUpMemo[k].lo = 0;
+        if ((sUpMemo[k].lo < hi && lo < sUpMemo[k].hi) || sUpMemo[k].hi <= sUpMemo[k].lo)
+            continue;
+        sUpMemo[n++] = sUpMemo[k];
         cover |= upmemo_bits(sUpMemo[k].lo, sUpMemo[k].hi);
     }
+    sUpMemoN = n;
+    sUpMemoNext = 0;
     sUpMemoCover = cover;
 }
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
@@ -974,6 +980,19 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
         uint64_t t0 = rt_now_us();
         unpack_body(cmd, num, imm, data);
         sUnpackUs += (rt_now_us() - t0) * 64;
+        return;
+    }
+    if (cmd == 0x6C && vu.mode == 0 && vu.cl == vu.wl) {
+        /* (V4-32 to consecutive quadwords, nearly every unpack: unpack_body's own case, without its format checks) */
+        uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), cnt = num ? num : 256, pf = upld();
+        const uint8_t *src = (const uint8_t *)data;
+        for (uint32_t k = 0; k < cnt;) {
+            uint32_t at = (addr + k) & 0x3FF, run = 0x400 - at;
+            if (run > cnt - k)
+                run = cnt - k;
+            qcopy_pf(&vu.mem[at * 16], src + k * 16, run, pf);
+            k += run;
+        }
         return;
     }
     unpack_body(cmd, num, imm, data);
@@ -2459,6 +2478,37 @@ void GsVu1_Call(int addr) {
         envDump = getenv("BT3_VU_DUMP") ? atoi(getenv("BT3_VU_DUMP")) : -1;
         envCalls = getenv("BT3_VU_CALLS") != NULL;
     }
+    {   /* (a batch continuation whose program has a fast-path loop, the worker off: straight to it, as the way below
+           comes to it through nat_call, its checks once a batch less; one call in 64 still goes that way, timed;
+           IW_AB=vcall: the way below by turns) */
+        extern volatile uint32_t g_perf_vu1_calls, g_ab_mask2;
+        extern int g_vu_wk_mode;
+        extern volatile int g_vu_wk_active;
+        static int pcdbg = -1;
+        if (pcdbg < 0) {
+            pcdbg = 0;
+#ifdef IW_PC_DEBUG
+            pcdbg = getenv("IW_VU_NATIVE_CHECK") || getenv("IW_VU_POISON") || getenv("IW_VU_NATIVE_STATS") || getenv("IW_HFP_STATS");
+#endif
+        }
+        if (addr < 0 && envDump < 0 && !envCalls && sNatOn > 0 && sRecOn > 0 && !sRecDirty && g_vu_hfp > 0 && !pcdbg &&
+            (g_perf_vu1_calls & 63) && !(g_vu_wk_mode && g_vu_wk_active) && !(g_ab_mask2 & 262144u)) {
+            int i = sNatAt[vu.pc & 0x7FF];
+            if (i >= 0 && gVu1Native[i].hfn) {
+                uint32_t nv = vu.mem[(vu.top & 0x3FF) * 16 + 4] | (uint32_t)vu.mem[(vu.top & 0x3FF) * 16 + 5] << 8;
+                sVsCur = VSTAT_N - 1;
+                if (hfp_call(&gVu1Native[i])) {
+                    g_perf_vu1_calls++;
+                    sNatLast = i & 255;
+                    sNatPCalls[i & 255]++;
+                    sNatPVerts[i & 255] += nv;
+                    sNatCalls++;
+                    sVsCalls[VSTAT_N - 3]++;
+                    return;
+                }
+            }
+        }
+    }
     if (envDump >= 0 && (int)gGsFrame == envDump && sProgSize == 127) {
         static int shown;
         if (shown < 3 && addr < 0) {
@@ -2639,7 +2689,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }

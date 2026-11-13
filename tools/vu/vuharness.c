@@ -72,8 +72,11 @@ static void vs_summary(void) {
 int gs_dma_report_toggle(int toggle) { (void)toggle; return 0; }
 /* (the runtime's since: the VU worker off, no GPU arena, the skinning marks and the A/B switches absent) */
 volatile uint8_t g_draw_where;
-volatile uint32_t g_ab_mask;
+volatile uint32_t g_ab_mask, g_ab_mask2;
+void plat_ab_apply(uint32_t mask2) { (void)mask2; }
+int gs_ram_offset(const void *p, uint32_t n, uint32_t *off) { (void)p; (void)n; (void)off; return 0; }
 uint8_t *g_ram;
+int g_in_fight;
 uint16_t *g_skin_mark;
 volatile uint32_t g_skin_groups;
 int g_vu_wk_mode;
