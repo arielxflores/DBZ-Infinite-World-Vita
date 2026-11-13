@@ -30,6 +30,16 @@ Updated 2026-11-04, build 167.
   gs_dq_shadow_body's PC checks and logs are under IW_PC_DEBUG (the PC arena upload in a helper), prog_for's and
   target_region's ?: out of their platform blocks. Still different: the NEON copies and hashes (qcopy, qcopy_pf,
   bytes_equal, hash_blocks, qcopy_ahead), the Vita-only profiling and pacing, hfp_post (the VU worker, off).
+- The shadows' ground drawn again only where the shadow map reaches (shadow_cull): each shadow is the stage's ground
+  pieces drawn again whole (host: 58 draws a fight picture, their boxes 28 screens' worth), cut down to the patch
+  under the player by the alpha test only after the GPU has shaded every pixel (a discard). A triangle whose three
+  corners all project outside the map on the same side (s / q or t / q all under 0 or all over 1, q above 0) can
+  show none of the shadow (the map's edge is its clear), so its indices are left out before the list's indices go
+  to the GPU: host demo fight, ~660 of ~668 shadow triangles a picture left out (98.5%). Each vertex's place is
+  read once (twelve bytes from the arena, uncached on the Vita: one 16-byte NEON read). Host IW_TWICE=n,scull:
+  0 pixels different (bar lists that read the last picture or continue the last list's frame, where drawing twice
+  is no test). IW_SHADOW_CULL=0: not; IW_AB=scull by turns; the render line: "n of m shadow triangles left out".
+  With it the shadows' two passes (below) cost little.
 - The shadows' destination alpha test (date_mode 3, the draw loop's date3): the shadow is the ground drawn again
   with the shadow map projected on it, Cs * As + Cd * (1 - As), TEST 5c00d (DATE, DATM 1, ATE GREATER 0): only
   where the frame's alpha is 0x80 (the ground writes it), the shadow's own alpha (under 0x80) written where drawn,
@@ -62,14 +72,43 @@ Updated 2026-11-04, build 167.
   character select with the cursor going round, 420 s, merged: scratchpad pgorun.sh).
 - Queue for 167 (tools/vita/queue, iw-results/queue-ready): r167a 167c fight IW_AB=mip, r167b 167 (gcc) the same
   (gcc against clang PGO), r167c character select IW_AB=mdec, r167d / r167e psp2prof on the draw / game thread
-  (0x2 / 0x4, never 0xF), r167f fight IW_AB=date3, r167g fight IW_AB=hoist (the fights with IW_GPU_PROF=120: a GPU
-  sample every 120 lists), r167h fight with IW_GPU_PROF=300 IW_GPU_PROF_CHUNKS=12 ("gpu chunk" lines: a profiled
+  (0x2 / 0x4, never 0xF), r167f fight IW_AB=date3, r167g fight IW_AB=hoist, r167i fight IW_AB=scull (the fights with IW_GPU_PROF=120: a
+  GPU sample every 120 lists), r167h fight with IW_GPU_PROF=300 IW_GPU_PROF_CHUNKS=12 ("gpu chunk" lines: a profiled
   picture cut into ~12 scenes, each with its time and what its draws are: where the GPU's time goes; each cut adds
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
-## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
+## Next on the Vita (once the user says it is free; NOT before)
+
+Build 168 = 167 + the boot picture no longer drawn again by the GL after vitaGL's logo (it flickered back for a
+moment before the game's first picture; the user wants it as the BT3 port has it: IW_BOOT_GL=1 the old way). In
+iw-results: iw-vita-168.vpk (gcc, md5 81007d9a), iw-vita-168c.vpk (clang PGO, md5 165a7435). Queue files for what
+r167 did not get (queue-ready/, not the runner's queue; copies in tools/vita/queue): r168d / r168e psp2prof on the
+draw / game thread in a fight, r168g IW_AB=hoist, r168h GPU chunks, r168i IW_AB=scull. Move them into
+iw-results/queue only once the user says the Vita is free.
+
+## r167 (2026-11-04 evening): what the Vita said
+
+- Fights (Plains, the an85-style sequence): 167c 22.3 pictures a second (mip on) / 21.6 (off), 167 (gcc) 23.1 /
+  22.1 (r152a: 19-21); the draw thread 87-100% busy: still the limit. GPU per fight picture (IW_GPU_PROF=120):
+  27-30 ms median (11500 2 + 150 2 + 070 one scene 17-30 + 000 1.7 + screen 2.4), against r152a's 36-52 with the
+  frame in three scenes: hoisting, the scene plan and the shadow cull took ~25% off. The shadow cull on the Vita:
+  664 of 675 shadow triangles left out a picture. The render thread 21-23 ms a fight list.
+- IW_AB=mip: GPU +1-2 ms with mipmaps (29.8 / 28.9, 29.5 / 27.5), pictures the same: kept. IW_AB=date3 (r167f): GPU
+  27.0 on / 28.6 off, the same: the two shadow passes cost nothing measurable after the cull: kept.
+- gcc (167) against clang PGO (167c): the same to within noise (gcc a little ahead, its draw thread less busy):
+  PGO buys nothing measurable here; both kept being built.
+- Character select (r167c, IW_AB=mdec): 28-32 drawn a second (r152a: 17-20.5).
+- r167d / r167e (the profiles): the settings upload timed out right after the Wi-Fi profiler's launch (uploads.log
+  "Vita response timed out"), so the game ran with no settings (no pad sequence: the title and its demo) and the
+  profiles are not of a fight. iwtest.sh now tries the settings upload three times (session recover between);
+  iwtest.sh.bak167 the old one. r167d's profile anyway (the demo / menus, 59.5% busy): GsRef_Vif1 20.4% of the core
+  (a third of the draw thread: the VIF decode with the unpacks and the call path inlined into it), the native loops
+  (vh_*) ~20%, hfp_call 3, gs_stage_gif 2.7, ref_process 1.6, memmove 1.1, nat_call 1.1.
+- r167g: the Vita froze on the LiveArea (its music playing) after r167f's game had closed normally (log fetched, no
+  crash dump): the agent answered nothing ("an uncertain command is pending"), the game was never launched. r167h /
+  r167i not run (moved out of the queue).
 
 Builds 155-166 are in iw-results (iw-vita-155..166.vpk; 160c / 162c / 163c / 165c / 166c the clang PGO ThinLTO
 builds), none tested on the Vita yet. Queue files for 166 ready in iw-results/queue-ready/ (the runner does not look

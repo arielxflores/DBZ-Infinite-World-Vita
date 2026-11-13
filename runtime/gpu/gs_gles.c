@@ -3112,6 +3112,61 @@ static int hoist_segments(List *L, int apply) {
     return 1;
 }
 
+/* The shadows' ground drawn again only where the shadow map reaches (build 167): each player's shadow is the stage's
+   ground pieces drawn again with the shadow map projected on them (date_mode 3: now two passes), whole pieces, half
+   the screen each by their boxes (host: 58 such draws a fight picture, their boxes 28 screens), though the shadow
+   is a patch under the player: everything outside the map is cut away by the alpha test, after the GPU has shaded
+   it (a discard: no early rejection). A triangle whose three corners all project outside the map on the same side
+   (s / q or t / q all under 0 or all over 1, q above 0) can show none of it (the map's edge is clear: its clear's
+   alpha, the silhouette inside), so its indices are left out before the list's indices go to the GPU. Shadow draws
+   only (DATE, textured from a target, homogeneous, indexed). IW_SHADOW_CULL=0: not; IW_AB=scull: not by turns. */
+volatile uint32_t g_rt_scull_in, g_rt_scull_out;
+static void shadow_cull(List *L) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("IW_SHADOW_CULL") && atoi(getenv("IW_SHADOW_CULL")) == 0);
+    if (!on || (g_ab_mask2 & (1u << 22)))
+        return;
+    for (uint32_t i = 0; i < L->nop; i++) {
+        Op *o = &L->op[i];
+        if (o->kind != OP_DRAW || !o->hv || !o->indexed || !o->icount)
+            continue;
+        const DState *d = &L->st[o->state];
+        if (!d->date || d->tex > -2 || d->tex == TEX_MOVIE || !d->ate)
+            continue;
+        const HV *hv = o->hv == 1 && s_arena ? s_arena : L->hv;
+        uint32_t *ix = &L->ix[o->ifirst], n = o->icount, w = 0, nv = o->count;
+        /* each vertex's place against the map once (from the arena, uncached on the Vita: twelve bytes a vertex):
+           1 s / q under 0, 2 over 1, 4 t / q under 0, 8 over 1, 16 q not above 0 */
+        static uint8_t *oc;
+        static uint32_t occap;
+        if (occap < nv) { occap = nv + 256; oc = realloc(oc, occap); }
+        for (uint32_t k = 0; k < nv; k++) {
+            float st[4];
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            vst1q_f32(st, vld1q_f32(&hv[o->first + k].s));   /* (one 16-byte read of uncached memory, not three) */
+#else
+            memcpy(st, &hv[o->first + k].s, 12);
+#endif
+            if (!(st[2] > 0.0f)) { oc[k] = 16; continue; }
+            float u = st[0] / st[2], v = st[1] / st[2];
+            oc[k] = (uint8_t)((u < 0.0f) | (u > 1.0f) << 1 | (v < 0.0f) << 2 | (v > 1.0f) << 3);
+        }
+        for (uint32_t k = 0; k + 3 <= n; k += 3) {
+            uint32_t a = ix[k] - o->first, b = ix[k + 1] - o->first, c = ix[k + 2] - o->first;
+            if (a < nv && b < nv && c < nv) {
+                uint32_t and = oc[a] & oc[b] & oc[c], any = (oc[a] | oc[b] | oc[c]) & 16;
+                if ((and & 15) && !any)
+                    continue;
+            }
+            if (w != k) { ix[w] = ix[k]; ix[w + 1] = ix[k + 1]; ix[w + 2] = ix[k + 2]; }
+            w += 3;
+        }
+        g_rt_scull_in += n / 3;
+        g_rt_scull_out += (n - w) / 3;
+        o->icount = w;
+    }
+}
+
 static int noop_draw(const List *L, uint32_t i) {
     static int on = -1;
     if (on < 0)
@@ -3228,7 +3283,7 @@ static int twice_check(List *L) {
         char w[32] = "";
         every = 0;
         if (getenv("IW_TWICE")) sscanf(getenv("IW_TWICE"), "%d,%31s", &every, w);
-        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : 0;
+        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : !strcmp(w, "scull") ? 5 : 0;
         if (!what) every = 0;
         dir = getenv("IW_TWICE_DIR");
     }
@@ -3242,7 +3297,7 @@ static int twice_check(List *L) {
     uint32_t fbps[2] = {0x070, L->disp_fbp};
     static uint8_t *px[2][2];
     int w = rsx(512), h = rsy(448);
-    uint32_t ab0 = g_ab_mask2, bit = what == 1 ? 1u << 21 : what == 2 ? 1u << 20 : what == 3 ? 1u << 19 : 0;
+    uint32_t ab0 = g_ab_mask2, bit = what == 1 ? 1u << 21 : what == 2 ? 1u << 20 : what == 3 ? 1u << 19 : what == 5 ? 1u << 22 : 0;
     for (int pass = 0; pass < 2; pass++) {
         s_twice_off = pass == 0 ? what : 0;
         g_ab_mask2 = pass == 0 ? ab0 | bit : ab0;
@@ -3272,7 +3327,7 @@ static int twice_check(List *L) {
         }
         if (npx && k == 0) { differ++; seg_log(L); }
         rt_log("twice: list %u, target %03x: %u pixels differ (%u values, largest %u) with %s; %u checked, %u differing", s_rframe, fbps[k], npx, nd,
-               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : "sharp", checked, differ);
+               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : what == 5 ? "scull" : "sharp", checked, differ);
         static int from = -1, maxpx;
         if (from < 0) {
             from = getenv("IW_TWICE_FROM") ? atoi(getenv("IW_TWICE_FROM")) : 0;
@@ -3313,6 +3368,7 @@ static void draw_list(List *L) {
     s_area_in = area_every() > 0 && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi;   /* (the clock moves on while
                                                                                                          a long list is drawn) */
     hoist_segments(L, 1);
+    shadow_cull(L);
 #ifdef IW_PC_DEBUG   /* (PC debugging: not in the profile's build, so that draw_list has the Vita's shape) */
     {   /* IW_TGT_DUMP=fbp,step[,dir] (PC): that target's pixels as the lists before left them, once, at the first list
            from that logic step on (RGBA as a PAM; GL rows bottom up) */
@@ -3989,13 +4045,22 @@ static void present(List *L) {
     plat_gl_present(s_screen_w, s_screen_h);
 }
 
-/* (the Vita) the boot picture (plat_vita.c) on the screen until the game's first picture: drawn as soon as the GL
-   has the screen and at each showing before that picture; let go once it is up */
+/* (the Vita) the boot picture (plat_vita.c) is shown from the start, before vitaGL's own logo; once the GL has the
+   screen it is not drawn again (build 168: it came back for a moment between vitaGL's logo and the game's first
+   picture, a flicker; as the Tenkaichi 3 port has it, the screen stays dark until the game's first picture).
+   IW_BOOT_GL=1: drawn again by the GL until that picture, as before. */
 static GLuint s_boot_tex;
 static int s_boot_gone;
+static void boot_gone(void);
 static void boot_draw(void) {
 #ifdef PLATFORM_VITA
     extern const uint32_t *plat_boot_image(void);
+    static int again = -1;
+    if (again < 0) again = getenv("IW_BOOT_GL") && atoi(getenv("IW_BOOT_GL")) != 0;
+    if (!again) {
+        boot_gone();   /* (its memory let go) */
+        return;
+    }
     if (s_boot_gone || !s_blit_prog)
         return;
     if (!s_boot_tex) {
