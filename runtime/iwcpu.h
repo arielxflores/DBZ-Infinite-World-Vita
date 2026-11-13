@@ -157,6 +157,78 @@ static inline void SDR(uint8_t *m, uint32_t a, uint64_t rt) {
     SD(m, a & ~7u, (d & mask) | (rt << sh));
 }
 
+/* ------------------------------------------------------------------------------------------------ VU0 macro mode, four lanes at once */
+/* The recompiled COP2 arithmetic works on whole registers: NEON on the Vita (explicit intrinsics: the files are
+   built without -funsafe-math-optimizations, so GCC would not use NEON for vector arithmetic by itself; NEON
+   flushes denormals like the VU), GCC vectors elsewhere (the same IEEE operations lane by lane as scalar code). */
+#if defined(IW_NEON)
+typedef float32x4_t VV;
+typedef uint32x4_t VM;
+#define VLD(p) vld1q_f32((const float *)(p))
+#define VST(p, v) vst1q_f32((float *)(p), (v))
+#define VHALF_(b, n) ((n) < 2 ? vget_low_f32(b) : vget_high_f32(b))
+#define VBC(b, n) vdupq_lane_f32(VHALF_(b, n), (n) & 1)
+#define VSPL(x) vdupq_n_f32(x)
+#define VADD(a, b) vaddq_f32((a), (b))
+#define VSUB(a, b) vsubq_f32((a), (b))
+#define VMUL(a, b) vmulq_f32((a), (b))
+#define VMADD(acc, a, b) vmlaq_f32((acc), (a), (b))
+#define VMSUB(acc, a, b) vmlsq_f32((acc), (a), (b))
+#define VMULB(a, b, n) vmulq_lane_f32((a), VHALF_(b, n), (n) & 1)
+#define VMADDB(acc, a, b, n) vmlaq_lane_f32((acc), (a), VHALF_(b, n), (n) & 1)
+#define VMSUBB(acc, a, b, n) vmlsq_lane_f32((acc), (a), VHALF_(b, n), (n) & 1)
+#define VMULS(a, x) vmulq_n_f32((a), (x))
+#define VMADDS(acc, a, x) vmlaq_n_f32((acc), (a), (x))
+#define VMSUBS(acc, a, x) vmlsq_n_f32((acc), (a), (x))
+#define VMAX(a, b) vmaxq_f32((a), (b))
+#define VMIN(a, b) vminq_f32((a), (b))
+#define VABS(a) vabsq_f32(a)
+#define VMR32(a) vextq_f32((a), (a), 1)
+#define VSEL(m, a, b) vbslq_f32((m), (a), (b))
+#define VMASK(x, y, z, w) ((VM){(x) ? ~0u : 0u, (y) ? ~0u : 0u, (z) ? ~0u : 0u, (w) ? ~0u : 0u})
+#define VITOF0(a) vcvtq_f32_s32(vreinterpretq_s32_f32(a))
+#define VITOF(a, n) vcvtq_n_f32_s32(vreinterpretq_s32_f32(a), n)
+#define VFTOI0(a) vreinterpretq_f32_s32(vcvtq_s32_f32(a))
+#define VFTOI(a, n) vreinterpretq_f32_s32(vcvtq_n_s32_f32((a), n))
+#define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
+#else
+typedef float VV __attribute__((vector_size(16)));
+typedef uint32_t VM __attribute__((vector_size(16)));
+static inline VV VLD(const void *p) { VV v; memcpy(&v, p, 16); return v; }
+static inline void VST(void *p, VV v) { memcpy(p, &v, 16); }
+#define VBC(b, n) __builtin_shuffle((b), (VM){n, n, n, n})
+#define VSPL(x) ((VV){(x), (x), (x), (x)})
+#define VADD(a, b) ((a) + (b))
+#define VSUB(a, b) ((a) - (b))
+#define VMUL(a, b) ((a) * (b))
+#define VMADD(acc, a, b) ((acc) + (a) * (b))
+#define VMSUB(acc, a, b) ((acc) - (a) * (b))
+#define VMULB(a, b, n) ((a) * VBC(b, n))
+#define VMADDB(acc, a, b, n) ((acc) + (a) * VBC(b, n))
+#define VMSUBB(acc, a, b, n) ((acc) - (a) * VBC(b, n))
+#define VMULS(a, x) ((a) * VSPL(x))
+#define VMADDS(acc, a, x) ((acc) + (a) * VSPL(x))
+#define VMSUBS(acc, a, x) ((acc) - (a) * VSPL(x))
+static inline VV VMAX(VV a, VV b) { VM m = (VM)(a > b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
+static inline VV VMIN(VV a, VV b) { VM m = (VM)(a < b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
+static inline VV VABS(VV a) { return (VV)((VM)a & 0x7FFFFFFFu); }
+#define VMR32(a) __builtin_shuffle((a), (VM){1, 2, 3, 0})
+#define VSEL(m, a, b) ((VV)(((VM)(a) & (m)) | ((VM)(b) & ~(m))))
+#define VMASK(x, y, z, w) ((VM){(x) ? ~0u : 0u, (y) ? ~0u : 0u, (z) ? ~0u : 0u, (w) ? ~0u : 0u})
+typedef int32_t VI_ __attribute__((vector_size(16)));
+#define VITOF0(a) (__builtin_convertvector((VI_)(a), VV))
+#define VITOF(a, n) (__builtin_convertvector((VI_)(a), VV) * (1.0f / (float)(1 << (n))))
+static inline uint32_t CVTWS(float f);
+static inline VV VFTOI_(VV a, float k) {
+    VM r;
+    for (int i = 0; i < 4; i++) r[i] = CVTWS(a[i] * k);
+    return (VV)r;
+}
+#define VFTOI0(a) VFTOI_((a), 1.0f)
+#define VFTOI(a, n) VFTOI_((a), (float)(1 << (n)))
+#define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
+#endif
+
 /* ------------------------------------------------------------------------------------------------ helpers */
 
 #define SX(x) ((uint32_t)((int32_t)(x) >> 31))          /* the high word of a sign-extended 32-bit value */

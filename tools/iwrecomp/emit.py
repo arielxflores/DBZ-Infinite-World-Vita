@@ -754,36 +754,33 @@ class Emitter:
         def VF(r, n):
             return 'c->vf[%d].f[%d]' % (r, n)
 
+        def vstore(dst, val):
+            """a whole-register result into dst, the fields dest names (four lanes at once, iwcpu.h)"""
+            if dest == 15:
+                return 'VST(&%s, %s);' % (dst, val)
+            return 'VST(&%s, VSEL(VMASK(%d, %d, %d, %d), %s, VLD(&%s)));' % (
+                dst, (dest >> 3) & 1, (dest >> 2) & 1, (dest >> 1) & 1, dest & 1, val, dst)
+
         def bcast(name):
             return 'xyzw'.index(name[-1])
 
         base = o
         # accumulate forms write ACC
         if o in ('vmove', 'vmr32', 'vabs'):
-            if ft == 0:
+            if ft == 0 or dest == 0:
                 return
-            e('{ Q t_ = c->vf[%d];' % fs)
-            for n in comps:
-                if o == 'vmove':
-                    e('  c->vf[%d].f[%d] = t_.f[%d];' % (ft, n, n))
-                elif o == 'vmr32':
-                    e('  c->vf[%d].f[%d] = t_.f[%d];' % (ft, n, (n + 1) & 3))
-                else:
-                    e('  c->vf[%d].f[%d] = fabsf(t_.f[%d]);' % (ft, n, n))
-            e('}')
+            val = {'vmove': 't_', 'vmr32': 'VMR32(t_)', 'vabs': 'VABS(t_)'}[o]
+            e('{ VV t_ = VLD(&c->vf[%d]); %s }' % (fs, vstore('c->vf[%d]' % ft, val)))
             return
         if o.startswith('vitof') or o.startswith('vftoi'):
-            if ft == 0:
+            if ft == 0 or dest == 0:
                 return
             sh = int(o[5:])
-            scale = float(1 << sh)
-            e('{ Q t_ = c->vf[%d];' % fs)
-            for n in comps:
-                if o.startswith('vitof'):
-                    e('  c->vf[%d].f[%d] = (float)t_.sw[%d] * (1.0f / %.1ff);' % (ft, n, n, scale))
-                else:
-                    e('  c->vf[%d].w[%d] = CVTWS(t_.f[%d] * %.1ff);' % (ft, n, n, scale))
-            e('}')
+            if o.startswith('vitof'):
+                val = 'VITOF0(t_)' if sh == 0 else 'VITOF(t_, %d)' % sh
+            else:
+                val = 'VFTOI0(t_)' if sh == 0 else 'VFTOI(t_, %d)' % sh
+            e('{ VV t_ = VLD(&c->vf[%d]); %s }' % (fs, vstore('c->vf[%d]' % ft, val)))
             return
         if o in ('vdiv', 'vsqrt', 'vrsqrt'):
             fsf = (w >> 21) & 3
@@ -820,16 +817,14 @@ class Emitter:
         # arithmetic: vadd / vsub / vmul / vmadd / vmsub / vmax / vmini (+ bc / q / i) and their -a forms
         name = o[1:]
         if o == 'vopmula':
-            e('{ Q s_ = c->vf[%d], t_ = c->vf[%d];' % (fs, ft))
-            e('  c->vacc.f[0] = s_.f[1] * t_.f[2]; c->vacc.f[1] = s_.f[2] * t_.f[0]; c->vacc.f[2] = s_.f[0] * t_.f[1]; }')
+            e('{ VV s_ = VLD(&c->vf[%d]), t_ = VLD(&c->vf[%d]);' % (fs, ft))
+            e('  VST(&c->vacc, VSEL(VMASK(1, 1, 1, 0), VMUL(VSH(s_, 1, 2, 0, 3), VSH(t_, 2, 0, 1, 3)), VLD(&c->vacc))); }')
             return
         if o == 'vopmsub':
             if fd == 0:
                 return
-            e('{ Q s_ = c->vf[%d], t_ = c->vf[%d];' % (fs, ft))
-            e('  c->vf[%d].f[0] = c->vacc.f[0] - s_.f[1] * t_.f[2];' % fd)
-            e('  c->vf[%d].f[1] = c->vacc.f[1] - s_.f[2] * t_.f[0];' % fd)
-            e('  c->vf[%d].f[2] = c->vacc.f[2] - s_.f[0] * t_.f[1]; }' % fd)
+            e('{ VV s_ = VLD(&c->vf[%d]), t_ = VLD(&c->vf[%d]);' % (fs, ft))
+            e('  VST(&c->vf[%d], VSEL(VMASK(1, 1, 1, 0), VMSUB(VLD(&c->vacc), VSH(s_, 1, 2, 0, 3), VSH(t_, 2, 0, 1, 3)), VLD(&c->vf[%d]))); }' % (fd, fd))
             return
         kind = rest = None
         acc_out = False
@@ -843,42 +838,34 @@ class Emitter:
         if kind is None:
             self.unimpl(i, out)
             return
-        if rest == '':
-            second = lambda n: 't_.f[%d]' % n
-        elif rest in ('x', 'y', 'z', 'w'):
-            b = 'xyzw'.index(rest)
-            second = lambda n, b=b: 't_.f[%d]' % b
-        elif rest == 'q':
-            second = lambda n: 'c->vq'
-        elif rest == 'i':
-            second = lambda n: 'c->vI'
-        else:
+        if rest not in ('', 'x', 'y', 'z', 'w', 'q', 'i'):
             self.unimpl(i, out)
             return
         dst = 'c->vacc' if acc_out else 'c->vf[%d]' % fd
-        if not acc_out and fd == 0:
+        if (not acc_out and fd == 0) or dest == 0:
             return
-        e('{ Q s_ = c->vf[%d], t_ = c->vf[%d], a_ = c->vacc;' % (fs, ft))
-        e('  (void)t_; (void)a_;')
-        for n in comps:
-            sv = 's_.f[%d]' % n
-            tv = second(n)
-            if kind == 'add':
-                ex = '%s + %s' % (sv, tv)
-            elif kind == 'sub':
-                ex = '%s - %s' % (sv, tv)
-            elif kind == 'mul':
-                ex = '%s * %s' % (sv, tv)
-            elif kind == 'madd':
-                ex = 'a_.f[%d] + %s * %s' % (n, sv, tv)
-            elif kind == 'msub':
-                ex = 'a_.f[%d] - %s * %s' % (n, sv, tv)
-            elif kind == 'max':
-                ex = 'FMAX(%s, %s)' % (sv, tv)
-            elif kind == 'mini':
-                ex = 'FMIN(%s, %s)' % (sv, tv)
-            e('  %s.f[%d] = %s;' % (dst, n, ex))
-        e('}')
+        # the whole register at once (iwcpu.h: NEON on the Vita); the second operand a register, one of its fields
+        # (bc), Q or I
+        if rest == '':
+            T = 't_'
+            ex = {'add': 'VADD(s_, t_)', 'sub': 'VSUB(s_, t_)', 'mul': 'VMUL(s_, t_)', 'madd': 'VMADD(a_, s_, t_)',
+                  'msub': 'VMSUB(a_, s_, t_)', 'max': 'VMAX(s_, t_)', 'mini': 'VMIN(s_, t_)'}[kind]
+        elif rest in ('x', 'y', 'z', 'w'):
+            b = 'xyzw'.index(rest)
+            ex = {'add': 'VADD(s_, VBC(t_, %d))', 'sub': 'VSUB(s_, VBC(t_, %d))', 'mul': 'VMULB(s_, t_, %d)',
+                  'madd': 'VMADDB(a_, s_, t_, %d)', 'msub': 'VMSUBB(a_, s_, t_, %d)', 'max': 'VMAX(s_, VBC(t_, %d))',
+                  'mini': 'VMIN(s_, VBC(t_, %d))'}[kind] % b
+        else:
+            x = 'c->vq' if rest == 'q' else 'c->vI'
+            ex = {'add': 'VADD(s_, VSPL(%s))', 'sub': 'VSUB(s_, VSPL(%s))', 'mul': 'VMULS(s_, %s)',
+                  'madd': 'VMADDS(a_, s_, %s)', 'msub': 'VMSUBS(a_, s_, %s)', 'max': 'VMAX(s_, VSPL(%s))',
+                  'mini': 'VMIN(s_, VSPL(%s))'}[kind] % x
+        loads = ['s_ = VLD(&c->vf[%d])' % fs]
+        if 't_' in ex:
+            loads.append('t_ = VLD(&c->vf[%d])' % ft)
+        if 'a_' in ex:
+            loads.append('a_ = VLD(&c->vacc)')
+        e('{ VV %s; %s }' % (', '.join(loads), vstore(dst, ex)))
 
     # -- one function ------------------------------------------------------------------------------------------
     def cfg(self, fn, record=False):

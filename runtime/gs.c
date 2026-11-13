@@ -227,17 +227,71 @@ static void ring_done(Ring *r, const QHead *h, int frame) {
 /* ---- the draw thread: the game's thread queues the GS work (copies of the VIF1 / GIF data, frame ends) and
    goes on; the draw thread runs the VIF and the VU1 programs, and hands the GS's packets to the GS thread.
    Cores (plat_vita.c, after Grarak's MH3 port): render 0, draw 1, the game 2, the GS and the rest 3. ---- */
-enum { Q_VIF1 = 1, Q_GIF, Q_FRAME };
+enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE };
 static Ring s_dq;
+volatile uint64_t g_perf_queued_bytes;
 #define FRAMES_AHEAD 2                     /* frames the game may queue ahead of the draw thread */
 
 static void gs_stage_frame(int skipped);
 static void frame_skip_decide(void);
 extern int gsSkipFrame, gVuSkipFrame;
+/* ---- DMA without copies: the VIF1 / GIF channels' data in main memory is handed to the draw thread by where it
+   is, and the channel stays busy (STR) until the draw thread has had all of it, as on the PS2 where the game may
+   not touch a transfer's data before it ends. Off by default (IW_DMA_COPY=0 turns it on): the game waits for each
+   of its transfers (eight or so a frame), so the game's thread would wait for the draw thread's VU1 work chain by
+   chain instead of running a frame ahead. IW_DMA_CHECK=1 (PC): each reference also carries a checksum of the
+   data, checked when the draw thread gets to it (with IW_DMA_EARLY=1, transfers that end at once as with copies:
+   the game rewrites a tenth of its packets right after, so references need the real ends). ---- */
+static int s_dma_zc = -1, s_dma_check, s_dma_early, s_dma_ch = -1, s_dma_refs;
+static uint32_t s_dma_outstanding[3];
+volatile uint64_t g_dma_zc_bytes;
+void dma_end_signal(int ch, int str_off);
+typedef struct DmaRef { uint32_t off, bytes, sum, pad; } DmaRef;
+int g_dma_tag_id = -1;
+static uint64_t s_chk_bytes[8][2];   /* IW_DMA_CHECK: bytes by tag id, unchanged / changed */
+static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        h = (h ^ w) * 16777619u;
+    }
+    return h;
+}
+static void ref_dma_data(uint32_t kind, const DmaRef *r) {
+    const uint8_t *p = g_ram + r->off;
+    if (s_dma_check) {
+        int changed = dma_sum(p, r->bytes) != r->sum;
+        s_chk_bytes[r->pad & 7][changed] += r->bytes;
+        static unsigned n;
+        if (n++ % 20000 == 0) {
+            static const char *nm[8] = {"refe", "cnt", "next", "ref", "refs", "call", "ret", "end"};
+            char b[512];
+            int k = 0;
+            for (int i = 0; i < 8; i++)
+                k += snprintf(b + k, sizeof b - k, " %s %llu/%llu KB", nm[i], (unsigned long long)(s_chk_bytes[i][1] >> 10),
+                              (unsigned long long)((s_chk_bytes[i][0] + s_chk_bytes[i][1]) >> 10));
+            rt_log("DMA check: changed / all by tag:%s", b);
+        }
+    }
+    if (kind == Q_VIF1REF)
+        GsRef_Vif1((const uint32_t *)p, r->bytes / 4);
+    else
+        GsRef_Gif(p, r->bytes / 16);
+}
+
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
     case Q_GIF: GsRef_Gif(p, bytes / 16); break;
+    case Q_VIF1REF: case Q_GIFREF: ref_dma_data(kind, (const DmaRef *)p); break;
+    case Q_DMADONE: {
+        /* each transfer's end is signalled (D_STAT, the interrupts); STR goes off when none is left */
+        uint32_t ch = *(const uint32_t *)p;
+        int last = __atomic_sub_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST) == 0;
+        dma_end_signal((int)ch, last);
+        break;
+    }
     case Q_FRAME: memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
     }
 }
@@ -263,6 +317,7 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     }
     uint8_t *d = ring_reserve(&s_dq, kind, bytes);
     g_perf_where = PERF_GS;
+    g_perf_queued_bytes += bytes;
     ((QHead *)d - 1)->frame = g_frame_count;
     memcpy(d, data, bytes);
     ring_commit(&s_dq);
@@ -299,12 +354,50 @@ static void ref_frame_check(void) {
         s_ref_drawn = 0;
     }
 }
+/* data of the channel being kicked, in main memory and big enough to be worth it: a reference (1), else 0 */
+static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
+    const uint8_t *p = (const uint8_t *)data;
+    if (!g_gs_threaded || s_dma_zc <= 0 || bytes < 64 || p < g_ram || p + bytes > g_ram + IW_RAM_SIZE)
+        return 0;
+    DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7};
+    enqueue(kind, &r, sizeof r);
+    s_dma_refs++;
+    g_dma_zc_bytes += bytes;
+    return 1;
+}
 int gs_ref_vif1(const uint32_t *w, uint32_t n) {
     if (!s_ref)
         return 0;
     ref_frame_check();
     s_ref_drawn = 1;
+    if (s_dma_ch == 1 && dma_ref(Q_VIF1REF, w, n * 4))
+        return 1;
     ref_submit(Q_VIF1, w, n * 4);
+    return 1;
+}
+
+/* hw.c's dma_kick of channel 1 (VIF1) or 2 (GIF): before, and after (1: the draw thread will end the transfer) */
+void gs_dma_begin(int ch) {
+    if (s_dma_zc < 0) {
+        const char *e = getenv("IW_DMA_COPY");
+        s_dma_zc = e && atoi(e) == 0;   /* (copies by default: the game waits for each transfer, so references
+                                          make it wait for the draw thread's VU1 work, chain by chain) */
+        e = getenv("IW_DMA_CHECK");
+        s_dma_check = e && atoi(e) != 0;
+        e = getenv("IW_DMA_EARLY");   /* (testing) references, but the transfer ends at once as with copies */
+        s_dma_early = e && atoi(e) != 0;
+        rt_log("DMA: the VIF1 / GIF channels' data %s", s_dma_zc ? "passed by reference (the channel busy until the draw thread has it)" : "copied");
+    }
+    s_dma_ch = ch;
+    s_dma_refs = 0;
+}
+int gs_dma_end(int ch) {
+    s_dma_ch = -1;
+    if (s_dma_refs == 0 || s_dma_early)
+        return 0;
+    __atomic_add_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST);
+    uint32_t c = (uint32_t)ch;
+    enqueue(Q_DMADONE, &c, 4);
     return 1;
 }
 
@@ -413,6 +506,8 @@ static void frame_skip_decide(void) {
         g_perf_skipped++;
 }
 #else
+void gs_dma_begin(int ch) { (void)ch; }
+int gs_dma_end(int ch) { (void)ch; return 0; }
 int gs_ref_vif1(const uint32_t *w, uint32_t n) { (void)w; (void)n; return 0; }
 static void gs_drain(void) {}
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }
@@ -447,7 +542,8 @@ void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path) {
     if (s_ref) {
         ref_frame_check();
         s_ref_drawn = 1;
-        ref_submit(Q_GIF, data, qwc * 16);
+        if (!(s_dma_ch == 2 && path == 3 && dma_ref(Q_GIFREF, data, qwc * 16)))
+            ref_submit(Q_GIF, data, qwc * 16);
     }
 #endif
     uint32_t i = 0;

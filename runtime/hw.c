@@ -112,6 +112,10 @@ void dma_kick(int ch) {
         return;
     }
     s_dma_depth++;
+    void gs_dma_begin(int ch);
+    int gs_dma_end(int ch);
+    if (ch == 1 || ch == 2)
+        gs_dma_begin(ch);
     if (ch == 8) {   /* from scratchpad: normal mode */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
         uint32_t madr = REG(base + D_MADR);
@@ -206,6 +210,17 @@ void dma_kick(int ch) {
             }
             if (tqwc) {
                 const uint8_t *p = dma_ptr(data_addr, tqwc);
+                {
+                    extern volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
+                    if (ch == 1 || ch == 2) {
+                        if (id == 0 || id == 3 || id == 4) g_dma_ref_bytes += tqwc * 16;
+                        else g_dma_inline_bytes += tqwc * 16;
+                    }
+                }
+                {
+                    extern int g_dma_tag_id;
+                    g_dma_tag_id = (int)id;
+                }
                 if (p)
                     dma_to(ch, p, tqwc);
                 else
@@ -222,11 +237,25 @@ void dma_kick(int ch) {
     } else {
         rt_log_once("dmamode", "DMA %d: mode %u not handled", ch, mode);
     }
-    REG(base + D_CHCR) = chcr & ~0x100u;   /* done */
     s_dma_depth--;
+    if ((ch == 1 || ch == 2) && gs_dma_end(ch))
+        return;   /* the draw thread ends it (dma_done) when it has had the data, which is still where it was */
+    REG(base + D_CHCR) = chcr & ~0x100u;   /* done */
     /* D_STAT channel bit; the DMAC interrupt (INTC line 1) when unmasked */
     uint32_t stat = REG(0x1000E010) | (1u << ch);
     REG(0x1000E010) = stat;
+    if (stat & (1u << (ch + 16)))
+        kernel_raise_intc(1);
+    kernel_raise_dmac(ch);
+}
+
+/* a transfer handed to the draw thread by reference ended (gs.c): D_STAT, the interrupts; STR off once the
+   last of the channel's transfers is done */
+void dma_end_signal(int ch, int str_off) {
+    uint32_t base = s_dma_base[ch];
+    if (str_off)
+        __atomic_and_fetch(&REG(base + D_CHCR), ~0x100u, __ATOMIC_SEQ_CST);
+    uint32_t stat = __atomic_or_fetch(&REG(0x1000E010), 1u << ch, __ATOMIC_SEQ_CST);
     if (stat & (1u << (ch + 16)))
         kernel_raise_intc(1);
     kernel_raise_dmac(ch);

@@ -119,7 +119,7 @@ static int rec_call(uint32_t pc) {
                     }
                 }
                 extern uint32_t g_frame_count;
-                if (df && g_frame_count >= skip && dc++ % 53 == 0) {
+                if (df && g_frame_count >= skip && dc++ % (getenv("IW_VU_REC_DUMP_EVERY") ? atoi(getenv("IW_VU_REC_DUMP_EVERY")) : 53) == 0) {
                     fwrite(&pc, 4, 1, df);
                     fwrite(&vu, sizeof vu, 1, df);
                     if (++dn == 2000) {

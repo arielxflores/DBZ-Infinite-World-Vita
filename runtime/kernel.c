@@ -307,6 +307,7 @@ void kernel_vblank(int start) {
 volatile int g_perf_where;
 volatile uint32_t g_perf_pictures, g_perf_lists;
 volatile uint64_t g_perf_render_us, g_perf_vu1_us, g_perf_draw_us, g_perf_kick_us;
+volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
 volatile uint32_t g_perf_vu1_calls, g_perf_draws, g_perf_verts, g_perf_states;
 
 /* IW_PROFILE=1 (host builds, where the code records the address of each call it makes): where the game's code
@@ -369,7 +370,8 @@ static void prof_sample(void) {
 /* every 5 seconds: what the EE thread did (sampled each time the timer thread wakes) and what the GPU side did */
 static void perf_sample(void) {
     static uint32_t n[PERF_N + 1], vbl0, pic0, lists0;
-    static uint64_t t0, r0, vu0, d0, ku0, g0;
+    static uint64_t t0, r0, vu0, d0, ku0, g0, qb0, rb0, ib0;
+    extern volatile uint64_t g_perf_queued_bytes;
     extern volatile uint64_t g_perf_gs_us;
     static uint32_t vc0, sk0, dr0, st0, ve0;
     extern volatile uint32_t g_perf_skipped;
@@ -399,9 +401,11 @@ static void perf_sample(void) {
     extern unsigned gGsUploadsDeferred, gGsUploadsMaterialized;
     static unsigned de0, ma0;
     static unsigned dec0, hit0, us0, uw0;
-    rt_log("perf: %.1f vblanks/s, %.1f pictures/s (%.1f skipped), %.1f lists/s | EE thread: game %u%%, GS %u%%, VU1 %u%% (%.1f ms per picture, %.1f of it GS kicks, %.0f calls per picture), waiting for the GPU %u%%, idle %u%% | draw thread busy %u%% | gs thread busy %u%% | render thread busy %u%% (%.0f draws, %.0f states, %.1fk vertices per list) | textures decoded %.0f/s (%.0f reused, %.0f known by upload, %.0f by memory) | uploads %.0f/s, %.0f KB per picture (%.0f deferred, %.0f of those written later)",
+    rt_log("perf: %.1f vblanks/s, %.1f pictures/s (%.1f skipped), %.1f lists/s | EE thread: game %u%%, GS %u%% (%.0f KB queued per picture: %.0f by reference, %.0f in the lists), VU1 %u%% (%.1f ms per picture, %.1f of it GS kicks, %.0f calls per picture), waiting for the GPU %u%%, idle %u%% | draw thread busy %u%% | gs thread busy %u%% | render thread busy %u%% (%.0f draws, %.0f states, %.1fk vertices per list) | textures decoded %.0f/s (%.0f reused, %.0f known by upload, %.0f by memory) | uploads %.0f/s, %.0f KB per picture (%.0f deferred, %.0f of those written later)",
            (g_frame_count - vbl0) / s, pics, (g_perf_skipped - sk0) / s, (g_perf_lists - lists0) / s,
-           n[PERF_GAME] * 100 / tot, n[PERF_GS] * 100 / tot, n[PERF_VU1] * 100 / tot,
+           n[PERF_GAME] * 100 / tot, n[PERF_GS] * 100 / tot, pics > 0 ? (double)(g_perf_queued_bytes - qb0) / 1024.0 / s / pics : 0.0,
+           pics > 0 ? (double)(g_dma_ref_bytes - rb0) / 1024.0 / s / pics : 0.0, pics > 0 ? (double)(g_dma_inline_bytes - ib0) / 1024.0 / s / pics : 0.0,
+           n[PERF_VU1] * 100 / tot,
            pics > 0 ? (double)(g_perf_vu1_us - vu0) / 1000.0 / s / pics : 0.0,
            pics > 0 ? (double)(g_perf_kick_us - ku0) / 1000.0 / s / pics : 0.0,
            pics > 0 ? (double)(g_perf_vu1_calls - vc0) / s / pics : 0.0, n[PERF_GPUWAIT] * 100 / tot,
@@ -430,6 +434,9 @@ static void perf_sample(void) {
     vu0 = g_perf_vu1_us;
     ku0 = g_perf_kick_us;
     sk0 = g_perf_skipped;
+    qb0 = g_perf_queued_bytes;
+    rb0 = g_dma_ref_bytes;
+    ib0 = g_dma_inline_bytes;
     dr0 = g_perf_draws;
     st0 = g_perf_states;
     ve0 = g_perf_verts;
@@ -447,8 +454,13 @@ static void timer_thread(void *arg) {
     for (;;) {
         uint64_t now = rt_now_us();
         if (now < next) {
+            /* until the next blank, or until an interrupt comes while the EE is idle (kernel_raise_*: the DMA
+               ends the draw thread signals must reach a waiting game at once, not at the next tick) */
             uint64_t d = next - now;
-            plat_sleep_us((uint32_t)(d > 2000 ? 2000 : d));
+            plat_mutex_lock(K);
+            if (s_current || !iw_pending)
+                plat_cond_timedwait_us(s_idle_cond, K, (uint32_t)(d > 2000 ? 2000 : d));
+            plat_mutex_unlock(K);
         } else {
             if (phase == 0) {
                 kernel_vblank(1);
