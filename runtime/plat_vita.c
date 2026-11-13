@@ -1,11 +1,12 @@
 /*
  * Platform layer for the PS Vita: kernel threads and lightweight mutexes / condition variables, the log file
  * and a text screen (VitaSDK's debugScreen) while there is no picture yet, the buttons, the data folder.
- * Clocks: the ARM cores and the bus as the system runs apps; the GPU at 222 MHz (its highest official clock; the
- * system default is 111), IW_GPU_MHZ in env.txt to choose another.
+ * Clocks: ARM 444 MHz, bus 222 MHz, GPU 222 MHz (the highest official ones; the system runs apps at 333 / 166 /
+ * 111); IW_ARM_MHZ, IW_BUS_MHZ, IW_GPU_MHZ in env.txt to choose others (0: leave as the system has it).
  */
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
+#include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
@@ -236,10 +237,14 @@ int plat_gl_init(void) {
     s_gl_active = 1;
     sceKernelDelayThread(250000);   /* let the text screen thread finish its last frame */
     vglSetupRuntimeShaderCompiler(SHARK_OPT_DEFAULT, GL_TRUE, GL_FALSE, GL_FALSE);
-    if (!vglInitExtended(0, 960, 544, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
-        rt_log("vitaGL: init failed");
-        return -1;
-    }
+    /* (this vitaGL's init returns whether it had to lower the resolution, not whether it worked: GL_FALSE is the
+       normal outcome) */
+    GLboolean r = vglInitExtended(0, 960, 544, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+    /* shaders compiled in glCompileShader (in pairs, as the back end does), so that a failure shows there with its
+       log instead of inside glLinkProgram (the default, postponed mode, crashes linking a shader that failed) */
+    vglSetSemanticBindingMode(VGL_MODE_SHADER_PAIR);
+    const char *ren = (const char *)glGetString(GL_RENDERER);
+    rt_log("vitaGL: up (%d), renderer %s", (int)r, ren ? ren : "?");
     return 0;
 }
 void plat_gl_screen(int *w, int *h) { *w = 960; *h = 544; }
@@ -258,25 +263,6 @@ void plat_init(void) {
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
-    {
-        /* the memory system, measured once (the draw queue copies a few MB a frame): memcpy of 4 MB, 8 times */
-        uint8_t *a = malloc(4 << 20), *b = malloc(4 << 20);
-        if (a && b) {
-            memset(a, 1, 4 << 20);
-            memset(b, 2, 4 << 20);
-            uint64_t t0 = sceKernelGetProcessTimeWide();
-            for (int k = 0; k < 8; k++)
-                memcpy((k & 1) ? a : b, (k & 1) ? b : a, 4 << 20);
-            uint64_t t1 = sceKernelGetProcessTimeWide();
-            volatile uint32_t sum = 0;
-            for (int k = 0; k < (4 << 20); k += 64)
-                sum += a[k];
-            uint64_t t2 = sceKernelGetProcessTimeWide();
-            rt_log("Vita: memcpy %.0f MB/s, reading %.0f MB/s", 32.0 / ((double)(t1 - t0) / 1e6), 4.0 * 64 / 64 / ((double)(t2 - t1) / 1e6 + 1e-9));
-        }
-        free(a);
-        free(b);
-    }
     /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */
     SceUID fd = sceIoOpen("ux0:data/iw/env.txt", SCE_O_RDONLY, 0);
     if (fd >= 0) {
@@ -295,13 +281,33 @@ void plat_init(void) {
             }
         }
     }
-    {   /* the GPU: 222 MHz unless env.txt says otherwise */
-        const char *g = getenv("IW_GPU_MHZ");
-        int mhz = g ? atoi(g) : 222;
-        if (mhz > 0) {
-            int r = scePowerSetGpuClockFrequency(mhz);
-            rt_log("Vita: GPU clock set to %d MHz (%08x): now %d MHz", mhz, (unsigned)r, scePowerGetGpuClockFrequency());
+    {   /* the clocks: ARM 444, bus 222, GPU 222 MHz unless env.txt says otherwise */
+        const char *a = getenv("IW_ARM_MHZ"), *b = getenv("IW_BUS_MHZ"), *g = getenv("IW_GPU_MHZ");
+        int arm = a ? atoi(a) : 444, bus = b ? atoi(b) : 222, gpu = g ? atoi(g) : 222;
+        int ra = arm > 0 ? scePowerSetArmClockFrequency(arm) : 0;
+        int rb = bus > 0 ? scePowerSetBusClockFrequency(bus) : 0;
+        int rg = gpu > 0 ? scePowerSetGpuClockFrequency(gpu) : 0;
+        rt_log("Vita: clocks set (%08x %08x %08x): ARM %d MHz, bus %d MHz, GPU %d MHz", (unsigned)ra, (unsigned)rb,
+               (unsigned)rg, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
+    }
+    {
+        /* the memory system, measured once (the draw queue copies a few MB a frame): memcpy of 4 MB, 8 times */
+        uint8_t *a = malloc(4 << 20), *b = malloc(4 << 20);
+        if (a && b) {
+            memset(a, 1, 4 << 20);
+            memset(b, 2, 4 << 20);
+            uint64_t t0 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 8; k++)
+                memcpy((k & 1) ? a : b, (k & 1) ? b : a, 4 << 20);
+            uint64_t t1 = sceKernelGetProcessTimeWide();
+            volatile uint32_t sum = 0;
+            for (int k = 0; k < (4 << 20); k += 64)
+                sum += a[k];
+            uint64_t t2 = sceKernelGetProcessTimeWide();
+            rt_log("Vita: memcpy %.0f MB/s, reading %.0f MB/s", 32.0 / ((double)(t1 - t0) / 1e6), 4.0 * 64 / 64 / ((double)(t2 - t1) / 1e6 + 1e-9));
         }
+        free(a);
+        free(b);
     }
 }
 
@@ -329,7 +335,8 @@ uint32_t plat_pad_buttons(void) {
         rt_log("quit (START + SELECT + L)");
         sceKernelExitProcess(0);
     }
-    return b;
+    uint32_t pad_script_buttons(void);
+    return b | pad_script_buttons();   /* (env.txt: IW_PAD_SCRIPT / IW_PAD_CMD / IW_PAD_AUTO, for unattended tests) */
 }
 
 void plat_pad_sticks(uint8_t out[4]) {
@@ -353,6 +360,20 @@ void *plat_file_open(const char *path) {
     return p;
 }
 long plat_file_pread(void *f, void *buf, size_t n, uint64_t off) { return sceIoPread(*(SceUID *)f, buf, n, (SceOff)off); }
+int plat_list_dir(const char *dir, int (*cb)(const char *name, uint64_t size, int is_dir, void *u), void *u) {
+    SceUID d = sceIoDopen(dir);
+    if (d < 0)
+        return -1;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (cb(e.d_name, (uint64_t)e.d_stat.st_size, SCE_S_ISDIR(e.d_stat.st_mode), u))
+            break;
+        memset(&e, 0, sizeof e);
+    }
+    sceIoDclose(d);
+    return 0;
+}
 void plat_file_close(void *f) {
     sceIoClose(*(SceUID *)f);
     free(f);

@@ -96,6 +96,26 @@ CPU *kernel_current(void) { return s_current ? &s_threads[s_current].cpu : NULL;
 
 static int cur_id(void) { return s_current; }
 
+/* "threads: 1 p20 RUN x123 | 4 p30 WAIT sema 7 x40 ...": each guest thread's priority, state and how often it
+   was given the EE since the last report (for the log, every 5 s) */
+static uint32_t s_runs[MAX_THREADS];
+int kernel_threads_report(char *buf, int n) {
+    static const char *st[] = {"free", "dormant", "ready", "RUN", "WAIT", "susp", "waitsusp"};
+    static const char *wt[] = {"", "sleep", "sema", "join"};
+    int k = snprintf(buf, n, "threads: current %d", s_current);
+    for (int i = 1; i < MAX_THREADS && k < n - 48; i++) {
+        GThread *t = &s_threads[i];
+        if (t->status == TS_FREE || t->status == TS_DORMANT)
+            continue;
+        k += snprintf(buf + k, n - k, " | %d p%d %s", i, t->prio, st[t->status < 7 ? t->status : 0]);
+        if (t->status == TS_WAIT || t->status == TS_WAITSUSPEND)
+            k += snprintf(buf + k, n - k, " %s %d", wt[t->wait_type < 4 ? t->wait_type : 0], t->wait_id);
+        k += snprintf(buf + k, n - k, " x%u", s_runs[i]);
+        s_runs[i] = 0;
+    }
+    return k;
+}
+
 /* ------------------------------------------------------------------------------------------------ scheduling */
 
 static int pick_next(void) {
@@ -133,6 +153,7 @@ static void reschedule(int self) {
     if (next) {
         s_current = next;
         s_threads[next].status = TS_RUN;
+        s_runs[next]++;
         plat_cond_signal(s_threads[next].cond);
     } else {
         s_current = 0;
@@ -421,6 +442,14 @@ static void perf_sample(void) {
         char cb[512];
         if (plat_cpu_report(cb, sizeof cb, now - t0) > 0)
             rt_log("%s", cb);
+        int kernel_threads_report(char *buf, int n), ipu_report(char *buf, int n), cri_report(char *buf, int n);
+        char tb[768];
+        if (kernel_threads_report(tb, sizeof tb) > 0)
+            rt_log("%s", tb);
+        if (ipu_report(tb, sizeof tb) > 0)
+            rt_log("%s", tb);
+        if (cri_report(tb, sizeof tb) > 0)
+            rt_log("%s", tb);
     }
     de0 = gGsUploadsDeferred;
     ma0 = gGsUploadsMaterialized;

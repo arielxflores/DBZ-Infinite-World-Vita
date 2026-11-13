@@ -40,6 +40,7 @@ typedef struct {
     float phase;
     int primed;
     int16_t prev[2], cur[2];
+    uint32_t underruns;       /* mixing grains that ran out of data (for the log) */
 } Rna;
 typedef struct { int used; uint32_t id, eewk, iopwk, wklen; } Dtx;
 typedef struct { uint32_t ee_sjx, addr, len; } Ret;
@@ -187,7 +188,7 @@ static void rna_command(const uint8_t *rec) {
         if (v1 && !r->play)
             rna_reset(r);
         r->play = v1 != 0;
-        LOGV("CRI: renderer %d %s", i, v1 ? "plays" : "stops");
+        rt_log("CRI: renderer %d %s (%d channels, SJ %d %d)", i, v1 ? "plays" : "stops", r->active, r->sj[0], r->sj[1]);
         break;
     case 3: r->active = v1 < 1 ? 1 : v1 > (uint32_t)r->nch ? r->nch : (int)v1; break;
     case 4: r->sfreq = v1 ? v1 : 48000; break;
@@ -347,10 +348,37 @@ void cri_mix(int32_t *acc, int frames) {
             }
             r->phase += step;
         }
-underrun:;
+        continue;
+underrun:
+        r->underruns++;
     }
     s_frames_played += (uint64_t)frames;
     plat_mutex_unlock(s_lock);
 }
 
 void cri_set_out_rate(uint32_t rate) { s_out_rate = rate; }
+
+/* "cri: rna0 play 2ch 48000Hz SJ3 5/64 SJ4 0/64 underruns 12 | 36 chunks in, 4 waiting to go back" (the log) */
+int cri_report(char *buf, int n) {
+    if (!s_lock)
+        return 0;
+    static uint64_t chunks0;
+    plat_mutex_lock(s_lock);
+    int k = snprintf(buf, n, "cri:");
+    for (int i = 0; i < 16 && k < n - 96; i++) {
+        Rna *r = &s_rna[i];
+        if (!r->used)
+            continue;
+        k += snprintf(buf + k, n - k, " rna%d %s%s %dch %uHz", i, r->play ? "play" : "stop", r->pause ? " paused" : "",
+                      r->active, r->sfreq);
+        for (int c = 0; c < r->nch; c++)
+            k += snprintf(buf + k, n - k, " SJ%d %d", r->sj[c], r->sj[c] >= 0 ? s_sj[r->sj[c]].count : -1);
+        k += snprintf(buf + k, n - k, " underruns %u |", r->underruns);
+        r->underruns = 0;
+    }
+    k += snprintf(buf + k, n - k, " %llu chunks in (+%llu), %d waiting to go back", (unsigned long long)s_chunks_in,
+                  (unsigned long long)(s_chunks_in - chunks0), s_nret);
+    chunks0 = s_chunks_in;
+    plat_mutex_unlock(s_lock);
+    return k;
+}

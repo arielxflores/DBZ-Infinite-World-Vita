@@ -36,6 +36,8 @@ static uint32_t s_th0, s_th1;
 static int s_dcpred[3];
 static jmp_buf s_abort;
 static uint32_t s_complete;                /* DMA channels to signal once M is released */
+/* for the log: commands run (by kind), qwords in and out, waits for input, guest polls that waited */
+static uint32_t s_n_cmd[16], s_n_in, s_n_out, s_n_starve, s_n_poll, s_n_dma3, s_n_dma4;
 
 static struct { int active, chain, end; uint32_t chcr, madr, qwc, tadr; } d3;
 static struct { int active; uint32_t chcr, madr, qwc; } d4;
@@ -204,6 +206,7 @@ static void d3_fill(void) {
         }
         memcpy(s_in[(s_in_head + s_in_n) % INQ], ram_qw(d3.madr), 16);
         s_in_n++;
+        s_n_in++;
         d3.madr += 16;
         d3.qwc--;
         if (d3.qwc == 0 && (!d3.chain || d3.end)) {
@@ -219,6 +222,7 @@ static void d4_drain(void) {
         memcpy(ram_qw(d4.madr), s_out[s_out_head], 16);
         s_out_head = (s_out_head + 1) % OUTQ;
         s_out_n--;
+        s_n_out++;
         d4.madr += 16;
         if (--d4.qwc == 0) {
             d4.active = 0;
@@ -260,6 +264,7 @@ static void need(int n) {
     d3_fill();
     while (avail() < n) {
         s_starved = 1;
+        s_n_starve++;
         if (s_complete) {
             plat_mutex_unlock(M);
             flush_complete();
@@ -695,7 +700,26 @@ static void cmd_pack(uint32_t c) {
     }
 }
 
+/* for the log: commands run (by kind), qwords in and out, waits for input, guest polls that waited */
+int ipu_report(char *buf, int n) {
+    static const char *nm[] = {"BCLR", "IDEC", "BDEC", "VDEC", "FDEC", "SETIQ", "SETVQ", "CSC", "PACK", "SETTH"};
+    uint32_t tot = 0;
+    for (int i = 0; i < 16; i++) tot += s_n_cmd[i];
+    if (!tot && !s_n_dma3 && !s_n_dma4)
+        return 0;
+    int k = snprintf(buf, n, "ipu:");
+    for (int i = 0; i < 10; i++)
+        if (s_n_cmd[i])
+            k += snprintf(buf + k, n - k, " %s %u", nm[i], s_n_cmd[i]);
+    k += snprintf(buf + k, n - k, " | in %u qw, out %u qw, DMA starts %u/%u, starved %u, guest waits %u, busy %u",
+                  s_n_in, s_n_out, s_n_dma3, s_n_dma4, s_n_starve, s_n_poll, s_busy);
+    memset(s_n_cmd, 0, sizeof s_n_cmd);
+    s_n_in = s_n_out = s_n_starve = s_n_poll = s_n_dma3 = s_n_dma4 = 0;
+    return k;
+}
+
 static void run_command(uint32_t c) {
+    s_n_cmd[c >> 28]++;
     switch (c >> 28) {
     case 0: /* BCLR */
         s_in_n = 0;
@@ -771,8 +795,10 @@ static uint32_t ctrl_value(void) {
 
 /* a guest poll while the unit works: give the decoder thread a moment instead of spinning on the register */
 static void busy_wait(void) {
-    if (s_busy && !s_starved)
+    if (s_busy && !s_starved) {
+        s_n_poll++;
         plat_cond_timedwait_us(C_guest, M, 200);
+    }
 }
 
 uint64_t ipu_read64(uint32_t a) {
@@ -859,6 +885,7 @@ void ipu_fifo_read(Q *q) {
 void ipu_dma_start(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr) {
     plat_mutex_lock(M);
     if (ch == 3) {
+        s_n_dma3++;
         d3.chcr = chcr;
         d3.madr = madr;
         d3.qwc = qwc & 0xFFFF;
@@ -868,6 +895,7 @@ void ipu_dma_start(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t 
         d3.active = 1;
         d3_fill();
     } else {
+        s_n_dma4++;
         d4.chcr = chcr;
         d4.madr = madr;
         d4.qwc = qwc & 0xFFFF;
