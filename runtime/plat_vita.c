@@ -13,6 +13,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/dmac.h>
 #include <psp2/kernel/clib.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/power.h>
 #include <malloc.h>
 #include <stdlib.h>
@@ -538,6 +539,69 @@ void plat_init(void) {
         }
         free(a);
         free(b);
+    }
+    {
+        /* the sizes the draw and GS threads work in: a 256 KB ring that stays in the 2 MB second-level cache
+           (written with 16-byte stores, without and with a prefetch for writing ahead, read back), and memory
+           the CPU does not cache (vitaGL's, where the vertex arena is), written and read */
+        uint8_t *r = memalign(64, 256 << 10);
+        SceUID ub = sceKernelAllocMemBlock("iw_bench_nc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 1 << 20, NULL);
+        uint8_t *u = NULL;
+        if (ub >= 0) sceKernelGetMemBlockBase(ub, (void **)&u);
+        if (r && u) {
+            float32x4_t v0 = vdupq_n_f32(1.0f);
+            memset(r, 0, 256 << 10);
+            uint64_t t0 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 16; k++)
+                for (int o = 0; o < (256 << 10); o += 16)
+                    vst1q_f32((float *)(r + o), v0);
+            uint64_t t1 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 16; k++)
+                for (int o = 0; o < (256 << 10); o += 16) {
+                    if (!(o & 31)) __builtin_prefetch(r + ((o + 1024) & ((256 << 10) - 1)), 1);
+                    vst1q_f32((float *)(r + o), v0);
+                }
+            uint64_t t2 = sceKernelGetProcessTimeWide();
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (int k = 0; k < 16; k++)
+                for (int o = 0; o < (256 << 10); o += 16)
+                    acc = vaddq_f32(acc, vld1q_f32((const float *)(r + o)));
+            uint64_t t3 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 4; k++)
+                for (int o = 0; o < (1 << 20); o += 16)
+                    vst1q_f32((float *)(u + o), v0);
+            uint64_t t4 = sceKernelGetProcessTimeWide();
+            for (int o = 0; o < (1 << 20); o += 16)
+                acc = vaddq_f32(acc, vld1q_f32((const float *)(u + o)));
+            uint64_t t5 = sceKernelGetProcessTimeWide();
+            /* a vertex transform in the first-level cache: four vertices by a 4x4 matrix, the HV path's arithmetic */
+            float32x4_t m0 = vdupq_n_f32(0.5f), m1 = vdupq_n_f32(0.25f), m2 = vdupq_n_f32(0.125f), m3 = vdupq_n_f32(2.0f);
+            float *vb = (float *)r;
+            uint64_t t6 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 4000; k++)
+                for (int o = 0; o < 64; o++) {
+                    float32x4x4_t q = vld4q_f32(vb + o * 16);
+                    float32x4_t x = vmulq_f32(q.val[0], m0);
+                    x = vmlaq_f32(x, q.val[1], m1); x = vmlaq_f32(x, q.val[2], m2); x = vmlaq_f32(x, q.val[3], m3);
+                    float32x4_t y = vmulq_f32(q.val[0], m1);
+                    y = vmlaq_f32(y, q.val[1], m2); y = vmlaq_f32(y, q.val[2], m3); y = vmlaq_f32(y, q.val[3], m0);
+                    float32x4_t z = vmulq_f32(q.val[0], m2);
+                    z = vmlaq_f32(z, q.val[1], m3); z = vmlaq_f32(z, q.val[2], m0); z = vmlaq_f32(z, q.val[3], m1);
+                    float32x4_t w = vmulq_f32(q.val[0], m3);
+                    w = vmlaq_f32(w, q.val[1], m0); w = vmlaq_f32(w, q.val[2], m1); w = vmlaq_f32(w, q.val[3], m2);
+                    float32x4x4_t o4 = {{x, y, z, w}};
+                    vst4q_f32(vb + 1024 + o * 16, o4);
+                }
+            uint64_t t7 = sceKernelGetProcessTimeWide();
+            volatile float keep = vgetq_lane_f32(acc, 0) + vb[1024];
+            (void)keep;
+            double ns_v = (double)(t7 - t6) * 1000.0 / (4000.0 * 64 * 4);
+            rt_log("Vita: 256 KB in the L2: written %.0f MB/s (%.0f with a prefetch ahead), read %.0f MB/s; uncached memory: written %.0f MB/s, read %.0f MB/s; a vertex transform %.1f ns (%.0f cycles at 444 MHz)",
+                   4.0 / ((double)(t1 - t0) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6), 4.0 / ((double)(t3 - t2) / 1e6),
+                   4.0 / ((double)(t4 - t3) / 1e6), 1.0 / ((double)(t5 - t4) / 1e6 + 1e-9), ns_v, ns_v * 0.444);
+        }
+        free(r);
+        if (ub >= 0) sceKernelFreeMemBlock(ub);
     }
     plat_copy_init();
 }

@@ -754,9 +754,10 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         Gs_Gif(p, qwc);
         return;
     }
-    /* (in pieces of at most 32 KB: the queue may be small, and the GS thread takes a packet's data in pieces) */
+    /* (in pieces of at most 128 KB, a quarter of the small queue: an upload up to that size is hashed where it lies by
+       the GS thread; build 55 cut at 32 KB and every upload above it was copied first) */
     while (qwc) {
-        uint32_t k = qwc > 2048 ? 2048 : qwc;
+        uint32_t k = qwc > 8192 ? 8192 : qwc;
         uint8_t *d = gs_stage_reserve(k * 16);
         uint8_t w = g_draw_where;
         g_draw_where = DRW_STAGE_;
