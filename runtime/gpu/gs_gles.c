@@ -338,6 +338,7 @@ typedef struct Slot {
     uint32_t w, h;
     uint32_t last_frame;
     int used;
+    int patched;             /* tex_patch.c knows it (decoded again when its setting changes) */
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
@@ -369,6 +370,22 @@ static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t 
    again in every frame, often several into the same place in turn: when GS memory changed under a texture, its
    content hash finds a slot already decoded from the same bytes before anything is decoded again. */
 static unsigned s_slot_seq;   /* (slots given out or freed so far: state_for_cached's memo of a state's slot) */
+/* (once a list) a change of tex_patch.c's setting: the textures it changed decoded again */
+static void tex_patch_check(void) {
+    extern int tex_patch_gen(void);
+    static int gen = -1;
+    int g = tex_patch_gen();
+    if (g != gen) {
+        if (gen != -1)
+            for (int i = 0; i < SLOTS; i++)
+                if (s_slots[i].patched && s_slots[i].used) {
+                    s_tex_bytes -= (uint64_t)s_slots[i].w * s_slots[i].h * 4;
+                    s_slots[i].used = 0;
+                    s_slots[i].patched = 0;
+                }
+        gen = g;
+    }
+}
 static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
@@ -463,6 +480,10 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->y = cbp;
     o->pixels = malloc((size_t)tw * th * 4);
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
+    {   /* (tex_patch.c: the stick prompt as a Square button) */
+        extern int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th);
+        s->patched = tex_patch_decoded(o->pixels, tw, th);
+    }
     gGpuTexDecodes++;
 #ifndef PLATFORM_VITA
     {   /* IW_TEX_DUMP=dir (PC): each texture decoded, as a PAM picture (RGBA) named by its pixels' hash */
@@ -472,7 +493,8 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
             uint64_t hh = 1469598103934665603ull;
             for (uint32_t k = 0; k < tw * th; k++) hh = (hh ^ o->pixels[k]) * 1099511628211ull;
             char fn[512];
-            snprintf(fn, sizeof fn, "%s/%016llx_%ux%u_slot%d.pam", dir, (unsigned long long)hh, tw, th, free_slot);
+            snprintf(fn, sizeof fn, "%s/%016llx_%ux%u_slot%d_tbp%04x_psm%02x_cbp%04x_tbw%u.pam", dir, (unsigned long long)hh, tw, th,
+                     free_slot, tbp, psm, cbp, tbw);
             FILE *f = fopen(fn, "rb");
             if (!f && (f = fopen(fn, "wb"))) {
                 fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", tw, th);
@@ -853,6 +875,24 @@ typedef struct DrawCtx {
     int fst, flat, ti;
 } DrawCtx;
 
+/* (gs.c's reads back) pages n from p marked drawn by the GPU: this thread's own copy first, the shared map only for
+   pages new to it */
+static void gpu_pages_mark(uint32_t p, uint32_t n) {
+    extern volatile uint32_t g_gpu_pages[16];
+    static uint32_t seen[16];
+    if (n > 512) n = 512;
+    while (n) {
+        uint32_t pg = p & 511, b = pg & 31, k = 32 - b < n ? 32 - b : n;
+        uint32_t m = (k == 32 ? ~0u : ((1u << k) - 1u)) << b;
+        if ((seen[pg >> 5] & m) != m) {
+            seen[pg >> 5] |= m;
+            __atomic_fetch_or(&g_gpu_pages[pg >> 5], m, __ATOMIC_RELAXED);
+        }
+        p += k;
+        n -= k;
+    }
+}
+
 static DState s_cached[2];
 static unsigned s_cached_serial[2], s_cached_list[2];
 static float s_c_tw[2], s_c_th[2], s_c_zscale[2];
@@ -878,6 +918,26 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
         s_c_th[cx] = (float)(1u << ((tex0 >> 30) & 15));
         s_c_fst[cx] = (int)((gGs.prim >> 8) & 1);
         s_c_zscale[cx] = zpsm == 0 ? 1.0f / 4294967296.0f : zpsm == 1 ? 1.0f / 16777216.0f : 1.0f / 65536.0f;
+        {   /* the pages this draw's frame (and depth, if written) buffer covers: gs.c's reads back of them. Only when
+               they differ from the last state's, a word of 32 pages at a time, the shared map written only for pages
+               new to it (build 149 looked at every page of both buffers in each state worked out, in a map other
+               cores' writes kept taking from this core's cache: the GS thread's states ~70 us each slower, r149a's
+               fights 15 drawn a second instead of 20) */
+            uint32_t rows = (uint32_t)d.sy1 + 1 > TGT_H ? TGT_H : (uint32_t)d.sy1 + 1;
+            uint32_t fpsm = (uint32_t)((gGs.frame[ctx] >> 24) & 0x3F), zbp = (uint32_t)(gGs.zbuf[ctx] & 0x1FF);
+            uint32_t zon = !d.zmsk && d.ztst != 1;
+            uint32_t key = d.fbp | d.fbw << 9 | rows << 15 | (fpsm & 2) << 25 | (zpsm & 2) << 26 | zon << 28;
+            static uint32_t last_key = ~0u, last_zbp = ~0u;
+            if (key != last_key || (zon && zbp != last_zbp)) {
+                last_key = key;
+                last_zbp = zbp;
+                uint32_t fh = (fpsm & 2) ? 64u : 32u, zh = (zpsm & 2) ? 64u : 32u;   /* (rows in a page: 16-bit formats 64) */
+                uint32_t fw = d.fbw ? d.fbw : 1;
+                gpu_pages_mark(d.fbp, fw * ((rows + fh - 1) / fh));
+                if (zon)
+                    gpu_pages_mark(zbp, fw * ((rows + zh - 1) / zh));
+            }
+        }
         int ti = target_note(d.fbp, d.fbw);
         if (ti >= 0) {
             uint32_t dh = (uint32_t)d.sy1 + 1 > TGT_H ? TGT_H : (uint32_t)d.sy1 + 1;
@@ -3439,6 +3499,7 @@ void GsGpu_FrameEnd(void) {
     plat_mutex_unlock(s_mx);
     s_have_cur = 0;
     s_frame++;
+    tex_patch_check();
     tex_budget();
 }
 

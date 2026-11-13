@@ -116,17 +116,57 @@ void gs_fight_end_sync(void) {
     __atomic_store_n(&g_finish_early, 0, __ATOMIC_RELEASE);
 }
 int GsRef_RectEmpty(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t h);
+/* GS memory pages the GPU has drawn into (frame and depth buffers, as the draws' FRAME / ZBUF name them; gs_gles.c
+   sets them on the GS thread, bits only ever set): what the game reads back from them is the GPU's picture on the
+   PS2, which GS memory here never holds, whatever uploads went there before. A read of those is zeros at once too
+   (the stage intro's whole-picture reads of the 070 buffer, 10-13 a second, each waiting ~10 ms for the threads and
+   ~11 ms reading on the Vita: its stutter). IW_AB=rbgpu: not. */
+volatile uint32_t g_gpu_pages[16] __attribute__((aligned(64)));   /* (a cache line of its own: read by the game's thread) */
+volatile uint32_t g_rb_slow_why[4];
+int Gs_PsmBits(uint32_t psm);   /* (the perf report) reads that waited: not in a fight, setting unknown, pages with data, other */
+static int rect_gpu(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t h) {
+    uint32_t bits = (uint32_t)Gs_PsmBits(psm);
+    if (bits == 24) bits = 32;
+    uint32_t rowbytes = (bw ? bw : 1) * 64 * bits / 8;
+    uint32_t first = bp / 32 + (y * rowbytes) / 8192, last = bp / 32 + ((y + h) * rowbytes + 8191) / 8192 - 1;
+    if (last < first || last - first >= 512)
+        return 0;
+    for (uint32_t pg = first; pg <= last; pg++)
+        if (!(g_gpu_pages[(pg & 511) >> 5] & (1u << (pg & 31))))
+            return 0;
+    return 1;
+}
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF
-    extern volatile uint32_t g_ab_mask;
+    extern volatile uint32_t g_ab_mask, g_ab_mask2;
     extern int g_dec_active;
+    if (g_rb_fast > 0 && g_dec_active && !g_rb_trx.seq && g_rb_last.seq && !(g_ab_mask & (1u << 25)) && !(g_ab_mask2 & 64u)) {
+        /* the setting unknown (a VIF1 transfer longer than the scan's budget since: the stage intro's reads, r149a,
+           10.8 a second waiting 25 ms each): the last read's again when that one was of GPU pages (the game reads
+           the same picture over and over; its only reads are of GPU pages: the lens flare's depth, the pictures) */
+        RbTrx *t = &g_rb_last;
+        uint64_t b = t->bitbltbuf;
+        if (rect_gpu((uint32_t)b & 0x3FFF, (uint32_t)(b >> 16) & 0x3F, (uint32_t)(b >> 24) & 0x3F, (uint32_t)(t->trxpos >> 16) & 0x7FF,
+                     (uint32_t)(t->trxreg >> 32) & 0xFFF)) {
+            memset(dst, 0, bytes);
+            g_rb_fast_n++;
+            g_rb_slow_why[3]++;
+            return bytes;
+        }
+    }
+    if (g_rb_fast > 0 && !(g_ab_mask & (1u << 25))) {
+        if (!g_dec_active) g_rb_slow_why[0]++;
+        else if (!g_rb_trx.seq) g_rb_slow_why[1]++;
+    }
     if (g_rb_fast > 0 && g_dec_active && g_rb_trx.seq && !(g_ab_mask & (1u << 25))) {   /* (hw.c: what the transfers set up, nothing in the pages read: zeros) */
         RbTrx *t = &g_rb_trx;
         int fast = !t->active;   /* (the read done: the GS gives zeros too) */
         if (t->active) {
             uint64_t b = t->bitbltbuf;
-            fast = GsRef_RectEmpty((uint32_t)b & 0x3FFF, (uint32_t)(b >> 16) & 0x3F, (uint32_t)(b >> 24) & 0x3F,
-                                   (uint32_t)(t->trxpos >> 16) & 0x7FF, (uint32_t)(t->trxreg >> 32) & 0xFFF);
+            uint32_t bp = (uint32_t)b & 0x3FFF, bw = (uint32_t)(b >> 16) & 0x3F, psm = (uint32_t)(b >> 24) & 0x3F;
+            uint32_t y = (uint32_t)(t->trxpos >> 16) & 0x7FF, h = (uint32_t)(t->trxreg >> 32) & 0xFFF;
+            fast = (!(g_ab_mask2 & 64u) && rect_gpu(bp, bw, psm, y, h)) || GsRef_RectEmpty(bp, bw, psm, y, h);
+            if (!fast) g_rb_slow_why[2]++;
             if (t->left > bytes) t->left -= bytes;
             else t->left = 0, t->active = 0;
         }

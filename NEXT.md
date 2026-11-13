@@ -1,6 +1,48 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 night, build 140.
+Updated 2026-11-03, build 149.
+
+## Builds 149+ (2026-11-03): select screens, stage intro, Square mashing
+
+- Character select's wheels missing their bottom, stage select's ring and pictures gone for a picture after each
+  change of stage: gs_gles.c noop_draw left out the game's depth clear (a full-screen draw at depth 0, ZTST ALWAYS,
+  blend leaving the colour) when its list's later draws passed anyway. The wheels then failed against a sky band's
+  depth (op 18, 0.000098 > the wheels' 0.000032, GEQUAL); a frame cut in two at a vertical blank (the new stage's
+  pictures decoding) left the clear alone in its list, and the ring was tested against the last frame's depth.
+  Draws that write depth are never left out now. Host: brightness per shown picture (IW_SHOW_STATS) had one-picture
+  spikes of +7..+13 after every change of stage; none after.
+- Debugging added: IW_CLOCK_STEPS=1 (IW_SHOW_VB and IW_GPU_AREA_VB count the game's logic steps: the same game
+  state from run to run, unlike vertical blanks), the area log lists the homogeneous draws and the uploads (slot,
+  size, tbp/psm/cbp, pixels with alpha 0, hash), IW_RB_LOG names each read back that waited.
+- Stage intro stutter (r147a, Plains): the game reads the whole 070 buffer back 10-17 times a second for the
+  first seconds of the intro; on the Vita most waited for the draw and GS threads (127 ms/s) and read (150 ms/s),
+  on the host all were zeros at once. gs.c now also answers at once a read of pages the GPU has drawn into (frame
+  and written depth buffers, gs_gles.c g_gpu_pages): GS memory never holds the GPU's picture, so what such a read
+  gets there was never the picture anyway. IW_AB=rbgpu: not. The waits line counts the waits by reason (out of a
+  fight, transfer setting unknown, pages with data) to tell on the Vita what remains.
+- Square mashing (qte.c, --wrap=F_00203470 Player_QTEInputs): see the file's comment. The pad record: 0x4ad6c0 +
+  0xbc * pad; +0x0c buttons held, +0x0e newly pressed (Square 0x8000, Triangle 0x1000, Circle 0x2000, Cross
+  0x4000; Up 0x10 Right 0x20 Down 0x40 Left 0x80), +0xb4 bit 1 the vibration's enable (Options_ApplySettings ->
+  0x14b370). Player+0x44 the pad (negative for the AI), +0x450 the stick quadrants' ring (4 shorts), +0x458 its
+  newest, +0x459 its count. The stick prompt: LeverSpriteDraw_ (0x25c9a0, kinds 0-2: the HUD table's entries
+  49/51/53 + side), LeverSpriteRotatingOnScreenDisplay_Fix__ (0x25cab0, entry 49 + side, turning), the HUD
+  table = *(*(*(gp-0x7e30)+0x1114)+0x14), gp 0x4a35f0. Host IW_TEST_LEVER=step,kind shows it in a fight.
+  The fatigue "lever" (0x203000) counts new presses of the d-pad and the face buttons: mashing already.
+  The setting: the Controller options' Vibration (Options -> Controller; the options record 0x5c4cac + 0xa * pad,
+  +8 the button config, +9 vibration 0 ON / 1 OFF; the pad record's +0xb4 bit 0 = off). Its label picture (176x64
+  4-bit, "Config." / "Vibration", upload hash f67bc47eac668074) gets "Square Mash" painted in its own palette
+  (tools/replace/labels.py -> runtime/upload_replace_paint.h, upload_replace.c's Paint list); its help line (120x52
+  4-bit, hash 735180fa92eb6299) reads "Square instead of / turning the stick.".
+  The prompt: the HUD picture (256x256 8-bit at tbp 2d60 in a fight: the stick's 8 frames in 60x48 cells, 4 a row,
+  the star at 3,98, the "V") is changed as it is decoded (runtime/tex_patch.c: rows 0-95 hashed): Square buttons
+  drawn like the game's quick-time buttons (the Dragon Rush / ultimate prompts' picture, 256x256 at tbp 2a00 in a
+  fight: round buttons seen at an angle, up in its first row, pushed in its second), pushed down and coming up
+  through the 8 frames. Host IW_TEST_LEVER=step,9 calls Player_QTEInputs with Square pressed and not.
+- r149a (build 149, Plains, IW_AB=rbgpu): fights 15 drawn a second against 19-21 in r146e-r147a: the GS thread's
+  "draw states" went from 27% to 46-53% of it (its states ~70 us each slower). The GPU page marking looked at every
+  page of both buffers in each state worked out, in a shared map: build 150 marks only when the buffers change, in
+  32-page words, from a copy of its own. The intro's waiting reads were all "setting unknown" (10.8/s): the scan's
+  1 KB budget had reset the setting; build 150 answers those as the last read when that was of GPU pages.
 
 ## The render decimation (build 90): the fight at full speed
 

@@ -1149,12 +1149,17 @@ static void perf_report_fn(void) {
         static uint64_t dw0, gw0;
         extern volatile uint32_t g_dq_grows, g_dq_resizes;
         static uint32_t dg0, dz0;
-        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room (the draw queue grown for a big entry %.1f/s, resized %.1f/s), %.1f readbacks/s (%.1f of them at once; %.1f ms/s draining, %.1f writing uploads, %.1f reading) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
+        extern volatile uint32_t g_rb_slow_why[4];
+        static uint32_t why0[4];
+        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room (the draw queue grown for a big entry %.1f/s, resized %.1f/s), %.1f readbacks/s (%.1f of them at once, %.1f as the last read; waited: %.1f out of a fight, %.1f setting unknown, %.1f pages with data; %.1f ms/s draining, %.1f writing uploads, %.1f reading) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
                (double)(g_gs_wait_frames_us - wf0) / 1000.0 / s, (double)(g_gs_wait_room_us - wr0) / 1000.0 / s,
                (g_dq_grows - dg0) / s, (g_dq_resizes - dz0) / s,
-               (g_gs_readbacks - rb1 + g_rb_fast_n - rf0) / s, (g_rb_fast_n - rf0) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s,
+               (g_gs_readbacks - rb1 + g_rb_fast_n - rf0) / s, (g_rb_fast_n - rf0) / s, (g_rb_slow_why[3] - why0[3]) / s,
+               (g_rb_slow_why[0] - why0[0]) / s, (g_rb_slow_why[1] - why0[1]) / s, (g_rb_slow_why[2] - why0[2]) / s,
+               (double)(g_gs_drain_us - dr1) / 1000.0 / s,
                (double)(gGsReadPendUs - rp0) / 1000.0 / s, (double)(gGsReadUs - rr0) / 1000.0 / s,
                (double)(g_draw_wait_gs_us - dw0) / 1000.0 / s, (double)(g_gs_wait_render_us - gw0) / 1000.0 / s);
+        for (int k = 0; k < 4; k++) why0[k] = g_rb_slow_why[k];
         wf0 = g_gs_wait_frames_us; wr0 = g_gs_wait_room_us; dr1 = g_gs_drain_us; rb1 = g_gs_readbacks;
         rp0 = gGsReadPendUs; rr0 = gGsReadUs; rf0 = g_rb_fast_n;
         dg0 = g_dq_grows; dz0 = g_dq_resizes;

@@ -70,6 +70,7 @@ extern volatile uint8_t g_ee_where;
 /* (hw.c / gs.c: the fast reads back) the last GS -> EE transfer setting the game's transfers carried */
 typedef struct { uint64_t bitbltbuf, trxpos, trxreg; uint32_t left, active, seq; } RbTrx;
 extern RbTrx g_rb_trx;
+extern RbTrx g_rb_last;
 extern int g_rb_fast;
 extern volatile uint32_t g_finish_early, g_finish_early_n;
 uint32_t hw_read32(uint32_t a);

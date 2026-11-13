@@ -320,6 +320,7 @@ int g_rb_fast = -1;                  /* (gs.c sets it at its start) */
 volatile uint32_t g_finish_early;    /* FINISHes signalled at the kick the GS thread has not reached yet */
 volatile uint32_t g_finish_early_n;  /* (the perf report) */
 RbTrx g_rb_trx;                      /* the last transfer setting seen (the game's thread) */
+RbTrx g_rb_last;                     /* the last read's setting, kept when the scan gives up (gs.c: GPU pages) */
 typedef struct {
     uint32_t cmd, left, cl, wl;          /* VIF: the command whose data goes on, how many bytes of it are left */
     uint32_t gleft, gpacked, gnreg, gr;  /* GIF: the packet's quadwords left, PACKED, its registers, which is next */
@@ -350,6 +351,7 @@ static inline void trx_note(uint32_t a, uint64_t d) {
         g_rb_trx.left = (uint32_t)(((uint64_t)w * h * bits + 7) / 8);
         g_rb_trx.active = 1;
         g_rb_trx.seq++;
+        g_rb_last = g_rb_trx;
     }
 }
 /* one GIF quadword */
