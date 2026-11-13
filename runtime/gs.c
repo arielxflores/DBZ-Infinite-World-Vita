@@ -8,6 +8,7 @@
 #include <time.h>
 #include "rt.h"
 #include "trace.h"
+#include "pc_debug.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
@@ -390,6 +391,32 @@ static void ring_commit_lazy(Ring *r) {
 /* the reader: the next entry (waiting for one) */
 static Ring s_dq;
 static int s_dq_tr_wait;   /* (the timeline: the draw thread's wait for the game marked once) */
+/* the reader, nothing there: looked at again for a while before it sleeps; 1: something came (the Vita; on the PC it
+   sleeps at once. A helper, so that ring_next has the same shape on both: pc_debug.h) */
+#ifdef PLATFORM_VITA
+static int ring_spin(Ring *r, uint32_t t) {
+    /* (the draw thread has core 1 to itself: it looks on 2 ms (IW_DQ_SPIN_US) before it sleeps,
+       as Grarak's MH3 port's draw thread spins up to 20 ms (a parked thread's wake took 0.1-1.9 ms there);
+       character select woke it ~400 times a second, each a system call or three on the game's side too.
+       The GS thread shares core 3 with the sound: 3000 turns, as before) */
+    static int dq_spin_us = -1;
+    if (dq_spin_us < 0) dq_spin_us = getenv("IW_DQ_SPIN_US") ? atoi(getenv("IW_DQ_SPIN_US")) : 2000;
+    int spin;
+    if (r == &s_dq && dq_spin_us > 0) {
+        uint64_t until = rt_now_us() + (uint64_t)dq_spin_us;
+        for (spin = 0;; spin++) {
+            if (__atomic_load_n(&r->head, __ATOMIC_RELAXED) != t) return 1;
+            __asm__ volatile("yield");
+            if ((spin & 1023) == 1023 && rt_now_us() >= until) return 0;
+        }
+    }
+    for (spin = 0; spin < 3000 && __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == t; spin++)
+        __asm__ volatile("yield");
+    return spin < 3000;
+}
+#else
+static inline int ring_spin(Ring *r, uint32_t t) { (void)r; (void)t; return 0; }
+#endif
 static const QHead *ring_next(Ring *r) {
     for (;;) {
         uint32_t t = r->tail;
@@ -400,29 +427,8 @@ static const QHead *ring_next(Ring *r) {
                 s_dq_tr_wait = 1;
                 tr_ev('w', 0, 0);
             }
-#ifdef PLATFORM_VITA
-            /* (the draw thread has core 1 to itself: it looks on 2 ms (IW_DQ_SPIN_US) before it sleeps,
-               as Grarak's MH3 port's draw thread spins up to 20 ms (a parked thread's wake took 0.1-1.9 ms there);
-               character select woke it ~400 times a second, each a system call or three on the game's side too.
-               The GS thread shares core 3 with the sound: 3000 turns, as before) */
-            static int dq_spin_us = -1;
-            if (dq_spin_us < 0) dq_spin_us = getenv("IW_DQ_SPIN_US") ? atoi(getenv("IW_DQ_SPIN_US")) : 2000;
-            int spin, got = 0;
-            if (r == &s_dq && dq_spin_us > 0) {
-                uint64_t until = rt_now_us() + (uint64_t)dq_spin_us;
-                for (spin = 0;; spin++) {
-                    if (__atomic_load_n(&r->head, __ATOMIC_RELAXED) != t) { got = 1; break; }
-                    __asm__ volatile("yield");
-                    if ((spin & 1023) == 1023 && rt_now_us() >= until) break;
-                }
-            } else {
-                for (spin = 0; spin < 3000 && __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == t; spin++)
-                    __asm__ volatile("yield");
-                got = spin < 3000;
-            }
-            if (got)
+            if (ring_spin(r, t))
                 continue;   /* (the acquire load at the loop's top) */
-#endif
             plat_mutex_lock(r->m);
             __atomic_store_n(&r->sleeping, 1, __ATOMIC_SEQ_CST);
             if (r == &s_dq) tr_ev('S', 0, 0);
@@ -643,6 +649,14 @@ static inline const uint8_t *ref_base(void) {
     }
     return g_ram;
 }
+#ifndef PLATFORM_VITA
+static const char *dma_check_skin_note(uint32_t off) {
+    extern uint16_t *g_skin_mark;
+    return g_skin_mark && g_skin_mark[off >> 8] ? " (skinning wrote there)" : "";
+}
+#else
+static inline const char *dma_check_skin_note(uint32_t off) { (void)off; return ""; }
+#endif
 static void ref_dma_data(uint32_t kind, const DmaRef *r) {
     const uint8_t *p = ((r->pad & 0x200u) ? (const uint8_t *)g_ram : ref_base()) + r->off;
     if (s_dma_check) {
@@ -661,12 +675,7 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
             uint32_t b = (r->off >> 16) & 511;
             if (seen[b] < 3) {
                 seen[b]++;
-#ifndef PLATFORM_VITA
-                extern uint16_t *g_skin_mark;
-                const char *sk = g_skin_mark && g_skin_mark[r->off >> 8] ? " (skinning wrote there)" : "";
-#else
-                const char *sk = "";
-#endif
+                const char *sk = dma_check_skin_note(r->off);
                 rt_log("DMA check: changed: %08x, %u bytes, tag %u%s", r->off, r->bytes, r->pad & 7, sk);
             }
         }
@@ -774,11 +783,40 @@ static void test_draw_spread(void) {
     }
 }
 #endif
+#ifndef PLATFORM_VITA
+static void test_draw_entry(uint32_t kind) {
+    if (s_tdr_spread != 0 && kind != Q_FRAME && !gVuSkipFrame) test_draw_spread();
+}
+static void test_draw_frame(void) {
+    /* (tests) IW_TEST_DRAW_MS=n: a fight's frame that ran VU1 programs (a drawn one) takes n ms more on the draw
+       thread, as slow as the Vita's */
+    static int dms = -1, dall;
+    static uint32_t vc0;
+    if (dms < 0) {
+        dms = getenv("IW_TEST_DRAW_MS") ? atoi(getenv("IW_TEST_DRAW_MS")) : 0;
+        dall = getenv("IW_TEST_DRAW_ALL") != NULL;   /* (outside fights too: character select) */
+    }
+    extern int g_in_fight;
+    if (dms > 0 && (g_in_fight || dall) && g_perf_vu1_calls - vc0 > 200) {
+        if (s_tdr_spread > 0) {
+            s_tdr_last_n = s_tdr_n > 50 ? s_tdr_n : 50;
+            s_tdr_n = 0;
+        } else {
+            struct timespec ts = {0, (long)dms * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+    } else if (s_tdr_spread > 0)
+        s_tdr_n = 0;
+    vc0 = g_perf_vu1_calls;
+}
+#else
+static inline void test_draw_entry(uint32_t kind) { (void)kind; }
+static inline void test_draw_frame(void) {}
+#endif
+/* (no PLATFORM_VITA blocks inside: the PGO profile taken on the PC applies to it; see pc_debug.h) */
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     tr_ev('r', (uint8_t)kind, kind == Q_VIF1REF || kind == Q_GIFREF ? ((const DmaRef *)p)->bytes : bytes);
-#ifndef PLATFORM_VITA
-    if (s_tdr_spread != 0 && kind != Q_FRAME && !gVuSkipFrame) test_draw_spread();
-#endif
+    test_draw_entry(kind);
     if (kind == Q_VIF1REF) tr_ev('R', 0, ((const DmaRef *)p)->off);
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
@@ -801,29 +839,7 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         break;
     }
     case Q_FRAME:
-#ifndef PLATFORM_VITA
-    {   /* (tests) IW_TEST_DRAW_MS=n: a fight's frame that ran VU1 programs (a drawn one) takes n ms more on the draw
-           thread, as slow as the Vita's */
-        static int dms = -1, dall;
-        static uint32_t vc0;
-        if (dms < 0) {
-            dms = getenv("IW_TEST_DRAW_MS") ? atoi(getenv("IW_TEST_DRAW_MS")) : 0;
-            dall = getenv("IW_TEST_DRAW_ALL") != NULL;   /* (outside fights too: character select) */
-        }
-        extern int g_in_fight;
-        if (dms > 0 && (g_in_fight || dall) && g_perf_vu1_calls - vc0 > 200) {
-            if (s_tdr_spread > 0) {
-                s_tdr_last_n = s_tdr_n > 50 ? s_tdr_n : 50;
-                s_tdr_n = 0;
-            } else {
-                struct timespec ts = {0, (long)dms * 1000000L};
-                nanosleep(&ts, NULL);
-            }
-        } else if (s_tdr_spread > 0)
-            s_tdr_n = 0;
-        vc0 = g_perf_vu1_calls;
-    }
-#endif
+        test_draw_frame();
         tr_ev('F', (uint8_t)gVuSkipFrame, 0); memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
     }
 }
@@ -2308,7 +2324,7 @@ static void gif_scan(const uint8_t *p, uint32_t qwc) {
                             pic_start();
                         }
                     }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                     {   /* IW_FRAME_SEQ=f: from frame f on, the FRAME settings between vertical blanks (a few) */
                         static int from = -2;
                         if (from == -2) from = getenv("IW_FRAME_SEQ") ? atoi(getenv("IW_FRAME_SEQ")) : -1;
@@ -2385,7 +2401,7 @@ static uint32_t tok_fp(const uint8_t *p, uint32_t n) {
 static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
     if (s_tfp_on < 0) {
         s_tfp_on = !(getenv("IW_TOK_FP") && atoi(getenv("IW_TOK_FP")) == 0);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         s_tfp_chk = getenv("IW_TOK_FP_CHECK") != NULL;
 #endif
     }
@@ -2398,7 +2414,7 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
     uint32_t k = ((off >> 4) * 2654435761u ^ bytes) & (TFP_N - 1);
     if (s_tfp[k].off == off && s_tfp[k].len == bytes && s_tfp[k].fp == fp && s_tfp[k].h) {
         g_tfp_hits++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         if (s_tfp_chk) {
             uint64_t h = Gs_TokenHash(img, bytes);
             if (h != s_tfp[k].h) {

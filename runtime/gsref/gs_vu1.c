@@ -19,6 +19,7 @@
 #include <stddef.h>
 uint64_t rt_now_us(void);
 #include "gs_internal.h"
+#include "pc_debug.h"
 void rt_log(const char *fmt, ...);
 int rt_log_once(const char *key, const char *fmt, ...);
 
@@ -338,7 +339,7 @@ static void rec_match(void) {
         }
     }
     if (sig_slot >= 0) {   /* (this state's result, for the next time micro memory is in it) */
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         if (sSigMemo[sig_slot].sig == msig) {   /* (IW_VU_SIG_CHECK: what the memo would have said, compared) */
             static unsigned nchk, nbad;
             int bad = 0;
@@ -382,7 +383,7 @@ static int rec_call(uint32_t pc) {
     for (int k = sRecNValid - 1; k >= 0; k--) {
         const VuRecProg *p = &gVu1Rec[sRecValid[k]];
         if (pc * 8 >= p->start && pc * 8 < p->end) {
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
             {
                 /* IW_VU_REC_DUMP=file: a sample of the calls (pc and the whole state before) for tools/vu/vuharness.c,
                    which runs them through the compiled code built for the Vita's CPU (under qemu) */
@@ -466,7 +467,7 @@ static int rec_call(uint32_t pc) {
             }
 #endif
             sVsCur = sRecValid[k] < VSTAT_N - 1 ? sRecValid[k] : VSTAT_N - 2;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
             {   /* IW_VU_ENTRIES: per program and entry, calls, the vertex count's and vi13's distribution (host) */
                 static int on = -1;
                 if (on < 0) on = getenv("IW_VU_ENTRIES") != NULL;
@@ -531,7 +532,7 @@ static int rec_call(uint32_t pc) {
         snprintf(key, sizeof key, "vumiss_%016llx", (unsigned long long)h);
         rt_log_once(key, "VU1: program not compiled: instructions %u..%u, hash %016llx (called at %u)", sUpStart / 8, sUpEnd / 8,
                     (unsigned long long)h, pc);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         static int dumped[16], nd;
         const char *dir = getenv("IW_VU_DUMP");
         if (dir && nd < 16) {
@@ -585,7 +586,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     if (fixed)
         for (uint32_t k = 0; k < sUpMemoN; k++)
             if (sUpMemo[k].off == off && sUpMemo[k].lo == lo && sUpMemo[k].hi == hi) { known = 1; break; }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (known) {   /* IW_UPMEMO_CHECK=1 (PC): what the memo said, compared */
         static int chk = -1;
         static unsigned bad, n_;
@@ -630,7 +631,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     } else if (holds) {
         sUploadsSame++;
         sUploadsHeld++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         static int chk = -1;
         if (chk < 0) chk = getenv("IW_VU_SIG_CHECK") != NULL;
         if (chk && hi <= sizeof(vu.micro)) {   /* (PC: the words there against the upload's) */
@@ -657,7 +658,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     }
     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (g_vu_poison == 3)
         for (uint32_t q = lo / 8; q < hi / 8 && q < 0x800; q++)
             sMicroFrame[q] = sPoisonFrame;
@@ -701,7 +702,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
                 src = pool + upc[h].pos;
                 pf = 0;
                 sUpcHits++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                 static int chk = -1;
                 if (chk < 0) chk = getenv("IW_VU_UPCACHE_CHECK") != NULL;
                 if (chk) {   /* (PC: the pool's words against the game's) */
@@ -712,7 +713,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
 #endif
             } else {
                 sUpcMiss++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                 static int dbg = -1;
                 if (dbg < 0) dbg = getenv("IW_VU_UPCACHE_DEBUG") ? atoi(getenv("IW_VU_UPCACHE_DEBUG")) : 0;
                 if (dbg > 0 && (sUpcMiss % 97) == 0 && dbg--)
@@ -815,7 +816,7 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
         uint32_t len = cl > wl ? (nv + wl - 1) / wl * cl : nv;
         vu_wk_conflict(addr, len + 1);
     }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* IW_UNPACK_STATS: the unpacks by format, mask, mode, CL / WL (host) */
         static int on = -1;
         static struct { uint32_t key; unsigned calls, vecs; } t[64];
@@ -836,7 +837,7 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
         }
     }
 #endif
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* IW_HFP_STATS: was this data written by the characters' skinning lately (hle_skin.c)? */
         extern uint16_t *g_skin_mark;
         extern volatile uint32_t g_skin_groups;
@@ -1070,7 +1071,7 @@ static void kick_body(uint32_t addr) {
         if (first < len) {
             qcopy(d + first, &vu.mem[0], (len - first) / 16);
         }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         {
             extern int g_vu_poison;
             extern uint64_t g_poison_kick_hits, g_poison_kick_nans, g_poison_kick_words;
@@ -1729,7 +1730,7 @@ static inline int hv_aos_want(void) {
     extern volatile int g_vu_wk_active;
     extern volatile uint32_t g_ab_mask2;
     return s_hv_aos && !(g_vu_wk_mode && g_vu_wk_active) && !(g_ab_mask2 & 16u)
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
            && g_vu_poison <= 0
 #endif
         ;
@@ -1830,7 +1831,7 @@ static int hfp_call(const VuNativeProg *np) {
                 sWarmVerts += n;
             }
         } else {
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
             if (g_vu_poison < 0)
                 g_vu_poison = getenv("IW_VU_POISON") ? atoi(getenv("IW_VU_POISON")) : 0;
             if (g_vu_poison > 0 && np->kfn)
@@ -1839,7 +1840,7 @@ static int hfp_call(const VuNativeProg *np) {
 #endif
             {
                 aos = hv_aos_want();
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                 static int achk = -1;
                 if (achk < 0) achk = getenv("IW_HV_AOS_CHECK") != NULL;
                 if (aos && achk) {   /* (PC: the batch run both ways from the same state, the vertices compared) */
@@ -1896,7 +1897,7 @@ static int hfp_call(const VuNativeProg *np) {
         if (aos)
             flags = hv_aos_fix(d + 48, n, flags);
         data = hv_bytes(n, flags);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         if (g_vu_poison > 0)
             poison_scan_hv(d + 48, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
 #endif
@@ -1916,7 +1917,7 @@ static int hfp_call(const VuNativeProg *np) {
         GsVu1_Kick(ka + 1 + n * nreg);
     }
     sHfpCalls++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* IW_HFP_STATS (PC): the fast path's vertices by program entry */
         static int st = -1;
         static uint64_t nv[256], nb[256], tot, sk[256], skb[256];
@@ -2124,7 +2125,7 @@ static int nat_call(uint32_t pc) {
     if (i < 0)
         return 0;
     const VuNativeProg *np = &gVu1Native[i];
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (g_vu_poison == 3) {
         if (sMicroFrame[(np->start / 8) & 0x7FF] != sPoisonFrame || sMicroFrame[np->entry & 0x7FF] != sPoisonFrame) {
             sStaleProg++;
@@ -2138,7 +2139,7 @@ static int nat_call(uint32_t pc) {
     sNatLast = i & 255;
     sNatPCalls[i & 255]++;
     sNatPVerts[i & 255] += vu.mem[(vu.top & 0x3FF) * 16 + 4] | (uint32_t)vu.mem[(vu.top & 0x3FF) * 16 + 5] << 8;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     static int check = -1;
     if (check < 0) check = getenv("IW_VU_NATIVE_CHECK") != NULL;
     if (check) {
@@ -2212,7 +2213,7 @@ static int nat_call(uint32_t pc) {
         return 1;
     }
 #endif
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     static unsigned hfp_took[256];
 #endif
     if (np->hfn && hfp_on()) {
@@ -2221,7 +2222,7 @@ static int nat_call(uint32_t pc) {
         int p = np->kfn && g_vu_wk_mode && g_vu_wk_active && (!gpu_arena_direct() || vu_wk_copies()) ? hfp_post(np) : 0;
         if (p > 0) {
             sNatCalls++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
             hfp_took[i & 255]++;
 #endif
             return 1;
@@ -2229,7 +2230,7 @@ static int nat_call(uint32_t pc) {
         vu_wk_drain();   /* (what follows runs here, on VU memory the worker may still use) */
         if (p == 0 && hfp_call(np)) {
             sNatCalls++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
             hfp_took[i & 255]++;
 #endif
             return 1;
@@ -2239,7 +2240,7 @@ static int nat_call(uint32_t pc) {
     g_draw_where = DRW_VUFN;
     uint32_t r = np->fn();
     g_draw_where = DRW_VU;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* IW_VU_NATIVE_STATS: which batch entries fall back how often */
         static int st = -1;
         static unsigned fb[256], all[256];

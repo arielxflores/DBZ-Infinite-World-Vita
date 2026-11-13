@@ -16,6 +16,7 @@
 #include "rt.h"
 #include "trace.h"
 #include "target.h"
+#include "pc_debug.h"
 
 volatile uint32_t iw_pending;
 uint32_t g_frame_count;
@@ -343,7 +344,7 @@ static void dmah_put(uint32_t gp, const uint8_t *b) {
 static int hle_dmah(const Handler *h, int cause, uint32_t gp) {   /* 1: done natively */
     if (s_hle_dmah < 0) {
         s_hle_dmah = !(getenv("IW_HLE_DMAH") && atoi(getenv("IW_HLE_DMAH")) == 0);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         s_dmah_check = getenv("IW_DMAH_CHECK") && atoi(getenv("IW_DMAH_CHECK"));
 #endif
     }
@@ -351,7 +352,7 @@ static int hle_dmah(const Handler *h, int cause, uint32_t gp) {   /* 1: done nat
     if (!s_hle_dmah || (g_ab_mask2 & 1u) || (h->func != 0x13ba90u && h->func != 0x13bc50u))
         return 0;
     uint32_t ch = (uint32_t)cause;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (s_dmah_check && h->func == 0x13ba90u) {
         uint32_t q = h->arg, qs = 0x4ac8c0u + 76u * q;
         int start = dmaq_can_start(gp, q, ch);

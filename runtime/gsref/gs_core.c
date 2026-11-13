@@ -27,6 +27,7 @@
 #include "gs_internal.h"
 #include "hv_block.h"
 #include "port_addr.h"
+#include "pc_debug.h"
 void rt_log(const char *fmt, ...);
 int rt_log_once(const char *key, const char *fmt, ...);
 
@@ -1453,7 +1454,7 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
             }
         }
         *fold = f;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         if (s_rb_check) {   /* (PC: the old walk's answer) */
             uint64_t f2 = 0;
             s_rb_fast = 0;
@@ -1486,7 +1487,7 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
                 else if (psm == 0x14) bn = rowbase + ((x >> 2) & ~0x1Fu) + kBlock16[(y >> 4) & 7][(x >> 5) & 3];
                 else bn = rowbase + ((x >> 1) & ~0x1Fu) + kBlock32[(y >> 3) & 3][(x >> 3) & 7];
                 uint32_t blk = bn & 0x3FFF;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                 if (s_rb_check && blk != ((uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF)) {
                     extern void rt_log(const char *fmt, ...);
                     rt_log("rect_blocks check: block %04x against %04x (bp %04x bw %u psm %02x at %u,%u)", blk,
@@ -1550,7 +1551,7 @@ static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, 
     if (!rb_init) {
         rb_init = 1;
         s_rb_fast = !(getenv("IW_RB_FAST") && atoi(getenv("IW_RB_FAST")) == 0);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         s_rb_check = getenv("IW_RB_CHECK") != NULL;
 #endif
     }
@@ -1721,7 +1722,7 @@ void Gs_GifHint(uint64_t th, uint32_t len) {
     sTokHintLen = len;
 }
 
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
 /* IW_UPLOAD_COUNT=lo-hi (PC): the uploads between those GS frames counted by kind and by the way they went (w: written
    at once, d: deferred, s: the same as before), logged at hi */
 volatile uint32_t g_watch_task_step;
@@ -1812,7 +1813,7 @@ static void transfer_finish(void) {
             h = nh;
         }
     }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* IW_UPLOAD_DUMP=dir (PC): each palette picture uploaded whole (4 or 8 bits, 4096 pixels or more), once per
            content, as <hash>_<psm>_<w>x<h>_<dbp>.bin (finding the game's message pictures: tex_replace.c) */
         static const char *dir = (const char *)-1;
@@ -1930,7 +1931,7 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
     if (same_as_before(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h)) {
         gs.tpos = gs.tw * gs.th;
         gGsUploadsSkipped++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         upload_count(dbp, dbw, dpsm, 'S', len);
 #endif
         return 1;
@@ -1944,7 +1945,7 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
         shared_track(sUpSeqN);
         gGsUploadsShared++;
         gGsUploadsDeferred++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         upload_count(dbp, dbw, dpsm, 'K', len);
 #endif
         uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (gs.ty * rowbytes) / 8192;
@@ -1955,7 +1956,7 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
         gGsUploadSeq++;
     } else {   /* (not tracked: written now, from the pool) */
         pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         upload_count(dbp, dbw, dpsm, 'W', len);
 #endif
         transfer_write(sPool + (off % POOL_BYTES), len);

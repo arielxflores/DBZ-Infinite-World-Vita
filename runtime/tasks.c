@@ -8,6 +8,7 @@
 #include <string.h>
 #include "rt.h"
 #include "trace.h"
+#include "pc_debug.h"
 
 /* ---- the render decimation (IW_DECIMATE=1, the default; 0: off). The game's logic takes one step per picture, 60
    a second on the PS2; on the Vita a fight's picture takes 3-4 refreshes to draw, so the fight ran at a quarter to a
@@ -248,7 +249,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     uint32_t node = c->r[4].w[0];
     if (node == gw(m, TASK_HEAD)) {   /* a new step */
         if (s_hash) step_hash(m, c->r[28].w[0]);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         if (s_wr_at < 0) s_wr_at = getenv("IW_TASK_WRITES") ? atoi(getenv("IW_TASK_WRITES")) : 0;
         if (s_wr_at > 0) {
             uint32_t gp = c->r[28].w[0], base = gw(m, gp - 0x7380u);
@@ -492,7 +493,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         s_md_scene_step = g_task_steps;
     else if (target == 0x2d9420u || target == 0x2d9270u || target == 0x2d9a80u)   /* (stage select's wheel) */
         s_ss_scene_step = g_task_steps;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* (tests) IW_WATCH_TASK=hex: the last step that task ran (gs_core.c's upload count by scene) */
         static uint32_t watch = 1;
         if (watch == 1) watch = getenv("IW_WATCH_TASK") ? (uint32_t)strtoul(getenv("IW_WATCH_TASK"), NULL, 16) : 0;
@@ -534,12 +535,12 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             s_st_dqw_cur += rt_now_us() - w0;
         }
     }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (s_nskip && (g_task_steps % (uint32_t)s_skip_every) != 0)
         for (int i = 0; i < s_nskip; i++)
             if (s_skip[i] == target) return;
 #endif
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (s_wr_left) {
         if (!s_wr_snap) s_wr_snap = malloc(IW_RAM_SIZE);
         memcpy(s_wr_snap, m, IW_RAM_SIZE);
@@ -552,7 +553,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         return;
     }
 #endif
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (s_sh_pending) {
         f(c, m);
         if (gw(m, node + 0x28u) == 0x4acd70u) { s_sh_pending = 0; shadow_compare(m); }

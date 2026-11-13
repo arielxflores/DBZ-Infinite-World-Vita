@@ -14,6 +14,7 @@
  * Colour as the GS has it: 0x80 = 1.0 for vertex colour and alpha (the shader rescales). Alpha is stored / 128.
  */
 #include <math.h>
+#include "pc_debug.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -487,7 +488,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
         s->patched = tex_patch_decoded(o->pixels, tw, th);
     }
     gGpuTexDecodes++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* IW_TEX_DUMP=dir (PC): each texture decoded, as a PAM picture (RGBA) named by its pixels' hash */
         static const char *dir = (const char *)-1;
         if (dir == (const char *)-1) dir = getenv("IW_TEX_DUMP");
@@ -703,7 +704,7 @@ static void state_for(int ctx, DState *d) {
     }
     if ((test >> 14) & 1)   /* DATE (gc_blend: done by blending where it can be) */
         d->date = (uint8_t)(((test >> 15) & 1) ? 2 : 1);
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if ((test >> 14) & 1) {   /* (PC: where the game asks for it) */
         extern volatile uint32_t g_task_steps;
         char key[48];
@@ -833,7 +834,7 @@ static void state_for_cached(int ctx, DState *d) {
             ord[0] = e;
         }
         *d = mru[e].d;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         scache_check(ctx, d);
 #endif
         g_gs_state_mru++;
@@ -843,7 +844,7 @@ static void state_for_cached(int ctx, DState *d) {
                 s_slots[d->tex].last_frame = s_frame;
                 gGpuTexHits++;
                 g_gs_slot_memo++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                 static int chk = -1;
                 if (chk < 0) chk = getenv("IW_SLOT_MEMO_CHECK") != NULL;
                 if (chk) {   /* (PC: looked up as well, and compared) */
@@ -886,7 +887,7 @@ static void state_for_cached(int ctx, DState *d) {
         }
         s_scache[idx].used = ++use_clock;
     }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (!hit) { if (s_scache[idx].valid) g_sc_conflict++; else g_sc_cold++; }
     {   /* (PC, IW_SCACHE_LOG=n: the n misses after the 20000th, their keys) */
         static int lg = -1; static unsigned nm;
@@ -906,7 +907,7 @@ static void state_for_cached(int ctx, DState *d) {
         s_scache[idx].valid = 1;
     } else {
         *d = s_scache[idx].d;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         scache_check(ctx, d);
 #endif
         if (d->tex >= 0) {   /* (the texture slot looked up again, its pages may have changed) */
