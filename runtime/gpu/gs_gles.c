@@ -699,6 +699,10 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
         for (uint32_t l = 0; l < loops; l++) {
             const uint64_t *vp = p;
             V *v = vv++;
+            /* (the packets were written by the draw thread on another core, the vertices go to a list the render
+               thread last had: both are cache misses, asked for a few vertices ahead) */
+            __builtin_prefetch((const uint8_t *)p + 384);
+            __builtin_prefetch((const uint8_t *)v + 256, 1);
             if (has_st) {
                 uint32_t s32 = (uint32_t)p[0], t32 = (uint32_t)(p[0] >> 32), q32 = (uint32_t)p[1];
                 if (dc.fst) {
