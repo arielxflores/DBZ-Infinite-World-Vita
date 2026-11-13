@@ -64,6 +64,11 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   handler (1.5 a delivery), the reschedule ~0.3 us; ~6000 a second. Build 140: the DMA queue's two DMAC handlers
   (0x13ba90, 0x13bc50) natively (kernel.c hle_dmah, IW_HLE_DMAH=0 / IW_AB=dmah; host IW_DMAH_CHECK=1: 524k
   compared, none differ), and the handler scan only over the slots in use.
+- 2026-11-03 evening: the user moved the folder off OneDrive: now C:\Users\<user>\Desktop\Dragon Ball Z - Infinite World
+  (device_bash: $HOME/mnt/<user>--Desktop--Dragon Ball Z - Infinite World; WSL: /mnt/c/Users/<user>/Desktop/...). The
+  runner scripts' R path changed to it (iw-auto.sh, iwtest.sh, iwlog.sh, iwdisc.sh; .bak-onedrive copies); the
+  bt3-results queue and psp2-tooling stay under OneDrive/Documents. iw-vita-146 / 147 uploaded (md5 72629b81 /
+  8c578538), queue/r146a-f, r147a as .hold.
 - 2026-11-03 (the Vita away): whole-game instruction profiles on the host with callgrind (build/host-prof: make host
   HOST_DIR=build/host-prof HOST_CC=clang HOST_EXTRA="-O2 -fno-omit-frame-pointer"; valgrind --tool=callgrind
   --fair-sched=yes --instr-atstart=no --separate-threads=yes, callgrind_control -i on once the fight runs, -d after
