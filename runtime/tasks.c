@@ -654,6 +654,13 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             s_st_dqw_cur += rt_now_us() - w0;
         }
     }
+    if (IW_UNLIKELY(target == 0x2d2e80u)) {   /* (the Options' Controller page: its label lines to the Vita's buttons,
+                                                 after its task each step) */
+        extern void ctrl_lines_patch(uint8_t *m);
+        f(c, m);
+        ctrl_lines_patch(m);
+        return;
+    }
 #ifdef IW_PC_DEBUG
     if (s_nskip && g_task_steps >= s_skip_from && (g_task_steps % (uint32_t)s_skip_every) != 0)
         for (int i = 0; i < s_nskip; i++)

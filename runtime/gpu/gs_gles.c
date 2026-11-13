@@ -1273,6 +1273,13 @@ static inline uint32_t vertex_index(List *L, DrawCtx *dc, const GsVertex *g) {
 static void put_box(V *v, int n, const DrawCtx *dc) {
     if (s_rsx == 1.0f && s_rsy == 1.0f)
         return;
+    {
+        static int tg = -1;
+        if (tg < 0)
+            tg = getenv("IW_BOX_TGT") && atoi(getenv("IW_BOX_TGT")) != 0;   /* (off by default: build 177) */
+        if (!tg && dc->ti <= -2 && dc->ti != TEX_MOVIE)
+            return;
+    }
     float s0 = v[0].s, s1 = v[0].s, t0 = v[0].t, t1 = v[0].t;
     float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
     for (int k = 0; k < n; k++) {
@@ -1330,6 +1337,21 @@ static void sprite_bake_box(V *q, const DrawCtx *dc) {
     float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
     if (fabsf(x1 - x0) < 16.0f || fabsf(y1 - y0) < 16.0f)
         return;
+    {   /* A magnified sprite keeps the box (the fragment program clamps where it reads): its line squeezed to the box
+           moves the picture's texels toward the middle by up to half a texel at each edge, and magnified that is a
+           screen pixel or two: the game's text and pictures drawn in pieces side by side (a menu label in two halves,
+           a portrait) met a pixel or two out of line, cut at the seam (176p, the Options' "Screen Display Mode";
+           the BT3 Vita port never moves the coordinates but the far edge's). Clamped where read, only the outermost
+           pixels change. IW_BOX_BAKE_MAG=1: baked as before. */
+        static int mag = -1;
+        if (mag < 0)
+            mag = getenv("IW_BOX_BAKE_MAG") && atoi(getenv("IW_BOX_BAKE_MAG"));
+        int tgt = dc->ti <= -2 && dc->ti != TEX_MOVIE;
+        float tw = dc->tw * (tgt ? s_rsx : 1.0f), th = dc->th * (tgt ? s_rsy : 1.0f);
+        float tpx = fabsf((q[2].s - q[0].s) * tw / ((x1 - x0) * s_rsx)), tpy = fabsf((q[2].t - q[0].t) * th / ((y1 - y0) * s_rsy));
+        if (!mag && (tpx < 0.99f || tpy < 0.99f))
+            return;
+    }
     const float *b = q[0].box;
     /* at the outermost pixel centres drawn (half a pixel of the screen in from the edges, in GS pixels) */
     float hx = 0.5f / s_rsx * (x1 > x0 ? 1.0f : -1.0f), hy = 0.5f / s_rsy * (y1 > y0 ? 1.0f : -1.0f);

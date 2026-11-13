@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-11, build 176.
+Updated 2026-11-11, build 177.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,28 @@ Updated 2026-11-11, build 176.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 177 (2026-11-11): menus no longer cut at the frame copy's strips; the Controller page's lines to the Vita
+
+iw-vita-177c.vpk (md5 7b76877e), iw-vita-177p.vpk (IW_PLAY, md5 0b230c74), APP_VER 01.77. Rounds r177a-g.
+The user (176p screenshots): text, menu pieces and parts of characters cut and a pixel or two out of line; the Vita on
+the Controller page "misaligned".
+- The cuts: the game copies each picture to the display in 64-pixel strips (and again a line lower at half strength:
+  No Flicker Mode), render target to render target. put_box gave those sprites the clamp box meant for texture sheets,
+  worked out on a grid not the target's, so each strip was squeezed a little: everything cut at x = 120, 240, ... on
+  the screen ("Screen Display Mode" at 480 and 600). Host, the mean jump between columns at the strip edges, as built /
+  IW_BOX_TGT=0 / the PS2's resolution: x 360 13.9 / 2.0 / 1.7, 720 13.8 / 1.7 / 1.0, 480 24.3 / 9.5 / 5.5. No box for
+  render-target sources now (IW_BOX_TGT=1: as before). Also: a magnified sprite keeps its box (clamped where read)
+  instead of having its coordinates squeezed (up to a screen pixel at each edge; IW_BOX_BAKE_MAG=1: baked as before).
+- The Controller page's label lines (L2 / L1 / R2 / R1 / triangle / circle / cross / square) were laid out for the
+  DualShock 2's buttons, under the Vita's screen. Its layout (records of 0x60 bytes, two copies) and the elements
+  made from it (two copies, from their texels' rectangle U: anchor U-0x60, half rectangle -w, 0, 0, h at U-0xa0 (the
+  size drawn), texels at U) are found once by content and patched on the game's thread after the page's task each step
+  (upload_replace.c ctrl_lines_patch, from tasks.c on 0x2d2e80; IW_CTRL_LINES=0: off): each line stretched from its
+  label to the Vita's button or shoulder; the cross line, its button above its label, takes the lower part of the
+  square line's picture; the square line passes under the cross button. Host: every line ends on its button.
+- To look at on the Vita: a frame of a Super Saiyan transformation (host fight, step ~13578) had a blue rounded box over
+  Goku's face; neither change can draw that (edges of sprites only), and the two runs could not be lined up to compare.
 
 ## Build 176 (2026-11-11): the Options' Vita centred on its grid, as much body below the screen as above
 

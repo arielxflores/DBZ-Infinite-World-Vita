@@ -169,3 +169,116 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
     }
     return NULL;
 }
+
+/* ---- The Controller page's label lines to the PS Vita's buttons. The page's layout (loaded with it: records of 0x60
+   bytes, two copies) places each line as a picture from its label to a button of the DualShock 2 the page was drawn
+   for: anchored at its right end (the label), x from cx - w to cx, y from cy to cy + h (+0 cx, cy; +0x10 the half
+   rectangle -w, 0, 0, h; +0x20 its texels u0, v0, u1, v1). The Vita's buttons are elsewhere (vitapad.py's picture: the
+   △ line stopped short, the ✕ and □ lines ended on nothing, the shoulders' below their lines), so each line is
+   stretched from its label to the Vita's button (its picture runs from one corner to the other); the ✕ line, whose
+   button is above its label, takes the □ line's picture (along the bottom, then up to the left). Done on the game's
+   thread before the page's task each step (tasks.c), to both copies, found next to the page's Vita record (centre
+   340, 253, 232 x 160). Layout units: the picture's units u, v at x = 224 + u / 1.61, y = 173 + v / 1.21. ---- */
+typedef struct { float cx, cy, w, h, uv[4]; float ncy, nw, nh, nuv[4]; } LinePatch;
+static const LinePatch k_lines[] = {
+    {312, 118, 40, 72, {0, 64, 40, 136},     118,   42,   92,   {0, 64, 40, 136}},     /* L2: to the left shoulder */
+    {312, 154, 40, 48, {40, 64, 80, 112},    154,   32,   52.9f, {40, 64, 80, 112}},   /* L1 */
+    {478, 119, 80, 72, {224, 72, 304, 144},  119,   82,   87.7f, {224, 72, 304, 144}}, /* R2: to the right shoulder */
+    {482, 155, 80, 48, {80, 104, 160, 152},  155,   76,   53.3f, {80, 104, 160, 152}}, /* R1 */
+    {479, 201, 80, 40, {240, 0, 320, 40},    201,   66,   31,   {240, 0, 320, 40}},    /* △: its upper right */
+    {477, 236, 56, 16, {0, 48, 56, 64},      236,   51,   16,   {0, 48, 56, 64}},      /* ○: its right */
+    {476, 268, 72, 16, {56, 48, 128, 64},    261.5f, 64,  14.5f, {140, 80, 224, 104}}, /* ✕: up to its lower right (the
+                                                                                     □ line's lower part: whole, squeezed
+                                                                                     to 14.5 high, it was too thin) */
+    {482, 255, 96, 56, {128, 48, 224, 104},  252.5f, 87,  58.5f, {128, 48, 224, 104}},   /* □: under ✕, up to it */
+};
+static inline float rf(const uint8_t *m, uint32_t a) { float f; memcpy(&f, m + a, 4); return f; }
+static inline void wf(uint8_t *m, uint32_t a, float f) { memcpy(m + a, &f, 4); }
+static int vita_rec(const uint8_t *m, uint32_t a) {
+    static const float sig[12] = {340, 253, 0, 1, -116, -80, 116, 80, 0, 0, 232, 160};
+    for (int k = 0; k < 12; k++)
+        if (k != 2 && rf(m, a + 4u * k) != sig[k])
+            return 0;
+    return 1;
+}
+void ctrl_lines_patch(uint8_t *m) {
+    static uint32_t recs[4];
+    static int nrec, off = -1;
+    if (off < 0) {
+        off = getenv("IW_CTRL_LINES") && atoi(getenv("IW_CTRL_LINES")) == 0;
+        rt_log("pictures: the Controller page's label lines %s", off ? "as the game has them (IW_CTRL_LINES=0)" : "to the PS Vita's buttons");
+    }
+    if (off)
+        return;
+    int ok = nrec > 0;
+    for (int i = 0; i < nrec; i++)
+        ok &= vita_rec(m, recs[i]);
+    if (!ok) {   /* (the page's layout loaded anew: found again, once) */
+        nrec = 0;
+        for (uint32_t a = 0x100000u; a + 0x30u < IW_RAM_SIZE && nrec < 4; a += 16)
+            if (rf(m, a) == 340.0f && vita_rec(m, a))
+                recs[nrec++] = a;
+        if (!nrec)
+            return;
+    }
+    /* the page's elements as drawn (made from the records when the page loads: from their texels' rectangle, the
+       anchor at -0x60 and the half rectangle -w, 0, 0, h at -0xa0; the size drawn is that one's): found by their texels and anchor once,
+       then kept while they still hold them; patched after each run of the page's task */
+    static uint32_t els[2 * (sizeof k_lines / sizeof k_lines[0])];
+    static uint8_t elk[2 * (sizeof k_lines / sizeof k_lines[0])];
+    static int nel = -1;
+    int eok = nel > 0;
+    for (int i = 0; eok && i < nel; i++) {
+        const LinePatch *p = &k_lines[elk[i]];
+        eok = rf(m, els[i] - 0x60u) == p->cx && (rf(m, els[i]) == p->uv[0] || rf(m, els[i]) == p->nuv[0]) &&
+              (rf(m, els[i] + 8) == p->uv[2] || rf(m, els[i] + 8) == p->nuv[2]);
+    }
+    if (!eok) {
+        nel = 0;
+        for (uint32_t a = 0x100000u + 0x60u; a + 0x30u < IW_RAM_SIZE && nel < (int)(sizeof els / sizeof els[0]); a += 16)
+            for (unsigned k = 0; k < sizeof k_lines / sizeof k_lines[0]; k++) {
+                const LinePatch *p = &k_lines[k];
+                if (rf(m, a) != p->uv[0] || rf(m, a + 4) != p->uv[1] || rf(m, a + 8) != p->uv[2] || rf(m, a + 12) != p->uv[3] ||
+                    rf(m, a - 0x60u) != p->cx || rf(m, a - 0x5cu) != p->cy || rf(m, a + 0x20) != 1.0f || rf(m, a + 0x24) != 1.0f)
+                    continue;
+                els[nel] = a;
+                elk[nel++] = (uint8_t)k;
+                break;
+            }
+        {
+            char b[200];
+            int o = snprintf(b, sizeof b, "pictures: the Controller page's lines found:");
+            for (int i = 0; i < nel && o < 180; i++)
+                o += snprintf(b + o, sizeof b - o, " %d@%x", elk[i], els[i]);
+            rt_log("%s", b);
+        }
+    }
+    for (int i = 0; i < nel; i++) {
+        const LinePatch *p = &k_lines[elk[i]];
+        uint32_t a = els[i];
+        if (rf(m, a - 0xa0u) != -p->w && rf(m, a - 0xa0u) != -p->nw)   /* (its half rectangle: not the one expected) */
+            continue;
+        wf(m, a - 0x5cu, p->ncy);
+        for (int j = 0; j < 4; j++)
+            wf(m, a + 4u * j, p->nuv[j]);
+        wf(m, a - 0xa0u, -p->nw);
+        wf(m, a - 0x94u, p->nh);
+    }
+    for (int i = 0; i < nrec; i++) {
+        uint32_t lo = recs[i] > 0x1800u ? recs[i] - 0x1800u : 0, hi = recs[i] + 0x1800u;
+        for (uint32_t a = lo; a < hi && a + 0x30u < IW_RAM_SIZE; a += 16)
+            for (unsigned k = 0; k < sizeof k_lines / sizeof k_lines[0]; k++) {
+                const LinePatch *p = &k_lines[k];
+                if (rf(m, a) != p->cx || rf(m, a + 4) != p->cy || rf(m, a + 0x10) != -p->w || rf(m, a + 0x1c) != p->h ||
+                    rf(m, a + 0x14) != 0.0f || rf(m, a + 0x18) != 0.0f || rf(m, a + 0x20) != p->uv[0] || rf(m, a + 0x24) != p->uv[1] ||
+                    rf(m, a + 0x28) != p->uv[2] || rf(m, a + 0x2c) != p->uv[3])
+                    continue;
+                wf(m, a + 4, p->ncy);
+                wf(m, a + 0x10, -p->nw);
+                wf(m, a + 0x1c, p->nh);
+                for (int j = 0; j < 4; j++)
+                    wf(m, a + 0x20 + 4u * j, p->nuv[j]);
+                break;
+            }
+    }
+}
