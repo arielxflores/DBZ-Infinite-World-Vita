@@ -43,6 +43,19 @@ static uint64_t sStaleProg, sFreshProg;
 
 /* n bytes the same (the programs' words against micro memory: some 300 uploads a picture compared whole; newlib's
    memcmp goes a word at a time, this 64 bytes) */
+#ifdef IW_PC_DEBUG
+int g_batch_log = -1;   /* (IW_BATCH_LOG=n: the n-th list of a fight logged) */
+static int batch_log_now(void) {
+    extern int g_in_fight;
+    static unsigned last = ~0u, seen;
+    static int at = -1;
+    if (gGsFrame != last) {
+        last = gGsFrame;
+        if (g_in_fight && at < 0 && ++seen == (unsigned)g_batch_log) at = (int)gGsFrame;
+    }
+    return at >= 0 && (int)gGsFrame >= at && (int)gGsFrame < at + 3;
+}
+#endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 static int bytes_equal(const void *a, const void *b, uint32_t n) {
@@ -126,9 +139,11 @@ static uint32_t sUpMemoN;   /* (GsVu1_Program's memo of the uploads, below) */
 
 static void sigs_unknown(void);   /* (micro memory's blocks: below) */
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
+static void micro_sync(void);
 void GsVu1_StateKeep(int restore) {
     static unsigned char *kept;
     vu_wk_drain();
+    micro_sync();   /* (micro memory whole, kept or put back) */
     if (!restore) {
         if (kept == NULL) {
             kept = malloc(sizeof(vu));
@@ -291,6 +306,47 @@ static void sigs_unknown(void) {   /* (micro memory changed under the keys: none
     sDirtyLo = 0;
     sDirtyHi = 0x4000;
 }
+/* Micro memory's pieces not copied yet (build 162): a program piece the upload pool has (the game's A B A B, ~300 a
+   picture, 1-1.5 KB each) is left in the pool and only noted here. The compiled programs and the native loops never
+   read micro memory, only the interpreter and the match's compares do, and those copy the pieces in first
+   (micro_sync). The pieces never overlap one another: an upload over part of one copies that one in first, over all
+   of it forgets it; the pool's writes copy in the pieces they would go over. IW_VU_LAZY=0: copied at once. */
+#define LZ_N 24
+static struct { uint32_t lo, len, pos; } sLz[LZ_N];
+static int sLzN, sLzOn = -1;
+static uint8_t *sUpPool;   /* (the upload pool: GsVu1_Program) */
+static unsigned sLzPut, sLzSync, sLzSyncPieces;
+static void micro_sync(void) {
+    if (!sLzN)
+        return;
+    sLzSync++;
+    for (int k = 0; k < sLzN; k++)
+        memcpy(&vu.micro[sLz[k].lo], sUpPool + sLz[k].pos, sLz[k].len);
+    sLzSyncPieces += (unsigned)sLzN;
+    sLzN = 0;
+}
+/* micro memory [lo, hi) about to be written: the pieces under it that it covers whole forgotten, the others copied in */
+static void lz_cover(uint32_t lo, uint32_t hi) {
+    int n = 0;
+    for (int k = 0; k < sLzN; k++) {
+        uint32_t a = sLz[k].lo, b = a + sLz[k].len;
+        if (b <= lo || a >= hi) { sLz[n++] = sLz[k]; continue; }
+        if (a >= lo && b <= hi) continue;
+        memcpy(&vu.micro[a], sUpPool + sLz[k].pos, sLz[k].len);
+        sLzSyncPieces++;
+    }
+    sLzN = n;
+}
+/* the pool's [p0, p1) about to be written: the pieces in it copied in */
+static void lz_pool_write(uint32_t p0, uint32_t p1) {
+    int n = 0;
+    for (int k = 0; k < sLzN; k++) {
+        if (sLz[k].pos + sLz[k].len <= p0 || sLz[k].pos >= p1) { sLz[n++] = sLz[k]; continue; }
+        memcpy(&vu.micro[sLz[k].lo], sUpPool + sLz[k].pos, sLz[k].len);
+        sLzSyncPieces++;
+    }
+    sLzN = n;
+}
 static uint16_t sRecS[256], sRecE[256];   /* (gVu1Rec[].start / .end, 0xFFFF past micro memory: the match's loop
                                               reads these 1 KB, not the 24-byte entries, cache misses each, r108a) */
 static void rec_match(void) {
@@ -323,6 +379,7 @@ static void rec_match(void) {
                 sRecIs[i] = 0;
                 continue;
             }
+            micro_sync();   /* (the pieces not copied in yet: read now) */
             if (sRecWords[i]) {
                 sRecIs[i] = bytes_equal(&vu.micro[start], sRecWords[i], end - start);
                 if (sRecIs[i])   /* (the equal ones read all of it; most differ in the first few words) */
@@ -523,6 +580,7 @@ static int rec_call(uint32_t pc) {
         /* a program that was not compiled: once per image, its extent and hash (IW_VU_DUMP=dir writes the image for
            tools/vu/vurecomp.py) */
         uint64_t h = 1469598103934665603ull;
+        micro_sync();
         for (uint32_t pos = sUpStart; pos < sUpEnd; pos += 4) {
             uint32_t w;
             memcpy(&w, &vu.micro[pos], 4);
@@ -593,6 +651,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         if (chk < 0) chk = getenv("IW_UPMEMO_CHECK") != NULL;
         if (chk) {
             n_++;
+            micro_sync();
             if (!bytes_equal(&vu.micro[lo], words, count * 4)) {
                 bad++;
                 known = 0;
@@ -636,11 +695,12 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         if (chk < 0) chk = getenv("IW_VU_SIG_CHECK") != NULL;
         if (chk && hi <= sizeof(vu.micro)) {   /* (PC: the words there against the upload's) */
             static unsigned nb;
+            micro_sync();
             if (memcmp(&vu.micro[lo], words, count * 4)) { nb++; rt_log("VU1 held upload check: wrong (%u so far, %u words at %u from %08x)", nb, count, lo, off); }
             else if (sUploadsHeld % 50000 == 0) rt_log("VU1 held upload check: %u right, %u wrong", sUploadsHeld - nb, nb);
         }
 #endif
-    } else if (!differs && (sCmpBytes[0] += count * 4, (addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4))) {
+    } else if (!differs && (sCmpBytes[0] += count * 4, micro_sync(), (addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4))) {
         sUploadsSame++;
     } else {
         sRecDirty = 1;
@@ -686,7 +746,10 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
             upc_on = !(getenv("IW_VU_UPCACHE") && atoi(getenv("IW_VU_UPCACHE")) == 0);
             if (upc_on) pool = malloc(UPC_POOL + 64), pool = pool ? (uint8_t *)(((uintptr_t)pool + 63) & ~(uintptr_t)63) : NULL;
             if (!pool) upc_on = 0;
+            sUpPool = pool;
+            sLzOn = upc_on && !(getenv("IW_VU_LAZY") && atoi(getenv("IW_VU_LAZY")) == 0);
         }
+        int from_pool = 0;
         uint32_t len = count * 4;
         extern volatile uint32_t g_ab_mask;
         /* (pieces of an odd number of instruction pairs too, their last 8 bytes after the quadwords: a character's
@@ -701,6 +764,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
             if (upc[h].key == ck && upc[h].len == len) {
                 src = pool + upc[h].pos;
                 pf = 0;
+                from_pool = 1;
                 sUpcHits++;
 #ifdef IW_PC_DEBUG
                 static int chk = -1;
@@ -727,6 +791,8 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
                 for (int k = 0; k < UPC_N; k++)   /* (the entries this write goes over) */
                     if (upc[k].key && upc[k].pos < p1 && p0 < upc[k].pos + upc[k].len)
                         upc[k].key = 0;
+                if (sLzN)
+                    lz_pool_write(p0, p1);   /* (micro memory's pieces still there: copied in first) */
                 qcopy_pf(pool + p0, src, nq, pf);
                 if (len & 15)
                     memcpy(pool + p0 + nq * 16, src + nq * 16, 8);
@@ -736,17 +802,41 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
                 pool_next = (p1 + 63) & ~63u;
                 src = pool + p0;
                 pf = 0;
+                from_pool = 1;
             }
         }
-        if (pf)
-            qcopy_pf(&vu.micro[addr * 8], src, nq, pf);
-        else
-            qcopy(&vu.micro[addr * 8], src, nq);
-        if (count & 3)   /* (from the pool when the piece came from there) */
-            memcpy(&vu.micro[addr * 8 + nq * 16], src + nq * 16, (count & 3) * 4);
-    } else
+        if (sLzN)
+            lz_cover(lo, hi);   /* (the pieces under this one) */
+        extern volatile uint32_t g_ab_mask2;
+        if (from_pool && sLzOn > 0 && sLzN < LZ_N && !(g_ab_mask2 & 16384u)) {   /* (IW_AB=vlazy: copied at once by turns) */
+            sLz[sLzN].lo = lo;
+            sLz[sLzN].len = len;
+            sLz[sLzN].pos = (uint32_t)(src - pool);
+            sLzN++;
+            sLzPut++;
+        } else {
+#ifdef IW_PC_DEBUG
+            {   /* (PC, IW_LZ_WHY=1: why a piece was copied at once) */
+                static int why = -1; static unsigned nw[4], tot;
+                if (why < 0) why = getenv("IW_LZ_WHY") != NULL;
+                if (why) {
+                    nw[!from_pool ? 0 : sLzOn <= 0 ? 1 : sLzN >= LZ_N ? 2 : 3]++;
+                    if (++tot % 20000 == 0) rt_log("lazy pieces: copied at once %u not from the pool, %u off, %u list full, %u A/B", nw[0], nw[1], nw[2], nw[3]);
+                }
+            }
+#endif
+            if (pf)
+                qcopy_pf(&vu.micro[addr * 8], src, nq, pf);
+            else
+                qcopy(&vu.micro[addr * 8], src, nq);
+            if (count & 3)   /* (from the pool when the piece came from there) */
+                memcpy(&vu.micro[addr * 8 + nq * 16], src + nq * 16, (count & 3) * 4);
+        }
+    } else {
+        micro_sync();
         for (i = 0; i < count; i++)
             memcpy(&vu.micro[((addr * 8) + i * 4) & 0x3FFC], &words[i], 4);
+    }
     if (fixed) {
         uint32_t k = sUpMemoN < UPM_N ? sUpMemoN++ : (sUpMemoNext++ % UPM_N);
         sUpMemo[k].off = off;
@@ -848,6 +938,16 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
             uint16_t mk = g_skin_mark[a >> 8], now = (uint16_t)(g_skin_groups >> 6 | 1);
             if (mk && (uint16_t)(now - mk) < 64)
                 g_hfp_skinned = 1;
+        }
+    }
+#endif
+#ifdef IW_PC_DEBUG
+    {   /* IW_BATCH_LOG=frame (PC): that list's unpacks and native calls, with where the data came from */
+        if (g_batch_log > 0 && batch_log_now()) {
+            int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
+            uint32_t a = 0xFFFFFFFFu;
+            if (!gs_ram_offset(data, 16, &a)) a = 0xFFFFFFFFu;
+            fprintf(stderr, "BL unpack %02x n %u imm %04x src %08x tops %u\n", cmd, num ? num : 256, imm, a, vu.tops);
         }
     }
 #endif
@@ -1131,6 +1231,7 @@ static void run(uint32_t start) {
 
     unsigned slot, before = sStatInstr, kbefore = sStatKicks;
 
+    micro_sync();   /* (the interpreter reads micro memory) */
     vu.pc = start & 0x7FF;
     sStatRuns++;
     for (slot = 0; slot < 15 && sProg[slot].size != 0 && sProg[slot].size != sProgSize; slot++) {
@@ -2113,6 +2214,9 @@ static uint32_t sNatPCalls[256], sNatPVerts[256];
 static int nat_call(uint32_t pc) {
     if (sNatOn < 0) {
         sNatOn = !(getenv("IW_VU_NATIVE") && atoi(getenv("IW_VU_NATIVE")) == 0);
+#ifdef IW_PC_DEBUG
+        g_batch_log = getenv("IW_BATCH_LOG") ? atoi(getenv("IW_BATCH_LOG")) : -1;
+#endif
         rt_log("VU1: %d native batch loops%s", gVu1NativeCount, sNatOn ? "" : " (not used: IW_VU_NATIVE=0)");
     }
     if (!sNatOn)
@@ -2138,6 +2242,14 @@ static int nat_call(uint32_t pc) {
 #endif
     sNatLast = i & 255;
     sNatPCalls[i & 255]++;
+#ifdef IW_PC_DEBUG
+    {
+        if (g_batch_log > 0 && batch_log_now()) {
+            uint16_t c16; memcpy(&c16, &vu.mem[(vu.top & 0x3FF) * 16 + 4], 2);
+            fprintf(stderr, "BL call %016llx_%u top %u n %u\n", (unsigned long long)np->hash, np->entry, vu.top, c16);
+        }
+    }
+#endif
     sNatPVerts[i & 255] += vu.mem[(vu.top & 0x3FF) * 16 + 4] | (uint32_t)vu.mem[(vu.top & 0x3FF) * 16 + 5] << 8;
 #ifdef IW_PC_DEBUG
     static int check = -1;
@@ -2469,7 +2581,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }

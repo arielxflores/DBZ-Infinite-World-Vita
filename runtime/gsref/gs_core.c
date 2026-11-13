@@ -222,6 +222,10 @@ void Gs_StateBack(void) {
     }
     memcpy(sVram, sKept.vram, sizeof(sVram));
     gGs = sKept.gs;
+    {
+        void gs_regsig_reset(void);
+        gs_regsig_reset();
+    }
     /* The pages' upload generations as they were, all moved on by one amount that no page has had: nothing
        decoded from the pages in between is taken for them. A page that was never uploaded to stays at 0, which
        is how the frame buffers are told from texture memory (the rectangle case of the drawing code: with every
@@ -2069,16 +2073,53 @@ static void stage_release(void) {
     sStageInPool = 0;
 }
 
+/* The draw state's registers as one signature (build 162; gs_gles.c draw_begin): each register's hash (of the bits
+   the GPU back end reads: CLAMP's wrap modes, TEST's lower word, ...) XORed in, kept up as they change. The VU1
+   programs switch between a few states with every batch (an object and its outline: ~2500 changes a picture), and
+   each change had the state's key built and hashed again, a quarter of the GS thread (r152a's "draw states"). */
+uint64_t gGsRegSig;
+static inline uint64_t reg_mask(uint32_t id) {
+    switch (id) {
+    case 0x08: case 0x09: return 0xFull;                    /* CLAMP: WMS, WMT */
+    case 0x14: case 0x15: return 0x60ull;                   /* TEX1: MMAG, MMIN's linear bit */
+    case 0x3D: return 0xFFFFFFull;                          /* FOGCOL */
+    case 0x40: case 0x41: return 0x07FF07FF07FF07FFull;     /* SCISSOR */
+    case 0x42: case 0x43: return 0xFF000000FFull;           /* ALPHA */
+    case 0x47: case 0x48: return 0x7FFFFull;                /* TEST */
+    default: return ~0ull;
+    }
+}
+static inline uint64_t reg_sig(uint32_t id, uint64_t v) {
+    uint64_t x = (v & reg_mask(id)) ^ ((uint64_t)(id + 1) * 0x9E3779B97F4A7C15ull);
+    x ^= x >> 31;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 29;
+    return x;
+}
+/* (all of it worked out again: after the registers were put back whole) */
+void gs_regsig_reset(void) {
+    uint64_t g = reg_sig(0x100, gs.prim) ^ reg_sig(0x100, 0) ^ reg_sig(0x3B, gs.texa) ^ reg_sig(0x3B, 0) ^ reg_sig(0x3D, gs.fogcol) ^ reg_sig(0x3D, 0);
+    for (uint32_t c = 0; c < 2; c++)
+        g ^= reg_sig(0x06 + c, gs.tex0[c]) ^ reg_sig(0x06 + c, 0) ^ reg_sig(0x08 + c, gs.clamp[c]) ^ reg_sig(0x08 + c, 0) ^
+             reg_sig(0x14 + c, gs.tex1[c]) ^ reg_sig(0x14 + c, 0) ^ reg_sig(0x40 + c, gs.scissor[c]) ^ reg_sig(0x40 + c, 0) ^
+             reg_sig(0x42 + c, gs.alpha[c]) ^ reg_sig(0x42 + c, 0) ^ reg_sig(0x47 + c, gs.test[c]) ^ reg_sig(0x47 + c, 0) ^
+             reg_sig(0x4A + c, gs.fba[c]) ^ reg_sig(0x4A + c, 0) ^ reg_sig(0x4C + c, gs.frame[c]) ^ reg_sig(0x4C + c, 0) ^
+             reg_sig(0x4E + c, gs.zbuf[c]) ^ reg_sig(0x4E + c, 0);
+    gGsRegSig = g;
+}
+#define SETRI(id, field, value) do { uint64_t v_ = (value); if ((field) != v_) { gGsRegSig ^= reg_sig((id), (field)) ^ reg_sig((id), v_); (field) = v_; gGsStateSerial++; } } while (0)
+#define SETR(field, value) SETRI(addr, field, value)
+
 /* PRMODECONT.AC = 1: the attributes (shading, texturing, fogging, blending, ...) are PRIM's own; AC = 0: they come
    from PRMODE and PRIM only gives the primitive type. The game switches to PRMODE for its shadow passes. */
 static void prim_update(void) {
     uint64_t p = (gs.prmodecont & 1) ? gs.primRaw : (gs.primRaw & 7) | (gs.prmode & 0x7F8);
     if (p != gs.prim) {
+        gGsRegSig ^= reg_sig(0x100, gs.prim) ^ reg_sig(0x100, p);
         gs.prim = p;
         gGsStateSerial++;
     }
 }
-#define SETR(field, value) do { uint64_t v_ = (value); if ((field) != v_) { (field) = v_; gGsStateSerial++; } } while (0)
 
 static void reg_write(uint32_t addr, uint64_t d) {
     sStat[4]++;
@@ -2100,7 +2141,7 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x0D: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 0, (uint32_t)(gs.fog >> 56)); break;
     case 0x3D: SETR(gs.fogcol, d); break;
     case 0x14: case 0x15: SETR(gs.tex1[addr - 0x14], d); break;
-    case 0x16: case 0x17: SETR(gs.tex0[addr - 0x16], (gs.tex0[addr - 0x16] & ~0x1FFFFFE003F00000ull) | (d & 0x1FFFFFE003F00000ull)); break; /* TEX2: PSM and CLUT fields */
+    case 0x16: case 0x17: SETRI(addr - 0x16 + 6, gs.tex0[addr - 0x16], (gs.tex0[addr - 0x16] & ~0x1FFFFFE003F00000ull) | (d & 0x1FFFFFE003F00000ull)); break; /* TEX2: PSM and CLUT fields */
     case 0x18: case 0x19: gs.xyoffset[addr - 0x18] = d; break;
     case 0x1A: gs.prmodecont = d; prim_update(); break;
     case 0x1B: gs.prmode = d; prim_update(); break;
@@ -2503,13 +2544,22 @@ static void vif_body(const uint32_t *w, uint32_t count) {
                first was a fifth of all the copying of a frame; the vertex data is copied again by the unpack.) */
             const uint32_t *b = &w[i];
             uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
-            if (s_vif_pf && !(g_ab_mask & 2) && need > 8 && !g_vu_skip_unpack)
-                vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
+            extern volatile uint32_t g_ab_mask2;
+            if (s_vif_pf && !(g_ab_mask & 2) && need > 8 && !g_vu_skip_unpack) {
+                if (c == 0x4A && !(g_ab_mask2 & 32768u)) {
+                    /* (a program piece: the upload pool has nearly all of them (r152a: 4780 of 5844 a second), and
+                       GsVu1_Program then reads only the few words its key takes, not the 1-1.5 KB this read ahead
+                       asked the memory for; IW_AB=vmpgpf: the whole piece asked for by turns) */
+                    __builtin_prefetch(&b[need / 3]);
+                    __builtin_prefetch(&b[need / 2]);
+                    __builtin_prefetch(&b[need - 1]);
+                } else
+                    vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
+            }
             {   /* (the next command's line, past this one's data, asked for now: the loads of the commands were the
                    draw thread's longest waits (the host's perf: 57% of vif's own time on the instructions after the
                    load), the data's read-ahead reaching at most 1 KB in and the stream's 256 bytes past the command
                    before it; IW_AB=vifnext: not every other period) */
-                extern volatile uint32_t g_ab_mask2;
                 if (i + need < count && !(g_ab_mask2 & 4096u))
                     __builtin_prefetch(&w[i + need]);
             }

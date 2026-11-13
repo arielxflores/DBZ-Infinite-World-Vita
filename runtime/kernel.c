@@ -1110,15 +1110,16 @@ static void perf_report_fn(void) {
         extern volatile uint32_t g_gs_packed_verts, g_gs_state_builds;
         extern unsigned g_gs_state_hits, g_gs_state_mru, g_gs_slot_memo;
         static uint64_t pu0;
-        static uint32_t pv0, sb0, sh0, sm0, ss0;
+        static uint32_t pv0, sb0, sh0, sm0, ss0, sg0;
+        extern volatile uint32_t g_gs_sig_hits;
         static uint64_t gb0, gc0;
         static uint32_t hv0, hb0;
         extern volatile uint32_t g_gs_hv_verts, g_gs_hv_blocks;
-        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s, %.1f of it working out the draw, %.0f packets/s), %.0fk homogeneous vertices/s (%.0f blocks/s), %.0f draw states worked out/s (%.0f more found worked out before, %.0f of them among the last four, %.0f with their texture slot as it was)", (g_gs_packed_verts - pv0) / 1000.0 / s,
+        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s, %.1f of it working out the draw, %.0f packets/s), %.0fk homogeneous vertices/s (%.0f blocks/s), %.0f draw states worked out/s (%.0f more found worked out before, %.0f of them by the registers' signature, %.0f among the last four, %.0f with their texture slot as it was)", (g_gs_packed_verts - pv0) / 1000.0 / s,
                (double)(g_gs_packed_us - pu0) / 1000.0 / s, (double)(g_gs_begin_us - gb0) / 1000.0 / s, (double)(g_gs_packed_calls - gc0) / s,
                (g_gs_hv_verts - hv0) / 1000.0 / s, (g_gs_hv_blocks - hb0) / s,
-               (g_gs_state_builds - sb0) / s, (g_gs_state_hits - sh0) / s, (g_gs_state_mru - sm0) / s, (g_gs_slot_memo - ss0) / s);
-        sm0 = g_gs_state_mru; ss0 = g_gs_slot_memo;
+               (g_gs_state_builds - sb0) / s, (g_gs_state_hits - sh0) / s, (g_gs_sig_hits - sg0) / s, (g_gs_state_mru - sm0) / s, (g_gs_slot_memo - ss0) / s);
+        sm0 = g_gs_state_mru; ss0 = g_gs_slot_memo; sg0 = g_gs_sig_hits;
         pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds; sh0 = g_gs_state_hits; gb0 = g_gs_begin_us; gc0 = g_gs_packed_calls;
         hv0 = g_gs_hv_verts; hb0 = g_gs_hv_blocks;
     }
@@ -1189,7 +1190,7 @@ static void perf_report_fn(void) {
     }
     {
         int GsVu1_Report(char *buf, int n, double secs);
-        char vb[640];
+        char vb[1000];   /* (rt_log takes up to 1 KB a line) */
         if (GsVu1_Report(vb, sizeof vb, s) > 0)
             rt_log("%s", vb);
     }

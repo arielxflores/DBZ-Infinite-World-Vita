@@ -1,11 +1,17 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 160.
+Updated 2026-11-04, build 162.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 
-Builds 155-159 are in iw-results (iw-vita-155..159.vpk), not tested on the Vita. Queue files ready in the scratchpad
-(queue159/): r159a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
+Builds 155-162 are in iw-results (iw-vita-155..162.vpk, 160c / 162c the clang PGO ThinLTO builds), none tested on the
+Vita yet. Queue files for 162 in the scratchpad (queue162/, copy to iw-results/queue in order): r162a 162c's fight
+(r146e's Plains sequence, 360 s, IW_AB=gssig), r162b 162's (gcc) the same with IW_AB=vlazy: gcc against clang PGO by
+their drawn a second (r152a: 19-21); r162c 162c character select (r158a's sequence, IW_AB=mdec); r162d / r162e 162c's
+fight with psp2prof on core 1 (the draw thread) / core 2 (the game thread), "prof 170 20 0x2" / "0x4" (never 0xF).
+Then look at the per-function profile of the draw thread: per batch (~15.8 us in r152a: loops 5, VIF commands 3.2,
+unpacks 2.4, uploads 1.4) the next step depends on where the VIF commands' and loops' time goes.
+Older queue (superseded by queue162 unless a 159 result is wanted): queue159/: r159a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
 step by turns); r159b the same with psp2prof on core 1 (the draw thread, "prof 85 20 0x2"); r159c on core 3 (the GS
 thread, 0x8). Never cores 0xF. Then a fight round (Plains, 360 s) against r146e-r152a's 19-21 drawn a second (the draw
 state key: the GS thread's "draw states" were 24-26% of it there), IW_AB=vifnext. Look at: character select's steps a
@@ -38,6 +44,43 @@ gif_scan, ring_next, ref_process, ref_dma_data, tok_hash; gs_gles.c state_for_ca
 state_for; tasks.c task_call; kernel.c hle_dmah: PLATFORM_VITA blocks (host checks, the Vita's spin) inside them.
 If 160c's A/B shows PGO is worth it, move those blocks into helpers (calls do not count in the hash) or build the
 profile host with them out (IW_PGO_GEN), and take the profile again.
+
+## Builds 161-162 (2026-11-04)
+
+- Build 161 (iw-vita-161.vpk, md5 c5101f9b): 160 + the mirror's still references (gs.c still_ref, below) + the PC's
+  checks out of the hot functions' control flow (runtime/pc_debug.h IW_PC_DEBUG, off in the profile's host build
+  -DIW_PGO_GEN and on the Vita): the PGO profile now applies to them. pgo/iw.profdata taken again (build/host-pgogen:
+  make host HOST_DIR=build/host-pgogen HOST_CC="clang-18 -fprofile-instr-generate" HOST_EXTRA="-O2 -DIW_NO_FNPROF
+  -DIW_PGO_GEN"; the run: menus, character select with the cursor going round, stage select, ~10 min of fights with
+  IW_TEST_DRAW_MS=25 IW_TEST_DRAW_SPREAD=1 IW_TEST_DRAW_ALL=1; llvm-profdata-18 merge). Scratchpad pgo_match.py
+  file.c: the hot runtime functions match, left only qcopy / qcopy_pf / bytes_equal / hash_blocks (NEON against
+  memcpy on the PC) and cold ones.
+- The fight's VIF stream (host IW_BATCH_LOG=n, PC: the n-th list of a fight and the two after it, each unpack with
+  where its data came from and each native call): a body part is its program uploaded (three MPG pieces at 0x000,
+  0x100, 0x200: 256 + 256 + 77-92 instruction pairs, 4.7 KB; two programs A B A B), its constants (UNPACK 28
+  quadwords to 0, MSCAL 0; 11 to 0x30), then one batch a triangle strip, longest first (UNPACK V4-32 to TOPS +
+  MSCNT, 3 quadwords a vertex: 7-9 vertices on average, 6-51). Four character programs (6fcc31fd, 9d7b9307, 19b3e9d3,
+  d8bfbb85: four materials, ~210 batches a list each, each reading its own part of hle_skin's output at 0x1e5xxxx
+  once: nothing drawn twice) and the stage's 5108cf4a. ~640 MPG pieces a list. 6fcc31fd_150's loop is a 4x4 matrix
+  times the position, ST passed on, RGBA and fog constant: the per-batch costs around it are most of the draw thread.
+- Build 162: program pieces from the upload pool left there (gs_vu1.c sLz / micro_sync; IW_VU_LAZY=0: copied at once,
+  IW_AB=vlazy): the compiled programs and the native loops never read micro memory, only the interpreter and the
+  match's compares, which copy the pieces in first; an upload over part of a piece copies that one in, over all of
+  it forgets it; the pool's writes copy in the pieces they go over. A body part's 4.7 KB not copied (~100 a picture).
+  Host: of ~17000 pool hits a second all but a few hundred left in the pool; the VU1 line counts them.
+- Build 162: a program piece's read-ahead only the lines GsVu1_Program's key reads, not up to 1 KB of it (gs_core.c;
+  IW_AB=vmpgpf: the whole piece by turns).
+- Build 162: the GS thread's draw states by a signature of the registers (gs_core.c gGsRegSig: each register's hash
+  of the bits the state reads, XORed in and out as they change (SETRI, prim_update; gs_regsig_reset after the
+  registers are put back whole); gs_gles.c dsig_find / dsig_put: the last four states of each context, with their
+  texture slot as the MRU keeps it) instead of the key built and hashed (state_for_cached) at every change: the VU1
+  programs' A B A B (an object, its outline) changes the state at nearly every block (r152a: "draw states" 26% of the
+  GS thread; host perf draw_begin 22% of it, a quarter of that on the key's hash). IW_GS_SIG=0: not; IW_AB=gssig;
+  IW_GS_SIG_CHECK=1 (PC): each state found also worked out: 9.2M, none different. Host fight: ~44-52k of ~50k states a
+  second found by the signature. The gs line counts them.
+- Host A/B (scratchpad abshots.sh): menus the same to the pixel; fights with the decimation on diverge between runs
+  (the AI: which steps are drawn changes what the game's random numbers are used for), so the picture check is with
+  IW_DECIMATE=0 (ab162d).
 
 ## Builds 149+ (2026-11-03): select screens, stage intro, Square mashing
 

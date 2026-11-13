@@ -982,6 +982,86 @@ static void gpu_pages_mark(uint32_t p, uint32_t n) {
     }
 }
 
+/* The last few states of each context by the registers' signature (gs_core.c gGsRegSig, build 162): the VU1
+   programs' A B A B (an object, its outline) found again without the key built and hashed (state_for_cached), with
+   the texture slot remembered as its memo does. IW_GS_SIG=0: not; IW_AB=gssig: not by turns; IW_GS_SIG_CHECK=1 (PC):
+   each one found worked out as well, and compared. */
+typedef struct { uint64_t sig; DState d; uint32_t tgen, mtbp, mw, mh; int slot, valid; unsigned useq, sseq; } DSig;
+static DSig s_dsig[2][4];
+static uint8_t s_dsig_next[2];
+static int s_dsig_on = -1;
+volatile uint32_t g_gs_sig_hits;
+static int dsig_find(int ctx, DState *d) {
+    extern volatile uint32_t g_ab_mask2;
+    extern uint64_t gGsRegSig;
+    if (s_dsig_on < 0)
+        s_dsig_on = !(getenv("IW_GS_SIG") && atoi(getenv("IW_GS_SIG")) == 0) && !getenv("IW_SCACHE_FULLKEY") && !getenv("IW_NO_SCACHE");
+    if (!s_dsig_on || (g_ab_mask2 & 65536u))
+        return 0;
+    uint64_t sig = gGsRegSig;
+    DSig *t = s_dsig[ctx & 1];
+    for (int k = 0; k < 4; k++) {
+        DSig *e = &t[k];
+        if (e->sig != sig || !e->valid || e->tgen != s_tgt_gen || e->mtbp != (uint32_t)g_movie_tbp || e->mw != (uint32_t)g_movie_w ||
+            e->mh != (uint32_t)g_movie_h)
+            continue;
+        *d = e->d;
+        if (d->tex >= 0) {
+            if (e->useq == gGsUploadSeq && e->sseq == s_slot_seq && e->slot >= 0) {
+                d->tex = e->slot;
+                s_slots[d->tex].last_frame = s_frame;
+                gGpuTexHits++;
+                g_gs_slot_memo++;
+            } else {
+                g_gs_where = GSW_TEX;
+                d->tex = texture_slot(gGs.tex0[ctx], gGs.texa);
+                g_gs_where = GSW_STATE;
+                e->slot = d->tex;
+                e->useq = gGsUploadSeq;
+                e->sseq = s_slot_seq;
+            }
+        }
+#ifdef IW_PC_DEBUG
+        {
+            static int chk = -1;
+            static unsigned n_, bad;
+            if (chk < 0) chk = getenv("IW_GS_SIG_CHECK") != NULL;
+            if (chk) {
+                DState f;
+                state_for(ctx, &f);
+                n_++;
+                if (memcmp(&f, d, sizeof f) && bad++ < 20)
+                    rt_log("gs sig check: a state found by signature differs (prim %llx test %llx alpha %llx tex0 %llx tex %d/%d)",
+                           (unsigned long long)gGs.prim, (unsigned long long)gGs.test[ctx], (unsigned long long)gGs.alpha[ctx],
+                           (unsigned long long)gGs.tex0[ctx], d->tex, f.tex);
+                if (n_ % 200000 == 0) rt_log("gs sig check: %u states, %u different", n_, bad);
+            }
+        }
+#endif
+        g_gs_state_hits++;
+        g_gs_sig_hits++;
+        return 1;
+    }
+    return 0;
+}
+static void dsig_put(int ctx, const DState *d) {
+    extern uint64_t gGsRegSig;
+    if (s_dsig_on <= 0)
+        return;
+    int cx = ctx & 1;
+    DSig *e = &s_dsig[cx][s_dsig_next[cx]++ & 3];
+    e->sig = gGsRegSig;
+    e->d = *d;
+    e->tgen = s_tgt_gen;
+    e->mtbp = (uint32_t)g_movie_tbp;
+    e->mw = (uint32_t)g_movie_w;
+    e->mh = (uint32_t)g_movie_h;
+    e->slot = d->tex >= 0 ? d->tex : -1;
+    e->useq = gGsUploadSeq;
+    e->sseq = s_slot_seq;
+    e->valid = 1;
+}
+
 static DState s_cached[2];
 static unsigned s_cached_serial[2], s_cached_list[2];
 static float s_c_tw[2], s_c_th[2], s_c_zscale[2];
@@ -1000,7 +1080,9 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
         d = s_cached[cx];
     } else {
         unsigned before = gGsStateSerial;
-        state_for_cached(ctx, &d);
+        int by_sig = dsig_find(ctx, &d);
+        if (!by_sig)
+            state_for_cached(ctx, &d);
         uint64_t tex0 = gGs.tex0[ctx];
         uint32_t zpsm = (uint32_t)((gGs.zbuf[ctx] >> 24) & 15);
         s_c_tw[cx] = (float)(1u << ((tex0 >> 26) & 15));
@@ -1043,6 +1125,8 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
             s_cached[cx] = d;
             s_cached_serial[cx] = gGsStateSerial;
             s_cached_list[cx] = s_frame;
+            if (!by_sig)
+                dsig_put(ctx, &d);
         }
     }
     static int cur_cx = -1;
