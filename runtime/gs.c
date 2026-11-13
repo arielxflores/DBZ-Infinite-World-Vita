@@ -549,8 +549,12 @@ static void frame_skip_decide(void) {
     uint64_t waited = __atomic_load_n(&g_gs_wait_us, __ATOMIC_RELAXED);
     static int wait_limit = -1;
     if (wait_limit < 0)
-        wait_limit = getenv("IW_SKIP_WAIT_US") ? atoi(getenv("IW_SKIP_WAIT_US")) : 2000;
-    int behind = waited - waited0 > (uint64_t)wait_limit;
+        wait_limit = getenv("IW_SKIP_WAIT_US") ? atoi(getenv("IW_SKIP_WAIT_US")) : 4000;
+    /* two frames in a row: the picture is shown at the display's vertical blank, and the odd frame waits a few
+       ms for it while keeping up (skipping then makes a smooth fade or scroll judder) */
+    static int behind_run;
+    behind_run = waited - waited0 > (uint64_t)wait_limit ? behind_run + 1 : 0;
+    int behind = behind_run >= 2;
     waited0 = waited;
     int skip = max > 0 && g_gs_threaded && behind && run < max;
     run = skip ? run + 1 : 0;

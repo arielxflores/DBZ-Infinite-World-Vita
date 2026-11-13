@@ -3,13 +3,13 @@ GEN := gen-usa
 RT := runtime
 GEN_SRC := $(wildcard $(GEN)/code_*.c) $(GEN)/table.c
 RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)/mmi.c $(RT)/vu0.c \
-             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c $(RT)/padscript.c
+             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c $(RT)/padscript.c $(RT)/movie.c
 
 HOST_DIR := build/host
 HOST_CC := gcc
 HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w -MMD -MP
 HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_host.c $(RT)/selftest.c \
-             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(GEN)/vu1_rec.c)
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c)
 
 host: $(HOST_DIR)/iw
 $(HOST_DIR)/iw: $(HOST_OBJS)
@@ -27,18 +27,19 @@ VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
                -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections -MMD -MP
 VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_vita.c $(RT)/vita/debugScreen.c \
-             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(GEN)/vu1_rec.c)
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c)
 # vitaGL built from source (same revision and flags as the SDK package, plus HAVE_SHARK_LOG=1 so shader compile
 # errors reach glGetShaderInfoLog): tools/vitagl/build.sh puts it in build/vitagl; without it the SDK's copy is used
 VITAGL_DIR := build/vitagl
 VITA_LIBS := $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub \
              -lSceKernelDmacMgr_stub -lSceIme_stub -lSceDisplay_stub -lSceGxm_stub -lSceSysmodule_stub -lSceCtrl_stub -lSceCommonDialog_stub \
              -lSceAppUtil_stub -lSceAppMgr_stub -lScePower_stub -lSceKernelThreadMgr_stub -lSceLibKernel_stub \
-             -lSceIofilemgr_stub -lSceAudio_stub -lSceTouch_stub -lSceProcessmgr_stub -lstdc++ -lpthread -lm -lc
+             -lSceIofilemgr_stub -lSceAudio_stub -lSceAvPlayer_stub -lSceTouch_stub -lSceProcessmgr_stub -lstdc++ -lpthread -lm -lc
 
 vita: $(VITA_DIR)/iw.vpk
+# (__sce_headroom: room between the code and data segments for what vita-elf-create appends to the code one)
 $(VITA_DIR)/iw.elf: $(VITA_OBJS) $(wildcard $(VITAGL_DIR)/libvitaGL.a)
-	$(VITA_CC) -Wl,-q -Wl,--gc-sections -o $@ $(VITA_OBJS) $(VITA_LIBS)
+	$(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -o $@ $(VITA_OBJS) $(VITA_LIBS)
 $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-elf-create $< $(VITA_DIR)/iw.velf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@

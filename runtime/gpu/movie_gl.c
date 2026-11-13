@@ -1,0 +1,324 @@
+/*
+ * Movies, the player (see movie.h), on the render thread: it takes the game side's requests after drawing the
+ * list of the frame they were made in, keeps the newest picture in a GL texture for the game's movie sprite, and
+ * says where the playback is.
+ *   Vita: sceAvPlayer (the hardware H.264 decoder) on the MP4 copy. Its pictures stay in the player's own
+ *         buffers (YUV 4:2:0, sampled with the GPU's colour conversion, no copy); the sound goes out on its own
+ *         port from a thread of its own. Physically contiguous memory for the pictures is left free for it by
+ *         plat_gl_init.
+ *   PC:   a stand-in that keeps time against the MP4's duration and shows a flat picture (host tests of the
+ *         game side: start, end, subtitles, skipping).
+ */
+#include <stdlib.h>
+#include <string.h>
+#include "../rt.h"
+#include "../movie.h"
+
+#ifdef PLATFORM_VITA
+#include <malloc.h>
+#include <psp2/avplayer.h>
+#include <psp2/audioout.h>
+#include <psp2/sysmodule.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/gxm.h>
+#include <vitaGL.h>
+#else
+#include <GLES2/gl2.h>
+#endif
+
+static unsigned s_taken;          /* the last request seq taken */
+static uint64_t s_open_us;        /* when the current player was opened */
+
+#ifdef PLATFORM_VITA
+/* ------------------------------------------------------------------------------------------------ Vita */
+#define FRAMES 5                  /* pictures in flight: the GPU may still read the last few */
+#define PHY_ALIGN (1024 * 1024)
+
+static SceAvPlayerHandle s_pl;
+static int s_open;
+static int s_loop;
+static GLuint s_tex[FRAMES];
+static SceGxmTexture *s_gxm[FRAMES];
+static int s_idx = -1;            /* the texture with the current picture (-1 none) */
+static int s_frames_seen;
+static volatile int s_audio_run, s_audio_busy;
+static int s_audio_vol = -1;
+
+static void *mem_alloc(void *p, uint32_t align, uint32_t size) { (void)p; return memalign(align < 16 ? 16 : align, size); }
+static void mem_free(void *p, void *ptr) { (void)p; free(ptr); }
+static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
+    (void)p;
+    (void)align;
+    size = (size + PHY_ALIGN - 1) & ~(uint32_t)(PHY_ALIGN - 1);
+    SceUID blk = sceKernelAllocMemBlock("iw_movie", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, NULL);
+    if (blk < 0) {
+        rt_log("movie: no physically contiguous memory for the player (%u bytes: %08x)", size, blk);
+        return NULL;
+    }
+    void *res = NULL;
+    sceKernelGetMemBlockBase(blk, &res);
+    sceGxmMapMemory(res, size, SCE_GXM_MEMORY_ATTRIB_RW);
+    return res;
+}
+static void gpu_free(void *p, void *addr) {
+    (void)p;
+    glFinish();   /* the GPU is done with it (this runs on the render thread: the player is closed there) */
+    SceUID blk = sceKernelFindMemBlockByAddr(addr, 0);
+    sceGxmUnmapMemory(addr);
+    sceKernelFreeMemBlock(blk);
+}
+
+static void audio_thread(void *arg) {
+    (void)arg;
+    int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, 1024, 48000, SCE_AUDIO_OUT_MODE_STEREO);
+    if (port < 0) {
+        rt_log("movie: no MAIN sound port (%08x), trying a VOICE one", port);
+        port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, 1024, 48000, SCE_AUDIO_OUT_MODE_STEREO);
+    }
+    if (port < 0) {
+        rt_log("movie: no sound port (%08x): movies play silent", port);
+        return;
+    }
+    int grain = 1024, rate = 48000, mode = SCE_AUDIO_OUT_MODE_STEREO;
+    for (;;) {
+        s_audio_busy = 1;
+        __sync_synchronize();
+        int played = 0;
+        if (s_audio_run) {
+            SceAvPlayerFrameInfo fi;
+            memset(&fi, 0, sizeof fi);
+            if (sceAvPlayerGetAudioData(s_pl, &fi) && fi.pData) {
+                int ch = fi.details.audio.channelCount ? fi.details.audio.channelCount : 2;
+                int g = fi.details.audio.size ? (int)(fi.details.audio.size / (2u * (unsigned)ch)) : 1024;
+                int r = fi.details.audio.sampleRate ? (int)fi.details.audio.sampleRate : 48000;
+                int md = ch == 1 ? SCE_AUDIO_OUT_MODE_MONO : SCE_AUDIO_OUT_MODE_STEREO;
+                if (g != grain || r != rate || md != mode) {
+                    grain = g;
+                    rate = r;
+                    mode = md;
+                    sceAudioOutSetConfig(port, grain, rate, mode);
+                }
+                if (g_movie.volume != s_audio_vol) {
+                    s_audio_vol = g_movie.volume;
+                    int vol[2] = {s_audio_vol, s_audio_vol};
+                    sceAudioOutSetVolume(port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
+                }
+                sceAudioOutOutput(port, fi.pData);
+                played = 1;
+            }
+        }
+        s_audio_busy = 0;
+        if (!played)
+            sceKernelDelayThread(2000);
+    }
+}
+
+static void player_close(void) {
+    if (!s_open)
+        return;
+    s_audio_run = 0;
+    __sync_synchronize();
+    for (int i = 0; i < 200 && s_audio_busy; i++)
+        sceKernelDelayThread(1000);
+    sceAvPlayerStop(s_pl);
+    sceAvPlayerClose(s_pl);
+    s_open = 0;
+    s_idx = -1;
+    g_movie.have_frame = 0;
+}
+
+static int player_open(const char *path, int loop) {
+    static int init;
+    if (!init) {
+        init = 1;
+        int r = sceSysmoduleLoadModule(SCE_SYSMODULE_AVPLAYER);
+        if (r < 0)
+            rt_log("movie: loading the player module: %08x", r);
+        glGenTextures(FRAMES, s_tex);
+        for (int i = 0; i < FRAMES; i++) {
+            glBindTexture(GL_TEXTURE_2D, s_tex[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            /* (the texture's own memory goes: its data will be the player's pictures) */
+            s_gxm[i] = vglGetGxmTexture(GL_TEXTURE_2D);
+            vglFree(vglGetTexDataPointer(GL_TEXTURE_2D));
+        }
+        plat_thread_create("mvaudio", audio_thread, NULL, 64, 0);
+    }
+    SceAvPlayerInitData in;
+    memset(&in, 0, sizeof in);
+    in.memoryReplacement.allocate = mem_alloc;
+    in.memoryReplacement.deallocate = mem_free;
+    in.memoryReplacement.allocateTexture = gpu_alloc;
+    in.memoryReplacement.deallocateTexture = gpu_free;
+    in.basePriority = 0xA0;
+    in.numOutputVideoFrameBuffers = FRAMES;
+    in.autoStart = 1;
+    s_pl = sceAvPlayerInit(&in);
+    /* (the handle is an address, above 0x80000000 as often as not: only 0 or an SCE error code is a failure) */
+    if (s_pl == 0 || ((uint32_t)s_pl & 0xFF000000u) == 0x80000000u) {
+        rt_log("movie: sceAvPlayerInit: %08x", (unsigned)s_pl);
+        return -1;
+    }
+    int r = sceAvPlayerAddSource(s_pl, path);
+    if (r < 0) {
+        rt_log("movie: sceAvPlayerAddSource(%s): %08x", path, r);
+        sceAvPlayerClose(s_pl);
+        return -1;
+    }
+    if (loop)
+        sceAvPlayerSetLooping(s_pl, 1);
+    s_open = 1;
+    s_loop = loop;
+    s_idx = -1;
+    s_frames_seen = 0;
+    __sync_synchronize();
+    s_audio_run = 1;
+    return 0;
+}
+
+void movie_render_begin(void) {
+    if (!s_open)
+        return;
+    if (sceAvPlayerIsActive(s_pl)) {
+        SceAvPlayerFrameInfo fi;
+        memset(&fi, 0, sizeof fi);
+        if (sceAvPlayerGetVideoData(s_pl, &fi) && fi.pData) {
+            int k = (s_idx + 1) % FRAMES;
+            int w = (int)fi.details.video.width, h = (int)fi.details.video.height;
+            sceGxmTextureInitLinear(s_gxm[k], fi.pData, SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, (unsigned)w, (unsigned)h, 0);
+            sceGxmTextureSetMinFilter(s_gxm[k], SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(s_gxm[k], SCE_GXM_TEXTURE_FILTER_LINEAR);
+            s_idx = k;
+            if (!s_frames_seen++)
+                rt_log("movie: first picture %dx%d after %u ms", w, h, (unsigned)((rt_now_us() - s_open_us) / 1000));
+            g_movie.w = w;
+            g_movie.h = h;
+            g_movie.time_ms = (uint32_t)fi.timeStamp;
+            g_movie.have_frame = 1;
+            g_movie.state = MV_PLAYING;
+        }
+        uint64_t t = sceAvPlayerCurrentTime(s_pl);
+        if (t)
+            g_movie.time_ms = (uint32_t)t;
+    } else if (s_frames_seen && !s_loop) {
+        if (g_movie.state != MV_ENDED)
+            rt_log("movie: the player finished (%d pictures)", s_frames_seen);
+        g_movie.state = MV_ENDED;
+    }
+    if (g_movie.state == MV_LOADING && rt_now_us() - s_open_us > 8000000) {
+        rt_log("movie: no picture after 8 s: giving up on it");
+        g_movie.state = MV_FAILED;
+    }
+}
+
+unsigned movie_gl_texture(void) { return s_open && s_idx >= 0 ? s_tex[s_idx] : 0; }
+
+#else
+/* ------------------------------------------------------------------------------------------------ PC stand-in */
+static int s_open, s_loop;
+static uint32_t s_dur_ms;
+static GLuint s_tex;
+
+static uint32_t mp4_duration_ms(const char *path) {
+    void *f = plat_file_open(path);
+    if (!f)
+        return 0;
+    enum { N = 512 * 1024 };
+    uint8_t *b = malloc(N);
+    long n = b ? plat_file_pread(f, b, N, 0) : 0;
+    plat_file_close(f);
+    uint32_t ms = 0;
+    for (long i = 4; i + 24 < n; i++)
+        if (!memcmp(b + i, "mvhd", 4)) {
+            const uint8_t *c = b + i + 4;
+            uint32_t ts, du;
+            if (c[0] == 1) {
+                ts = (uint32_t)c[20] << 24 | c[21] << 16 | c[22] << 8 | c[23];
+                du = (uint32_t)c[28] << 24 | c[29] << 16 | c[30] << 8 | c[31];
+            } else {
+                ts = (uint32_t)c[12] << 24 | c[13] << 16 | c[14] << 8 | c[15];
+                du = (uint32_t)c[16] << 24 | c[17] << 16 | c[18] << 8 | c[19];
+            }
+            if (ts)
+                ms = (uint32_t)((uint64_t)du * 1000 / ts);
+            break;
+        }
+    free(b);
+    return ms;
+}
+
+static void player_close(void) {
+    s_open = 0;
+    g_movie.have_frame = 0;
+}
+
+static int player_open(const char *path, int loop) {
+    s_dur_ms = mp4_duration_ms(path);
+    if (!s_dur_ms) {
+        rt_log("movie: %s: no duration found", path);
+        return -1;
+    }
+    if (!s_tex) {
+        uint32_t px[4] = {0xFF603010u, 0xFF402008u, 0xFF402008u, 0xFF603010u};
+        glGenTextures(1, &s_tex);
+        glBindTexture(GL_TEXTURE_2D, s_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    }
+    rt_log("movie: (PC stand-in: %u ms, no picture or sound)", s_dur_ms);
+    s_open = 1;
+    s_loop = loop;
+    return 0;
+}
+
+void movie_render_begin(void) {
+    if (!s_open)
+        return;
+    uint64_t t = (rt_now_us() - s_open_us) / 1000;
+    if (t < 150)
+        return;
+    t -= 150;
+    if (s_loop)
+        t %= s_dur_ms;
+    g_movie.have_frame = 1;
+    g_movie.time_ms = (uint32_t)t;
+    if (t >= s_dur_ms) {
+        if (g_movie.state != MV_ENDED)
+            rt_log("movie: the player finished");
+        g_movie.state = MV_ENDED;
+    } else
+        g_movie.state = MV_PLAYING;
+}
+
+unsigned movie_gl_texture(void) { return s_open ? s_tex : 0; }
+#endif
+
+/* ------------------------------------------------------------------------------------------------ requests */
+void movie_render_end(unsigned list_frame) {
+    if (g_movie.req_seq == s_taken)
+        return;
+    movie_lock();
+    unsigned seq = g_movie.req_seq;
+    if ((int)(list_frame - g_movie.req_frame) < 0) {
+        movie_unlock();
+        return;   /* made while a later frame was being recorded: after that frame's list */
+    }
+    int play = g_movie.req_play, loop = g_movie.req_loop;
+    char path[256];
+    memcpy(path, g_movie.req_path, sizeof path);
+    path[sizeof path - 1] = 0;
+    movie_unlock();
+    s_taken = seq;
+    player_close();
+    g_movie.have_frame = 0;
+    g_movie.time_ms = 0;
+    if (play) {
+        s_open_us = rt_now_us();
+        g_movie.state = MV_LOADING;
+        if (player_open(path, loop) != 0)
+            g_movie.state = MV_FAILED;
+    } else
+        g_movie.state = MV_IDLE;
+    __sync_synchronize();
+    g_movie.done_seq = seq;
+}
