@@ -79,6 +79,37 @@ Updated 2026-11-10, build 169.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## After 170 (2026-11-10 night): strips run together, reads without the division
+
+- Where a fight's batches go (host, IW_HFP_STATS and a count by target): the four character programs' strip
+  continuations (6fcc31fd_150, d8bfbb85_180, 9d7b9307_150, 19b3e9d3_160) ~60% of the batches at ~9 vertices each (a
+  mesh's strips, 6-15 vertices, each its own UNPACK V4-32 to TOPS and MSCNT: BT3_GS_DUMP's VIF codes); by target 62%
+  into the frame, 18% the shadow maps' silhouettes (150), 20% the shadows' receivers (the ground drawn again with the
+  destination alpha test, ~98% of their triangles then left out by shadow_cull on the GPU's side: a lead, if the
+  game's shadow pass (Battle_DrawCharactersFadePass_ 0x226e90 -> Shadow_RenderModel 0x262870) could leave out the
+  ground pieces its shadow does not reach before they are sent: ~20% of the draw and GS threads' batches).
+- Strips run together (gs_vu1.c hfp_call / hv_co_close, IW_HV_CO=0 / IW_AB=hvco, g_ab_mask2 bit 25): a fast-path
+  batch of the same program whose block would follow the last with nothing between goes on in the open block (its
+  tag the same but NLOOP, the same flags, records one after another, a triangle strip with PRE and a NOP tail):
+  vertices after the last strip's at an even index (a copy of the last vertex between if need be: the culling's
+  every-other-triangle turn), its first two vertices with the ADC bit, the intermediate tails left out (PRIM only).
+  The open block is finished before anything else enters the GS stream (gs.c gs_stage_reserve and gq_flush). The
+  same triangles in the same order (worked through: no triangle ends at a strip's first two vertices; the pad's and
+  the joins' triangles end at ADC vertices). Host fight: ~50k batches/s in ~9.6k blocks/s (5.2 a block), the GS
+  thread's blocks ~67k/s -> ~23k/s; GsGpu_HV takes up to 256 vertices a block (CO_MAXV 160). The draw thread saves a
+  reserve, a commit and a header a batch; the GS thread a block's tags, state, arena and set-up.
+- Homogeneous draws read without the division (render loop, hv_qw1_on): when q * w is 1 at every vertex (the VU
+  programs' ST * Q, Q = 1 / W), the interpolated q is 1, so PV_BOX3 (texture2D with the coordinates as they come: a
+  read the GPU starts itself) instead of PV_BOX2's division; not for mipmapped draws (their LOD bias is the shader's).
+  Host: ~560 of ~710 draws a fight list. IW_TWICE=n,qw1: fight lists 0-6 pixels different by 1 (character select's
+  ~913 differ the same with IW_TWICE=n,scull: lists that do not clear what they draw are no test). IW_HV_QW1=0 /
+  IW_AB=qw1 (bit 24). The variant 2c9 made at start-up too.
+- PC tools: IW_FILL_LOG=n (with IW_ARENA=0: the pixels a list's triangles cover, by blended / not and target, the
+  largest draws: a typical fight list 10.7 screens of 512x448, 4.4 of them blended into the frame; the heaviest ~35,
+  one additive draw of 580 triangles ~13 screens: the effects that make the GPU's 50-60 ms lists), IW_TRI_HASH=1
+  (each list's triangles hashed in order: runs are not deterministic enough to compare by step, even the same build
+  twice), IW_SPLIT_LOG, IW_XFER_CHECK.
+
 ## Build 170 (2026-11-10 evening): fewer draws, a lighter GS thread, the intro's dissolves cheap
 
 The Vita still not free; host measurements only. r167's fight figures behind it: ~2700 fast-path batches a picture

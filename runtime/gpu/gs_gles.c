@@ -1548,7 +1548,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     if (gsSkipFrame)
         return 1;   /* (taken, not drawn) */
     uint8_t cull = (uint8_t)(flags & HV_CULL), stu = (uint8_t)((flags & HV_STU) != 0);
-    if (!s_ready || n == 0 || n > 96)
+    if (!s_ready || n == 0 || n > 256)   /* (gs_vu1.c's strips run together: up to its CO_MAXV) */
         return 0;
     uint32_t type = (uint32_t)(gGs.prim & 7);
     if (type < 3 || type > 5)
@@ -1665,7 +1665,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
             }
         goto hv_indexed;
     }
-    uint8_t adc[96];
+    uint8_t adc[256];
     if (flags & HV_ARENA) {
         for (uint32_t k = 0; k < n; k++)
             adc[k] = (uint8_t)((data[k >> 3] >> (k & 7)) & 1);
@@ -3759,6 +3759,31 @@ static void draw_list(List *L) {
                 }
                 rt_log("%s", b);
             }
+        }
+    }
+    {   /* IW_TRI_HASH=1 (PC, with IW_ARENA=0): each list's triangles hashed in the order drawn (their vertices and the
+           state each is drawn with), whatever draws they come in: two ways of making the lists compared by step */
+        static int on = -1;
+        if (on < 0) on = getenv("IW_TRI_HASH") != NULL;
+        if (on) {
+            uint64_t h = 1469598103934665603ull;
+            uint32_t ntri = 0;
+#define TH(p, sz) do { const uint8_t *q_ = (const uint8_t *)(p); for (size_t z_ = 0; z_ < (sz); z_++) h = (h ^ q_[z_]) * 1099511628211ull; } while (0)
+            for (uint32_t i = 0; i < L->nop; i++) {
+                const Op *o = &L->op[i];
+                if (o->kind != OP_DRAW || (o->hv == 1 && s_arena))
+                    continue;
+                const DState *d = &L->st[o->state];
+                uint32_t nv = o->indexed ? o->icount : o->count;
+                for (uint32_t k = 0; k < nv; k++) {
+                    uint32_t vi = o->indexed ? L->ix[o->ifirst + k] : o->first + k;
+                    if (k % 3 == 0) { TH(d, sizeof *d); ntri++; }
+                    if (o->hv) { TH(&L->hv[vi], 28); TH(&L->hv[vi].r, 4); }
+                    else TH(&L->v[vi], 28);
+                }
+            }
+#undef TH
+            rt_log("trihash: step %u list %u: %u triangles, %016llx", g_task_steps, s_rframe, ntri, (unsigned long long)h);
         }
     }
     {   /* IW_SPLIT_LOG=n (PC): every n-th list, why its draws are separate: each pair of draws one after the other,

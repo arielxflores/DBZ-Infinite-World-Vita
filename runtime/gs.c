@@ -2201,7 +2201,11 @@ static QHead *s_gopen;               /* the entry being filled (not yet publishe
 static uint32_t s_gpend;             /* bytes reserved in it by gs_stage_reserve, not yet committed */
 #define GOPEN_MAX (s_gq.size >= (256u << 10) ? (64u << 10) : s_gq.size >> 2)   /* (a quarter of a small queue) */
 #define GOPEN_PUBLISH (12u << 10)
+extern volatile int g_hv_co_open;   /* (gs_vu1.c: a block of strips run together, not finished yet) */
+void hv_co_close(void);
 static void gq_flush(void) {
+    if (__builtin_expect(g_hv_co_open, 0))
+        hv_co_close();   /* (finished before the GS thread is given what precedes it) */
     if (!s_gopen)
         return;
     s_gq.need = 16 + ((s_gopen->bytes + 15) & ~15u);
@@ -2233,6 +2237,8 @@ static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (coun
 
 /* room for `bytes` of a packet (filled by the caller, then gs_stage_commit) */
 uint8_t *gs_stage_reserve(uint32_t bytes) {
+    if (__builtin_expect(g_hv_co_open, 0))
+        hv_co_close();   /* (nothing goes into the stream after an open block of strips) */
     if (s_gopen) {
         uint32_t pos = RPOS(&s_gq, s_gq.pos), have = s_gopen->bytes;
         if (have + bytes <= GOPEN_MAX && pos + 16 + have + bytes <= s_gq.size) {

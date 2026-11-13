@@ -1912,6 +1912,79 @@ static uint32_t kick_inline(uint32_t addr, uint8_t *dst) {
     sKickInline++;
     return len;
 }
+/* ---- Strips run together (IW_HV_CO=1 default, IW_AB=hvco: not every other period). A character's mesh comes as
+   strips of 6-15 vertices, each its own unpack and MSCNT (~60% of a fight's ~2700 batches a picture, 9 vertices on
+   average), and each made a block in the GS stream: its header, its vertices, the program's tail packet (a PACKED
+   tag of NOP registers with EOP, PRIM through PRE), and the GS thread's work for a block (the tags, the state, the
+   arena, the indices) and the draw thread's reserve and commit for each. Now a batch of the same program whose block
+   would follow the last one with nothing between (its tag the same but for NLOOP, the same flags, one vertex after
+   another, a triangle strip with PRE and a NOP tail) goes on in the open block: its vertices after the last strip's
+   (at an even index, a copy of the last vertex in between if need be, so that the culling's every-other-triangle
+   turn is as it was), its first two vertices with the ADC bit (no triangle ends at them: the strip starts again, as
+   the tag's PRIM made the GS start it), the intermediate tails left out (they set PRIM only, before the next block's
+   tag sets it again). The open block is finished before anything else enters the GS stream (gs.c: gs_stage_reserve
+   and gq_flush call hv_co_close), at most CO_MAXV vertices. The triangles are the same ones in the same order. ---- */
+#define CO_MAXV 160u
+#define CO_ROOM (48u + (CO_MAXV + 8u) * 36u + KICK_INLINE_MAX)
+static struct {
+    uint8_t *d;                 /* the open block (its 48-byte header written at the close) */
+    const VuNativeProg *np;
+    uint32_t n, flags, tail_len;
+    uint8_t tag[16];            /* the first batch's GIF tag */
+    uint8_t tail[KICK_INLINE_MAX];   /* the last batch's tail packet */
+} s_co;
+volatile int g_hv_co_open;      /* (gs.c looks at it before anything enters the GS stream) */
+static unsigned sCoBatches, sCoBlocks;
+static int s_co_on = -1;
+static int hv_co_want(void) {
+    if (s_co_on < 0) {
+        s_co_on = !(getenv("IW_HV_CO") && atoi(getenv("IW_HV_CO")) == 0) && !getenv("IW_VU_WARM") && !getenv("IW_HV_AOS_CHECK")
+#ifdef IW_PC_DEBUG
+                  && !(getenv("IW_VU_POISON") && atoi(getenv("IW_VU_POISON")) > 0)
+#endif
+            ;
+    }
+    extern volatile uint32_t g_ab_mask2;
+    return s_co_on && !(g_ab_mask2 & (1u << 25)) && hv_aos_want() && !(g_ab_mask2 & 131072u);
+}
+void hv_co_close(void) {
+    if (!g_hv_co_open)
+        return;
+    g_hv_co_open = 0;
+    uint8_t *d = s_co.d;
+    static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
+    memcpy(d, magic, 16);
+    memcpy(d + 16, s_co.tag, 16);
+    uint32_t data = hv_bytes(s_co.n, s_co.flags);
+    uint32_t hdr[4] = {s_co.n, data / 16, s_co.flags, 1};
+    memcpy(d + 32, hdr, 16);
+    memcpy(d + 48 + data, s_co.tail, s_co.tail_len);
+    sCoBlocks++;
+    gs_stage_commit_bytes(48 + data + s_co.tail_len);
+}
+/* whether the batch just run (its tag at VU address ka, n vertices) can be part of a block of strips: a PACKED tag
+   with PRE, a triangle strip, no EOP, and after its vertices a tail packet of NOP registers with EOP, copied to tail
+   (its length in *tlen) */
+static int co_block_ok(uint32_t ka, uint32_t n, uint8_t *tail, uint32_t *tlen) {
+    uint64_t lo;
+    memcpy(&lo, &vu.mem[ka * 16], 8);
+    uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+    if (!nreg) nreg = 16;
+    if (((lo >> 15) & 1) || !((lo >> 46) & 1) || ((lo >> 58) & 3) != 0 || ((lo >> 47) & 7) != 4)
+        return 0;
+    uint32_t ta = (ka + 1 + n * nreg) & 0x3FF;
+    uint64_t tlo, thi;
+    memcpy(&tlo, &vu.mem[ta * 16], 8);
+    memcpy(&thi, &vu.mem[ta * 16 + 8], 8);
+    uint32_t tn = (uint32_t)(tlo >> 60) & 15;
+    if (!tn) tn = 16;
+    uint64_t m = tn >= 16 ? ~0ull : ((1ull << (4 * tn)) - 1);
+    if (!((tlo >> 15) & 1) || ((tlo >> 58) & 3) != 0 || (thi & m) != m)
+        return 0;
+    *tlen = kick_inline(ta, tail);
+    return *tlen != 0;
+}
+static uint8_t s_co_tmp[(CO_MAXV + 8u) * 36u];
 static int hfp_call(const VuNativeProg *np) {
     g_draw_where = DRW_HFPSET;
     uint32_t top = vu.top & 0x3FF, n;
@@ -1969,7 +2042,17 @@ static int hfp_call(const VuNativeProg *np) {
         /* (room for either layout: hv_block.h) */
         uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
         int aos = 0;
-        d = gs_stage_reserve(48 + (room > room4 ? room : room4) + KICK_INLINE_MAX);
+        int co = hv_co_want() && n + 4 <= CO_MAXV;   /* (strips run together: above) */
+        int append = co && g_hv_co_open && s_co.np == np && s_co.n + 1 + n + 4 <= CO_MAXV;
+        uint32_t pad = append ? (s_co.n & 1) : 0;
+        uint8_t *out;
+        if (append) {
+            d = NULL;
+            out = s_co.d + 48 + 36u * (s_co.n + pad);
+        } else {
+            d = gs_stage_reserve(co ? CO_ROOM : 48 + (room > room4 ? room : room4) + KICK_INLINE_MAX);
+            out = d + 48;
+        }
         g_draw_where = DRW_HFP;
         static int warm = -1;
         if (warm < 0)
@@ -2050,7 +2133,7 @@ static int hfp_call(const VuNativeProg *np) {
 #endif
                 {
                 g_hv_aos = aos;
-                r = np->hfn(d + 48);
+                r = np->hfn(out);
                 g_hv_aos = 0;
                 }
             }
@@ -2058,12 +2141,59 @@ static int hfp_call(const VuNativeProg *np) {
         g_draw_where = DRW_HFPPOST;
         if (!r) {
             g_draw_where = DRW_VU;
-            return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
+            return 0;   /* (the space reserved is not committed: the next reserve takes it again; an open block's
+                           vertices are as they were, what the run wrote past them is written over) */
         }
         flags = hv_flags(r);
         if (aos)
-            flags = hv_aos_fix(d + 48, n, flags);
+            flags = hv_aos_fix(out, n, flags);
         data = hv_bytes(n, flags);
+        if (co) {
+            uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0;
+            static uint8_t tail[KICK_INLINE_MAX];
+            int ok = aos && !(flags & HV_SOA) && co_block_ok(ka, n, tail, &tlen);
+            if (append && ok && flags == s_co.flags && !memcmp(&vu.mem[ka * 16] + 2, s_co.tag + 2, 14) &&
+                ((vu.mem[ka * 16 + 1] ^ s_co.tag[1]) & 0x80) == 0) {
+                /* the same program's next strip: on in the open block */
+                uint8_t *base = s_co.d + 48;
+                if (pad) {
+                    memcpy(base + 36u * s_co.n, base + 36u * (s_co.n - 1), 36);
+                    base[36u * s_co.n + 33] = 1;
+                }
+                out[33] = 1;
+                if (n > 1) out[36 + 33] = 1;
+                s_co.n += pad + n;
+                memcpy(s_co.tail, tail, tlen);
+                s_co.tail_len = tlen;
+                sCoBatches++;
+                sHfpCalls++;
+                vu.pc = r & 0x7FF;
+                g_draw_where = DRW_VU;
+                return 1;
+            }
+            if (append) {   /* (not the open block's: it is finished, this batch's vertices go to a block of their own) */
+                memcpy(s_co_tmp, out, 36u * n);
+                hv_co_close();
+                d = gs_stage_reserve(CO_ROOM);
+                out = d + 48;
+                memcpy(out, s_co_tmp, 36u * n);
+            }
+            if (ok) {   /* a block opened with this batch */
+                s_co.d = d;
+                s_co.np = np;
+                s_co.n = n;
+                s_co.flags = flags;
+                memcpy(s_co.tag, &vu.mem[ka * 16], 16);
+                memcpy(s_co.tail, tail, tlen);
+                s_co.tail_len = tlen;
+                g_hv_co_open = 1;
+                sCoBatches++;
+                sHfpCalls++;
+                vu.pc = r & 0x7FF;
+                g_draw_where = DRW_VU;
+                return 1;
+            }
+        }
 #ifdef IW_PC_DEBUG
         if (g_vu_poison > 0)
             poison_scan_hv(d + 48, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
@@ -2689,7 +2819,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }
