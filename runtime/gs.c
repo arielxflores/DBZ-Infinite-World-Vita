@@ -563,6 +563,52 @@ static int imgset_has1(uint32_t off, uint32_t bytes) {
 static int imgset_has(uint32_t off, uint32_t bytes) {
     return imgset_has1(off, bytes) || (bytes > 16 && imgset_has1(off + 16, bytes - 16));
 }
+/* ---- (the mirror's) still references: a fight's copies were ~70% bytes the same as the last time that place and
+   length was copied (host IW_SH_HIST=2: the stage's and models' own data, loaded once). A reference of 2 KB or more
+   outside the pages the skinning writes (hle_skin.c g_skin_pages), whose sample (every 8th 32-byte block and the last
+   32 bytes) came out the same the last IW_SH_STILL_N (3) times the mirror met it, is left to main memory too, as
+   pictures' bytes are. Should the game change such bytes while the draw thread is still to read them, that picture
+   gets some of the next one's. IW_SH_STILL=0: copied; 2: counted only; IW_AB=shstill: copied every other period. ---- */
+static int s_sh_still = -1, s_sh_still_n = 3;
+volatile uint64_t g_sh_still_bytes;
+#define STILL_N 4096
+static struct { uint32_t off, len, fp, n; } s_still[STILL_N];
+static uint32_t still_fp(const uint8_t *p, uint32_t n) {
+    uint32_t a = 2166136261u ^ n;
+    for (uint32_t k = 0; k + 32 <= n; k += 256) {
+        uint32_t w[8];
+        memcpy(w, p + k, 32);
+        a = (a ^ w[0] ^ (w[2] << 1) ^ w[4] ^ (w[6] << 3)) * 16777619u;
+        a = (a ^ w[1] ^ (w[3] << 2) ^ w[5] ^ (w[7] << 5)) * 16777619u;
+    }
+    uint32_t w[8];
+    memcpy(w, p + n - 32, 32);
+    for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
+    return a;
+}
+static int still_ref(uint32_t off, uint32_t bytes) {
+    extern uint8_t g_skin_pages[];
+    extern volatile uint32_t g_ab_mask2;
+    if (s_sh_still <= 0 || bytes < 2048 || (g_ab_mask2 & 8192u))
+        return 0;
+    for (uint32_t pg = off >> 12; pg <= (off + bytes - 1) >> 12; pg++)
+        if (g_skin_pages[pg]) return 0;
+    uint32_t fp = still_fp(g_ram + off, bytes), k = ((off >> 5) * 2654435761u ^ bytes) & (STILL_N - 1);
+    int still = 0;
+    if (s_still[k].off == off && s_still[k].len == bytes) {
+        if (s_still[k].fp == fp) {
+            still = s_still[k].n >= (uint32_t)s_sh_still_n;
+            s_still[k].n++;
+        } else {
+            s_still[k].fp = fp;
+            s_still[k].n = 0;
+        }
+    } else {
+        s_still[k].off = off; s_still[k].len = bytes; s_still[k].fp = fp; s_still[k].n = 0;
+    }
+    if (still) g_sh_still_bytes += bytes;
+    return still && s_sh_still == 1;
+}
 /* (a stretch of main memory the game reads new bytes into: not pictures' bytes any more as far as the mirror knows) */
 void gs_imgset_forget(uint32_t off, uint32_t bytes) {
     for (uint32_t k = 0; k < IMGSET_N; k++) {
@@ -1417,7 +1463,21 @@ void gs_dq_wait(uint32_t mark);
 #ifndef PLATFORM_VITA
 static uint64_t s_sh_hist[32];
 static int s_sh_hist_on = -1;
-#define SH_HIST(off, n) do { if (s_sh_hist_on > 0) s_sh_hist[((off) >> 20) & 31] += (n); } while (0)
+/* (and IW_SH_HIST=2: whether each copied reference's bytes are the same as the last time that place and length was
+   copied: what a mirror that left still references alone would save) */
+static uint64_t s_sh_same, s_sh_diff, s_sh_new;
+static struct { uint32_t off, len; uint64_t h; } s_sh_seen[8192];
+static void sh_same_note(uint32_t off, uint32_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t *p = g_ram + off;
+    for (uint32_t i = 0; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 1099511628211ull; }
+    uint32_t k = ((off >> 4) * 2654435761u ^ n) & 8191;
+    if (s_sh_seen[k].off == off && s_sh_seen[k].len == n) {
+        if (s_sh_seen[k].h == h) s_sh_same += n; else s_sh_diff += n;
+    } else s_sh_new += n;
+    s_sh_seen[k].off = off; s_sh_seen[k].len = n; s_sh_seen[k].h = h;
+}
+#define SH_HIST(off, n) do { if (s_sh_hist_on > 0) { s_sh_hist[((off) >> 20) & 31] += (n); if (s_sh_hist_on == 2) sh_same_note((off), (n)); } } while (0)
 #else
 #define SH_HIST(off, n) ((void)0)
 #endif
@@ -1447,6 +1507,10 @@ static int gs_dq_shadow_body(uint32_t mark) {
         return 0;
     if (s_sh_img < 0)
         s_sh_img = getenv("IW_SH_IMG") ? atoi(getenv("IW_SH_IMG")) : 1;
+    if (s_sh_still < 0) {
+        s_sh_still = getenv("IW_SH_STILL") ? atoi(getenv("IW_SH_STILL")) : 1;
+        if (getenv("IW_SH_STILL_N")) s_sh_still_n = atoi(getenv("IW_SH_STILL_N"));
+    }
     /* (one stretch at a time: the mirror is by address, and the last stretch's picture and this one's point at the
        same places; the draw thread past the last stretch first) */
     gs_dq_wait(__atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE));
@@ -1473,6 +1537,10 @@ static int gs_dq_shadow_body(uint32_t mark) {
                         q += 16 + ((h->bytes + 15) & ~15u);
                         continue;
                     }
+                } else if (still_ref(r.off, r.bytes)) {
+                    ((DmaRef *)(h + 1))->pad |= 0x200u;
+                    q += 16 + ((h->bytes + 15) & ~15u);
+                    continue;
                 }
 #ifndef PLATFORM_VITA
                 if (s_sh_img == 3 && r.bytes >= 4096) {
@@ -1507,6 +1575,10 @@ static int gs_dq_shadow_body(uint32_t mark) {
                             m += sizeof(MixSeg);
                             continue;
                         }
+                    } else if (still_ref(sg->off, sg->bytes)) {
+                        ((MixSeg *)sg)->flags |= 4u;
+                        m += sizeof(MixSeg);
+                        continue;
                     }
     #ifndef PLATFORM_VITA
                     if (s_sh_img == 3 && sg->bytes >= 4096) {   /* (PC: what the image set holds near it) */
@@ -1552,7 +1624,7 @@ static int gs_dq_shadow_body(uint32_t mark) {
     g_sh_bytes += copied;
     g_sh_count++;
 #ifndef PLATFORM_VITA
-    if (s_sh_hist_on < 0) s_sh_hist_on = getenv("IW_SH_HIST") != NULL;
+    if (s_sh_hist_on < 0) s_sh_hist_on = getenv("IW_SH_HIST") ? atoi(getenv("IW_SH_HIST")) : 0;
     if (s_sh_hist_on > 0 && g_sh_count % 600 == 0) {
         char b[700];
         int o = snprintf(b, sizeof b, "mirror copies by MB (KB a copy):");
@@ -1560,6 +1632,11 @@ static int gs_dq_shadow_body(uint32_t mark) {
             if (s_sh_hist[i]) o += snprintf(b + o, sizeof b - o, " %02x:%.0f", i, s_sh_hist[i] / 1024.0 / 600);
         rt_log("%s", b);
         memset(s_sh_hist, 0, sizeof s_sh_hist);
+        if (s_sh_hist_on == 2) {
+            rt_log("mirror copies: %.0f KB a copy the same as the last time, %.0f KB changed, %.0f KB not seen before",
+                   s_sh_same / 1024.0 / 600, s_sh_diff / 1024.0 / 600, s_sh_new / 1024.0 / 600);
+            s_sh_same = s_sh_diff = s_sh_new = 0;
+        }
     }
 #endif
     return 1;

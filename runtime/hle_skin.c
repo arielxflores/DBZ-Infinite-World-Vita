@@ -117,13 +117,18 @@ static void matrix_node(uint8_t *m, Mat *M, uint32_t a1, VV vf8, int trans, int 
     }
 }
 
+/* (gs.c's mirror) the 4 KB pages of main memory the skinning writes: never taken for still references */
+uint8_t g_skin_pages[IW_RAM_SIZE >> 12];
+static inline void skin_page_mark(uint32_t a) { g_skin_pages[(IW_UCAB(a) & (IW_RAM_SIZE - 1u)) >> 12] = 1; }
 /* the vertices of one bone group (0x139334): t1 position + normal pairs at t2, t4 positions at t5 */
 volatile uint32_t g_skin_verts, g_skin_groups;   /* (counted for the perf report) */
 #ifndef PLATFORM_VITA
 uint16_t *g_skin_mark;   /* IW_HFP_STATS (PC): per 256 bytes of main memory, the skinning count it was last written in */
 static uint32_t s_skin_lo = ~0u, s_skin_hi;   /* (IW_SKIN_PAR_CHECK: where the in-order run wrote) */
 static int s_skin_span;
+static inline void skin_page_mark(uint32_t a);
 static inline void skin_mark(uint32_t a) {
+    skin_page_mark(a);
     if (g_skin_mark) g_skin_mark[(a & 0x1FFFFFF) >> 8] = (uint16_t)(g_skin_groups >> 6 | 1);
     if (s_skin_span) {
         uint32_t u = IW_UCAB(a & ~15u);
@@ -132,7 +137,7 @@ static inline void skin_mark(uint32_t a) {
     }
 }
 #else
-#define skin_mark(a) ((void)0)
+#define skin_mark(a) skin_page_mark(a)
 #endif
 /* (where a vertex goes is read from its input this many vertices ahead and asked for, for writing: one vertex ahead
    was ~100 ns before the store, a third of the time main memory takes; IW_SKIN_PF, 4; IW_AB=skinpf: 1 ahead) */

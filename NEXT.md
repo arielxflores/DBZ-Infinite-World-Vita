@@ -193,6 +193,16 @@ profile host with them out (IW_PGO_GEN), and take the profile again.
   generated game and VU loops match it whole; runtime functions with PLATFORM_VITA blocks inside them do not (gs_vu1.c
   10 of 54, gs_gles.c 10 of 123, gs_core.c 5 of 102: -Wprofile-instr-out-of-date) and keep the plain -O2. Never run
   on the Vita before as far as the notes go: an A/B against 160 first.
+- Build 161, the mirror leaves still references to main memory (gs.c still_ref; IW_SH_STILL=1 default, 2 counted,
+  IW_SH_STILL_N=3, IW_AB=shstill): r152a's fights copied 0.8-1 MB a drawn step on the game thread (the decimation's
+  drawn step 28-30 ms there against 10 undrawn: D x 29 + (60 - D) x 10 = 1000 puts the game thread's own limit at
+  ~21 drawn a second, the draw thread's at ~20: both have to come down). Host IW_SH_HIST=2 (new: each copied
+  reference's bytes against the last time that place and length was copied): ~70% the same. A reference of 2 KB or
+  more outside the pages the skinning writes (hle_skin.c g_skin_pages, on the Vita too now: a byte a 4 KB page)
+  whose sample (every 8th 32-byte block, the last 32 bytes) was the same the last 3 times the mirror met it is marked
+  to be read from main memory. Host fight, the draw thread 30 ms slower a picture: of ~300-380 KB a step not yet read,
+  ~120 KB copied, the rest pictures' bytes and still references; the game thread's mirror share 17-20% -> 11-20%
+  (with the waits). Fight pictures (transformations, beams, the HUD) as without.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host
