@@ -842,6 +842,31 @@ void plat_init(void) {
                  scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
     }
     {
+        {   /* the locks, measured once: an LwMutex's lock / unlock with nobody else on it, a cond signal with nobody
+               waiting, and an atomic compare-and-swap pair, 20000 each (the kernel's lock K is taken ~6 times a DMA
+               transfer, ~4000 transfers a second) */
+            PlatMutex *mx = plat_mutex_create();
+            PlatCond *cv = plat_cond_create();
+            uint64_t t0 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 20000; k++) { plat_mutex_lock(mx); plat_mutex_unlock(mx); }
+            uint64_t t1 = sceKernelGetProcessTimeWide();
+            plat_mutex_lock(mx);
+            for (int k = 0; k < 20000; k++) plat_cond_signal(cv);
+            plat_mutex_unlock(mx);
+            uint64_t t2 = sceKernelGetProcessTimeWide();
+            static volatile int at;
+            for (int k = 0; k < 20000; k++) {
+                int e = 0;
+                while (!__atomic_compare_exchange_n(&at, &e, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) e = 0;
+                __atomic_store_n(&at, 0, __ATOMIC_RELEASE);
+            }
+            uint64_t t3 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 20000; k++) (void)sceKernelGetProcessTimeWide();
+            uint64_t t4 = sceKernelGetProcessTimeWide();
+            rt_log("Vita: an LwMutex lock + unlock %.0f ns, a cond signal (none waiting) %.0f ns, an atomic lock + unlock %.0f ns, the clock %.0f ns",
+                   (double)(t1 - t0) * 1000.0 / 20000, (double)(t2 - t1) * 1000.0 / 20000, (double)(t3 - t2) * 1000.0 / 20000,
+                   (double)(t4 - t3) * 1000.0 / 20000);
+        }
         /* the memory system, measured once (the draw queue copies a few MB a frame): memcpy of 4 MB, 8 times */
         uint8_t *a = malloc(4 << 20), *b = malloc(4 << 20);
         if (a && b) {
