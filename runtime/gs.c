@@ -447,15 +447,13 @@ int gs_ref_vif1(const uint32_t *w, uint32_t n) {
 void gs_dma_begin(int ch) {
     if (s_dma_zc < 0) {
         const char *e = getenv("IW_DMA_COPY");
-#ifdef PLATFORM_VITA
-        /* (references by default on the Vita: copying the game's 3-4 MB of DMA data a frame cost its thread
-           ~14 ms a picture and the memory bus as much again, on a CPU whose memcpy does 200 MB/s; the game then
-           waits for the draw thread at its next transfer instead) */
-        s_dma_zc = !(e && atoi(e) != 0);
-#else
-        s_dma_zc = e && atoi(e) == 0;   /* (copies by default: the game waits for each transfer, so references
-                                          make it wait for the draw thread's VU1 work, chain by chain) */
-#endif
+        /* (copies by default: the game waits for its transfers, so with references it waits for the draw
+           thread, which can be a frame or two behind (it waits for the GS thread, which waits for the display).
+           Worse, its vertical blank handler swaps the buffers with sceGsPutDrawEnv, which polls the GIF channel
+           until it ends: run by the timer thread while the game's threads all wait, that stopped the timer
+           thread, and with it the vertical blanks, for most of each frame; on the Vita the game went from 57 to
+           17 pictures a second in the intro, 1-2 in the title screen) */
+        s_dma_zc = e && atoi(e) == 0;
         e = getenv("IW_DMA_CHECK");
         s_dma_check = e && atoi(e) != 0;
         e = getenv("IW_DMA_EARLY");   /* (testing) references, but the transfer ends at once as with copies */
