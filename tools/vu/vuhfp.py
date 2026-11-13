@@ -612,6 +612,21 @@ def emit_hfp(vn, h, entry, g, suffix=''):
     # into VU memory, all n of them are in the unpack's data, and what vk_ stores lies past that data (a store read
     # back would be read from the data).
     dname, D = None, None
+    # (the vertices' own stores into the batch's quadwords: dead (IW_VU_POISON=1 found nothing reading them later), and
+    # here they would land in the game's data: a copy of vl_ without them, vm_, for vd_'s batches)
+    STORE_RE = re.compile(r'^\s*(soa_st4s(_[mn])?|soa_st4|soa_stu|soa_stf)\((\(?vb\b|VBQ\()|^\s*STQ\((VBQ\(|VUMEM\(top \+ )')
+    LBd = [l for l in LB if not STORE_RE.search(l)]
+    mname = None
+    if LBd != LB and not any(re.search(r'\b(STQ|memcpy|soa_st\w*)\(', l) for l in LBd) and \
+            not any('VUMEM(' in l.replace('VUMEM(top + ', 'VBQ(') or 'gVu1.mem' in l for l in LBd):
+        mname = 'vm' + name[2:]
+        M = [LL[0].replace(lname, mname)]
+        hdr_end = LL.index('    (void)vb; (void)top;') + 1
+        M += LL[1:hdr_end]
+        M += [l.replace('VUMEM(top + ', 'VBQ(') for l in LBd]
+        M += ['    return 1;', '}']
+        LL = LL + [''] + M
+        LB = LBd
     if not any(re.search(r'\b(STQ|memcpy|soa_st\w*)\(', l) for l in LB):
         def tr(l):
             return l.replace('ld32(VUMEM(top)', 'ld32(src_').replace('LDQ(VUMEM(top + ', 'LDQ(VSQ(')
@@ -661,7 +676,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             w('    if (cnt_ < 1u + %du * n) return 0xFFFFFFFFu;' % vn.IS)
             for e_ in sorted(set(stores)):
                 w('    if (cnt_ > (uint32_t)(%s)) return 0xFFFFFFFFu;' % e_)
-            w('    j->top = top; j->n = n; j->span = span; j->lend = %s; j->loop = %s;' % (lend, lname))
+            w('    j->top = top; j->n = n; j->span = span; j->lend = %s; j->loop = %s;' % (lend, mname or lname))
             w('    j->mem = (uint8_t *)(uintptr_t)src_;')
             for idx, nm in enumerate(order):
                 if nm.startswith('M') or nm.startswith('V') or nm == 'ACC':

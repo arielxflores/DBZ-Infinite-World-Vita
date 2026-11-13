@@ -96,11 +96,13 @@ baseline), e character / stage select, f / g psp2prof on the draw (0x2) / game (
   Host callgrind: the dropped transfers' scans went from 2.3% of the game thread to nothing (they were the HUD's).
 - Batches read where their unpack has them (gs_vu1.c GsVu1_UnpackCont, gs_core.c's VIF walk; IW_VU_DSRC=0 off,
   IW_AB=vdsrc): a fight's batch is UNPACK V4-32 to TOPS then MSCNT; where the program's loop has an in-place variant
-  (vd_: tools/vu/vuhfp.py, 83 of the table's entries) the vertices are read from the VIF data itself and never copied
+  (vd_: tools/vu/vuhfp.py, 115 of the table's entries; MSCAL / MSCALF batches too) the vertices are read from the VIF
+  data itself and never copied
   into VU memory (3.6 MB a picture; the unpacks were a quarter of the draw thread on the Vita, waiting for each line).
-  vd_ only where the vertices store nothing in VU memory, all n are in the data, and the batch's own fixed stores lie
-  past it. Host IW_VU_DSRC_CHECK=1 (both ways from the same state: vertices, registers, memory outside the batch):
-  16.3 M batches, 253 M vertices, 0 differ; =2 (done this way, VU memory's quadwords of it poisoned): the poison in
+  vd_ only where all n are in the data and the batch's own fixed stores lie past it; a loop whose vertices store into
+  their own quadwords (dead: IW_VU_POISON=1) gets a copy without those stores (vm_) for it. Host IW_VU_DSRC_CHECK=1
+  (both ways from the same state: vertices, registers, memory outside the batch): 18.4 M batches, 313 M vertices, 0
+  differ; =2 (done this way, VU memory's quadwords of it poisoned): the poison in
   none of 200 M kicked words nor any fast-path block. Host callgrind per fast-path batch: the draw thread ~3240 ->
   ~2840 instructions, the copies 227 -> 88; the Vita's gain is mostly the copy's memory waits, not instructions.
   Stands aside for the VU worker, the arena-direct path, the PC's debug switches and one call in 64 (timed).

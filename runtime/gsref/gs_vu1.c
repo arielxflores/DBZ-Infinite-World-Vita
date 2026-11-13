@@ -2718,7 +2718,8 @@ static void dsrc_check(const VuNativeProg *np, const uint8_t *src, uint32_t cnt)
     memcpy(&vu, &s0, sizeof vu);
 }
 #endif
-int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm) {
+/* (at: the call's start, MSCAL / MSCALF's address, or -1 for MSCNT: the program's continuation) */
+int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at) {
     extern volatile uint32_t g_perf_vu1_calls, g_ab_mask2;
     extern int g_vu_wk_mode;
     extern volatile int g_vu_wk_active;
@@ -2743,18 +2744,23 @@ int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm) {
     if (!(sNatOn > 0 && sRecOn > 0 && !sRecDirty && g_vu_hfp > 0) || !(g_perf_vu1_calls & 63) || (g_vu_wk_mode && g_vu_wk_active) ||
         (g_ab_mask2 & 262144u))
         return 0;
-    int i = sNatAt[vu.pc & 0x7FF];
+    uint32_t pc = at < 0 ? vu.pc : (uint32_t)at;
+    int i = sNatAt[pc & 0x7FF];
     if (i < 0)
         return 0;
     const VuNativeProg *np = &gVu1Native[i];
     uint32_t cnt = num ? num : 256, top = vu.tops & 0x3FF;
     if (!np->hfn || !np->dfn || top + cnt > 0x400u || !gs_vif_src_ok(data, (cnt + 16u) * 16u))
         return 0;
+    uint32_t pc0 = vu.pc;
+    vu.pc = pc;
 #ifdef IW_PC_DEBUG
     if (s_dsrc_chk) {
         dsrc_check(np, (const uint8_t *)data, cnt);
-        if (s_dsrc_chk == 1)
+        if (s_dsrc_chk == 1) {
+            vu.pc = pc0;
             return 0;
+        }
     }
 #endif
     uint32_t top0 = vu.top, itop0 = vu.itop, tops0 = vu.tops, dbf0 = vu.dbf, nv = data[1] & 0xFFFFu;
@@ -2780,7 +2786,7 @@ int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm) {
         g_draw_where = was;
         return 1;
     }
-    vu.top = top0; vu.itop = itop0; vu.tops = tops0; vu.dbf = dbf0;
+    vu.top = top0; vu.itop = itop0; vu.tops = tops0; vu.dbf = dbf0; vu.pc = pc0;
     sDsrcRefused++;
     g_draw_where = was;
     return 0;

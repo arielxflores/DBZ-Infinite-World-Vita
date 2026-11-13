@@ -1721,8 +1721,8 @@ def main():
             names = set()
             for i, pt in enumerate(parts):
                 txt = '\n\n'.join(pt)
-                txt = re.sub(r'^static uint32_t (v[nhkld]_\w+)\(', r'uint32_t \1(', txt, flags=re.M)
-                names |= set(re.findall(r'^uint32_t (v[nhkld]_\w+)\((void|uint8_t \*out|VuJob \*j|const VuJob \*j, uint8_t \*out|VuJob \*j, const uint8_t \*src_, uint32_t cnt_)\)', txt, flags=re.M))
+                txt = re.sub(r'^static uint32_t (v[nhkldm]_\w+)\(', r'uint32_t \1(', txt, flags=re.M)
+                names |= set(re.findall(r'^uint32_t (v[nhkldm]_\w+)\((void|uint8_t \*out|VuJob \*j|const VuJob \*j, uint8_t \*out|VuJob \*j, const uint8_t \*src_, uint32_t cnt_)\)', txt, flags=re.M))
                 with open('%s_p%d.c' % (out[:-2], i + 1), 'w') as g:
                     g.write(head)
                     g.write(txt)
