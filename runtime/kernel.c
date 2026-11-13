@@ -1072,7 +1072,9 @@ static int dec_flip_due(uint64_t now) {   /* the step just done is late: its bla
         extern int dec_draw_ready(void);
         static int early = -1;
         if (early < 0) early = getenv("IW_DEC_EARLY") ? atoi(getenv("IW_DEC_EARLY")) : 1;
-        if (!early || now + (uint64_t)period < s_dec_t0 + (uint64_t)((double)s_dec_steps * period) || !dec_draw_ready())
+        extern volatile uint32_t g_ab_mask;
+        if (!early || (g_ab_mask & 16384u) || now + (uint64_t)period < s_dec_t0 + (uint64_t)((double)s_dec_steps * period) ||
+            !dec_draw_ready())   /* (IW_AB=dearly: not every other period) */
             return 0;
         g_dec_early++;
     }

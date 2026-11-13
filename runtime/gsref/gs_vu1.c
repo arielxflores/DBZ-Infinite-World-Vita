@@ -2127,7 +2127,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static int ab_bit = -1;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
-        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync"};
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync", "dearly", "dshadow"};
         ab_bit = 0;
         for (int k = 0; e && k < 13; k++)
             if (!strcmp(e, names[k])) ab_bit = 1 << k;

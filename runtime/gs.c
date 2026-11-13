@@ -400,8 +400,26 @@ static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
     }
     return h;
 }
+/* ---- the decimation's two pictures in flight (IW_DEC_SHADOW=1, the default; tasks.c): a drawn step's draw tasks
+   rewrite what the last drawn picture's references point at (the skinned vertices, the blocks the draw tasks
+   write). When the draw thread is not done with that picture yet, what it has still to read of it is copied into a
+   mirror of main memory first (gs_dq_shadow), and the references in that stretch of the draw queue read the mirror,
+   so the game need not wait for the draw thread: it draws while the draw thread finishes the picture before. ---- */
+static uint8_t *s_shadow;                  /* the mirror (32 MB, made when first wanted) */
+static volatile uint32_t s_sh_lo, s_sh_hi; /* the draw queue's stretch whose references read the mirror */
+static uint32_t s_cur_pos;                 /* (the draw thread) the position of the entry being worked */
+volatile uint64_t g_sh_bytes;
+volatile uint32_t g_sh_count;
+static inline const uint8_t *ref_base(void) {
+    if (__builtin_expect(s_shadow != NULL, 0)) {
+        uint32_t lo = __atomic_load_n(&s_sh_lo, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE);
+        if ((int32_t)(s_cur_pos - lo) >= 0 && (int32_t)(hi - s_cur_pos) > 0)
+            return s_shadow;
+    }
+    return g_ram;
+}
 static void ref_dma_data(uint32_t kind, const DmaRef *r) {
-    const uint8_t *p = g_ram + r->off;
+    const uint8_t *p = ref_base() + r->off;
     if (s_dma_check) {
         int changed = dma_sum(p, r->bytes) != r->sum;
         s_chk_bytes[r->pad & 7][changed] += r->bytes;
@@ -679,6 +697,7 @@ static void draw_thread(void *arg) {
         static unsigned n;
         int timed = (n++ & 63) == 0;   /* (one entry in 64 timed: thousands a frame, and the clock is a system call) */
         uint64_t t0 = timed ? rt_now_us() : 0;
+        s_cur_pos = s_dq.tail;
         if (!dtail_entry(h, s_dq.tail))
             ref_process(h->kind, (const uint8_t *)(h + 1), h->bytes);
         if (timed)
@@ -1032,6 +1051,84 @@ int gs_dq_reached(uint32_t mark) {
     if (!s_ref || !g_gs_threaded)
         return 1;
     return (int32_t)(__atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE) - mark) >= 0;
+}
+/* (tasks.c, a drawn step's first draw task, the draw thread not past the last picture's mark yet) what it has
+   still to read up to the mark copied into the mirror, those references read there: 1; 0 (no mirror: wait) */
+void gs_dq_wait(uint32_t mark);
+int gs_dq_shadow(uint32_t mark) {
+    if (!s_ref || !g_gs_threaded || gs_dq_reached(mark))
+        return 1;
+    static int on = -1;
+    if (on < 0) {
+        on = !(getenv("IW_DEC_SHADOW") && atoi(getenv("IW_DEC_SHADOW")) == 0);
+        if (on) {
+            uint32_t t0 = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE);
+            s_sh_lo = s_sh_hi = t0;   /* (an empty stretch, before the mirror is seen) */
+            s_shadow = plat_alloc_ram(IW_RAM_SIZE);
+            if (!s_shadow) on = 0;
+        }
+        rt_log("DMA: the decimation's two pictures in flight %s", on ? "on (a mirror of main memory for the one being finished)" :
+               "off (IW_DEC_SHADOW=0, or no memory for the mirror)");
+    }
+    if (!on)
+        return 0;
+    /* (one stretch at a time: the mirror is by address, and the last stretch's picture and this one's point at the
+       same places; the draw thread past the last stretch first) */
+    gs_dq_wait(__atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE));
+    if (gs_dq_reached(mark))
+        return 1;
+    int was = g_perf_where;
+    g_perf_where = PERF_GS;
+    uint32_t pos = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE), copied = 0;
+    for (uint32_t q = pos; (int32_t)(mark - q) > 0;) {
+        const QHead *h = (const QHead *)(s_dq.buf + RPOS(&s_dq, q));
+        if (h->kind == Q_WRAP) {
+            q += s_dq.size - RPOS(&s_dq, q);
+            continue;
+        }
+        if (h->kind == Q_VIF1REF || h->kind == Q_GIFREF) {
+            DmaRef r;
+            memcpy(&r, h + 1, sizeof r);
+            if (r.off < IW_RAM_SIZE && r.bytes <= IW_RAM_SIZE - r.off) {
+                qcopy_ahead(s_shadow + r.off, g_ram + r.off, r.bytes);
+                copied += r.bytes;
+            }
+        }
+        q += 16 + ((h->bytes + 15) & ~15u);
+    }
+    /* (the stretch's end first, then its start: a draw thread reading the two between the stores sees the old start,
+       whose entries it has done) */
+    __atomic_store_n(&s_sh_hi, mark, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_sh_lo, pos, __ATOMIC_RELEASE);
+    /* the entry it may have begun from main memory before the stretch was there: finished before the draw tasks write */
+    uint32_t t = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE);
+    if ((int32_t)(mark - t) > 0) {
+        g_perf_where = PERF_GPUWAIT;
+        for (int spin = 0; __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE) == t; spin++) {
+            if (spin < 2000) {
+#if defined(__arm__)
+                __asm__ volatile("yield");
+#endif
+            } else
+                plat_sleep_us(50);
+        }
+    }
+    g_perf_where = was;
+    g_sh_bytes += copied;
+    g_sh_count++;
+    return 1;
+}
+/* how far the draw thread is from start to mark, in thousandths */
+int gs_dq_progress(uint32_t start, uint32_t mark) {
+    if (!s_ref || !g_gs_threaded)
+        return 1000;
+    uint32_t t = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE);
+    int32_t done = (int32_t)(t - start), all = (int32_t)(mark - start);
+    if (all <= 0 || done >= all)
+        return 1000;
+    if (done <= 0)
+        return 0;
+    return (int)((uint64_t)done * 1000u / (uint32_t)all);
 }
 void gs_dq_wait(uint32_t mark) {
     if (!s_ref || !g_gs_threaded || gs_dq_reached(mark))

@@ -31,7 +31,13 @@ void gs_dec_hybrid(int on);
 uint32_t gs_dq_mark(void);
 int gs_dq_reached(uint32_t mark);
 void gs_dq_wait(uint32_t mark);
+int gs_dq_shadow(uint32_t mark);
+int gs_dq_progress(uint32_t start, uint32_t mark);
+static uint32_t s_dec_start, s_dec_start_next;   /* the draw queue where the last drawn picture begins */
+static int s_dec_frac = -1;
 static uint32_t s_dec_mark;               /* the draw queue's end after the last drawn step's picture */
+static uint32_t s_dec_mark0;              /* and after the one before it (two pictures in flight: IW_DEC_SHADOW) */
+static int s_dec_shadow = -1;
 static uint32_t s_gap_hist[8], s_why_busy, s_why_behind, s_lat_n;   /* (the report's) */
 static uint64_t s_lat_us, s_dec_t_drawn;
 static int s_dec_reached_seen = 1;
@@ -201,7 +207,8 @@ static void shadow_pass(CPU *c, uint8_t *m) {
    next step may begin at once to be drawn (its blank given up to a step early: no idle draw thread till the next
    due blank) */
 int dec_draw_ready(void) {
-    return g_dec_active && s_dec_async_now && !s_step_draw && gs_dq_reached(s_dec_mark);
+    return g_dec_active && s_dec_async_now && !s_step_draw && gs_dq_reached(s_dec_mark);   /* (not s_dec_mark0: the
+                                             mirror's copy is cheaper the further the draw thread is) */
 }
 
 /* a draw-band task that an undrawn step leaves out (not one named MAIN) */
@@ -260,15 +267,26 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             int async = active && s_dec_async && !(g_ab_mask & 8192u);   /* (IW_AB=dasync: sync every other period) */
             if (active || g_dec_active)
                 gs_dec_frame_end();   /* (the last drawn step's picture ends here) */
-            if (s_dec_prev_draw || (active && !g_dec_active))
+            if (s_dec_prev_draw || (active && !g_dec_active)) {
+                s_dec_mark0 = active && !g_dec_active ? gs_dq_mark() : s_dec_mark;
                 s_dec_mark = gs_dq_mark();   /* (the draw thread is done with that picture once past here) */
+                s_dec_start = active && !g_dec_active ? s_dec_mark : s_dec_start_next;
+            }
+            if (s_dec_frac < 0)   /* (IW_DEC_SHADOW_FRAC: how far into the last picture the draw thread must be, /1000) */
+                s_dec_frac = getenv("IW_DEC_SHADOW_FRAC") ? atoi(getenv("IW_DEC_SHADOW_FRAC")) : 500;
+            if (s_dec_shadow < 0)
+                s_dec_shadow = !(getenv("IW_DEC_SHADOW") && atoi(getenv("IW_DEC_SHADOW")) == 0);
             int behind = kernel_dec_step_start(active);
             if (g_dec_active && !active)
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
             g_dec_active = active;
             gs_dec_hybrid(async);
             s_dec_async_now = async;
-            int draw, reached = !async || gs_dq_reached(s_dec_mark);
+            /* (async: the draw thread done with the last picture; with the mirror, with the one before it, the last
+               one's rest copied when this step's draw tasks begin, IW_AB=dshadow: not every other period) */
+            int sh = async && s_dec_shadow && !(g_ab_mask & 32768u);
+            int draw, reached = !async || gs_dq_reached(s_dec_mark) ||
+                                (sh && gs_dq_reached(s_dec_mark0) && gs_dq_progress(s_dec_start, s_dec_mark) >= s_dec_frac);
             if (!active || s_dec_run >= s_dec_max) draw = 1;
             else if (async) draw = behind <= 1 && reached;   /* (the draw thread done with the last picture) */
             else draw = behind <= 0;
@@ -285,6 +303,8 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             }
             s_dec_run = draw ? 0 : s_dec_run + 1;
             s_dec_prev_draw = active && draw;
+            if (active && draw)
+                s_dec_start_next = gs_dq_mark();   /* (this step's picture begins here) */
             s_step_draw = draw;
             g_dec_step_draw = draw;
             g_dec_drop = active && !draw;
@@ -296,9 +316,10 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     if (g_dec_active && task_skippable(m, target, node)) {
         if (!s_step_draw)
             return;
-        if (!s_dec_waited) {   /* (async: the draw thread done with what the last drawn step gave it) */
+        if (!s_dec_waited) {   /* (async: the draw thread done with what the last drawn step gave it, or that copied) */
             s_dec_waited = 1;
-            gs_dq_wait(s_dec_mark);
+            if (!(s_dec_shadow && !(g_ab_mask & 32768u) && gs_dq_shadow(s_dec_mark)))
+                gs_dq_wait(s_dec_mark);
         }
     }
 #ifndef PLATFORM_VITA
@@ -371,10 +392,17 @@ void tasks_report(double secs) {
     dd0 = g_dec_drawn;
     du0 = g_dec_undrawn;
     if (s_lat_n || s_why_busy || s_why_behind) {
+        extern volatile uint64_t g_sh_bytes;
+        extern volatile uint32_t g_sh_count;
+        static uint64_t shb0;
+        static uint32_t shc0;
         rt_log("decimation: undrawn steps before each drawn one 0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7+:%u; undrawn because the draw thread "
-               "was busy %u, behind the clock %u; the draw thread done with a picture %.1f ms after its step began",
+               "was busy %u, behind the clock %u; the draw thread done with a picture %.1f ms after its step began; the mirror's copies %.1f/s, %.0f KB each",
                s_gap_hist[0], s_gap_hist[1], s_gap_hist[2], s_gap_hist[3], s_gap_hist[4], s_gap_hist[5], s_gap_hist[6], s_gap_hist[7],
-               s_why_busy, s_why_behind, s_lat_n ? s_lat_us / 1000.0 / s_lat_n : 0.0);
+               s_why_busy, s_why_behind, s_lat_n ? s_lat_us / 1000.0 / s_lat_n : 0.0, (g_sh_count - shc0) / secs,
+               g_sh_count - shc0 ? (g_sh_bytes - shb0) / 1024.0 / (g_sh_count - shc0) : 0.0);
+        shb0 = g_sh_bytes;
+        shc0 = g_sh_count;
         memset(s_gap_hist, 0, sizeof s_gap_hist);
         s_why_busy = s_why_behind = s_lat_n = 0;
         s_lat_us = 0;
