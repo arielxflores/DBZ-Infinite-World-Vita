@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-10, build 169.
+Updated 2026-11-11, build 173.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,47 @@ Updated 2026-11-10, build 169.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 173 (2026-11-11): the HUD out of undrawn steps, batches read where they lie, the queue send native
+
+All PC-checked only (the Vita still busy). Rounds r173a-g in tools/vita/queue (copies in iw-results/queue-ready;
+r172* superseded): a IW_AB=vdsrc, b IW_AB=dsend, c IW_AB=hvco (each IW_GPU_PROF=120), d a plain fight (the
+baseline), e character / stage select, f / g psp2prof on the draw (0x2) / game (0x4) threads.
+
+- The task stat table was full before the fight (TS_N 128; ~190 task functions by then), so the HUD's tasks ("FIX
+  PREDRAW" 243090, "FIX DRAW" 243030, "FIX POSTDRAW" 242f80) and six more of the draw band ("[BTL] POST DRAW",
+  "WAVE DRAW" / "AFTERDRAW", "[BTL] BUF EFCT", "BG AFTER DRAW", "BG SCR EFCT") were never left out of undrawn steps nor
+  timed: r167a's undrawn step 7.2 ms of tasks against the 4.7 its line listed. TS_N 1024, and a task the table has no
+  room for is judged each time (the tasks line: "calls untracked", 0 expected). Host check: those nine left out 2
+  steps in 3 from step 4500, against a run with them every step begun alike (tasks.c IW_TASK_SKIP / _EVERY / _FROM,
+  IW_STEP_HASH_ALL, scratchpad hpair.sh): the players' blocks the same at all 7000 steps. Expected on the Vita: the
+  undrawn step ~2 ms shorter, ~6 pictures a second more by the game thread's budget, if the draw thread keeps up.
+  Host callgrind: the dropped transfers' scans went from 2.3% of the game thread to nothing (they were the HUD's).
+- Batches read where their unpack has them (gs_vu1.c GsVu1_UnpackCont, gs_core.c's VIF walk; IW_VU_DSRC=0 off,
+  IW_AB=vdsrc): a fight's batch is UNPACK V4-32 to TOPS then MSCNT; where the program's loop has an in-place variant
+  (vd_: tools/vu/vuhfp.py, 83 of the table's entries) the vertices are read from the VIF data itself and never copied
+  into VU memory (3.6 MB a picture; the unpacks were a quarter of the draw thread on the Vita, waiting for each line).
+  vd_ only where the vertices store nothing in VU memory, all n are in the data, and the batch's own fixed stores lie
+  past it. Host IW_VU_DSRC_CHECK=1 (both ways from the same state: vertices, registers, memory outside the batch):
+  16.3 M batches, 253 M vertices, 0 differ; =2 (done this way, VU memory's quadwords of it poisoned): the poison in
+  none of 200 M kicked words nor any fast-path block. Host callgrind per fast-path batch: the draw thread ~3240 ->
+  ~2840 instructions, the copies 227 -> 88; the Vita's gain is mostly the copy's memory waits, not instructions.
+  Stands aside for the VU worker, the arena-direct path, the PC's debug switches and one call in 64 (timed).
+- The game's DMA queue send (0x13b760) native (kernel.c __wrap_F_0013b760; IW_DMA_SEND=0 off, IW_AB=dsend): with the
+  queue and the channel idle, interrupts on, the channel's handlers the queue's own with nothing queued: the ring's
+  entry and indices as the guest leaves them, the transfer started (hw.c hw_dma_start), and when the kick ended it
+  the two handlers run at once with no interrupt raised (no lock, no delivery, no reschedule: r167a timed those at
+  ~5 us a send, ~4000 sends a second). Host: every fight send takes it; the game thread's send overhead ~4% + 2.3%
+  interrupt delivery -> under 1%; native DMA handlers' check 0 differ. Per game step 1.93 M -> 1.83 M instructions.
+- The mixed entry's room known ahead (gs.c mix_open: MIX_AHEAD 256 bytes, the packet buffer's bounds once a chain).
+
+## Build 172 (2026-11-10 late): 171 + blended draws without mipmaps, VIF NOP runs, PGO retaken
+
+iw-vita-172c.vpk (md5 8e60a076), iw-vita-172p.vpk (IW_PLAY, md5 b3591ec6), APP_VER 01.72, the PGO profile retaken on
+172's sources (pgorun.sh: the fight loop 900 s, character select 420 s). Rounds r172a-g = r171a-g on 172c (r171*
+superseded): fight A/Bs hvco, qw1, hvmerge (IW_GPU_PROF=120), IW_VU_WORKER=2, character / stage select captures,
+psp2prof on the draw thread (0x2) and the game thread (0x4). Once the Vita is free: those, then the shader bank
+(copy ux0:data/iw/shaders to vita/shaders, rebuild).
 
 ## Build 171 (2026-11-10 night): strips run together, reads without the division
 

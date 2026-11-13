@@ -2610,6 +2610,7 @@ static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, u
 }
 extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture skip) */
 int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n);
+int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm);
 static uint32_t s_vif_direct;   /* (vif_body) quadwords of GIF data still to come */
 static uint32_t s_vif_need;     /* (vif_body) words of data the command waiting for them needs */
 static uint8_t s_vif_wlgt;      /* (vif_body) the last STCYCL's WL above its CL: an unpack's words through GsVu1_UnpackWords */
@@ -2682,7 +2683,22 @@ static void vif_body(const uint32_t *w, uint32_t count) {
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
             else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, s_vif_need); g_draw_where = DRW_PARSE; }
-            else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_PARSE; }
+            else if (!g_vu_skip_unpack) {
+                /* (a batch: its header and vertices, then MSCNT: its program's loop reads them here where it can, and
+                   they are not copied into VU memory, gs_vu1.c's GsVu1_UnpackCont; the next batch's data asked for
+                   first, as at the MSCNT below) */
+                if (c == 0x6C && i + s_vif_need < count && (w[i + s_vif_need] & 0x7F000000u) == 0x17000000u) {
+                    uint32_t nx = i + s_vif_need + 1;
+                    if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, nx, count, vif_pf_ahead());
+                    if (GsVu1_UnpackCont(b, pn, pend & 0xFFFF)) {
+                        sStat[1]++;
+                        i = nx;
+                        s_vif_need = 0;
+                        continue;
+                    }
+                }
+                g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_PARSE;
+            }
             i += s_vif_need;
             s_vif_need = 0;
             continue;

@@ -170,6 +170,7 @@ static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
 }
 
 static int s_dma_depth;
+static int s_kick_hold, s_kick_done;   /* (hw_dma_start, below: a kick whose end's DMAC interrupt its caller stands in for) */
 
 static void dma_kick_body(int ch);
 volatile uint64_t g_dma_kick_us[10];   /* (the perf report: the game's thread's time in its DMA kicks, by channel) */
@@ -718,8 +719,33 @@ static void dma_kick_body(int ch) {
     EEW_PUSH(EEW_RAISE);
     if (stat & (1u << (ch + 16)))
         kernel_raise_intc(1);
-    kernel_raise_dmac(ch);
+    if (s_kick_hold)
+        s_kick_done = 1;   /* (hw_dma_start: its caller runs the channel's handlers itself) */
+    else
+        kernel_raise_dmac(ch);
     EEW_POP();
+}
+
+/* (kernel.c's native DMA queue send: what the game's 0x13b920 writes to start a transfer, without the register
+   writes' way in: the addresses, D_STAT's channel bit cleared, CHCR's low half with STR. 1: the transfer ended in
+   the kick and its DMAC interrupt was not raised (the caller runs the handlers); 0: it goes on, its end raises the
+   interrupt as ever) */
+int hw_dma_idle(int ch) { return !(REG(s_dma_base[ch] + D_CHCR) & 0x100u); }
+int hw_dma_start(int ch, uint32_t madr, uint32_t qwc, uint32_t tadr, uint32_t sadr, uint32_t chcr_low) {
+    uint32_t base = s_dma_base[ch];
+    REG(base + D_MADR) = madr;
+    REG(base + D_QWC) = qwc;
+    REG(base + D_TADR) = tadr;
+    REG(base + D_SADR) = sadr;
+    REG(0x1000E010) &= ~(1u << ch);
+    REG(base + D_CHCR) = (REG(base + D_CHCR) & 0xFFFF0000u) | chcr_low;
+    if (!(chcr_low & 0x100u))
+        return 0;
+    s_kick_hold = 1;
+    s_kick_done = 0;
+    dma_kick(ch);
+    s_kick_hold = 0;
+    return s_kick_done;
 }
 
 /* a transfer handed to the draw thread by reference ended (gs.c): D_STAT, the interrupts; STR off once the

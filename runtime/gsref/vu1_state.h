@@ -131,6 +131,9 @@ typedef struct VuNativeProg {
     uint32_t (*kfn)(VuJob *j);       /* the fast path split for the VU worker (VuJob), or NULL: 0 when the fast
                                         path does not take the batch, 0xFFFFFFFF when only hfn may (nothing changed
                                         either way), else what hfn returns, the job filled in */
+    uint32_t (*dfn)(VuJob *j, const uint8_t *src, uint32_t cnt);   /* kfn for a batch whose quadwords are still
+                                        where the UNPACK before its MSCNT has them (cnt of them at src), not in VU
+                                        memory (gs_vu1.c's GsVu1_UnpackCont), or NULL; the job's loop reads them there */
 } VuNativeProg;
 extern const VuNativeProg gVu1Native[];
 

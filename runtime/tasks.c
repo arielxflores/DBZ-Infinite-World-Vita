@@ -58,13 +58,26 @@ extern volatile uint32_t g_ab_mask;
 int kernel_dec_step_start(int active);   /* kernel.c: steps the game is behind its clock as this one starts */
 
 #define TASK_HEAD 0x4acd58u
-#define TS_N 128
+/* (1024: the game has ~190 task functions by the time a fight begins - the boot, the logos, the title, the menus,
+   character select - and with 128 the table was full before the fight's later tasks came: "FIX PREDRAW" / "FIX
+   DRAW" / "FIX POSTDRAW" (0x243090 / 0x243030 / 0x242f80: the fight's HUD, priority 3a00-3af0) had no entry, so
+   they were neither timed (the tasks line never showed them) nor left out of undrawn steps: the HUD's sprites built
+   and their transfers kicked, scanned and dropped in every step, ~2 ms of each on the Vita (r167a: an undrawn
+   step's tasks 7.2 ms, 4.7 of them the tasks the line listed; host callgrind: FIX DRAW 18% of the game thread, as
+   much as the players' update). With them left out an undrawn step is that much shorter: at 60 steps a second
+   every millisecond of it is ~3 more pictures. Host check (IW_TASK_SKIP=those nine IW_TASK_SKIP_EVERY=3
+   IW_TASK_SKIP_FROM=4500 against a run with them every step, the two begun alike, IW_STEP_HASH_ALL): the players'
+   blocks the same at every one of 7000 steps. The whole band left out the same way parts them from the next step:
+   the camera the drawn steps' PRE DRAW computes, as the decimation has always had it.) */
+#define TS_N 1024
 typedef struct { uint32_t fn, prio, calls, timed; uint64_t us; char name[16]; int8_t skippable; } TaskStat;
 static TaskStat s_ts[TS_N];
+volatile uint32_t g_task_untracked;   /* (the tasks line: calls of tasks the table had no room for) */
 volatile uint32_t g_task_steps;
 static int s_on = -1, s_timing;
 static uint32_t s_skip[32];
-static int s_nskip, s_skip_every = 2;
+static int s_nskip, s_skip_every = 2, s_skip_band;
+static uint32_t s_skip_from;
 static FILE *s_hash;
 
 static inline uint32_t gw(const uint8_t *m, uint32_t a) {
@@ -98,10 +111,13 @@ static void tasks_init(void) {
     e = getenv("IW_STEP_HASH");
     if (e && *e) s_hash = fopen(e, "w");
     e = getenv("IW_TASK_SKIP");
+    if (e && !strcmp(e, "band")) { s_skip_band = 1; e = NULL; }   /* (all an undrawn step leaves out) */
     for (const char *p = e; p && *p && s_nskip < 32;) {
         s_skip[s_nskip++] = (uint32_t)strtoul(p, (char **)&p, 16);
         while (*p == ',' || *p == ' ') p++;
     }
+    e = getenv("IW_TASK_SKIP_FROM");   /* (from that step on: two runs alike till then) */
+    if (e) s_skip_from = (uint32_t)strtoul(e, NULL, 10);
     e = getenv("IW_TASK_SKIP_EVERY");
     if (e) s_skip_every = atoi(e) > 1 ? atoi(e) : 2;
     if (s_nskip) rt_log("tasks: %d task function(s) left out %d steps in %d (IW_TASK_SKIP)", s_nskip, s_skip_every - 1, s_skip_every);
@@ -121,6 +137,16 @@ static void step_hash(const uint8_t *m, uint32_t gp) {
         uint64_t h = 1469598103934665603ull;
         for (uint32_t i = 0; i < 0x20d0u; i++) h = (h ^ b[i]) * 1099511628211ull;
         fprintf(s_hash, " %016llx", (unsigned long long)h);
+    }
+    {   /* (IW_STEP_HASH_ALL=1: every 64 KB of main memory from 0x400000 too, to see where two runs part) */
+        static int all = -1;
+        if (all < 0) all = getenv("IW_STEP_HASH_ALL") && atoi(getenv("IW_STEP_HASH_ALL"));
+        if (all)
+            for (uint32_t a = 0x400000u; a < IW_RAM_SIZE; a += 0x10000u) {
+                uint64_t h = 1469598103934665603ull, w;
+                for (uint32_t i = 0; i < 0x10000u; i += 8) { memcpy(&w, m + a + i, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
+                fprintf(s_hash, " %08x", (uint32_t)(h ^ (h >> 32)));
+            }
     }
     fputc('\n', s_hash);
 }
@@ -189,6 +215,20 @@ static void shadow_compare(const uint8_t *m) {
             a = (e + 15) & ~15u;
         }
     }
+    {   /* (IW_SHADOW_VALS=lo-hi in hex: the differing words there, with / without the tasks left out) */
+        const char *e = getenv("IW_SHADOW_VALS");
+        if (e) {
+            char *q;
+            uint32_t lo = (uint32_t)strtoul(e, &q, 16), hi = *q ? (uint32_t)strtoul(q + 1, NULL, 16) : lo + 0x100u;
+            o = snprintf(buf, sizeof buf, "shadow: vals:");
+            for (a = lo & ~3u; a < hi && a < IW_RAM_SIZE && o < 1900; a += 4) {
+                uint32_t va, vb;
+                memcpy(&va, m + a, 4); memcpy(&vb, s_sh_b + a, 4);
+                if (va != vb) o += snprintf(buf + o, sizeof buf - o, " %x:%08x/%08x", a, va, vb);
+            }
+            rt_log("%s", buf);
+        }
+    }
     o = snprintf(buf, sizeof buf, "shadow: words by MB:");
     for (int i = 0; i < 32; i++) if (bucket[i]) o += snprintf(buf + o, sizeof buf - o, " %x:%u", i, bucket[i]);
     rt_log("%s", buf);
@@ -200,7 +240,21 @@ static void shadow_pass(CPU *c, uint8_t *m) {
     memcpy(&c0, c, sizeof c0);
     for (uint32_t n = gw(m, TASK_HEAD); n != 0x4acd70u; n = gw(m, n + 0x28u)) {
         uint32_t fn = gw(m, n + 0x1cu), prio = gw(m, n + 0x18u);
-        if ((int32_t)fn <= 0 || (prio >= 0x3000u && prio < 0x4000u)) continue;
+        if ((int32_t)fn <= 0) continue;
+        {   /* (IW_SHADOW_ONLY=hex,hex,...: only those tasks left out, to see what each one's absence changes) */
+            static int n_ = -1;
+            static uint32_t only[16];
+            if (n_ < 0) {
+                n_ = 0;
+                for (const char *e = getenv("IW_SHADOW_ONLY"); e && *e && n_ < 16;) {
+                    only[n_++] = (uint32_t)strtoul(e, (char **)&e, 16);
+                    while (*e == ',' || *e == ' ') e++;
+                }
+            }
+            int skip = n_ ? 0 : (prio >= 0x3000u && prio < 0x4000u);
+            for (int k = 0; k < n_; k++) skip |= only[k] == fn;
+            if (skip) continue;
+        }
         GuestFn g = guest_fn(fn);
         if (!g) continue;
         c->r[4].w[0] = n; c->r[4].w[1] = 0;
@@ -225,7 +279,14 @@ int dec_draw_ready(void) {
 /* a draw-band task that an undrawn step leaves out (not one named MAIN) */
 static int task_skippable(const uint8_t *m, uint32_t fn, uint32_t node) {
     TaskStat *t = ts_get(fn);
-    if (!t) return 0;
+    if (IW_UNLIKELY(!t)) {   /* (no room in the table: worked out each time, never taken for one that is not) */
+        char nm[16];
+        memcpy(nm, m + (node & (IW_RAM_SIZE - 1)), 15);
+        nm[15] = 0;
+        uint32_t prio = gw(m, node + 0x18u);
+        g_task_untracked++;
+        return prio >= 0x3000u && prio < 0x4000u && !strstr(nm, "MAIN");
+    }
     if (!t->skippable) {
         char nm[16];
         memcpy(nm, m + (node & (IW_RAM_SIZE - 1)), 15);
@@ -264,6 +325,27 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     uint32_t node = c->r[4].w[0];
     if (node == gw(m, TASK_HEAD)) {   /* a new step */
         if (s_hash) step_hash(m, c->r[28].w[0]);
+#ifdef IW_PC_DEBUG
+        {   /* (IW_RAM_DUMP=step,step,...: main memory at those steps' starts, ram_<step>.bin, to compare two runs) */
+            static int n_ = -1;
+            static uint32_t at[16];
+            if (n_ < 0) {
+                n_ = 0;
+                for (const char *e = getenv("IW_RAM_DUMP"); e && *e && n_ < 16;) {
+                    at[n_++] = (uint32_t)strtoul(e, (char **)&e, 10);
+                    while (*e == ',' || *e == ' ') e++;
+                }
+            }
+            for (int k = 0; k < n_; k++)
+                if (at[k] == g_task_steps) {
+                    char fn_[64];
+                    snprintf(fn_, sizeof fn_, "ram_%u.bin", g_task_steps);
+                    FILE *f_ = fopen(fn_, "wb");
+                    if (f_) { fwrite(m, 1, IW_RAM_SIZE, f_); fclose(f_); }
+                    rt_log("tasks: memory written to %s (gp %x, battle work %x)", fn_, c->r[28].w[0], gw(m, c->r[28].w[0] - 0x7380u));
+                }
+        }
+#endif
 #ifdef IW_PC_DEBUG
         if (s_wr_at < 0) s_wr_at = getenv("IW_TASK_WRITES") ? atoi(getenv("IW_TASK_WRITES")) : 0;
         if (s_wr_at > 0) {
@@ -573,9 +655,11 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         }
     }
 #ifdef IW_PC_DEBUG
-    if (s_nskip && (g_task_steps % (uint32_t)s_skip_every) != 0)
+    if (s_nskip && g_task_steps >= s_skip_from && (g_task_steps % (uint32_t)s_skip_every) != 0)
         for (int i = 0; i < s_nskip; i++)
             if (s_skip[i] == target) return;
+    if (s_skip_band && g_task_steps >= s_skip_from && (g_task_steps % (uint32_t)s_skip_every) != 0 && in_fight(m, c->r[28].w[0]) && task_skippable(m, target, node))
+        return;
 #endif
 #ifdef IW_PC_DEBUG
     if (s_wr_left) {
@@ -647,6 +731,12 @@ void tasks_report(double secs) {
                      (g_task_steps - steps0) / secs, (g_dec_drawn - dd0) / secs, (g_dec_undrawn - du0) / secs, all * 8 / secs / 1000.0);
     dd0 = g_dec_drawn;
     du0 = g_dec_undrawn;
+    {   /* (calls of tasks the stat table had no room for: worked out each time, not timed; 0 expected) */
+        static uint32_t tu0;
+        if (g_task_untracked != tu0)
+            o += snprintf(buf + o, sizeof buf - o, " (%.0f/s calls untracked)", (g_task_untracked - tu0) / secs);
+        tu0 = g_task_untracked;
+    }
     {
         extern volatile uint64_t g_skin_us;
         extern volatile uint32_t g_skin_calls, g_skin_par_calls, g_skin_par_helped, g_skin_groups;
@@ -713,7 +803,7 @@ void tasks_report(double secs) {
         o += snprintf(buf + o, sizeof buf - o, " %x(%x) %.1f", top[i].fn, top[i].prio, top[i].us * 8 / secs / 1000.0);
     rt_log("%s", buf);
     if (s_on >= 2) {   /* (IW_TASKS=2: all of them, by priority: fn(prio) ms/s calls/s) */
-        TaskStat all_[TS_N];
+        static TaskStat all_[TS_N];
         int na = 0;
         for (int i = 0; i < TS_N; i++)
             if (s_ts[i].fn && s_ts[i].calls) all_[na++] = s_ts[i];

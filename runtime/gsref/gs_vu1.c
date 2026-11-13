@@ -1783,6 +1783,7 @@ void gpu_hv_from_soa(void *dst, const uint8_t *data, uint32_t n, uint32_t soff);
    the fast path's vertex blocks counted for that word and for NaNs. Nothing reading those stores later: nothing
    found beyond what the same run finds without the poison (IW_VU_POISON=2: the scan alone) */
 int g_vu_poison = -1;
+uint64_t g_poison_in_batches;
 uint64_t g_poison_q, g_poison_batches, g_poison_kick_hits, g_poison_kick_nans, g_poison_hv_hits, g_poison_hv_nans, g_poison_kick_words;
 static void poison_scan(const uint8_t *p, uint32_t len, uint64_t *hits, uint64_t *nans) {
     for (uint32_t i = 0; i + 4 <= len; i += 4) {
@@ -1830,6 +1831,16 @@ static uint32_t poison_run(const VuNativeProg *np, uint8_t *out) {
             }
         }
         where[wl] = 0;
+        {   /* (IW_VU_DSRC_CHECK=2: a batch that begins with the poison in its own vertices' quadwords: its unpack did not
+               bring them all, it reads what a batch before left) */
+            extern uint64_t g_poison_in_batches;
+            uint32_t is_ = (jj.lend - 1) / (jj.n + 1), in_ = (jj.lend - 1) % (jj.n + 1) ? jj.lend : 1 + is_ * jj.n;
+            for (uint32_t q = 0; q < in_ && jj.top + q < 1024; q++) {
+                uint32_t wv;
+                memcpy(&wv, &vu.mem[(jj.top + q) * 16], 4);
+                if (wv == 0x7FBADBADu) { g_poison_in_batches++; break; }
+            }
+        }
         jj.loop(&jj, out);
         uint64_t h0 = 0, n0 = 0;
         poison_scan_hv(out, jj.n, hv_flags(rk), &h0, &n0);
@@ -1989,15 +2000,19 @@ static int co_block_ok(uint32_t ka, uint32_t n, uint32_t *tat, uint32_t *tlen) {
     return 1;
 }
 static uint8_t s_co_tmp[(CO_MAXV + 8u) * 36u];
-static int hfp_call(const VuNativeProg *np) {
+/* (src: the batch's quadwords where the UNPACK before its MSCNT has them, cnt of them, not in VU memory:
+   GsVu1_UnpackCont below; NULL: in VU memory) */
+static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
     g_draw_where = DRW_HFPSET;
     uint32_t top = vu.top & 0x3FF, n;
-    memcpy(&n, &vu.mem[top * 16 + 4], 4);
+    memcpy(&n, src ? src + 4 : &vu.mem[top * 16 + 4], 4);
     n &= 0xFFFF;
     if (n < 1 || n > 96)
         return 0;
     uint8_t *d;
     uint32_t r, flags, data;
+    if (src && gpu_arena_direct())
+        return 0;
     if (gpu_arena_direct()) {
         /* IW_HV_DIRECT: the vertices into a buffer the cache keeps, then into the GPU arena as its records; the GS
            thread gets their ADC bits and where they are */
@@ -2062,7 +2077,20 @@ static int hfp_call(const VuNativeProg *np) {
         if (warm < 0)
             warm = getenv("IW_VU_WARM") ? atoi(getenv("IW_VU_WARM")) : 0;
         static unsigned wtick;
-        if (warm > 0 && (++wtick % (unsigned)warm) == 0) {
+        if (src) {
+            /* (vd_: the checks, the registers and the stores after the vertices, as vk_; then the vertices read from
+               the unpack's data) */
+            static VuJob jd;
+            aos = hv_aos_want();
+            r = np->dfn(&jd, src, cnt);
+            if (r == 0xFFFFFFFFu)
+                r = 0;
+            if (r) {
+                g_hv_aos = aos;
+                jd.loop(&jd, out);
+                g_hv_aos = 0;
+            }
+        } else if (warm > 0 && (++wtick % (unsigned)warm) == 0) {
             /* IW_VU_WARM=n (a test): one batch in n run twice from the same state, each timed: as it comes (its code
                and data as the caches have them) and again at once (both in the caches) */
             static uint8_t sregs[offsetof(VuState, mem)], smem[0x4000], stail[sizeof(VuState) - offsetof(VuState, top)];
@@ -2089,7 +2117,7 @@ static int hfp_call(const VuNativeProg *np) {
             if (g_vu_poison < 0)
                 g_vu_poison = getenv("IW_VU_POISON") ? atoi(getenv("IW_VU_POISON")) : 0;
             if (g_vu_poison > 0 && np->kfn)
-                r = poison_run(np, d + 48);
+                r = poison_run(np, out);
             else
 #endif
             {
@@ -2152,6 +2180,10 @@ static int hfp_call(const VuNativeProg *np) {
         if (aos)
             flags = hv_aos_fix(out, n, flags);
         data = hv_bytes(n, flags);
+#ifdef IW_PC_DEBUG
+        if (g_vu_poison > 0)
+            poison_scan_hv(out, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
+#endif
         if (co) {
             uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0, tat = 0;
             int ok = aos && !(flags & HV_SOA) && co_block_ok(ka, n, &tat, &tlen);
@@ -2201,10 +2233,6 @@ static int hfp_call(const VuNativeProg *np) {
                 return 1;
             }
         }
-#ifdef IW_PC_DEBUG
-        if (g_vu_poison > 0)
-            poison_scan_hv(d + 48, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
-#endif
     }
     uint32_t ka = (top + np->hkick) & 0x3FF;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
@@ -2261,6 +2289,8 @@ static int hfp_call(const VuNativeProg *np) {
     g_draw_where = DRW_VU;
     return 1;
 }
+
+static int hfp_call(const VuNativeProg *np) { return hfp_call_x(np, NULL, 0); }
 
 /* the same with the vertices left to the VU worker: 1 posted, 0 the batch is the fast path's but not the
    worker's (hfp_call takes it), -1 not the fast path's at all (nothing changed either way) */
@@ -2593,6 +2623,169 @@ static int nat_call(uint32_t pc) {
 }
 
 /* MSCAL / MSCALF (addr = instruction address) or MSCNT (addr < 0: continue where the last run stopped). */
+/* ---- A batch read where its unpack has it (IW_VU_DSRC=0: off; IW_AB=vdsrc by turns). A fight's batch is one
+   UNPACK V4-32 of its header and vertices to TOPS, then MSCNT: 3.6 MB a picture copied into VU memory (the unpacks: a
+   quarter of the draw thread on the Vita, the copy waiting for each line of data the game's thread wrote a picture's
+   work earlier), read again by the batch's loop, and never by anything else (the poison runs: below). gs_core.c's
+   VIF walk hands such an unpack here before it copies it, when the code after its data is MSCNT: where the program's
+   continuation has a fast-path loop that can read its vertices from the data itself (vd_, tools/vu/vuhfp.py: all n
+   vertices in the data, what the batch stores into VU memory past it, no stores by the vertices), the call is done
+   here and the copy never made: the loop's loads wait for the data instead, with its arithmetic to do meanwhile.
+   VU memory's quadwords of the batch stay as the batch before left them.
+   IW_VU_DSRC_CHECK=1 (PC): each such batch both ways from the same state (the usual one's vertices, registers and
+   memory outside the batch's quadwords against this one's, run on a copy of the data with the poison after it and
+   in VU memory's quadwords of it), then done the usual way; =2: then done this way, VU memory's quadwords of it
+   poisoned (0x7FBADBAD) and the kicks and the fast path's blocks scanned for it as IW_VU_POISON=2 does. ---- */
+static int s_dsrc = -1, s_dsrc_chk;
+static uint64_t sDsrcBatches, sDsrcRefused, sDsrcPoisonIn;
+int gs_vif_src_ok(const void *p, uint32_t bytes);   /* (gs.c: memory that can be read that far: the game's, the draw queue's) */
+static inline void call_tops(void) {   /* (a call's registers: GsVu1_Call's) */
+    vu.top = vu.tops;
+    vu.itop = vu.itops;
+    if (vu.dbf) {
+        vu.tops = vu.base;
+        vu.dbf = 0;
+    } else {
+        vu.tops = vu.base + vu.ofst;
+        vu.dbf = 1;
+    }
+}
+#ifdef IW_PC_DEBUG
+static void dsrc_check(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
+    static VuState s0, sref;
+    static uint8_t bA[(96 + 6) / 4 * 144 + 4096], bB[(96 + 6) / 4 * 144 + 4096], chk[(256 + 32) * 16];
+    static VuJob j;
+    static uint64_t nchk, nbad, ntaken, nverts;
+    static const uint32_t pat[4] = {0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu};
+    uint32_t top = vu.tops & 0x3FF;
+    memcpy(&s0, &vu, sizeof vu);
+    memcpy(&vu.mem[top * 16], src, cnt * 16);   /* the usual way */
+    call_tops();
+    int aos = hv_aos_want();
+    g_hv_aos = aos;
+    uint32_t rA = np->hfn(bA);
+    g_hv_aos = 0;
+    memcpy(&sref, &vu, sizeof vu);
+    memcpy(&vu, &s0, sizeof vu);                /* from the data */
+    memcpy(chk, src, cnt * 16);
+    for (uint32_t q = 0; q < 32; q++)
+        memcpy(chk + (cnt + q) * 16, pat, 16);
+    for (uint32_t q = 0; q < cnt; q++)
+        memcpy(&vu.mem[(top + q) * 16], pat, 16);
+    call_tops();
+    uint32_t rB = np->dfn(&j, chk, cnt);
+    const char *what = NULL;
+    int at = -1;
+    if (rB == 0 || rB == 0xFFFFFFFFu) {
+        if (memcmp(vu.vf, s0.vf, sizeof vu.vf) || memcmp(vu.vi, s0.vi, sizeof vu.vi))
+            what = "registers changed by a refused batch";
+    } else {
+        ntaken++;
+        g_hv_aos = aos;
+        j.loop(&j, bB);
+        g_hv_aos = 0;
+        if (rA != rB)
+            what = "return value";
+        else {
+            uint32_t n = j.n, fA = hv_flags(rA), fB = hv_flags(rB);
+            if (aos) { fA = hv_aos_fix(bA, n, fA); fB = hv_aos_fix(bB, n, fB); }
+            for (uint32_t v = 0; v < n && !what; v++) {
+                uint32_t w0[9], w1[9];
+                hv_vertex(bA, fA, v, w0);
+                hv_vertex(bB, fB, v, w1);
+                if (memcmp(w0, w1, 36)) { what = "vertices"; at = (int)v; }
+            }
+            nverts += n;
+            if (!what && (memcmp(sref.vf, vu.vf, sizeof vu.vf) || memcmp(sref.vi, vu.vi, sizeof vu.vi) || memcmp(&sref.acc, &vu.acc, sizeof vu.acc)))
+                what = "registers";
+            for (uint32_t q = 0; q < 1024 && !what; q++)
+                if ((q < top || q >= top + cnt) && memcmp(&sref.mem[q * 16], &vu.mem[q * 16], 16)) { what = "memory"; at = (int)q; }
+            if (!what && memcmp(&sref.top, &vu.top, sizeof(VuState) - offsetof(VuState, top)))
+                what = "the state after memory";
+        }
+    }
+    nchk++;
+    if (what) {
+        nbad++;
+        char key[112];
+        snprintf(key, sizeof key, "dsrcchk_%016llx_%u_%s", (unsigned long long)np->hash, np->entry, what);
+        rt_log_once(key, "VU1 in-place check: %016llx entry %u: %s differs (n %u, top %u, %u quadwords unpacked, at %d; returns %08x / %08x)",
+                    (unsigned long long)np->hash, np->entry, what, j.n, top, cnt, at, rA, rB);
+    }
+    if (nchk % 50000 == 0)
+        rt_log("VU1 in-place check: %llu batches, %llu taken (%llu vertices), %llu differed", (unsigned long long)nchk, (unsigned long long)ntaken,
+               (unsigned long long)nverts, (unsigned long long)nbad);
+    memcpy(&vu, &s0, sizeof vu);
+}
+#endif
+int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm) {
+    extern volatile uint32_t g_perf_vu1_calls, g_ab_mask2;
+    extern int g_vu_wk_mode;
+    extern volatile int g_vu_wk_active;
+    static int dbg = -1;
+    if (__builtin_expect(s_dsrc < 0, 0)) {
+        s_dsrc = !(getenv("IW_VU_DSRC") && atoi(getenv("IW_VU_DSRC")) == 0);
+        dbg = getenv("BT3_VU_DUMP") || getenv("BT3_VU_CALLS");
+#ifdef IW_PC_DEBUG
+        dbg = dbg || getenv("IW_VU_NATIVE_CHECK") || getenv("IW_VU_POISON") || getenv("IW_VU_NATIVE_STATS") || getenv("IW_HFP_STATS") ||
+              getenv("IW_VU_WARM") || getenv("IW_HV_AOS_CHECK") || getenv("IW_BATCH_LOG");
+        s_dsrc_chk = getenv("IW_VU_DSRC_CHECK") ? atoi(getenv("IW_VU_DSRC_CHECK")) : 0;
+        if (s_dsrc_chk == 2 && !dbg)
+            g_vu_poison = 2;   /* (the scans; IW_VU_POISON unset: the lanes stay on) */
+#endif
+        rt_log("VU1: a batch's vertices %s", s_dsrc ? "read where its unpack has them when its program's loop can (IW_VU_DSRC=0: copied into VU memory first)" :
+               "copied into VU memory first (IW_VU_DSRC=0)");
+    }
+    if (!s_dsrc || dbg || (g_ab_mask2 & (1u << 26)))
+        return 0;
+    if ((imm & 0x83FFu) != 0x8000u || vu.mode != 0 || vu.cl != vu.wl || gPortResim || gVuSkipFrame)
+        return 0;
+    if (!(sNatOn > 0 && sRecOn > 0 && !sRecDirty && g_vu_hfp > 0) || !(g_perf_vu1_calls & 63) || (g_vu_wk_mode && g_vu_wk_active) ||
+        (g_ab_mask2 & 262144u))
+        return 0;
+    int i = sNatAt[vu.pc & 0x7FF];
+    if (i < 0)
+        return 0;
+    const VuNativeProg *np = &gVu1Native[i];
+    uint32_t cnt = num ? num : 256, top = vu.tops & 0x3FF;
+    if (!np->hfn || !np->dfn || top + cnt > 0x400u || !gs_vif_src_ok(data, (cnt + 16u) * 16u))
+        return 0;
+#ifdef IW_PC_DEBUG
+    if (s_dsrc_chk) {
+        dsrc_check(np, (const uint8_t *)data, cnt);
+        if (s_dsrc_chk == 1)
+            return 0;
+    }
+#endif
+    uint32_t top0 = vu.top, itop0 = vu.itop, tops0 = vu.tops, dbf0 = vu.dbf, nv = data[1] & 0xFFFFu;
+    uint8_t was = g_draw_where;
+    call_tops();
+    g_draw_where = DRW_VU;
+    sVsCur = VSTAT_N - 1;
+    if (hfp_call_x(np, (const uint8_t *)data, cnt)) {
+        g_perf_vu1_calls++;
+        sNatLast = i & 255;
+        sNatPCalls[i & 255]++;
+        sNatPVerts[i & 255] += nv;
+        sNatCalls++;
+        sVsCalls[VSTAT_N - 3]++;
+        sDsrcBatches++;
+#ifdef IW_PC_DEBUG
+        if (s_dsrc_chk == 2) {
+            static const uint32_t pat[4] = {0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu};
+            for (uint32_t q = 0; q < cnt; q++)
+                memcpy(&vu.mem[(top + q) * 16], pat, 16);
+        }
+#endif
+        g_draw_where = was;
+        return 1;
+    }
+    vu.top = top0; vu.itop = itop0; vu.tops = tops0; vu.dbf = dbf0;
+    sDsrcRefused++;
+    g_draw_where = was;
+    return 0;
+}
+
 void GsVu1_Call(int addr) {
     vu.top = vu.tops;
     vu.itop = vu.itops;
@@ -2826,7 +3019,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }

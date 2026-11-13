@@ -389,6 +389,98 @@ static int hle_dmah(const Handler *h, int cause, uint32_t gp) {   /* 1: done nat
     return 1;
 }
 
+/* ---- The game's DMA queue send (0x13b760) natively (IW_DMA_SEND=0: off; IW_AB=dsend). Every VIF1 / GIF transfer of
+   the game goes through it: interrupts off, the transfer put in the queue's ring, started at once when the queue and
+   the channel are idle (0x13b920: six register writes, the last one the kick), interrupts on: and there the
+   transfer's DMAC interrupt, already raised when the kick ended it, is delivered: the kernel's lock, the two handlers
+   (native since build 157), the reschedule: ~5 us on the Vita (r167a: lock 1.2, delivery 3.0, reschedule 1.0), ~4000
+   times a second in a fight, with the guest code and the register writes' way in ~3000 host instructions a send.
+   Here, when the queue and the channel are idle, interrupts on, outside a handler, and the channel's DMAC handlers
+   are the queue's own with nothing queued for them to start: the ring's entry written and taken (the indices and
+   the count of sends as the guest code leaves them), the transfer started (hw_dma_start), the queue's transfer flag
+   and the channel's owner set as 0x13b920 / 0x13b760 set them; and when the kick ended the transfer, the handlers
+   run at once (kernel_dmac_now: what the interrupt's delivery at the send's EI ran, instruction for instruction in
+   effect: both left idle again) with no interrupt raised. A transfer that goes on (the draw thread ends it) raises
+   its interrupt as ever. Anything else pending is delivered at the next safe point, as after any EI.
+   Only its callers in other files come here (the linker's --wrap): the scratchpad channels' sends (0x13b6a0 /
+   0x13b700, the same file) are the guest's. ---- */
+static uint32_t s_n_dmac[16];
+static int s_dsend = -1;
+volatile uint32_t g_dsend_fast, g_dsend_slow, g_dsend_later;
+int hw_dma_idle(int ch);
+int hw_dma_start(int ch, uint32_t madr, uint32_t qwc, uint32_t tadr, uint32_t sadr, uint32_t chcr_low);
+/* (the channel's DMAC handlers: the queue's own, none with a transfer queued that it would start?) */
+static int dmac_handlers_plain(int ch) {
+    int n = 0;
+    for (int i = 0; i < s_nhandlers; i++) {
+        const Handler *h = &s_handlers[i];
+        if (!h->used || !h->enabled || h->kind != 1 || h->cause != ch)
+            continue;
+        if (h->func == 0x13bc50u) { n++; continue; }
+        if (h->func != 0x13ba90u || h->arg >= 4u || (int32_t)LH(g_ram, 0x4ac8c0u + 76u * h->arg + 4) > 0)
+            return 0;
+        n++;
+    }
+    return n;
+}
+static void kernel_dmac_now(int ch) {
+    for (int i = 0; i < s_nhandlers; i++) {
+        const Handler *h = &s_handlers[i];
+        if (!h->used || !h->enabled || h->kind != 1 || h->cause != ch)
+            continue;
+        if (h->func == 0x13bc50u)
+            hle_dmah_bc50((uint32_t)ch);
+        else
+            hle_dmah_ba90((uint32_t)ch, h->arg, h->gp ? h->gp : s_main_gp);
+    }
+    s_n_dmac[ch]++;
+}
+void __real_F_0013b760(CPU *restrict c, uint8_t *restrict m);
+void __wrap_F_0013b760(CPU *restrict c, uint8_t *restrict m) {
+    extern volatile uint32_t g_ab_mask2;
+    if (IW_UNLIKELY(s_dsend < 0)) {
+        s_dsend = !(getenv("IW_DMA_SEND") && atoi(getenv("IW_DMA_SEND")) == 0);
+        if (s_hle_dmah < 0)
+            s_hle_dmah = !(getenv("IW_HLE_DMAH") && atoi(getenv("IW_HLE_DMAH")) == 0);
+        rt_log("DMA: the game's queue send %s", s_dsend ? "native where the queue and the channel are idle (IW_DMA_SEND=0: the guest's)" : "the guest's (IW_DMA_SEND=0)");
+    }
+    uint32_t q = c->r[4].w[0], ch = c->r[5].w[0], gp = c->r[28].w[0];
+    if (s_dsend && s_hle_dmah > 0 && !(g_ab_mask2 & ((1u << 27) | 1u)) && q < 4u && (ch == 1u || ch == 2u) && !s_in_irq && s_int_enabled) {
+        uint32_t qs = 0x4ac8c0u + 76u * q, size = LW(m, gp - 0x76c4u), wi = LH(m, qs + 8) & 0xFFFFu;
+        if (LH(m, qs + 4) == 0 && (int32_t)LW(m, gp - 0x7520u + 4u * q) < 0 && (int32_t)LB(m, 0x4ac840u + ch) == -1 && (int32_t)LB(m, 0x4ac850u + ch) == -1 &&
+            (LH(m, qs + 6) & 0xFFFFu) == wi && size > 1u && !(size & (size - 1u)) && wi < size && hw_dma_idle((int)ch) && dmac_handlers_plain((int)ch)) {
+            /* 0x13b760: the ring's entry, the write index, the sends' count (the queue's count up and, the transfer
+               started, down again); 0x13b920: the entry's transfer onto its channel, the read index */
+            uint32_t item = LW(m, gp - 0x76c0u + 4u * q) + wi * 24u;
+            uint32_t low = (c->r[6].w[0] & 1u) | (c->r[7].w[0] & 3u) << 2 | 0x140u;
+            uint32_t tadr = c->r[8].w[0], madr = c->r[9].w[0], qwc = c->r[10].w[0], sadr = c->r[11].w[0];
+            SW(m, item, ch);
+            SW(m, item + 4, low);
+            SW(m, item + 8, tadr);
+            SW(m, item + 12, madr);
+            SW(m, item + 16, qwc);
+            SW(m, item + 20, sadr);
+            uint32_t ni = (wi + 1u) & (size - 1u) & 0xFFFFu;
+            SH(m, qs + 8, ni);
+            SH(m, qs + 0xa, LH(m, qs + 0xa) + 1);
+            int done = hw_dma_start((int)ch, madr, qwc, tadr, sadr, low);
+            SW(m, gp - 0x7520u + 4u * q, 1u);
+            SH(m, qs + 6, ni);
+            SB(m, 0x4ac840u + ch, q);
+            if (done) {
+                kernel_dmac_now((int)ch);
+                g_dsend_fast++;
+            } else
+                g_dsend_later++;
+            c->r[2].w[0] = 0;
+            c->r[2].w[1] = 0;
+            return;
+        }
+    }
+    g_dsend_slow++;
+    __real_F_0013b760(c, m);
+}
+
 /* (the perf report: one safe point in 32 timed (the clock is a system call on the Vita, 0.7 us a read): the wait for
    the kernel's lock, the delivery, the guest handlers in it, the reschedule; those that switched threads apart) */
 static int s_irq_timed;
@@ -557,7 +649,7 @@ int kernel_waits_report(char *buf, int n, uint64_t wall_us) {
 }
 
 /* for the log ("irq:" line): interrupts delivered by INTC line and DMA channel, and safe points that took them */
-static uint32_t s_n_intc[15], s_n_dmac[16], s_n_safe;
+static uint32_t s_n_intc[15], s_n_safe;
 int kernel_irq_report(char *buf, int n) {
     int k = snprintf(buf, n, "irq:");
     for (int i = 0; i < 15; i++)
@@ -1014,6 +1106,12 @@ static void perf_report_fn(void) {
                           (g_hle_mem_calls[0] - mc0[0]) / s, (double)(g_hle_mem_bytes[0] - mb0[0]) / 1024.0 / s, (g_hle_mem_real[0] - mr0[0]) / s,
                           (g_hle_mem_calls[1] - mc0[1]) / s, (double)(g_hle_mem_bytes[1] - mb0[1]) / 1024.0 / s, (g_hle_mem_real[1] - mr0[1]) / s);
             for (int k = 0; k < 2; k++) { mc0[k] = g_hle_mem_calls[k]; mr0[k] = g_hle_mem_real[k]; mb0[k] = g_hle_mem_bytes[k]; }
+        }
+        {
+            static uint32_t df0, ds0, dl0;
+            o += snprintf(b + o, sizeof b - o, " | queue sends native %.0f/s (%.0f/s of them ended later), the guest's %.0f/s", (g_dsend_fast + g_dsend_later - df0 - dl0) / s,
+                          (g_dsend_later - dl0) / s, (g_dsend_slow - ds0) / s);
+            df0 = g_dsend_fast; ds0 = g_dsend_slow; dl0 = g_dsend_later;
         }
         rt_log("ee: DMA kicks%s", b);
         for (int ch = 0; ch < 10; ch++) { ku0[ch] = g_dma_kick_us[ch]; kn0[ch] = g_dma_kicks[ch]; kb0[ch] = g_dma_bytes[ch]; }

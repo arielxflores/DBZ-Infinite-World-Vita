@@ -1146,6 +1146,7 @@ static void draw_thread(void *arg) {
 #endif
 extern volatile uint32_t g_ab_mask;
 static QHead *s_open;          /* the entry being filled (not yet published) */
+static uint32_t s_dq_alloc;    /* (the draw queue's buffer as allocated: its size may be set smaller) */
 #define OPEN_MAX (64u << 10)
 /* ---- IW_DMA_COPY=6: the game's thread queues VIF1 data by reference, as with 2, but to a copier thread (core 0,
    which the render thread leaves mostly idle) instead of the draw thread: it copies the data into the draw queue and
@@ -1294,6 +1295,16 @@ static void copier_thread(void *arg) {
             cq_write(h->kind, p, h->bytes, h->frame);
         ring_done(&s_cq, h, 0);
     }
+}
+/* (gs_vu1.c's batches read where their unpack has them: can `bytes` from p be read? The game's memory, its mirror, or the
+   draw queue's buffer (its entries' data, copied there): a loop reads up to 12 quadwords past its batch's) */
+int gs_vif_src_ok(const void *p, uint32_t bytes) {
+    const uint8_t *a = (const uint8_t *)p;
+    if (a >= g_ram && a + bytes <= g_ram + IW_RAM_SIZE)
+        return 1;
+    if (s_shadow && a >= s_shadow && a + bytes <= s_shadow + IW_RAM_SIZE)   /* (the mirror) */
+        return 1;
+    return s_dq.buf && a >= s_dq.buf && a + bytes <= s_dq.buf + s_dq_alloc;
 }
 static void dq_flush(void) {
     if (!s_open)
@@ -1805,16 +1816,52 @@ int gs_vif1_mix_on(void) {   /* (hw.c, at a VIF1 chain's kick) */
         rt_log("DMA: a decimated fight's VIF1 chains %s", s_mix ? "in mixed queue entries (IW_DMA_MIX=0: one a tag)" : "one queue entry a tag (IW_DMA_MIX=0)");
     }
     extern int g_dec_active;
-    return s_mix && s_ref && g_gs_threaded && s_dma_hyb && g_dec_active && s_dma_ch == 1 && !s_cq_on && !(g_ab_mask & 65536u);
+    if (!(s_mix && s_ref && g_gs_threaded && s_dma_hyb && g_dec_active && s_dma_ch == 1 && !s_cq_on && !(g_ab_mask & 65536u)))
+        return 0;
+    uint32_t gp = kernel_main_gp();
+    if (gp != s_mix_pk_gp || !s_mix_pk_hi) {   /* (the game's packet buffer, rewritten every step: copied. Once a chain,
+                                                  not at each of its pieces) */
+        s_mix_pk_gp = gp;
+        uint32_t g = gp & (IW_RAM_SIZE - 1u), lo, hi;
+        memcpy(&lo, g_ram + g - 0x77d0, 4);
+        memcpy(&hi, g_ram + g - 0x77cc, 4);
+        s_mix_pk_lo = lo & (IW_RAM_SIZE - 1u);
+        s_mix_pk_hi = hi & (IW_RAM_SIZE - 1u);
+        if (s_mix_pk_hi <= s_mix_pk_lo) s_mix_pk_hi = s_mix_pk_lo = 0;
+    }
+    return 1;
 }
 static uint32_t s_mix_lim;   /* (IW_DMA_MIX_KB, 8: a mixed entry handed on once this big, so the draw thread is fed
                                 as the game goes instead of a whole chain at its end) */
 static QHead *mix_open_body(uint32_t need);
-static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for need more bytes */
+/* (the open mixed entry's room known s_mix_ok bytes in: the queue's room and the lines ahead were seen to that far
+   on, MIX_AHEAD past what was asked. A fight's chains are ~10000 pieces a picture, most of 32 bytes, and each asked
+   the queue again: ~135 instructions a piece on the host, 3% of the game's thread, for an answer that had not
+   changed) */
+#define MIX_AHEAD 256u
+static QHead *s_mix_h;
+static uint32_t s_mix_ok;
+static inline QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for need more bytes */
+    QHead *h = s_open;
+    if (__builtin_expect(h != NULL && h == s_mix_h && h->kind == Q_VIF1MIX && h->bytes + need <= s_mix_ok, 1))
+        return h;
     EEW_PUSH(EEW_MIXOPEN);
-    QHead *h = mix_open_body(need);
+    h = mix_open_body(need);
     EEW_POP();
     return h;
+}
+static inline void mix_room(Ring *wq, QHead *h, uint32_t upto) {   /* (upto: the entry's bytes with what was asked for) */
+    uint32_t pos = RPOS(wq, wq->pos), cap = wq->size - pos - 16u, want = upto + MIX_AHEAD;
+    if (cap > s_mix_lim) cap = s_mix_lim;
+    if (want > cap) want = cap;
+    if (want < upto) want = upto;
+    int was = g_perf_where;
+    g_perf_where = PERF_GPUWAIT;
+    ring_wait_tail(wq, wq->pos + 16 + want + 16);
+    g_perf_where = was;
+    dq_prefetch(wq, wq->pos + 16 + want);
+    s_mix_h = h;
+    s_mix_ok = want;
 }
 static QHead *mix_open_body(uint32_t need) {
     Ring *wq = WQ;
@@ -1826,11 +1873,7 @@ static QHead *mix_open_body(uint32_t need) {
     if (s_open && s_open->kind == Q_VIF1MIX) {
         uint32_t pos = RPOS(wq, wq->pos), have = s_open->bytes;
         if (have + need <= s_mix_lim && pos + 16 + have + need <= wq->size) {
-            int was = g_perf_where;
-            g_perf_where = PERF_GPUWAIT;
-            ring_wait_tail(wq, wq->pos + 16 + have + need + 16);
-            g_perf_where = was;
-            dq_prefetch(wq, wq->pos + 16 + have + need);
+            mix_room(wq, s_open, have + need);
             return s_open;
         }
     }
@@ -1853,7 +1896,13 @@ static QHead *mix_open_body(uint32_t need) {
     h->frame = g_frame_count;
     s_open = h;
     g_mix_entries++;
-    dq_prefetch(wq, wq->pos + 16 + need);
+    if (need <= s_mix_lim && RPOS(wq, wq->pos) + 16 + need <= wq->size)
+        mix_room(wq, h, need);
+    else {   /* (a piece bigger than an entry is let grow: its room is what was reserved) */
+        dq_prefetch(wq, wq->pos + 16 + need);
+        s_mix_h = h;
+        s_mix_ok = need;
+    }
     return h;
 }
 void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
@@ -1872,16 +1921,6 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     }
     uint32_t off = (uint32_t)(p - g_ram);
     int in_ram = p >= g_ram && p + bytes <= g_ram + IW_RAM_SIZE;
-    uint32_t gp = kernel_main_gp();
-    if (gp != s_mix_pk_gp || !s_mix_pk_hi) {   /* (the game's packet buffer, rewritten every step: copied) */
-        s_mix_pk_gp = gp;
-        uint32_t g = gp & (IW_RAM_SIZE - 1u), lo, hi;
-        memcpy(&lo, g_ram + g - 0x77d0, 4);
-        memcpy(&hi, g_ram + g - 0x77cc, 4);
-        s_mix_pk_lo = lo & (IW_RAM_SIZE - 1u);
-        s_mix_pk_hi = hi & (IW_RAM_SIZE - 1u);
-        if (s_mix_pk_hi <= s_mix_pk_lo) s_mix_pk_hi = s_mix_pk_lo = 0;
-    }
     int copy = !in_ram || bytes < 64 || (off < s_mix_pk_hi && off + bytes > s_mix_pk_lo);
     g_mix_segs++;
     if (copy) {
@@ -3043,6 +3082,7 @@ void gs_init(void) {
         rt_log("GS: reference renderer on%s", g_gs_threaded ? ", on the draw thread" : "");
         if (g_gs_threaded) {
             ring_init(&s_dq, 16u << 20);
+            s_dq_alloc = 16u << 20;
             s_dq.game_writes = 1;
             plat_thread_create("draw", draw_thread, NULL, 512, 0);
             l2pf_start();

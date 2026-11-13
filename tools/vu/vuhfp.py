@@ -606,11 +606,79 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         w(l2)
     w('    return 1;')
     w('}')
-    return name, L, layout, (kname, K, lname, LL)
+    # vd_ (gs_vu1.c's GsVu1_UnpackCont): vk_ for a batch whose quadwords are still where the UNPACK before its MSCNT
+    # has them (src_, cnt_ of them), not copied into VU memory: what vk_ reads of the batch read there (VSQ: past
+    # cnt_, VU memory as before), and vl_ reads its vertices there (j->mem). Only where the vertices store nothing
+    # into VU memory, all n of them are in the unpack's data, and what vk_ stores lies past that data (a store read
+    # back would be read from the data).
+    dname, D = None, None
+    if not any(re.search(r'\b(STQ|memcpy|soa_st\w*)\(', l) for l in LB):
+        def tr(l):
+            return l.replace('ld32(VUMEM(top)', 'ld32(src_').replace('LDQ(VUMEM(top + ', 'LDQ(VSQ(')
+        def store_addrs(l):
+            out_, at = [], 0
+            while True:
+                at = l.find('STQ(VUMEM(top + ', at)
+                if at < 0:
+                    return out_
+                st_ = at + len('STQ(VUMEM(top + ')
+                depth, e_ = 1, st_
+                while depth:
+                    ch = l[e_]
+                    depth += ch == '('
+                    depth -= ch == ')'
+                    e_ += 1
+                out_.append(l[st_:e_ - 1])
+                at = e_
+        PL = []
+        prologue(PL.append)
+        tail = gf.lines + fl + gl.lines + ol
+        ok = True
+        stores = []
+        for l in PL:
+            if 'VUMEM(top' in tr(l):
+                ok = False
+        for l in tail:
+            l2 = tr(l)
+            sa = store_addrs(l2)
+            if l2.count('VUMEM(top') != len(sa):
+                ok = False
+            stores += sa
+        if ok:
+            dname = 'vd' + name[2:]
+            D = []
+            w = D.append
+            w('static uint32_t %s(VuJob *j, const uint8_t *src_, uint32_t cnt_) {' % dname)
+            for l in PL:
+                w(tr(l))
+            w('    uint32_t %s = %d + %d * n;' % (lend, vn.IS + 1, vn.IS))
+            w('    if (%d + %d * n > %s) %s = %d + %d * n;' % (oth, vn.OS, lend, lend, oth, vn.OS))
+            w('    if (top + span > 1024u || top + %s > 1024u) return 0xFFFFFFFFu;' % lend)
+            for (c, t, nn), _ in g['fixed']:
+                if t:
+                    w('    if (%d + %d * n < %s) return 0xFFFFFFFFu;' % (c, nn, lend))
+            w('    if (%d + 1 + %d * n < %s || %d + 1 + %d * n + 16 > 1024u - top) return 0xFFFFFFFFu;' % (kc, nreg, lend, kc, nreg))
+            w('    if (cnt_ < 1u + %du * n) return 0xFFFFFFFFu;' % vn.IS)
+            for e_ in sorted(set(stores)):
+                w('    if (cnt_ > (uint32_t)(%s)) return 0xFFFFFFFFu;' % e_)
+            w('    j->top = top; j->n = n; j->span = span; j->lend = %s; j->loop = %s;' % (lend, lname))
+            w('    j->mem = (uint8_t *)(uintptr_t)src_;')
+            for idx, nm in enumerate(order):
+                if nm.startswith('M') or nm.startswith('V') or nm == 'ACC':
+                    w('    STQ((uint8_t *)j->r[%d], %s);' % (idx, nm if nm.startswith('M') else 'R_' + nm))
+                else:
+                    w('    memcpy(j->r[%d], &R_%s, 4);' % (idx, nm))
+            for l in tail:
+                w('    ' + tr(l))
+            w(ret)
+            w('}')
+    return name, L, layout, (kname, K, lname, LL, dname, D)
 
 PRELUDE = r"""
 /* (vl_: quadword x of the batch, from top, in j->mem: VU memory or the VU worker's copy) */
 #define VBQ(x) (vb + 16u * (uint32_t)(x))
+/* (vd_: quadword x of the batch where the unpack's data has it, VU memory's past that data) */
+#define VSQ(x) ((uint32_t)(x) < cnt_ ? src_ + 16u * (uint32_t)(x) : (const uint8_t *)VUMEM(top + (x)))
 /* ---- the homogeneous fast path (tools/vu/vuhfp.py): one vertex as the GS thread takes it (36 bytes: x y z w
    before the division, s t q, r g b a, fog) ---- */
 int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout);   /* gs_vu1.c */
