@@ -19,8 +19,13 @@ Updated 2026-10-28, build 70 (builds 68-70 not yet run on the Vita).
   the unpacks' V4-32 copies into VU memory, ~34 MB/s), waiting for the game (ring_next) 11.6%, vif 10.9% (a third of
   it in the read-ahead loops: IW_AB=vifpf tells), gs_stage_reserve 6.6%, GsVu1_Call 5.2%, rec_match + bytes_equal
   4%, hash_blocks 1.9%, hv_tag_ok 1.8%, gpu_arena_direct 1.7% (a barrier per batch: gone in build 70).
-- The GS thread (core 3) is ~54% busy in a fight: ~37 ms a drawn picture. Its time is not known yet (the profiles
-  sampled cores 0-2 only): profile core 3 too (prof ... 0xf).
+- The GS thread (core 3) is ~54% busy in a fight: ~37 ms a drawn picture. The profiles sampled cores 0-2 only
+  (profile core 3 too: prof ... 0xf), but its "where" samples (r67a) say: homogeneous blocks 20% (GsGpu_HV: the
+  vertices transposed into the arena, ~1.9 MB a picture written to vitaGL's VGL_MEM_RAM, which is uncached
+  USER_RW_UNCACHE memory: ~130 MB/s), draw states 12%, GIF 10%, textures 3%, uploads 2%, waiting ~50%. A cached
+  arena would need a cache write-back the user side does not have (no sceKernelDcache* in user mode;
+  sceKernelSyncVMDomain only for JIT blocks), so: fewer, aligned, whole-line stores into it instead (hv_from_soa
+  writes 16 + 16 + 4 bytes a vertex, unaligned), if the profile confirms it.
 - IW_HV_DIRECT=1 (the draw thread writing vertices into GPU memory) was slower (r64h/l: 12 and 10 against 13-15).
 - Copy mode (1) made the game thread copy 3.5 MB per picture at ~200 MB/s: the game ran at 17.5/s and its thread was
   75% busy. The fight's VIF1 data is ~85% inline (CNT) and ~15% REF, so the hybrid mode (4/5) is not worth having.

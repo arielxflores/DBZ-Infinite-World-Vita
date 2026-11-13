@@ -1078,10 +1078,19 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
         float32x4_t u2 = vcombine_f32(vget_high_f32(q0.val[0]), vget_high_f32(q1.val[0]));
         float32x4_t u3 = vcombine_f32(vget_high_f32(q0.val[1]), vget_high_f32(q1.val[1]));
         float *o = (float *)&hv[v];
-        vst1q_f32(o, r0); vst1q_f32(o + 4, u0); vst1q_lane_f32(o + 8, f, 0);
-        vst1q_f32(o + 9, r1); vst1q_f32(o + 13, u1); vst1q_lane_f32(o + 17, f, 1);
-        vst1q_f32(o + 18, r2); vst1q_f32(o + 22, u2); vst1q_lane_f32(o + 26, f, 2);
-        vst1q_f32(o + 27, r3); vst1q_f32(o + 31, u3); vst1q_lane_f32(o + 35, f, 3);
+        /* (the four records' 144 bytes as nine whole quadwords, stored one after another: the arena is uncached
+           memory, where each store is a bus write; twelve, four of them single words, before) */
+        float32x4_t f0 = vdupq_lane_f32(vget_low_f32(f), 0), f1 = vdupq_lane_f32(vget_low_f32(f), 1);
+        float32x4_t f2 = vdupq_lane_f32(vget_high_f32(f), 0), f3 = vdupq_lane_f32(vget_high_f32(f), 1);
+        float32x4_t o2 = vextq_f32(f0, r1, 3);
+        float32x4_t o3 = vextq_f32(r1, u1, 3);
+        float32x4_t o4 = vcombine_f32(vget_low_f32(vextq_f32(u1, f1, 3)), vget_low_f32(r2));
+        float32x4_t o5 = vcombine_f32(vget_high_f32(r2), vget_low_f32(u2));
+        float32x4_t o6 = vcombine_f32(vget_high_f32(u2), vget_low_f32(vextq_f32(f2, r3, 3)));
+        float32x4_t o7 = vextq_f32(r3, u3, 1);
+        float32x4_t o8 = vextq_f32(u3, f3, 1);
+        vst1q_f32(o, r0); vst1q_f32(o + 4, u0); vst1q_f32(o + 8, o2); vst1q_f32(o + 12, o3); vst1q_f32(o + 16, o4);
+        vst1q_f32(o + 20, o5); vst1q_f32(o + 24, o6); vst1q_f32(o + 28, o7); vst1q_f32(o + 32, o8);
     }
 #endif
     for (; v < n; v++) {
