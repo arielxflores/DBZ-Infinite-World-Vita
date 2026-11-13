@@ -1361,7 +1361,14 @@ static void osd_config(uint32_t addr) {
 static inline uint32_t km32(const uint8_t *m, uint32_t a) { uint32_t v; memcpy(&v, m + a, 4); return v; }
 static inline void kw32(uint8_t *m, uint32_t a, uint32_t v) { memcpy(m + a, &v, 4); }
 volatile uint32_t g_adxm_locks;
+void F_00157c90(CPU *restrict c, uint8_t *restrict m);
+void F_00157d18(CPU *restrict c, uint8_t *restrict m);
 void hle_adxm_lock(CPU *restrict c, uint8_t *restrict m) {
+    extern volatile uint32_t g_ab_mask;
+    if (g_ab_mask & (1u << 30)) {   /* (IW_AB=adxm: the recompiled guest code every other period) */
+        F_00157c90(c, m);
+        return;
+    }
     IW_FN_ENTER(c, 0x157c90u);
     g_adxm_locks++;
     if (km32(m, 0x424910) == 0) {
@@ -1395,6 +1402,11 @@ void hle_adxm_lock(CPU *restrict c, uint8_t *restrict m) {
     IW_FN_LEAVE(c);
 }
 void hle_adxm_unlock(CPU *restrict c, uint8_t *restrict m) {
+    extern volatile uint32_t g_ab_mask;
+    if (g_ab_mask & (1u << 30)) {
+        F_00157d18(c, m);
+        return;
+    }
     IW_FN_ENTER(c, 0x157d18u);
     uint32_t n = km32(m, 0x424910) - 1;
     kw32(m, 0x424910, n);
