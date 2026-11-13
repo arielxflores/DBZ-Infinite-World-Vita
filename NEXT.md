@@ -81,8 +81,10 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   0x1324a0, 0x133770, 0x141c90), hair / cloth physics PhysGroup_Update 15% (BoneChain_*), 0x13a1f0 5%.
 - Build 143 = 142 + vitaGL e119b3e. Build 144: 142 + the reads back's scan budget inline, the chain's counters once
   a chain, sb / sh map the uncached mirror inline (iwcpu.h: gen-usa rebuilt), the dump check, no io counters.
-  Queue (the user's folder was empty): r144a hvaos, r144b gsswap, r144c gs0, r144d gsalone, r144e dmah, r144f
-  IW_HV_DIRECT=1 + hvaos, r145a (144 + new vitaGL) hvaos; Plains, 360 s.
+  Build 146: 144 + the CRI mixer's fast way at the output rate (IW_CRI_CHECK clean, ~3/4 of the frames; IW_CRI_FAST=0)
+  + the strips' ADC bytes read in the index loop. Build 147 = 146 + vitaGL e119b3e.
+  Queue (scratchpad queue146/, the user's folder was empty): r146a hvaos, r146b gsswap, r146c gs0, r146d gsalone,
+  r146e dmah, r146f IW_HV_DIRECT=1 + hvaos, r147a (new vitaGL) hvaos; Plains, 360 s. (Builds 140-145 superseded.)
 - 2026-11-03: build 140 built (iw-140.elf, vpk md5 73c43a0f, LiveArea in it). Build 141 = 140's objects linked
   with vitaGL e119b3e (2026-11-02: uniform fast paths, glUseProgram dirty flags, matrix ops, per-FBO MSAA; our patch
   rebased: tools/vitagl/vitagl-iw-e119b3e.patch, the custom_shaders.c part now upstream; built in /root/vitaGL-new
