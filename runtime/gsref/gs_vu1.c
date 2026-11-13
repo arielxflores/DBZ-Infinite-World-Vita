@@ -289,9 +289,16 @@ static int rec_call(uint32_t pc) {
     return 0;
 }
 
+static unsigned sUploads, sUploadsSame;
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t i;
-    sRecDirty = 1;
+    /* (the same words as micro memory has already, as the game sends its programs again and again: nothing to
+       look up again) */
+    sUploads++;
+    if ((addr * 8) + count * 4 <= sizeof(vu.micro) && memcmp(&vu.micro[addr * 8], words, count * 4) == 0)
+        sUploadsSame++;
+    else
+        sRecDirty = 1;
     if (addr * 8 == sUpEnd) {
         sUpEnd += count * 4;
     } else {
@@ -1453,9 +1460,11 @@ int GsVu1_Report(char *buf, int n, double secs) {
     }
     if (!total)
         return 0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s; VIF1 data %s):", (double)total / 1000.0 / secs,
+    static unsigned up0, us0;
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s; VIF1 data %s; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
                        unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs,
-                       dma_was ? "by reference" : "copied");
+                       dma_was ? "by reference" : "copied", (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
+    up0 = sUploads; us0 = sUploadsSame;
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;
         for (int i = 0; i < VSTAT_N; i++)

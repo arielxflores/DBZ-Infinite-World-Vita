@@ -9,7 +9,7 @@ HOST_DIR := build/host
 HOST_CC := gcc
 HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w -MMD -MP
 HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_host.c $(RT)/selftest.c \
-             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c)
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c))
 
 host: $(HOST_DIR)/iw
 $(HOST_DIR)/iw: $(HOST_OBJS)
@@ -27,7 +27,7 @@ VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
                -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections -MMD -MP
 VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_vita.c $(RT)/vita/debugScreen.c \
-             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c)
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c))
 # vitaGL built from source (same revision and flags as the SDK package, plus HAVE_SHARK_LOG=1 so shader compile
 # errors reach glGetShaderInfoLog): tools/vitagl/build.sh puts it in build/vitagl; without it the SDK's copy is used
 VITAGL_DIR := build/vitagl
@@ -59,7 +59,9 @@ $(VITA_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h
 .PHONY: host vita
 # the compiled VU1 programs: NEON for float vectors needs this on ARMv7 (NEON is not IEEE; neither is the VU)
 $(VITA_DIR)/$(GEN)/vu1_rec.o $(VITA_DIR)/$(GEN)/vu1_native.o: VITA_CFLAGS += -funsafe-math-optimizations
+$(VITA_DIR)/$(GEN)/vu1_native_p%.o: VITA_CFLAGS += -funsafe-math-optimizations
 # the GS / GPU / VU code optimised on the PC too (it is what the host tests measure)
 $(HOST_DIR)/$(RT)/gsref/%.o $(HOST_DIR)/$(RT)/gpu/%.o $(HOST_DIR)/$(GEN)/vu1_rec.o $(HOST_DIR)/$(GEN)/vu1_native.o: HOST_CFLAGS += -O2
+$(HOST_DIR)/$(GEN)/vu1_native_p%.o: HOST_CFLAGS += -O2
 # header dependencies (written by -MMD)
 -include $(HOST_OBJS:.o=.d) $(VITA_OBJS:.o=.d)

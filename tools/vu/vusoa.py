@@ -260,7 +260,8 @@ class Soa:
         self.lines.append('soa_st4s(%s, %d, %s, %s, %s, %s);' % ((addr, stride) + tuple(v.comp(c) for c in range(4))))
 
     def in_load(self, j, d):
-        return self.load4s('(vb + 16u * (%d + 3 * %s))' % (1 + j, self.vidx(d, 0)), 48 * self.P)
+        IS = self.vn.IS
+        return self.load4s('(vb + 16u * (%d + %d * %s))' % (1 + j, IS, self.vidx(d, 0)), 16 * IS * self.P)
 
     def arr_check(self, rt, d):
         """an array read of d vertices back: is every lane's vertex done by the time this code runs?"""

@@ -918,13 +918,18 @@ def notc(a):
 # after vertex, as one of the values it has in the game (3: whole triangles; some programs start at 1 or 0)
 VI13_TRIES = (None, 3, 1, 2, 0)
 
+# the vertex data's stride in quadwords (3 for most programs: position, normal or colour, texture coordinates; 2 for
+# some: no normal); the packet the batch writes is three quadwords a vertex either way. main() tries 3, then 2 and 4.
+IS = 3
+OS = 3      # the packet's stride (quadwords a vertex: 3 with texture coordinates, 2 without)
+
 def input_ref(n, N):
     """(vertex, slot) of a load of the batch's vertex data, or None"""
     if n.kind != 'mem':
         return None
     c, t, nn = n.key
-    if t == 1 and nn == 0 and 1 <= c < 1 + 3 * ((N or N0) + 1):
-        return divmod(c - 1, 3)
+    if t == 1 and nn == 0 and 1 <= c < 1 + IS * ((N or N0) + 1):
+        return divmod(c - 1, IS)
     return None
 
 _ctab = {}
@@ -1020,12 +1025,12 @@ class Batch:
         rel = [k for k in keys if k[1] == 1 and k[2] == 0]
         self.slots = {}      # base offset -> [node for k in 0..N-1]
         used = set()
-        for r in range(3):
-            cs = sorted(k[0] for k in rel if k[0] % 3 == r)
+        for r in range(OS):
+            cs = sorted(k[0] for k in rel if k[0] % OS == r)
             i = 0
             while i < len(cs):
                 j = i
-                while j + 1 < len(cs) and cs[j + 1] == cs[j] + 3:
+                while j + 1 < len(cs) and cs[j + 1] == cs[j] + OS:
                     j += 1
                 run_ = cs[i:j + 1]
                 if len(run_) >= N:
@@ -1033,13 +1038,13 @@ class Batch:
                     best, bs = None, -1
                     for w0 in range(len(run_) - N + 1):
                         hm = {}
-                        sc = sum(1 for k in range(N) if home(st.mem[(run_[w0] + 3 * k, 1, 0)], hm) in (k, -1))
-                        sc2 = sum(1 for k in range(N) if home(st.mem[(run_[w0] + 3 * k, 1, 0)], hm) == k)
+                        sc = sum(1 for k in range(N) if home(st.mem[(run_[w0] + OS * k, 1, 0)], hm) in (k, -1))
+                        sc2 = sum(1 for k in range(N) if home(st.mem[(run_[w0] + OS * k, 1, 0)], hm) == k)
                         if sc * 100 + sc2 > bs:
                             best, bs = w0, sc * 100 + sc2
                     base = run_[best]
-                    self.slots[base] = [st.mem[(base + 3 * k, 1, 0)] for k in range(N)]
-                    used |= {base + 3 * k for k in range(N)}
+                    self.slots[base] = [st.mem[(base + OS * k, 1, 0)] for k in range(N)]
+                    used |= {base + OS * k for k in range(N)}
                 i = j + 1
         self.fixed = [(k, st.mem[k]) for k in keys if not (k[1] == 1 and k[2] == 0 and k[0] in used)]
         hm = {}
@@ -1119,7 +1124,7 @@ class Gen:
         ir = input_ref(n, self.N)
         if ir is not None:
             vk, j = ir
-            r = 'LDQ(VUMEM(top + %d + 3 * %s))' % (1 + j, self.vk(vk - self.kv))
+            r = 'LDQ(VUMEM(top + %d + %d * %s))' % (1 + j, IS, self.vk(vk - self.kv))
         elif n.kind == 'mem':
             c, t, nn = n.key
             if t == 0 and nn == 0:
@@ -1255,7 +1260,7 @@ def gen_batch(sym, h, entry, branches=(), assume=None):
     owner = {}
     for base, vs in bA.slots.items():
         for k in range(bA.N):
-            owner[(base + 3 * k, 1, 0)] = k
+            owner[(base + OS * k, 1, 0)] = k
     def chk(n, v, seen):
         if n.i in seen: return
         seen.add(n.i)
@@ -1387,7 +1392,7 @@ def emit_batch(h, entry, g, suffix=''):
         st = []
         for base in slots:
             e = gn.ex(bA.slots[base][kv])
-            st.append('STQ(VUMEM(top + %d + 3 * %s), %s);' % (base, gn.vk(0), e))
+            st.append('STQ(VUMEM(top + %d + %d * %s), %s);' % (base, OS, gn.vk(0), e))
         return gn.lines + st, gn
     REGS, CONSTS = set(), set()
     p1, p2 = [], []
@@ -1440,7 +1445,7 @@ def emit_batch(h, entry, g, suffix=''):
                     for base, v in zip(slots, vals):
                         if not isinstance(v, vusoa.Vec):
                             raise vusoa.SoaUnsup('slot value not a vector')
-                        sg.store4s('(vb + 16u * (%d + 3 * %s))' % (base, sg.vidx(0, 0)), 48 * P, v)
+                        sg.store4s('(vb + 16u * (%d + %d * %s))' % (base, OS, sg.vidx(0, 0)), 16 * OS * P, v)
                 bodies.append(sg.lines)
             return (list(ug.lines), bodies, which)
         except vusoa.SoaUnsup as e:
@@ -1494,7 +1499,7 @@ def emit_batch(h, entry, g, suffix=''):
     for l in pre_lines:
         w('    ' + l)
     # what the batch reads and writes relative to TOP must not reach the constants (addresses wrap at 1024)
-    ends = ['%d + 3 * n' % b for b in slots] + ['%d + 3 * n' % (1 + 3)]
+    ends = ['%d + %d * n' % (b, OS) for b in slots] + ['%d + %d * n' % (1 + IS, IS)]
     ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
     w('    uint32_t span = 0;')
     w('    {')
@@ -1584,10 +1589,14 @@ def main():
     pre = sys.argv[3:]
     progs = vurecomp.programs_from_elf(elf)
     funcs, table = [], []
+    seen_progs = set()
     for pd in progs:
         h = '%016x' % vurecomp.fnv64(pd['words'])
         if pre and not any(h.startswith(x) for x in pre):
             continue
+        if (pd['start'], h) in seen_progs:
+            continue    # (the same program twice in the executable)
+        seen_progs.add((pd['start'], h))
         p = vurecomp.Prog(pd['start'], pd['words'], h)
         try:
             sym = Sym(p)
@@ -1596,8 +1605,17 @@ def main():
             continue
         ents = sorted(set(p.entries) - {p.start}) + ([p.start + 8] if p.inside(p.start + 8) and (p.start + 8) not in p.entries else [])
         for e in ents:
+            global IS, OS
             try:
-                vs = gen_variants(sym, h, e)
+                for IS, OS in ((3, 3), (2, 3), (2, 2), (3, 2), (4, 3)):
+                    vs = gen_variants(sym, h, e)
+                    if any(g is not None for _, g, _ in vs):
+                        break
+                else:
+                    IS, OS = 3, 3
+                    vs = gen_variants(sym, h, e)
+                if (IS, OS) != (3, 3):
+                    print(h[:8], 'entry', e, 'vertex data %d quadwords a vertex, the packet %d' % (IS, OS))
                 names, bodies, hnames, kicks = [], [], [], set()
                 for i, (br, g, err) in enumerate(vs):
                     if g is None:
@@ -1625,6 +1643,7 @@ def main():
                 continue
             if not names:
                 continue
+            funcs.append(None)      # (an entry's functions start here: the files are split between entries)
             funcs += bodies
             if len(vs) > 1:
                 name = 'vn_%s_%d' % (h[:16], e)
@@ -1649,13 +1668,43 @@ def main():
                     hname = hnames[0]
             lf, li, la = sym.entry_live
             table.append((pd['start'], h, e, name, sum(1 << r for r in lf), sum(1 << r for r in li), hname, hkick))
+    # VUSPLIT=k: the functions in k more files beside out (out_p1.c ...: compiled in parallel), out keeping the table
+    nsplit = int(os.environ.get('VUSPLIT', '0'))
+    groups, cur = [], []
+    for fx in funcs:
+        if fx is None:
+            if cur: groups.append(cur)
+            cur = []
+        else:
+            cur.append(fx)
+    if cur: groups.append(cur)
+    head = ('/* generated by tools/vu/vunative.py: the VU1 programs\' batch loops as native code */\n' + vurecomp.PRELUDE +
+            PRELUDE_EXTRA + vusoa.PRELUDE + vuhfp.PRELUDE)
+    import glob as _glob
+    for old_part in _glob.glob(out[:-2] + '_p*.c'):
+        os.remove(old_part)
     with open(out, 'w') as f:
-        f.write('/* generated by tools/vu/vunative.py: the VU1 programs\' batch loops as native code */\n')
-        f.write(vurecomp.PRELUDE)
-        f.write(PRELUDE_EXTRA)
-        f.write(vusoa.PRELUDE)
-        f.write(vuhfp.PRELUDE)
-        f.write('\n\n'.join(funcs))
+        f.write(head)
+        if nsplit > 0:
+            parts = [[] for _ in range(nsplit)]
+            sizes = [0] * nsplit
+            for gr in groups:
+                i = sizes.index(min(sizes))
+                parts[i] += gr
+                sizes[i] += sum(len(x) for x in gr)
+            names = set()
+            for i, pt in enumerate(parts):
+                txt = '\n\n'.join(pt)
+                txt = re.sub(r'^static uint32_t (v[nh]_\w+)\(', r'uint32_t \1(', txt, flags=re.M)
+                names |= set(re.findall(r'^uint32_t (v[nh]_\w+)\((void|uint8_t \*out)\)', txt, flags=re.M))
+                with open('%s_p%d.c' % (out[:-2], i + 1), 'w') as g:
+                    g.write(head)
+                    g.write(txt)
+                    g.write('\n')
+            for nm, args in sorted(names):
+                f.write('uint32_t %s(%s);\n' % (nm, args))
+        else:
+            f.write('\n\n'.join(x for gr in groups for x in gr))
         f.write('\n\nconst VuNativeProg gVu1Native[] = {\n')
         for st, h, e, name, mf, mi, hname, hkick in table:
             f.write('    {0x%x, 0x%sull, %d, %s, 0x%08xu, 0x%04xu, %s, %du},\n' % (st, h, e, name, mf, mi, hname, hkick))

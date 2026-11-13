@@ -61,7 +61,14 @@ uint8_t *gs_stage_reserve(uint32_t bytes) { (void)bytes; return sStageBuf; }
 void gs_stage_commit(void) {}
 void gs_stage_commit_bytes(uint32_t bytes) { (void)bytes; }
 int Gs_GpuOn(void) { return 0; }
-static unsigned sFacing[4][2];   /* vs: facing-culled triangles' vertices [culled / drawn / behind the eye / zero area][program's adc] */
+static unsigned sFacing[4][2];
+static unsigned calls, cmp, skipped, bad, vbad[8];   /* vs mode */
+static void vs_summary(void) {
+    printf("fast path vs compiled: %u calls, %u compared, %u skipped (clipped / not taken), %u differed: st %u col %u x %u y %u z %u fog %u adc %u (clip culls left to the GPU %u)\n",
+           calls, cmp, skipped, bad, vbad[0], vbad[1], vbad[2], vbad[3], vbad[4], vbad[5], vbad[6], vbad[7]);
+    printf("facing as culling (vertices: program's adc 0 / 1): culled %u / %u, drawn %u / %u, behind the eye %u / %u, zero area %u / %u\n",
+           sFacing[0][0], sFacing[0][1], sFacing[1][0], sFacing[1][1], sFacing[2][0], sFacing[2][1], sFacing[3][0], sFacing[3][1]);
+}   /* vs: facing-culled triangles' vertices [culled / drawn / behind the eye / zero area][program's adc] */
 int gs_dma_report_toggle(int toggle) { (void)toggle; return 0; }
 
 int main(int argc, char **argv) {
@@ -133,7 +140,8 @@ int main(int argc, char **argv) {
             if (argc > 4 && !strcmp(argv[4], "vs") && k >= 0 && gVu1Native[k].hfn) {
                 /* the fast path's vertices against the compiled program's packet: positions divided by w here and
                    compared with its XYZ (to 1/16 pixel and a little), s t q, colour, fog */
-                static unsigned calls, cmp, skipped, bad, vbad[8];
+                static int reg;
+                if (!reg) { reg = 1; atexit(vs_summary); }
                 static uint8_t capr[0x40000];
                 uint32_t r1 = gVu1Native[k].hfn(out);
                 memcpy(&gVu1, &recs1, sizeof gVu1);
@@ -233,12 +241,6 @@ int main(int argc, char **argv) {
                     if (any) bad++;
                 }
             vs_next:
-                if (i == lim - 1)
-                    printf("fast path vs compiled: %u calls, %u compared, %u skipped (clipped / not taken), %u differed: st %u col %u x %u y %u z %u fog %u adc %u (clip culls left to the GPU %u)\n",
-                           calls, cmp, skipped, bad, vbad[0], vbad[1], vbad[2], vbad[3], vbad[4], vbad[5], vbad[6], vbad[7]);
-                if (i == lim - 1)
-                    printf("facing as culling (vertices: program's adc 0 / 1): culled %u / %u, drawn %u / %u, behind the eye %u / %u, zero area %u / %u\n",
-                           sFacing[0][0], sFacing[0][1], sFacing[1][0], sFacing[1][1], sFacing[2][0], sFacing[2][1], sFacing[3][0], sFacing[3][1]);
                 continue;
             }
             if (argc > 4 && !strcmp(argv[4], "why") && k >= 0) {

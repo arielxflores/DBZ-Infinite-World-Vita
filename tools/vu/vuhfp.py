@@ -309,7 +309,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                 st = gn.ex(stsrc[kv] if stu else x)
         if st is None:
             st = 'SPL(0.0f)'
-        stores = ['STQ(VUMEM(top + %d + 3 * %s), %s);' % (b, gn.vk(0), gn.ex(bA.slots[b][kv])) for b in others]
+        stores = ['STQ(VUMEM(top + %d + %d * %s), %s);' % (b, vn.OS, gn.vk(0), gn.ex(bA.slots[b][kv])) for b in others]
         if soal:
             put = 'hv_puts(out, %s + %du, %s, %s, %s, %s);' % (gn.vk(0), soff, pos, st, rgba, fog)
         else:
@@ -362,7 +362,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                     st = ['SPL(0.0f)'] * 3
                 for b in others:
                     v = sg.ex(bA.slots[b][kv])
-                    sg.store4s('(vb + 16u * (%d + 3 * %s))' % (b, sg.vidx(0, 0)), 48 * P, v)
+                    sg.store4s('(vb + 16u * (%d + %d * %s))' % (b, vn.OS, sg.vidx(0, 0)), 16 * vn.OS * P, v)
                 if soal:
                     sg.lines.append('hv_put4s(out + 36 * (%s + %du), %s, %s, %s, %s);' % (sg.vidx(0, 0), soff, ', '.join(pos), ', '.join(st), ', '.join(rgba), fog))
                 else:
@@ -432,7 +432,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         w('    if (gVu1.vi[%d] != %d) return 0;' % (r_, v))
     for l in pre_lines:
         w('    ' + l)
-    ends = ['%d + 3 * n' % b for b in slots] + ['%d + 3 * n' % (1 + 3)]
+    ends = ['%d + %d * n' % (b, vn.OS) for b in slots] + ['%d + %d * n' % (1 + vn.IS, vn.IS)]
     ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
     w('    uint32_t span = 0;')
     w('    {')
