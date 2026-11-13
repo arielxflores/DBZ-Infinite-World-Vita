@@ -88,8 +88,13 @@ multisampling, md5 2d7fd498), APP_VER 01.87. Rounds r187a-k = r186a-k on 187c (r
   (music, animation, play). Suspect: 184's clock check, every two seconds from the vertical blanks' thread, setting
   the clocks whenever they were lower, against the system while its menu was up. Now as the BT3 port: only when the
   whole program was put aside (more than a second between two of that thread's blanks: the LiveArea, sleep), logged
-  ("back after N ms away ... the clocks were ..."). The power tick during films is gone too. To check: 186p's log
-  (iwlog.sh 186p: "set again" lines when the menu opened?) and 183p (none of 184-186) with the quick menu.
+  ("back after N ms away ... the clocks were ..."). The power tick during films is gone too.
+- 186p's log (test-186p): no "set again" line: the clock check never acted, so it was not that. The run ended in the
+  title's attract film (OPENING2), where 186 called sceKernelPowerTick(DEFAULT) every two seconds (gone in 187).
+  Otherwise older: the fourth core (CapUnlocker) is the system shell's, where the quick menu runs, and ours has the
+  sound (64), the blanks' thread (64), the timer (96) and the GS thread (160) there. iw-vita-187n.vpk (md5
+  506887f6): 187p with the fourth core left to the system (-DIW_CORE3_OFF: those threads on core 0, as without
+  the plugin). If 187p freezes and 187n does not, that is it.
 
 ## Build 186 (2026-11-13): a play build with 4x multisampling to try
 

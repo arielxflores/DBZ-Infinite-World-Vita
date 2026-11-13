@@ -48,6 +48,12 @@ static int s_core3 = -1;   /* the fourth core can be used: probed once */
 
 static int probe_entry(SceSize len, void *argp) { (void)len; (void)argp; return 0; }
 static int core3_ok(void) {
+#ifdef IW_CORE3_OFF   /* (a play build with the fourth core left to the system: iw-vita-NNNn.vpk, the quick menu's freeze) */
+    if (s_core3 < 0) {
+        s_core3 = 0;
+        rt_log("Vita: fourth CPU core left free (IW_CORE3_OFF): sound, movies, the timer and the GS thread share core 0");
+    }
+#endif
     if (s_core3 < 0 && getenv("IW_CORE3") && atoi(getenv("IW_CORE3")) == 0) {
         /* IW_CORE3=0: the fourth core left alone (a CPU profile: Grarak's psp2prof samples from core 3, so the
            threads there would not be in it) */
