@@ -55,6 +55,34 @@ Updated 2026-11-03, build 149.
   same picture in the app (vita/boot.z, zlib RGBA 960x544, plat_vita.c) until the game's first picture; both from
   bg0 + frame1 (tools/vita/bootimg.py). template.xml content-rev 2 and APP_VER (Makefile, the build's number) so
   that an install over the last one is taken as an update and the LiveArea read again.
+- Stage select's star lines (r150a's capture: a bright line under or beside a star now and then; never on the host):
+  the stars are 8-11 pixel sprites of a 64x64 picture (the star in its top left 24x24, solid pictures right of and
+  below it) minified about 2:1; the baked box (sprite_bake_box) extends the coordinates past the box to the edges, so
+  a pixel row more at an edge than the bake assumes reads the next picture. Sprites under 16 pixels keep the box in
+  the shader now, minified ones keep their edges inside it.
+- Build 152, the eyes (skin coloured in fights and character select, host too): each body part is drawn with its
+  texture modulated (the face's picture white and grey, alpha 0x80 only in the eyes), then shaded with Cd - Cs * As
+  from a ramp of skin / cloth colours (alpha 0x42) with TEST.DATE, DATM 0 (TEST 0x54000): the eyes, alpha 0x80 in the
+  frame, are left white. The destination alpha test was not done at all. gs_gles.c date_mode / gc_blend do it by
+  blending (P = 1 - Ad or Ad on what the draw adds, the shader multiplying the colour by its alpha when the blend's
+  source factor is As: PV_PREMUL) for blends whose destination factor is 1 or 0; the shadows' DATE (TEST 0x5c00d,
+  Cs*As + Cd*(1-As)) stays undone. IW_DATE=0: off. Host: IW_TGT_DUMP=fbp,step,dir dumps a target (target 150 is the
+  shadow map), the area log gives the homogeneous draws' screen box, st range and alpha.
+- Build 152, character select (r150a/r151a: the draw thread 87% busy, the game at 27-40 steps a second): its packet
+  buffers are the same memory every step (IW_DMA_LOG=a-b: VIF1 chains from 0x7af9c0.. each step), the game waits for
+  a step's transfers before writing the next. A step beginning with the draw thread not done with the last one's
+  picture has its transfers dropped (tasks.c, at most one in two; IW_MENU_DROP=0 off, 2 every other step for tests;
+  IW_AB=mdrop). Host IW_MENU_DROP=2: the same pictures as without. The perf report's frame line counts them.
+  r152a (IW_AB=mdrop): 42.6 steps a second with it against 38.4, but 17 pictures drawn against 20.5: off by
+  default (IW_MENU_DROP=1). Nothing there is saturated (draw thread 64%, GS 43%, the game 39%, the EE idle 75%): each
+  step waits for its transfers to end before the next vertical blank, a picture's draw thread time (~17-20 ms) and
+  the step's own (~9 ms) in series, so most steps take two blanks. What would help: the step's transfers ending
+  before the draw thread has worked them (copied), or dropping by the 60 Hz clock with two drops in a row allowed.
+- Build 153, the fights' music stuttering (r147a-r152a, host an83/an87 too, later in a fight): its stream comes in
+  16 KB chunks (85 ms) and only ~10 a second (40.8k samples/s for 48k, 130 underruns a period). cri.c handed a chunk
+  back to the EE only once played; with the stream's IOP buffer one chunk, each waited a DTX round and the EE's refill
+  after it. CRI's IOP module hands a chunk back once it has moved its PCM on to the sound chip: cri.c now copies a
+  chunk's PCM when it comes (2 a channel, IW_CRI_COPY=0: not) and hands it back at once.
 
 ## The render decimation (build 90): the fight at full speed
 

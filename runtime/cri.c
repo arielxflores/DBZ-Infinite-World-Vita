@@ -22,13 +22,23 @@
 uint8_t *iop_ram(void);
 
 #define MAXQ 64
-typedef struct { uint32_t addr, len, pos; } Chunk;
+/* A chunk's PCM is copied here when it comes (up to COPIES of them a channel, 32 KB at most each) and the chunk goes
+   back to the EE at once, as CRI's IOP module hands a chunk back once it has moved its PCM on into the sound chip's
+   memory, not once it is heard. Handed back only once played, a stream whose IOP buffer is one chunk (the fights'
+   music: 16 KB chunks, 85 ms each) waited a DTX round and the EE's refill after each one: ~10 chunks a second against
+   the 11.7 it plays, the music stuttering (r147a-r152a: 130 underruns a period, 40.8k samples/s in). IW_CRI_COPY=0:
+   handed back when played, as before. */
+#define COPIES 2
+#define COPY_MAX 32768u
+typedef struct { uint32_t addr, len, pos; uint8_t *copy; int8_t slot, ret; } Chunk;
 typedef struct {
     int used;
     uint32_t work;
     uint32_t ee_sjx;          /* the EE SJX record feeding this SJ (where its chunks go back) */
     Chunk q[MAXQ];
     int head, count;
+    uint8_t *buf[COPIES];     /* the copies' room (made when first wanted) */
+    unsigned busy;            /* which of it holds a chunk not played yet */
 } IopSj;
 typedef struct { int used; uint32_t ee_sj, ee_sjx; int sj, lane; } Sjx;
 typedef struct {
@@ -66,12 +76,49 @@ static int slot(uint32_t h, uint32_t base, int n) {
     return h >= base && i < (uint32_t)n ? (int)i : -1;
 }
 
+static int s_copy_on = -1;
+static void chunk_back(IopSj *q, Chunk *c) {   /* (to the EE: its room free again) */
+    if (!c->ret && s_nret < (int)(sizeof s_ret / sizeof s_ret[0])) {
+        s_ret[s_nret++] = (Ret){q->ee_sjx, c->addr, c->len};
+        c->ret = 1;
+    }
+}
+static void chunk_done(IopSj *q, Chunk *c) {   /* played (or dropped): back if not yet, its copy's room free */
+    chunk_back(q, c);
+    if (c->slot >= 0)
+        q->busy &= ~(1u << c->slot);
+    c->copy = NULL;
+    c->slot = -1;
+}
+/* the queued chunks not copied yet, copied while there is room, and handed back */
+static void sj_pump(IopSj *q) {
+    if (s_copy_on < 0)
+        s_copy_on = !(getenv("IW_CRI_COPY") && atoi(getenv("IW_CRI_COPY")) == 0);
+    if (!s_copy_on)
+        return;
+    const uint8_t *io = iop_ram();
+    for (int k = 0; k < q->count; k++) {
+        Chunk *c = &q->q[(q->head + k) % MAXQ];
+        if (c->copy || c->ret || c->len > COPY_MAX)
+            continue;
+        int sl = 0;
+        while (sl < COPIES && (q->busy & (1u << sl))) sl++;
+        if (sl == COPIES)
+            return;
+        if (!q->buf[sl] && !(q->buf[sl] = malloc(COPY_MAX)))
+            return;
+        memcpy(q->buf[sl], io + c->addr, c->len);
+        q->busy |= 1u << sl;
+        c->copy = q->buf[sl];
+        c->slot = (int8_t)sl;
+        chunk_back(q, c);
+    }
+}
+
 static void sj_return_all(int s) {
     IopSj *q = &s_sj[s];
     while (q->count) {
-        Chunk *c = &q->q[q->head];
-        if (s_nret < (int)(sizeof s_ret / sizeof s_ret[0]))
-            s_ret[s_nret++] = (Ret){q->ee_sjx, c->addr, c->len};
+        chunk_done(q, &q->q[q->head]);
         q->head = (q->head + 1) % MAXQ;
         q->count--;
     }
@@ -240,8 +287,9 @@ void cri_sif_dma(uint32_t dst, uint32_t size) {
                 IopSj *q = &s_sj[sj];
                 addr &= 0x1FFFFF;
                 if (q->count < MAXQ && addr + len <= 0x200000) {
-                    q->q[(q->head + q->count) % MAXQ] = (Chunk){addr, len, 0};
+                    q->q[(q->head + q->count) % MAXQ] = (Chunk){addr, len, 0, NULL, -1, 0};
                     q->count++;
+                    sj_pump(q);
                     s_chunks_in++;
                 } else if (s_nret < (int)(sizeof s_ret / sizeof s_ret[0])) {
                     s_ret[s_nret++] = (Ret){s_sjx[s].ee_sjx, addr, len};   /* no room: back unplayed */
@@ -290,13 +338,13 @@ static int16_t sj_next(int s, const uint8_t *io) {
     IopSj *q = &s_sj[s];
     Chunk *c = &q->q[q->head];
     int16_t v;
-    memcpy(&v, io + c->addr + c->pos, 2);
+    memcpy(&v, (c->copy ? c->copy : io + c->addr) + c->pos, 2);
     c->pos += 2;
     if (c->pos >= c->len) {
-        if (s_nret < (int)(sizeof s_ret / sizeof s_ret[0]))
-            s_ret[s_nret++] = (Ret){q->ee_sjx, c->addr, c->len};
+        chunk_done(q, c);
         q->head = (q->head + 1) % MAXQ;
         q->count--;
+        sj_pump(q);
     }
     return v;
 }
@@ -324,7 +372,7 @@ static int cri_mix_unit(Rna *r, int32_t *acc, int frames, const uint8_t *io, con
             for (int c = 0; c < nch; c++) {
                 IopSj *q = &s_sj[r->sj[c]];
                 Chunk *ck = &q->q[q->head];
-                const uint8_t *src = io + ck->addr + ck->pos;
+                const uint8_t *src = (ck->copy ? ck->copy : io + ck->addr) + ck->pos;
                 int16_t prev = r->cur[c], last = r->prev[c];
                 float g0 = gl[c], g1 = gr[c];
                 int32_t *a = acc + f * 2;

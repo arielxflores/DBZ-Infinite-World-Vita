@@ -372,11 +372,12 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                step's packets (one buffer, the same every step) and drops at most one step in two, so nothing it
                writes is still being read. r150a / r151a: the draw thread 87% busy there, the game at 27-40 steps a
                second (the wheels and the cursor at half speed); its pictures 1.8 MB of uploads each, repeats.
-               IW_MENU_DROP=0: not; IW_AB=mdrop: not every other period. */
+               IW_MENU_DROP=1: on (off by default); IW_AB=mdrop: not every other period. */
             {
                 static int md_on = -1, md_prev_drawn = 1;
                 static uint32_t md_mark;
-                if (md_on < 0) md_on = getenv("IW_MENU_DROP") ? atoi(getenv("IW_MENU_DROP")) : 1;   /* (2, tests: every other step) */
+                if (md_on < 0) md_on = getenv("IW_MENU_DROP") ? atoi(getenv("IW_MENU_DROP")) : 0;   /* (2, tests: every other step; off by
+                                                                                          default: r152a, 42.6 steps a second against 38.4, but 17 pictures drawn against 20.5) */
                 extern volatile uint32_t g_ab_mask2;
                 int scene = md_on && !active && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 128u);
                 if (scene) {
