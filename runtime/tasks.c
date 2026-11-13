@@ -308,8 +308,11 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             /* (async: the draw thread done with the last picture; with the mirror, with the one before it, the last
                one's rest copied when this step's draw tasks begin, IW_AB=dshadow: not every other period) */
             int sh = async && s_dec_shadow && !(g_ab_mask & 32768u);
+            static int frac2 = -1;   /* (IW_AB=dfrac: IW_DEC_SHADOW_FRAC2, 250 by default, every other period) */
+            if (frac2 < 0) frac2 = getenv("IW_DEC_SHADOW_FRAC2") ? atoi(getenv("IW_DEC_SHADOW_FRAC2")) : 250;
+            int frac = (g_ab_mask & (1u << 26)) ? frac2 : s_dec_frac;
             int draw, reached = !async || gs_dq_reached(s_dec_mark) ||
-                                (sh && gs_dq_reached(s_dec_mark0) && gs_dq_progress(s_dec_start, s_dec_mark) >= s_dec_frac);
+                                (sh && gs_dq_reached(s_dec_mark0) && gs_dq_progress(s_dec_start, s_dec_mark) >= frac);
             if (!active || s_dec_run >= s_dec_max) draw = 1;
             else if (async) draw = behind <= 1 && reached;   /* (the draw thread done with the last picture) */
             else draw = behind <= 0;

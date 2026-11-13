@@ -105,8 +105,27 @@ extern volatile uint64_t g_gs_drain_us;
 extern volatile uint32_t g_gs_readbacks;
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes);
 /* GS -> EE: the pixels of the current local -> host transfer (VIF1 FIFO reads, DMA channel 1 towards memory) */
+volatile uint32_t g_rb_fast_n;   /* (the perf report: reads back answered without waiting) */
+int GsRef_RectEmpty(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t h);
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF
+    extern volatile uint32_t g_ab_mask;
+    if (g_rb_fast > 0 && g_rb_trx.seq && !(g_ab_mask & (1u << 25))) {   /* (hw.c: what the transfers set up, nothing in the pages read: zeros) */
+        RbTrx *t = &g_rb_trx;
+        int fast = !t->active;   /* (the read done: the GS gives zeros too) */
+        if (t->active) {
+            uint64_t b = t->bitbltbuf;
+            fast = GsRef_RectEmpty((uint32_t)b & 0x3FFF, (uint32_t)(b >> 16) & 0x3F, (uint32_t)(b >> 24) & 0x3F,
+                                   (uint32_t)(t->trxpos >> 16) & 0x7FF, (uint32_t)(t->trxreg >> 32) & 0xFFF);
+            if (t->left > bytes) t->left -= bytes;
+            else t->left = 0, t->active = 0;
+        }
+        if (fast) {
+            memset(dst, 0, bytes);
+            g_rb_fast_n++;
+            return bytes;
+        }
+    }
     uint64_t t0 = rt_now_us();
     gs_drain();   /* the GS must have done everything queued before */
     gs_stage_drain();
@@ -192,6 +211,7 @@ volatile uint64_t g_gs_wait_room_us, g_gs_wait_frames_us, g_gs_drain_us;   /* (t
 volatile uint64_t g_draw_wait_gs_us;   /* the draw thread waiting for the GS thread (its queue's room or frames) */
 static struct Ring s_gq;
 volatile uint32_t g_gs_readbacks;
+uint64_t gGsReadPendUs, gGsReadUs;   /* (gs_core.c's reads back: time writing deferred uploads, reading) */
 static void ring_publish(Ring *r, uint32_t head);
 static inline void ring_flush_lazy(Ring *r) {   /* (the writer: what it wrote and has not published, to the reader) */
     if (r->lazy)
@@ -2470,6 +2490,13 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }
 void gs_init(void) {
 #ifdef IW_GSREF
     s_ref = GsRef_On();
+    {
+        int GsRef_GpuMode(void);
+        const char *e = getenv("IW_RB_FAST");
+        g_rb_fast = e ? atoi(e) : (s_ref && GsRef_GpuMode());
+        rt_log("GS: reads back of pages the GPU's drawing alone holds %s", g_rb_fast > 0 ?
+               "answered at once (zeros), FINISH signalled at the transfer's kick (IW_RB_FAST=0: not)" : "wait for the GS");
+    }
     if (s_ref) {
         const char *t = getenv("IW_GS_THREAD");
         g_gs_threaded = !(t && atoi(t) == 0);

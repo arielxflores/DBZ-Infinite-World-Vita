@@ -57,6 +57,11 @@ void kernel_idle_wait_us(uint32_t us);
 extern uint32_t g_frame_count;
 
 /* ------------------------------------------------------------------ hardware */
+/* (hw.c / gs.c: the fast reads back) the last GS -> EE transfer setting the game's transfers carried */
+typedef struct { uint64_t bitbltbuf, trxpos, trxreg; uint32_t left, active, seq; } RbTrx;
+extern RbTrx g_rb_trx;
+extern int g_rb_fast;
+extern volatile uint32_t g_finish_early, g_finish_early_n;
 uint32_t hw_read32(uint32_t a);
 void hw_write32(uint32_t a, uint32_t v);
 uint64_t hw_read64(uint32_t a);

@@ -938,16 +938,22 @@ static void perf_report_fn(void) {
         extern volatile uint32_t g_gs_readbacks;
         static uint64_t wr0, wf0, dr1;
         static uint32_t rb1;
+        extern uint64_t gGsReadPendUs, gGsReadUs;
+        static uint64_t rp0, rr0;
+        extern volatile uint32_t g_rb_fast_n;
+        static uint32_t rf0;
         extern volatile uint64_t g_draw_wait_gs_us, g_gs_wait_render_us;
         static uint64_t dw0, gw0;
         extern volatile uint32_t g_dq_grows, g_dq_resizes;
         static uint32_t dg0, dz0;
-        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room (the draw queue grown for a big entry %.1f/s, resized %.1f/s), %.1f readbacks/s (%.1f ms/s draining) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
+        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room (the draw queue grown for a big entry %.1f/s, resized %.1f/s), %.1f readbacks/s (%.1f of them at once; %.1f ms/s draining, %.1f writing uploads, %.1f reading) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
                (double)(g_gs_wait_frames_us - wf0) / 1000.0 / s, (double)(g_gs_wait_room_us - wr0) / 1000.0 / s,
                (g_dq_grows - dg0) / s, (g_dq_resizes - dz0) / s,
-               (g_gs_readbacks - rb1) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s,
+               (g_gs_readbacks - rb1 + g_rb_fast_n - rf0) / s, (g_rb_fast_n - rf0) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s,
+               (double)(gGsReadPendUs - rp0) / 1000.0 / s, (double)(gGsReadUs - rr0) / 1000.0 / s,
                (double)(g_draw_wait_gs_us - dw0) / 1000.0 / s, (double)(g_gs_wait_render_us - gw0) / 1000.0 / s);
         wf0 = g_gs_wait_frames_us; wr0 = g_gs_wait_room_us; dr1 = g_gs_drain_us; rb1 = g_gs_readbacks;
+        rp0 = gGsReadPendUs; rr0 = gGsReadUs; rf0 = g_rb_fast_n;
         dg0 = g_dq_grows; dz0 = g_dq_resizes;
         dw0 = g_draw_wait_gs_us; gw0 = g_gs_wait_render_us;
     }
@@ -978,10 +984,10 @@ static void perf_report_fn(void) {
             rt_log("%s", tb);
         {
             extern volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal, g_drop_events;
-            static uint32_t cr0, cf0, cs0, cd0;
-            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s, SIGNAL %.0f/s (%.1f/s from transfers dropped); IMR %04x", (g_csr_reads - cr0) / s,
-                   (g_csr_finish - cf0) / s, (g_csr_signal - cs0) / s, (g_drop_events - cd0) / s, (unsigned)kernel_gs_imr());
-            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal; cd0 = g_drop_events;
+            static uint32_t cr0, cf0, cs0, cd0, ce0;
+            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s (%.1f/s at the kick), SIGNAL %.0f/s (%.1f/s from transfers dropped); IMR %04x", (g_csr_reads - cr0) / s,
+                   (g_csr_finish - cf0) / s, (g_finish_early_n - ce0) / s, (g_csr_signal - cs0) / s, (g_drop_events - cd0) / s, (unsigned)kernel_gs_imr());
+            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal; cd0 = g_drop_events; ce0 = g_finish_early_n;
         }
         if (s_main_gp) {   /* the game's flip (its vertical blank handler, 0x142800): every reload + 1 blanks at most */
             uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);

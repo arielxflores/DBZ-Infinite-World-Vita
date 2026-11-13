@@ -875,21 +875,81 @@ void gs_csr_event(uint32_t bits);   /* gs.c */
 /* a GS -> EE transfer (TRXDIR 1): the pixels read out through VIF1 (gs_readback) */
 static struct { int active; uint32_t sbp, sbw, spsm, sx, sy, w, h, pos; } sRead;
 
+extern uint64_t gGsReadPendUs, gGsReadUs;
+int GsRef_GpuMode(void) { return sGpu; }
+/* (gs.c's fast reads back, the game's thread: racy, as the GS thread may be writing) nothing in the pages a read of
+   lines y..y+h of the buffer at bp would read: no upload owns a block there and every word is 0: 1 */
+int GsRef_RectEmpty(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t h) {
+    uint32_t bits = (uint32_t)Gs_PsmBits(psm);
+    if (bits == 24) bits = 32;
+    uint32_t rowbytes = (bw ? bw : 1) * 64 * bits / 8;
+    uint32_t first = bp / 32 + (y * rowbytes) / 8192, last = bp / 32 + ((y + h) * rowbytes + 8191) / 8192;
+    if (last - first >= 512)
+        return 0;
+    for (uint32_t pg = first; pg <= last; pg++) {
+        uint32_t k = pg & 511;
+        const uint32_t *bw_ = &sBlockWriter[k * 32];
+        for (int b = 0; b < 32; b++)
+            if (bw_[b]) return 0;
+        const uint32_t *w = &sVram[k * 2048];
+        uint32_t any = 0;
+        for (int i = 0; i < 2048; i += 4)
+            any |= w[i] | w[i + 1] | w[i + 2] | w[i + 3];
+        if (any) return 0;
+    }
+    return 1;
+}
+extern volatile uint32_t g_ab_mask;   /* (gs.c: the perf report's waits line, the reads' time writing uploads, reading) */
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
-    pend_need_all();   /* deferred uploads into GS memory first */
+    /* the deferred uploads into the pages read, into GS memory first (only those: all of them, at each of the
+       mountains' and the islands' ~2.5 reads a second, were ~600 uploads' worth of pixels written one by one, 100 ms
+       and more a read on the Vita; IW_RB_ALL=1: all, as before) */
+    static int all = -1;
+    if (all < 0) all = getenv("IW_RB_ALL") ? atoi(getenv("IW_RB_ALL")) : 0;
+    extern uint64_t rt_now_us(void);
+    uint64_t t0 = rt_now_us();
+    if (!sRead.active)
+        ;
+    else if (all || (g_ab_mask & (1u << 24)))   /* (IW_AB=rbrect: all of them by turns) */
+        pend_need_all();
+    else
+        pend_need_rect(sRead.sbp, sRead.sbw, sRead.spsm, sRead.sy, sRead.h);
+    uint64_t t1 = rt_now_us();
+    gGsReadPendUs += t1 - t0;
     uint32_t n = 0;
     int bits = Gs_PsmBits(sRead.spsm);
-    while (sRead.active && n + 4 <= bytes) {
-        uint32_t total = sRead.w * sRead.h;
-        if (sRead.pos >= total) { sRead.active = 0; break; }
-        uint32_t x = sRead.sx + sRead.pos % sRead.w, y = sRead.sy + sRead.pos / sRead.w;
-        uint32_t c = vram_rw(sRead.sbp, sRead.sbw, sRead.spsm, x, y, 0, 0);
-        if (bits == 32) { memcpy(dst + n, &c, 4); n += 4; }
-        else if (bits == 24) { memcpy(dst + n, &c, 3); n += 3; }
-        else if (bits == 16) { uint16_t h = (uint16_t)c; memcpy(dst + n, &h, 2); n += 2; }
-        else { dst[n++] = (uint8_t)c; }
-        sRead.pos++;
+    if (sRead.active && sRead.w) {
+        /* (the position as a column and a line, counted on: no division a pixel, the Vita has no divide instruction) */
+        uint32_t total = sRead.w * sRead.h, col = sRead.pos % sRead.w, row = sRead.pos / sRead.w;
+        while (n + 4 <= bytes) {
+            if (sRead.pos >= total) { sRead.active = 0; break; }
+            uint32_t c = vram_rw(sRead.sbp, sRead.sbw, sRead.spsm, sRead.sx + col, sRead.sy + row, 0, 0);
+            if (bits == 32) { memcpy(dst + n, &c, 4); n += 4; }
+            else if (bits == 24) { memcpy(dst + n, &c, 3); n += 3; }
+            else if (bits == 16) { uint16_t h = (uint16_t)c; memcpy(dst + n, &h, 2); n += 2; }
+            else { dst[n++] = (uint8_t)c; }
+            sRead.pos++;
+            if (++col == sRead.w) { col = 0; row++; }
+        }
+    } else
+        sRead.active = 0;
+    gGsReadUs += rt_now_us() - t1;
+#ifndef PLATFORM_VITA
+    {   /* IW_RB_LOG=1 (PC): each read back, what it read */
+        static int on = -1;
+        if (on < 0) on = getenv("IW_RB_LOG") ? atoi(getenv("IW_RB_LOG")) : 0;
+        static unsigned nlog;
+        if (on && nlog++ < 300) {
+            extern uint32_t g_cur_task;
+            uint32_t nz = 0, h = 2166136261u;
+            for (uint32_t i = 0; i < n; i++) { nz += dst[i] != 0; h = (h ^ dst[i]) * 16777619u; }
+            uint64_t t2 = rt_now_us();
+            rt_log("readback: %u bytes asked, %u read: page %04x width %u psm %02x at %u,%u size %ux%u; %u bytes not 0, hash %08x; task %x; %u us writing uploads, %u reading",
+                   bytes, n, sRead.sbp, sRead.sbw, sRead.spsm, sRead.sx, sRead.sy, sRead.w, sRead.h, nz, h, g_cur_task,
+                   (unsigned)(t1 - t0), (unsigned)(t2 - t1));
+        }
     }
+#endif
     return n;
 }
 
@@ -1239,7 +1299,9 @@ static void pend_need_all(void) {
     }
 }
 static void pend_need_rect(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t y, uint32_t h) {
-    uint32_t bits = (uint32_t)Gs_PsmBits(dpsm), rowbytes = (dbw ? dbw : 1) * 64 * bits / 8;
+    uint32_t bits = (uint32_t)Gs_PsmBits(dpsm);
+    if (bits == 24) bits = 32;   /* (24 bits a pixel kept in 32: the pages laid out as 32's) */
+    uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8;
     uint32_t first = dbp / 32 + (y * rowbytes) / 8192, last = dbp / 32 + ((y + h) * rowbytes + 8191) / 8192;
     pend_need_pages(first, last - first + 1);
 }
@@ -1896,7 +1958,15 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x52: gs.trxreg = d; break;
     case 0x53: gs.trxdir = d; transfer_begin(); break;
     case 0x60: gs_csr_event(1); break;   /* SIGNAL (the ID / mask part is not modelled) */
-    case 0x61: gs_csr_event(2); break;   /* FINISH */
+    case 0x61: {   /* FINISH (not again when hw.c's scan of the transfer signalled it at its kick: IW_RB_FAST) */
+        extern volatile uint32_t g_finish_early;
+        uint32_t e = __atomic_load_n(&g_finish_early, __ATOMIC_ACQUIRE);
+        while (e && !__atomic_compare_exchange_n(&g_finish_early, &e, e - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            ;
+        if (!e)
+            gs_csr_event(2);
+        break;
+    }
     case 0x7F: if (sGpu) { GsGpu_Native((int)d); } break; /* not a GS register: the port's marker (gs_marker.c) */
     default: break;
     }

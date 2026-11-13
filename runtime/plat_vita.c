@@ -285,7 +285,7 @@ static void watch_thread(void *arg) {
     for (;;) {
         sceKernelDelayThread(500000);
         uint32_t p = g_present_frame, st = g_task_steps;
-        if (p != lp || st != ls) { lp = p; ls = st; still = 0; told = 0; continue; }
+        if (p != lp || st != ls || (!p && !st)) { lp = p; ls = st; still = 0; told = 0; continue; }   /* (not before the first) */
         still++;
         if (still < 8 || (told && still - told < 60))
             continue;

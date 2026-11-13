@@ -134,7 +134,23 @@ void dma_kick(int ch) {
         }
     }
 #endif
+    static int slow_us = -1;
+    if (slow_us < 0) slow_us = getenv("IW_DMA_SLOW_US") ? atoi(getenv("IW_DMA_SLOW_US")) : 0;
+    extern volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
+    uint64_t rb0 = g_dma_ref_bytes, ib0 = g_dma_inline_bytes, ts = slow_us ? rt_now_us() : 0;
+    uint32_t madr0 = REG(s_dma_base[ch] + D_MADR), tadr0 = REG(s_dma_base[ch] + D_TADR), chcr0 = REG(s_dma_base[ch] + D_CHCR), qwc0 = REG(s_dma_base[ch] + D_QWC);
     dma_kick_body(ch);
+    if (slow_us) {   /* IW_DMA_SLOW_US=n: the kicks that took longer, logged */
+        uint64_t dt = rt_now_us() - ts;
+        static unsigned nlog;
+        if (dt >= (uint64_t)slow_us && nlog++ < 400) {
+            extern uint32_t g_cur_task;
+            extern int g_dec_active, g_dec_step_draw;
+            rt_log("slow DMA kick: %llu us, channel %d, MADR %08x QWC %x TADR %08x CHCR %08x, %llu bytes by reference, %llu inline, task %x, %s",
+                   (unsigned long long)dt, ch, madr0, qwc0, tadr0, chcr0, (unsigned long long)(g_dma_ref_bytes - rb0),
+                   (unsigned long long)(g_dma_inline_bytes - ib0), g_cur_task, !g_dec_active ? "no decimation" : g_dec_step_draw ? "drawn step" : "undrawn step");
+        }
+    }
     if (ch >= 0 && ch < 10) {
         if (timed)
             g_dma_kick_us[ch] += (rt_now_us() - t0) * 8;
@@ -230,6 +246,149 @@ static void drop_scan_tte(const uint32_t *w) {   /* (a tag's two VIF codes) */
         if (ev) { void gs_csr_event(uint32_t bits); g_drop_events++; gs_csr_event(ev); }
     }
 }
+/* ---- Reads back, fast (IW_RB_FAST=1, the default with the GPU back end): the game reads GS memory back a few times
+   a second (the lens flare: 8x8 of the depth buffer where the sun is, BG PRE DRAW; the fight's end blur: the whole
+   picture). It first sends a packet ending in FINISH and loops on CSR till the GS has done it (0x128b90): till the
+   draw and GS threads had worked through everything queued before it, a picture's worth or more on the Vita (the
+   mountains' BG PRE DRAW, 200-340 ms a second of it). What it reads is GS memory as the GS thread keeps it, which
+   the GPU's drawing never reaches: nothing there for those pages but zeros. So the VIF1 / GIF transfers are scanned
+   as they are kicked: a FINISH is signalled then (the GS thread's own later is not), and the transfer's setting up
+   (BITBLTBUF / TRXPOS / TRXREG / TRXDIR) noted; a read of pages with nothing in them (no upload, every word 0) is
+   zeros without waiting for the threads (gs.c gs_readback), any other waits and reads as before. ---- */
+int g_rb_fast = -1;                  /* (gs.c sets it at its start) */
+volatile uint32_t g_finish_early;    /* FINISHes signalled at the kick the GS thread has not reached yet */
+volatile uint32_t g_finish_early_n;  /* (the perf report) */
+RbTrx g_rb_trx;                      /* the last transfer setting seen (the game's thread) */
+typedef struct {
+    uint32_t cmd, left, cl, wl;          /* VIF: the command whose data goes on, how many bytes of it are left */
+    uint32_t gleft, gpacked, gnreg, gr;  /* GIF: the packet's quadwords left, PACKED, its registers, which is next */
+    uint64_t gregs;
+    uint8_t part[16];                    /* a quadword split between two pieces */
+    uint32_t partn;
+} LiveScan;
+static LiveScan s_lvif, s_lgif;
+static inline void trx_note(uint32_t a, uint64_t d) {
+    if (a == 0x50) g_rb_trx.bitbltbuf = d;
+    else if (a == 0x51) g_rb_trx.trxpos = d;
+    else if (a == 0x52) g_rb_trx.trxreg = d;
+    else if ((d & 3) == 1) {   /* TRXDIR: local -> host */
+        uint32_t w = (uint32_t)g_rb_trx.trxreg & 0xFFF, h = (uint32_t)(g_rb_trx.trxreg >> 32) & 0xFFF;
+        uint32_t psm = (uint32_t)(g_rb_trx.bitbltbuf >> 24) & 0x3F, bits;
+        switch ((psm & 0x30) == 0x30 ? psm & 0x0F : psm) {
+        case 0x01: bits = 24; break;
+        case 0x02: case 0x0A: bits = 16; break;
+        case 0x13: case 0x1B: bits = 8; break;
+        case 0x14: case 0x24: case 0x2C: bits = 4; break;
+        default: bits = 32; break;
+        }
+        g_rb_trx.left = (uint32_t)(((uint64_t)w * h * bits + 7) / 8);
+        g_rb_trx.active = 1;
+        g_rb_trx.seq++;
+    } else
+        g_rb_trx.active = 0;
+}
+/* one GIF quadword */
+static inline uint32_t live_gif_qw(LiveScan *g, const uint8_t *q) {
+    if (!g->gleft) {   /* a tag */
+        uint64_t lo, hi;
+        memcpy(&lo, q, 8);
+        memcpy(&hi, q + 8, 8);
+        uint32_t nloop = (uint32_t)lo & 0x7FFF, flg = (uint32_t)(lo >> 58) & 3, nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        g->gpacked = flg == 0;
+        g->gnreg = nreg;
+        g->gr = 0;
+        g->gregs = hi;
+        g->gleft = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        return 0;
+    }
+    uint32_t ev = 0;
+    if (g->gpacked) {
+        if (((g->gregs >> (4 * g->gr)) & 15) == 0xE) {   /* A+D */
+            uint8_t a = q[8];
+            if (a == 0x61) ev = 2;
+            else if (a == 0x60) ev = 1;
+            else if (a >= 0x50 && a <= 0x53) {
+                uint64_t d;
+                memcpy(&d, q, 8);
+                trx_note(a, d);
+            }
+        }
+        if (++g->gr == g->gnreg) g->gr = 0;
+    }
+    g->gleft--;
+    return ev;
+}
+/* GIF bytes (whole quadwords, a split one carried) */
+static uint32_t live_gif(LiveScan *g, const uint8_t *p, uint32_t n) {
+    uint32_t ev = 0;
+    if (g->partn) {
+        uint32_t k = 16 - g->partn < n ? 16 - g->partn : n;
+        memcpy(g->part + g->partn, p, k);
+        g->partn += k;
+        p += k;
+        n -= k;
+        if (g->partn < 16) return 0;
+        g->partn = 0;
+        ev |= live_gif_qw(g, g->part);
+    }
+    for (; n >= 16; p += 16, n -= 16) {
+        if (g->gleft && !g->gpacked) {   /* REGLIST / IMAGE data: skipped whole */
+            uint32_t k = n / 16 < g->gleft ? n / 16 : g->gleft;
+            g->gleft -= k;
+            p += (k - 1) * 16;
+            n -= (k - 1) * 16;
+            continue;
+        }
+        ev |= live_gif_qw(g, p);
+    }
+    if (n) {
+        memcpy(g->part, p, n);
+        g->partn = n;
+    }
+    return ev;
+}
+/* VIF1 bytes: the codes, the DIRECT / DIRECTHL data to the GIF scan, the rest skipped */
+static uint32_t live_vif(LiveScan *s, const uint8_t *p, uint32_t bytes) {
+    uint32_t ev = 0, o = 0;
+    if (s->left) {
+        uint32_t n = s->left < bytes ? s->left : bytes;
+        if (s->cmd == 0x50 || s->cmd == 0x51) ev |= live_gif(s, p, n);
+        s->left -= n;
+        o = n;
+    }
+    while (o + 4 <= bytes) {
+        uint32_t code;
+        memcpy(&code, p + o, 4);
+        o += 4;
+        uint32_t cmd = (code >> 24) & 0x7F, imm = code & 0xFFFF, num = (code >> 16) & 0xFF, len = 0;
+        if (cmd >= 0x60) {
+            uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, cl = s->cl, wl = s->wl;
+            if (wl > cl && cl) n = n / wl * cl + (n % wl < cl ? n % wl : cl);
+            uint32_t bits = (vn == 3 && vl == 3) ? 16 : (32u >> vl) * (vn + 1);
+            len = (n * bits + 31) / 32 * 4;
+        } else if (cmd == 0x01) { s->cl = imm & 0xFF; s->wl = (imm >> 8) & 0xFF; }
+        else if (cmd == 0x20) len = 4;
+        else if (cmd == 0x30 || cmd == 0x31) len = 16;
+        else if (cmd == 0x4A) len = (num ? num : 256) * 8;
+        else if (cmd == 0x50 || cmd == 0x51) { len = (imm ? imm : 65536) * 16; s->gleft = 0; s->partn = 0; }
+        if (!len) continue;
+        uint32_t have = bytes - o < len ? bytes - o : len;
+        if (cmd == 0x50 || cmd == 0x51) ev |= live_gif(s, p + o, have);
+        o += have;
+        if (have < len) { s->cmd = cmd; s->left = len - have; }
+    }
+    return ev;
+}
+static inline void live_scan(int ch, const uint8_t *p, uint32_t bytes) {
+    uint32_t ev = ch == 2 ? live_gif(&s_lgif, p, bytes) : live_vif(&s_lvif, p, bytes);
+    if (ev & 2) {
+        __atomic_fetch_add(&g_finish_early, 1, __ATOMIC_ACQ_REL);
+        g_finish_early_n++;
+        void gs_csr_event(uint32_t bits);
+        gs_csr_event(2);
+    }
+}
 static void dma_kick_body(int ch) {
     uint32_t base = s_dma_base[ch];
     uint32_t chcr = REG(base + D_CHCR);
@@ -251,6 +410,12 @@ static void dma_kick_body(int ch) {
     int gs_vif1_mix_on(void);
     void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes);
     int mix = ch == 1 && !drop && (chcr & 1) && gs_vif1_mix_on();
+    extern volatile uint32_t g_ab_mask;
+    int live = g_rb_fast > 0 && !(g_ab_mask & (1u << 25)) && !drop && (ch == 2 || (ch == 1 && (chcr & 1)));   /* (the fast reads back's scan; IW_AB=rbfast) */
+    if (live) {
+        LiveScan *ls = ch == 2 ? &s_lgif : &s_lvif;
+        ls->left = ls->gleft = ls->partn = 0;
+    }
     if (ch == 8) {   /* from scratchpad: normal mode */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
         uint32_t madr = REG(base + D_MADR);
@@ -277,11 +442,13 @@ static void dma_kick_body(int ch) {
         const uint8_t *p = dma_ptr(madr, qwc);
         if (ch == 3 || ch == 5) {
             rt_log_once("dmafrom", "DMA from channel %d (normal) not handled", ch);
-        } else if (p && mix)
+        } else if (p && mix) {
+            if (live) live_scan(ch, p, qwc * 16);
             gs_vif1_mix_tag(NULL, p, qwc * 16);
-        else if (p && !drop)
+        } else if (p && !drop) {
+            if (live) live_scan(ch, p, qwc * 16);
             dma_to(ch, p, qwc);
-        else if (p && drop) {
+        } else if (p && drop) {
             s_dvif.left = 0;
             drop_scan(ch, p, qwc);
         }
@@ -300,6 +467,8 @@ static void dma_kick_body(int ch) {
             drop_scan(ch, dma_ptr(madr, qwc), qwc);
         if (qwc && !drop) {
             const uint8_t *p = dma_ptr(madr, qwc);
+            if (p && live)
+                live_scan(ch, p, qwc * 16);
             if (p && mix)
                 gs_vif1_mix_tag(NULL, p, qwc * 16);
             else if (p)
@@ -334,6 +503,8 @@ static void dma_kick_body(int ch) {
                 uint32_t w[4];
                 memcpy(w, tp + 8, 8);
                 w[2] = w[3] = 0;
+                if (live && ch == 1)
+                    live_scan(ch, (const uint8_t *)w, 8);
                 int gs_vif1_tte(const uint32_t *w);
                 if (mix) {
                     mtte[0] = w[0];
@@ -383,6 +554,8 @@ static void dma_kick_body(int ch) {
                     extern int g_dma_tag_id;
                     g_dma_tag_id = (int)id;
                 }
+                if (p && live)
+                    live_scan(ch, p, tqwc * 16);
                 if (p && mix) {
                     gs_vif1_mix_tag(has_mtte ? mtte : NULL, p, tqwc * 16);
                     has_mtte = 0;
