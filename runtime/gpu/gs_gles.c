@@ -1239,7 +1239,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_vbo, s_ibo, s_hvbo, s_white, s_black, s_blit_prog;
+static GLuint s_vbo, s_ibo, s_hvbo, s_white, s_black, s_blit_prog, s_grade_prog;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
@@ -1398,6 +1398,21 @@ static const char *k_blit_fs =
     "varying vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
+/* the picture onto the screen with a colour grade (u_grade: saturation, contrast, brightness, gamma): the game's
+   colours were made for a television of its day (more saturated, more contrast than they are on the Vita's screen) */
+static const char *k_grade_fs =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_grade;\n"
+    "void main() {\n"
+    "  vec3 c = texture2D(u_tex, v_uv).rgb;\n"
+    "  float l = dot(c, vec3(0.299, 0.587, 0.114));\n"
+    "  c = mix(vec3(l), c, u_grade.x);\n"
+    "  c = (c - 0.5) * u_grade.y + 0.5 + u_grade.z;\n"
+    "  c = pow(clamp(c, 0.0, 1.0), vec3(u_grade.w));\n"
+    "  gl_FragColor = vec4(c, 1.0);\n"
+    "}\n";
 
 static volatile const char *s_init_stage = "starting";   /* (where the render thread's set-up is, for the log) */
 static GLuint compile(GLenum kind, const char *src) {
@@ -1807,6 +1822,85 @@ static void vertex_format(int hv) {
     }
 }
 
+/* The GPU's time, scene by scene, for one list now and then (IW_GPU_PROF lists apart, 240 by default; 0 none):
+   vitagl-iw.patch's vglProfileScenes waits for the GPU at the end of each scene of that list and its picture's
+   showing. IW_GPU_PROF_OPS (lists apart, 960 by default; 0 none): a list of at most 80 draws drawn a scene per draw,
+   each draw's time logged with what it is (the scenes' own loads and stores included: compare them). */
+#ifdef PLATFORM_VITA
+void vglProfileScenes(GLboolean on);
+int vglProfileRead(GLuint *fbs, uint32_t *us, int max);
+extern uint32_t vgl_scene_count;
+#endif
+static GLuint s_shown_fbo_id(void);
+static int s_prof_on, s_prof_ops;
+static uint32_t s_prof_list;
+static int s_prof_op_at[128], s_prof_nops;
+static void prof_list_begin(const List *L) {
+#ifdef PLATFORM_VITA
+    static int every = -1, ops_every = -1;
+    if (every < 0) {
+        every = getenv("IW_GPU_PROF") ? atoi(getenv("IW_GPU_PROF")) : 240;
+        ops_every = getenv("IW_GPU_PROF_OPS") ? atoi(getenv("IW_GPU_PROF_OPS")) : 960;
+    }
+    if (s_prof_on || every <= 0 || (s_rframe + 1) % (unsigned)every != 0)
+        return;
+    uint32_t draws = 0;
+    for (uint32_t i = 0; i < L->nop; i++)
+        draws += L->op[i].kind == OP_DRAW;
+    s_prof_ops = ops_every > 0 && (s_rframe + 1) % (unsigned)ops_every == 0 && draws <= 80;
+    s_prof_nops = 0;
+    s_prof_on = 1;
+    s_prof_list = s_rframe + 1;
+    vglProfileScenes(GL_TRUE);
+#else
+    (void)L;
+#endif
+}
+static void prof_op_done(uint32_t i) {
+#ifdef PLATFORM_VITA
+    if (!s_prof_ops)
+        return;
+    glFlush();   /* (vitaGL: the scene ends here; the next draw starts another) */
+    if (s_prof_nops < 128)
+        s_prof_op_at[s_prof_nops++] = (int)i;
+#else
+    (void)i;
+#endif
+}
+static void prof_presented(void) {
+#ifdef PLATFORM_VITA
+    if (!s_prof_on)
+        return;
+    GLuint fbs[128];
+    uint32_t us[128];
+    int n = vglProfileRead(fbs, us, 128);
+    vglProfileScenes(GL_FALSE);
+    s_prof_on = 0;
+    char line[600];
+    int o = snprintf(line, sizeof line, "gpu: list %u, %d scenes:", s_prof_list, n);
+    uint32_t total = 0;
+    int opk = 0;
+    for (int k = 0; k < n; k++) {
+        const char *what = "?";
+        char nm[16];
+        if (fbs[k] == 0) what = "screen";
+        else if (fbs[k] == s_shown_fbo_id()) what = "picture";
+        else {
+            for (int t = 0; t < TARGETS; t++)
+                if (s_rt[t].used && s_rt[t].fbo == fbs[k]) { snprintf(nm, sizeof nm, "%03x", s_rt[t].fbp); what = nm; }
+        }
+        total += us[k];
+        if (s_prof_ops && opk < s_prof_nops && fbs[k] != 0 && fbs[k] != s_shown_fbo_id()) {
+            rt_log("gpu op: list %u op %d (target %s): %.2f ms", s_prof_list, s_prof_op_at[opk], what, us[k] / 1000.0);
+            opk++;
+        }
+        if (o < (int)sizeof line - 40)
+            o += snprintf(line + o, sizeof line - o, " %s %.2f", what, us[k] / 1000.0);
+    }
+    rt_log("%s ms; %.2f ms in all", line, total / 1000.0);
+#endif
+}
+
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
@@ -2076,6 +2170,7 @@ static void draw_list(List *L) {
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         DRAW_OP();
+        prof_op_done(i);
         {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
             static int every = -2;
             if (every == -2)
@@ -2091,9 +2186,10 @@ static void draw_list(List *L) {
                     if (v->y > y1) y1 = v->y;
                 }
                 const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
-                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u tfx %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
-                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx,
-                       v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a);
+                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
+                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe,
+                       d->ba, d->bb, d->bc, d->bd, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->afail, d->ztst, d->zmsk,
+                       d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a);
                 if (getenv("IW_GPU_AREA_V"))
                     for (uint32_t k = 0; k < n && k < 96; k++) {
                         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
@@ -2119,13 +2215,14 @@ static void draw_list(List *L) {
    target). The picture of the last list that completed one is kept (s_shown) and shown again after lists that did
    not: the display is swapped after every list (vitaGL frees a frame's buffers at the swap). */
 static GLuint s_shown_tex, s_shown_fbo;
+static GLuint s_shown_fbo_id(void) { return s_shown_fbo; }
 static int s_shown_ok;
 static int s_shown_tw, s_shown_th;          /* its texture's size (GL pixels) */
 static float s_shown_u = 1.0f, s_shown_v = 448.0f / 512.0f;   /* the part of it the picture takes */
 
-static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1) {
+static void blit_with(GLuint prog, GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1) {
     float q[] = {x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1};
-    glUseProgram(s_blit_prog);
+    glUseProgram(prog);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -2138,6 +2235,9 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1) {
+    blit_with(s_blit_prog, tex, x0, x1, y0, y1, u0, u1, v0, v1);
 }
 
 volatile uint32_t g_present_frame;   /* the list frame of the picture being shown (plat_gl_present's screen log) */
@@ -2186,7 +2286,7 @@ static void present(List *L) {
         /* 16:9 (wide.c): the whole width (the full-screen movies too: movie_keep), or 4:3 in the middle */
         int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
-        blit(s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
+        blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
     }
     plat_gl_present(s_screen_w, s_screen_h);
 }
@@ -2209,6 +2309,23 @@ static void render_thread(void *arg) {
     if (!no_shaders) {   /* (vitaGL crashes looking up uniforms in program 0) */
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
+    {   /* the colour grade (k_grade_fs): IW_SATURATION, IW_CONTRAST, IW_BRIGHTNESS, IW_GAMMA; IW_GRADE=0 none */
+        const char *e = getenv("IW_GRADE");
+        if (!e || atoi(e) != 0) {
+            float g[4] = {1.3f, 1.06f, 0.0f, 0.95f};
+            const char *n[4] = {"IW_SATURATION", "IW_CONTRAST", "IW_BRIGHTNESS", "IW_GAMMA"};
+            for (int k = 0; k < 4; k++)
+                if (getenv(n[k])) g[k] = (float)atof(getenv(n[k]));
+            s_grade_prog = program(k_blit_vs, k_grade_fs, 1);
+            if (s_grade_prog) {
+                glUseProgram(s_grade_prog);
+                glUniform1i(glGetUniformLocation(s_grade_prog, "u_tex"), 0);
+                glUniform4f(glGetUniformLocation(s_grade_prog, "u_grade"), g[0], g[1], g[2], g[3]);
+            }
+            rt_log("GPU: colour grade: saturation %.2f, contrast %.2f, brightness %+.2f, gamma %.2f%s", g[0], g[1], g[2], g[3],
+                   s_grade_prog ? "" : " (the program did not build: none)");
+        }
+    }
     /* the variants most draws use, made now rather than at their first draw (each takes the shader compiler a while) */
     static const uint8_t common[] = {0, PV_TEX | PV_TCC, PV_TEX | PV_TCC | PV_ATE, PV_TEX | 1 * PV_TFX, PV_TEX,
                                      PV_TEX | PV_TCC | PV_FOG, PV_TEX | PV_TCC | PV_FOG | PV_ATE, PV_ATE};
@@ -2245,6 +2362,7 @@ static void render_thread(void *arg) {
         if (null_gpu < 0)
             null_gpu = getenv("IW_GPU_NULL") != NULL || no_shaders;   /* host tests: the CPU side alone (nothing is drawn) */
         movie_render_begin();
+        prof_list_begin(L);
         if (!null_gpu)
             draw_list(L);
         g_rt_draw_us += rt_now_us() - t0;
@@ -2308,6 +2426,7 @@ static void render_thread(void *arg) {
             present(&shown);
             g_rt_present_us += rt_now_us() - p0;
             unswapped = 0;
+            prof_presented();
         }
         g_perf_render_us += rt_now_us() - t0;
         plat_mutex_lock(s_mx);
@@ -2338,6 +2457,16 @@ void GsGpu_FrameEnd(void) {
     List *L = &s_lists[s_fill];
     uint32_t pmode = gs_disp_read32(0x12000000);
     uint32_t off = (pmode & 2) ? 0x90 : 0x70;
+    {
+        static uint32_t last_pmode = ~0u, last_bg = ~0u;
+        uint32_t bg = gs_disp_read32(0x120000E0);
+        if (pmode != last_pmode || bg != last_bg) {
+            rt_log("GS: PMODE %08x (circuits %u%u, MMOD %u AMOD %u SLBG %u ALP %02x), BGCOLOR %06x", pmode, pmode & 1, (pmode >> 1) & 1,
+                   (pmode >> 5) & 1, (pmode >> 6) & 1, (pmode >> 7) & 1, (pmode >> 8) & 0xFF, bg & 0xFFFFFF);
+            last_pmode = pmode;
+            last_bg = bg;
+        }
+    }
     uint64_t dispfb = gs_disp_read32(0x12000000 + off) | (uint64_t)gs_disp_read32(0x12000004 + off) << 32;
     uint64_t display = gs_disp_read32(0x12000010 + off) | (uint64_t)gs_disp_read32(0x12000014 + off) << 32;
     L->disp_fbp = (uint32_t)(dispfb & 0x1FF);

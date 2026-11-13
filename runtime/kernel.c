@@ -358,6 +358,23 @@ void kernel_vblank(int start) {
     if (start) {
         g_frame_count++;
         watch_words();
+#ifndef PLATFORM_VITA
+        {   /* IW_RAM_DUMP=frame,frame,...: main memory written to ram_<frame>.bin at those vertical blanks (PC) */
+            static const char *e = (const char *)-1;
+            if (e == (const char *)-1) e = getenv("IW_RAM_DUMP");
+            for (const char *p = e; p && *p; ) {
+                uint32_t f = (uint32_t)strtoul(p, (char **)&p, 10);
+                if (f == g_frame_count) {
+                    char fn[64];
+                    snprintf(fn, sizeof fn, "ram_%u.bin", f);
+                    FILE *fp = fopen(fn, "wb");
+                    if (fp) { fwrite(g_ram, 1, 32u << 20, fp); fclose(fp); }
+                    rt_log("RAM written to %s", fn);
+                }
+                while (*p == ',') p++;
+            }
+        }
+#endif
         gs_vblank();
         if (s_vsync_flag_addr) {
             g_w32(s_vsync_flag_addr, 1);

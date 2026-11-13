@@ -30,7 +30,7 @@ def to_cg(glsl, vertex):
     return pre + hdr + '\n'.join(out)
 bad = 0
 jobs = []
-for vs, fs in (('k_vs', 'k_fs'), ('k_blit_vs', 'k_blit_fs')):
+for vs, fs in (('k_vs', 'k_fs'), ('k_blit_vs', 'k_blit_fs'), ('k_blit_vs', 'k_grade_fs')):
     for name, vertex in ((vs, True), (fs, False)):
         jobs.append((name, vertex, cstr(name)))
 # the fragment program variants (k_fs_var with each combination's #defines, as prog_for makes them)

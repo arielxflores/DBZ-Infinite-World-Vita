@@ -1121,6 +1121,7 @@ static uint64_t bytes_hash(const uint8_t *p, uint32_t n) {
     hash_blocks(l, p, n / 32);
     return hash_end(l, p + (n & ~31u), n & 31u, n);
 }
+uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n) { return bytes_hash(p, n); }
 
 static uint32_t upload_gens(uint32_t dbp, uint32_t dbw, uint32_t bits, uint32_t ty, uint32_t th) {
     uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (ty * rowbytes) / 8192;
@@ -1502,6 +1503,39 @@ static void transfer_finish(void) {
         return;
     }
     uint64_t h = stage_hash_end();
+    {   /* a picture of the game's changed (upload_replace.c: its message pictures without the PS2's name) */
+        extern const uint8_t *upload_replacement(uint64_t hash, const uint8_t *src, uint32_t len, uint64_t *new_hash);
+        uint64_t nh;
+        const uint8_t *rep = upload_replacement(h, sStage, sStageLen, &nh);
+        if (rep) {
+            if (sStageDirect || (!sStageInPool && sStage != sStageBuf)) {   /* (the GIF packet's own bytes: not ours) */
+                if (sStageCap < sStageLen) {
+                    free(sStageBuf);
+                    sStageCap = sStageLen;
+                    sStageBuf = malloc(sStageCap);
+                }
+                sStage = sStageBuf;
+                sStageDirect = 0;
+            }
+            memcpy(sStage, rep, sStageLen);
+            h = nh;
+        }
+    }
+#ifndef PLATFORM_VITA
+    {   /* IW_UPLOAD_DUMP=dir (PC): each palette picture uploaded whole (4 or 8 bits, 4096 pixels or more), once per
+           content, as <hash>_<psm>_<w>x<h>_<dbp>.bin (finding the game's message pictures: tex_replace.c) */
+        static const char *dir = (const char *)-1;
+        if (dir == (const char *)-1) dir = getenv("IW_UPLOAD_DUMP");
+        if (dir && (dpsm == 0x13 || dpsm == 0x14) && gs.tw * gs.th >= 4096) {
+            char fn[512];
+            snprintf(fn, sizeof fn, "%s/%016llx_%02x_%ux%u_%04x.bin", dir, (unsigned long long)bytes_hash(sStage, sStageLen), dpsm,
+                     gs.tw, gs.th, dbp);
+            FILE *f = fopen(fn, "rb");
+            if (!f && (f = fopen(fn, "wb"))) fwrite(sStage, 1, sStageLen, f);
+            if (f) fclose(f);
+        }
+    }
+#endif
     {
         static int chk = -1;
         if (chk < 0) chk = getenv("IW_HASH_CHECK") != NULL;

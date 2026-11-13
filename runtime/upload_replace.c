@@ -1,0 +1,74 @@
+/* Pictures of the game's changed as they are uploaded to GS memory (gs_core.c's transfer_finish): the game's
+   messages are pictures, and its memory-card ones name the "memory card (PS2)" (the warning at start-up too), the
+   controller one the "DUALSHOCK(R)2": tools/replace/messages.py found where those words are in each picture and
+   wrote upload_replace_data.h (by the hash of the game's upload: rows, the columns to take out, how far to move
+   the line after to centre it again). Done here to the game's own bytes: its own lettering, closed up; nothing of
+   the game's is part of the port. IW_NO_REPLACE=1: the pictures as they were. */
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+
+typedef struct { int16_t y0, y1, x0, x1, shift; } RepCut;
+typedef struct { uint64_t hash; uint32_t len; uint16_t w, h; uint8_t bg; uint64_t new_hash; uint8_t ncuts; const RepCut *cuts; } Rep;
+#include "upload_replace_data.h"
+
+static inline int px_get(const uint8_t *b, uint32_t i) { return (b[i >> 1] >> ((i & 1) * 4)) & 15; }
+static inline void px_set(uint8_t *b, uint32_t i, int v) {
+    uint8_t *p = &b[i >> 1];
+    *p = (i & 1) ? (uint8_t)((*p & 0x0F) | (v << 4)) : (uint8_t)((*p & 0xF0) | v);
+}
+
+/* src: the upload's bytes (len). The changed picture (a buffer of ours, until the next call), or NULL. */
+const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash) {
+    static int off = -1;
+    if (off < 0) {
+        off = getenv("IW_NO_REPLACE") != NULL;
+        rt_log("pictures: %d of the game's messages without the PS2's name%s", (int)(sizeof k_rep / sizeof k_rep[0]) - 1,
+               off ? " (not: IW_NO_REPLACE)" : "");
+    }
+    if (off)
+        return NULL;
+    for (unsigned i = 0; k_rep[i].len; i++) {
+        const Rep *r = &k_rep[i];
+        if (r->hash != h || r->len != len || r->w > 1024)
+            continue;
+        static uint8_t *buf;
+        static uint32_t cap;
+        static uint8_t row[1024];
+        if (cap < len) {
+            free(buf);
+            buf = malloc(len);
+            cap = buf ? len : 0;
+        }
+        if (!buf)
+            return NULL;
+        memcpy(buf, src, len);
+        for (unsigned c = 0; c < r->ncuts; c++) {
+            const RepCut *k = &r->cuts[c];
+            int w = r->w;
+            for (int y = k->y0; y < k->y1 && y < r->h; y++) {
+                uint32_t base = (uint32_t)y * (uint32_t)w;
+                int n = 0;
+                for (int x = 0; x < w; x++)
+                    if (x < k->x0 || x >= k->x1)
+                        row[n++] = (uint8_t)px_get(buf, base + (uint32_t)x);
+                for (; n < w; n++)
+                    row[n] = r->bg;
+                for (int x = 0; x < w; x++) {
+                    int sx = x - k->shift;
+                    px_set(buf, base + (uint32_t)x, (sx >= 0 && sx < w) ? row[sx] : r->bg);
+                }
+            }
+        }
+        *new_hash = r->new_hash;
+#ifndef PLATFORM_VITA
+        if (getenv("IW_REPLACE_CHECK")) {   /* (PC: the same bytes as messages.py made) */
+            extern uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n);
+            uint64_t got = Gs_BytesHash(buf, len);
+            rt_log("pictures: %016llx changed: %s", (unsigned long long)h, got == r->new_hash ? "as made" : "DIFFERENT from messages.py's");
+        }
+#endif
+        return buf;
+    }
+    return NULL;
+}

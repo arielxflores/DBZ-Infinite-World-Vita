@@ -72,13 +72,35 @@ index 15e59ea..78192db 100644
  	default:
  		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
 diff --git a/source/gxm.c b/source/gxm.c
-index 7bcce62..0c2beec 100644
+index 7bcce62..4958bf5 100644
 --- a/source/gxm.c
 +++ b/source/gxm.c
-@@ -566,14 +566,233 @@ void start_shader_patcher(void) {
+@@ -566,14 +566,265 @@ void start_shader_patcher(void) {
  #endif
  }
  
++// (IW port) scenes counted, and with vglProfileScenes the GPU's time for each (the CPU waits for it at its end:
++// for a sample now and then, not for every frame)
++static GLboolean vgl_prof;
++static framebuffer *vgl_scene_fb;
++static int vgl_prof_n;
++static struct { GLuint fb; uint32_t us; } vgl_prof_log[128];
++uint32_t vgl_scene_count;
++void vglProfileScenes(GLboolean on) {
++	vgl_prof = on;
++	if (on)
++		vgl_prof_n = 0;
++}
++int vglProfileRead(GLuint *fbs, uint32_t *us, int max) {
++	int n = vgl_prof_n < max ? vgl_prof_n : max;
++	for (int i = 0; i < n; i++) {
++		fbs[i] = vgl_prof_log[i].fb;
++		us[i] = vgl_prof_log[i].us;
++	}
++	vgl_prof_n = 0;
++	return n;
++}
++
 +// (IW port) scenes counted, and with vglProfileScenes the GPU's time for each (the CPU waits for it at its end:
 +// for a sample now and then, not for every frame)
 +static GLboolean vgl_prof;
@@ -171,6 +193,16 @@ index 7bcce62..0c2beec 100644
  	// Ends current gxm scene
  	query_fence.value++;
  	sceGxmEndScene(gxm_context, NULL, &query_fence);
++	vgl_scene_count++;
++	if (vgl_prof) {
++		uint32_t t0 = sceKernelGetProcessTimeLow();
++		sceGxmFinish(gxm_context);
++		if (vgl_prof_n < 128) {
++			vgl_prof_log[vgl_prof_n].fb = (GLuint)vgl_scene_fb;
++			vgl_prof_log[vgl_prof_n].us = sceKernelGetProcessTimeLow() - t0;
++			vgl_prof_n++;
++		}
++	}
 +	vgl_scene_count++;
 +	if (vgl_prof) {
 +		uint32_t t0 = sceKernelGetProcessTimeLow();
@@ -309,7 +341,7 @@ index 7bcce62..0c2beec 100644
  void scene_reset(void) {
  	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
  		dirty_framebuffer = GL_FALSE;
-@@ -621,6 +840,10 @@ void scene_reset(void) {
+@@ -621,6 +872,11 @@ void scene_reset(void) {
  				gxm_sync_objects[gxm_back_buffer_index],
  				&gxm_color_surfaces[gxm_back_buffer_index],
  				&gxm_depth_stencil_surface);
@@ -317,10 +349,11 @@ index 7bcce62..0c2beec 100644
 +			vgl_scene_fb = NULL;
 +			vgl_scene_fb = NULL;
 +			vgl_scene_fb = NULL;
++			vgl_scene_fb = NULL;
  #ifdef LOG_ERRORS
  			if (r) {
  				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on display.\n", __FILE__, __LINE__, get_gxm_error_literal(r));
-@@ -637,7 +860,53 @@ void scene_reset(void) {
+@@ -637,7 +893,53 @@ void scene_reset(void) {
  				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
  				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
  				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
@@ -341,40 +374,40 @@ index 7bcce62..0c2beec 100644
 +			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
 +				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
 +				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
  			}
-+#endif
-+
-+#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
-+			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
-+				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-+				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
-+			}
-+#endif
-+
-+#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
-+			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
-+				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-+				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
-+			}
-+#endif
-+
-+#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
-+			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
-+				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-+				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
-+			}
-+#endif
-+
-+#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
-+			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
-+				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-+				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
-+			}
 +#endif
  
  			// If a rendertarget is not bound to the in use framebuffer, we get one for it
  			if (!active_write_fb->target) {
-@@ -670,9 +939,13 @@ void scene_reset(void) {
+@@ -670,9 +972,14 @@ void scene_reset(void) {
  #else
  			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
  #endif
@@ -386,10 +419,11 @@ index 7bcce62..0c2beec 100644
 +			vgl_scene_fb = active_write_fb;
 +			vgl_scene_fb = active_write_fb;
 +			vgl_scene_fb = active_write_fb;
++			vgl_scene_fb = active_write_fb;
  #ifdef LOG_ERRORS
  			if (r)
  				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on framebuffer 0x%08X.\n", __FILE__, __LINE__, get_gxm_error_literal(r), active_write_fb);
-@@ -992,6 +1265,58 @@ void glFlush(void) {
+@@ -992,6 +1299,58 @@ void glFlush(void) {
  	scene_reset();
  }
  

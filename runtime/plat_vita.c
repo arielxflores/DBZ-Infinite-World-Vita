@@ -478,10 +478,16 @@ void plat_init(void) {
         int ra = arm > 0 ? scePowerSetArmClockFrequency(arm) : 0;
         int rb = bus > 0 ? scePowerSetBusClockFrequency(bus) : 0;
         int rg = gpu > 0 ? scePowerSetGpuClockFrequency(gpu) : 0;
-        rt_log("Vita: clocks set (%08x %08x %08x): ARM %d MHz, bus %d MHz, GPU %d MHz", (unsigned)ra, (unsigned)rb,
-               (unsigned)rg, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
-        snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "Vita: clocks ARM %d MHz, bus %d MHz, GPU %d MHz\n",
-                 scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
+        /* the GPU's crossbar (its path to memory: textures, the frame buffers' loads and stores) at its highest
+           official clock too, 166 MHz (the system leaves it at 111) */
+        const char *x = getenv("IW_XBAR_MHZ");
+        int xbar = x ? atoi(x) : 166;
+        int rx = xbar > 0 ? scePowerSetGpuXbarClockFrequency(xbar) : 0;
+        rt_log("Vita: clocks set (%08x %08x %08x %08x): ARM %d MHz, bus %d MHz, GPU %d MHz, GPU crossbar %d MHz", (unsigned)ra, (unsigned)rb,
+               (unsigned)rg, (unsigned)rx, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(),
+               scePowerGetGpuXbarClockFrequency());
+        snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "Vita: clocks ARM %d MHz, bus %d MHz, GPU %d MHz, crossbar %d MHz\n",
+                 scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
     }
     {
         /* the memory system, measured once (the draw queue copies a few MB a frame): memcpy of 4 MB, 8 times */
