@@ -95,6 +95,30 @@ int main(int argc, char **argv) {
             rec_match();
             sRecDirty = 0;
             int k = sNatAt[pc & 0x7FF];
+            if (argc > 4 && !strcmp(argv[4], "check") && k >= 0 && gVu1Native[k].hfn) {
+                /* four at a time against one at a time: the same vertices, memory and registers */
+                static uint8_t out2[96 * 36 + 64];
+                static VuState s1, s2;
+                memset(out, 0, sizeof out); memset(out2, 0, sizeof out2);
+                g_vu_soa = 1;
+                uint32_t r1 = gVu1Native[k].hfn(out);
+                memcpy(&s1, &gVu1, sizeof gVu1);
+                memcpy(&gVu1, &recs1, sizeof gVu1);
+                g_vu_soa = 0;
+                uint32_t r2 = gVu1Native[k].hfn(out2);
+                memcpy(&s2, &gVu1, sizeof gVu1);
+                g_vu_soa = 1;
+                if (r1 != r2 || memcmp(out, out2, sizeof out) || memcmp(&s1, &s2, offsetof(VuState, micro))) {
+                    static int shown;
+                    if (shown++ < 10) {
+                        int at = 0;
+                        while (at < (int)sizeof out && out[at] == out2[at]) at++;
+                        printf("call %d: %016llx entry %u differs (r %u/%u, first byte %d)\n", i, (unsigned long long)gVu1Native[k].hash, gVu1Native[k].entry, r1, r2, at);
+                    }
+                }
+                if (r1) used++;
+                continue;
+            }
             if (k >= 0 && gVu1Native[k].hfn && gVu1Native[k].hfn(out))
                 used++;
         }

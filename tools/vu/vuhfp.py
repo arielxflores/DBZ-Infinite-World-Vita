@@ -14,6 +14,7 @@ same to the bit (positions are not rounded to 1/16 pixel, depth not to an intege
 Only batches whose XYZ register is FTOI4(position * (1 / position.w)) and whose ADC bits come from the clipping test
 alone are made this way; the rest keep their native loop.
 """
+import os
 import vusoa
 
 class HfpUnsup(Exception):
@@ -166,6 +167,54 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         stores = ['STQ(VUMEM(top + %d + 3 * %s), %s);' % (b, gn.vk(0), gn.ex(bA.slots[b][kv])) for b in others]
         lines = gn.lines + stores + ['hv_put(out + 36 * %s, %s, %s, %s, %s);' % (gn.vk(0), pos, st, rgba, fog)]
         bodies.append((kind, lines))
+    # the loop four periods at a time (tools/vu/vusoa.py), when it can be made
+    def soa_body():
+        if os.environ.get('VUSOA', '1') == '0':
+            return None
+        try:
+            tmp = [0]
+            ug = vn.Gen(N, 'k', -1, {}, set())
+            ug.regs, ug.consts = REGS, CONSTS
+            ug.ntmp = 10000
+            lines = []
+            for kind, kv, r in plan:
+                if kind != 'loop':
+                    continue
+                sg = vusoa.Soa(vn, N, P, front, r, kv, {}, set(), ug, tmp, {}, set())
+                parts, others = roles(vn, bA, slots, kv, kc)
+                pos = st = rgba = None
+                fog = 'SPLU(0u)'
+                for role, x in parts:
+                    if role == 'xyz':
+                        form, fg = x
+                        if form[0] == 'direct':
+                            v = sg.ex(form[1])
+                            pos = [v.comp(c) for c in range(4)]
+                        elif form[0] == 'scaled':
+                            xv, pv = sg.ex(form[1]), sg.ex(form[2])
+                            pos = ['(%s * %s)' % (xv.comp(c), pv.comp(3)) for c in range(3)] + [pv.comp(3)]
+                        else:
+                            xv = sg.ex(form[1])
+                            pos = [xv.comp(c) for c in range(3)] + ['SPL(1.0f)']
+                        if fg is not None:
+                            fog = sg.ex(fg).vec()
+                    elif role == 'rgba':
+                        v = sg.ex(x)
+                        rgba = [v.comp(c) for c in range(4)]
+                    else:
+                        v = sg.ex(x)
+                        st = [v.comp(c) for c in range(3)]
+                if st is None:
+                    st = ['SPL(0.0f)'] * 3
+                for b in others:
+                    v = sg.ex(bA.slots[b][kv])
+                    sg.store4(['(vb + 16u * (%d + 3 * %s))' % (b, sg.vidx(0, l)) for l in range(4)], v)
+                sg.lines.append('hv_put4(out + 36 * %s, %d, %s, %s, %s, %s);' % (sg.vidx(0, 0), 36 * P, ', '.join(pos), ', '.join(st), ', '.join(rgba), fog))
+                lines += sg.lines
+            return list(ug.lines), lines
+        except vusoa.SoaUnsup:
+            return None
+    soa = soa_body()
     # fixed stores (the GIF tag at the kick address and what follows the vertices) and the registers left
     gf = vn.Gen(N, 'n', -1, {}, set())
     gf.regs, gf.consts = REGS, CONSTS
@@ -226,8 +275,8 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         w('    ' + l)
     ends = ['%d + 3 * n' % b for b in slots] + ['%d + 3 * n' % (1 + 3)]
     ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
+    w('    uint32_t span = 0;')
     w('    {')
-    w('        uint32_t span = 0;')
     for e in ends:
         w('        if (%s > span) span = %s;' % (e, e))
     for c in sorted(CONSTS):
@@ -236,6 +285,9 @@ def emit_hfp(vn, h, entry, g, suffix=''):
         if not t:
             w('        if (((%du - top) & 0x3FFu) < span) return 0;' % c)
     w('    }')
+    if soa:
+        w('    uint8_t *const vb = gVu1.mem + 16u * top;')
+        w('    (void)vb;')
     for l in gt.lines:
         w('    ' + l)
     w('    if (!hv_tag_ok(%s, n, 0x%xu)) return 0;' % (tv, layout))
@@ -249,6 +301,14 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                 i += 1
             w('    {')
             w('    uint32_t k = %d;' % front)
+            if soa:
+                w('    {')
+                for l in soa[0]: w('    ' + l)
+                w('    if (g_vu_soa && top + span <= 1024u)')
+                w('    for (; k + %d <= n - %d; k += %d) {' % (4 * P, back, 4 * P))
+                for l in soa[1]: w('        ' + l)
+                w('    }')
+                w('    }')
             w('    for (; k + %d <= n - %d; k += %d) {' % (P, back, P))
             for b_ in body:
                 w('        {')
@@ -279,6 +339,28 @@ int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout);   /* gs_vu1.c */
 static inline v4sf hv_scaled(v4sf x, v4sf p) {
     v4sf w = BC(p, 3);
     return VSETU(x * w, 3, ((v4su)p)[3]);
+}
+/* four vertices (lane l: the one at o + l * stride) from their fields: x y z w, s t q, r g b a, the XYZ word's w */
+static inline __attribute__((always_inline)) void hv_put4(uint8_t *o, int stride, v4sf px, v4sf py, v4sf pz, v4sf pw,
+                                                           v4sf sx, v4sf sy, v4sf sz, v4sf cr, v4sf cg, v4sf cb,
+                                                           v4sf ca, v4su fogw) {
+    sz = SEL((v4su)(sz == SPL(0.0f)), SPL(1.0f), sz);
+    v4su col = ((v4su)cr & 0xFFu) | (((v4su)cg & 0xFFu) << 8) | (((v4su)cb & 0xFFu) << 16) | ((v4su)ca << 24);
+    v4su f = ((fogw >> 4) & 0xFFu) | (((fogw >> 15) & 1u) << 8);
+    v4sf cf = (v4sf)col;
+    soa_st4(o, o + stride, o + 2 * stride, o + 3 * stride, px, py, pz, pw);
+    soa_st4(o + 16, o + 16 + stride, o + 16 + 2 * stride, o + 16 + 3 * stride, sx, sy, sz, cf);
+#if defined(__ARM_NEON)
+    vst1q_lane_u32((uint32_t *)(o + 32), (uint32x4_t)f, 0);
+    vst1q_lane_u32((uint32_t *)(o + 32 + stride), (uint32x4_t)f, 1);
+    vst1q_lane_u32((uint32_t *)(o + 32 + 2 * stride), (uint32x4_t)f, 2);
+    vst1q_lane_u32((uint32_t *)(o + 32 + 3 * stride), (uint32x4_t)f, 3);
+#else
+    memcpy(o + 32, &f[0], 4);
+    memcpy(o + 32 + stride, &f[1], 4);
+    memcpy(o + 32 + 2 * stride, &f[2], 4);
+    memcpy(o + 32 + 3 * stride, &f[3], 4);
+#endif
 }
 static inline void hv_put(uint8_t *o, v4sf pos, v4sf st, v4sf rgba, uint32_t fogw) {
     uint32_t f = ((fogw >> 4) & 0xFFu) | ((fogw >> 15) & 1u) << 8;   /* fog; the ADC bit (no triangle drawn by this
