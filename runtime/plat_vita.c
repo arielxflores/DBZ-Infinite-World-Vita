@@ -184,7 +184,25 @@ void plat_cond_broadcast(PlatCond *c) {
         sceKernelSignalLwCondAll(&c->c);
 }
 
-uint64_t plat_time_us(void) { return sceKernelGetProcessTimeWide(); }
+/* The clock: the 32-bit read (0.28 us against 0.68 for the 64-bit one, the startup log), its upper half from a 64-bit
+   reading the vsync thread keeps at most a refresh old (the same clock: exact while that is within half of the 32-bit
+   range, 35 minutes) */
+static volatile uint64_t s_time_base;
+uint64_t plat_time_us(void) {
+    uint64_t base = __atomic_load_n(&s_time_base, __ATOMIC_RELAXED);
+    if (__builtin_expect(!base, 0)) {
+        base = sceKernelGetProcessTimeWide();
+        __atomic_store_n(&s_time_base, base, __ATOMIC_RELAXED);
+        return base;
+    }
+    uint32_t lo = sceKernelGetProcessTimeLow();
+    uint64_t t = (base & ~0xFFFFFFFFull) | lo;
+    if (t + 0x80000000ull < base)
+        t += 0x100000000ull;
+    else if (t > base + 0x80000000ull)
+        t -= 0x100000000ull;
+    return t;
+}
 
 /* the display's vertical blanks, as they happen (plat_time_us): the PS2's are kept in step with them (kernel.c),
    so that the game finishes a frame once per refresh, in time for it */
@@ -196,6 +214,7 @@ static void vsync_thread(void *arg) {
     for (;;) {
         sceDisplayWaitVblankStart();
         uint64_t t = sceKernelGetProcessTimeWide(), d = t - g_plat_vblank_us;
+        __atomic_store_n(&s_time_base, t, __ATOMIC_RELAXED);
         if (g_plat_vblank_us && d < 1000000) {
             if (d < s_vbl_min) s_vbl_min = (uint32_t)d;
             if (d > s_vbl_max) s_vbl_max = (uint32_t)d;

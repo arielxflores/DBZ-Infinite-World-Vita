@@ -122,9 +122,11 @@ int kernel_threads_report(char *buf, int n) {
 
 /* ------------------------------------------------------------------------------------------------ scheduling */
 
+static int s_thread_hi = 2;   /* (above the highest thread id given out: the game has a handful, the slots are 64 and
+                                  each a CPU's worth of memory, a cache miss each for the scheduler's look at them) */
 static int pick_next(void) {
     int best = 0;
-    for (int i = 1; i < MAX_THREADS; i++) {
+    for (int i = 1; i < s_thread_hi; i++) {
         GThread *t = &s_threads[i];
         if (t->status != TS_READY)
             continue;
@@ -1247,8 +1249,11 @@ static void exit_current_locked(void) {
 
 static int thread_alloc(void) {
     for (int i = 2; i < MAX_THREADS; i++)
-        if (s_threads[i].status == TS_FREE)
+        if (s_threads[i].status == TS_FREE) {
+            if (i + 1 > s_thread_hi)
+                s_thread_hi = i + 1;
             return i;
+        }
     return -1;
 }
 

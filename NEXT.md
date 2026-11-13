@@ -93,6 +93,11 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 
 ## What did not
 
+- Two draw threads, a picture each (the draw thread is the limit): host IW_VU_POISON=3 (VU data memory and VF poisoned
+  at each picture's end): the fast path's vertices never carry the poison, but 59% of the words the other programs'
+  XGKICKs send do (12.2 M of 20.8 M): GS setup packets left in VU memory by an earlier picture and kicked again. A
+  second VU1 would need those (when written, to both), not just its picture's data. Left.
+
 - The two players' animation update (0x2383a0, "[PLY] POST EXEC" calls it for each, ~1 ms each) on two threads, as
   Grarak's MH3 port runs guest code on a worker: host IW_PLY_CHECK=97 (both orders from one snapshot, compared):
   the two calls share scratch (a matrix block at 0x4ac0c0-0x4ac140, 0x49bf0c-0x49bf28, 0x49c298 the current

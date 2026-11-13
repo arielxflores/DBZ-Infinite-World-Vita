@@ -2272,6 +2272,23 @@ void GsVu1_FrameEnd(void) {
         for (int r = 1; r < 32; r++)
             memcpy(&vu.vf[r], pat, 16);
         memcpy(&vu.acc, pat, 16);
+        {   /* IW_VU_POISON_ALL=1: the integer registers and the VIF's too (would a picture drawn without the last one's
+               state come out the same: two draw threads, a picture each) */
+            static int all = -1;
+            if (all < 0) all = getenv("IW_VU_POISON_ALL") != NULL;
+            if (all) {
+                for (int r = 1; r < 16; r++)
+                    vu.vi[r] = (uint16_t)(0x2BAD + r);
+                memcpy(&vu.q, pat, 4);
+                memcpy(&vu.i, pat, 4);
+                memcpy(&vu.p, pat, 4);
+                memcpy(vu.row, pat, 16);
+                memcpy(vu.col, pat, 16);
+                vu.mask = 0x55555555u;
+                vu.cl = 3; vu.wl = 2;
+                vu.base = 0x155; vu.ofst = 0x0AA; vu.tops = 0x155; vu.itops = 0x0BAD & 0x3FF; vu.mode = 1;
+            }
+        }
         sPoisonFrame++;
     }
 #endif
