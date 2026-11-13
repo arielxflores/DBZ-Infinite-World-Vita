@@ -62,6 +62,10 @@ int rt_log_once(const char *key, const char *fmt, ...);
 uint64_t rt_now_us(void);
 void plat_sleep_us(uint32_t us);
 extern volatile uint32_t g_perf_pictures, g_perf_lists;
+extern volatile uint32_t g_ab_mask2;
+#ifdef IW_PC_DEBUG
+static int s_twice_off;   /* (PC: IW_TWICE's feature off for its first drawing, twice_check: through the A/B bits) */
+#endif
 extern volatile uint64_t g_perf_render_us;
 extern uint32_t gs_priv_read32(uint32_t a);
 extern uint32_t g_frame_count;
@@ -389,6 +393,7 @@ static void tex_patch_check(void) {
         gen = g;
     }
 }
+static int s_mip_hint;   /* (the state being looked up is a homogeneous (3D) draw's: its texture, if new, mipmapped) */
 static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
@@ -479,6 +484,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->slot = free_slot;
     o->w = tw;
     o->h = th;
+    o->hv = (uint8_t)(s_mip_hint && tw >= 16 && th >= 16);   /* (an upload's hv: mipmaps made for it, mip_3d) */
     o->x = tbp | (psm << 16);   /* (IW_GPU_AREA's log) */
     o->y = cbp;
     o->pixels = malloc((size_t)tw * th * 4);
@@ -696,6 +702,15 @@ static void state_for(int ctx, DState *d) {
             d->tex = texture_slot(tex0, gGs.texa);
             g_gs_where = GSW_STATE;
         }
+#ifdef IW_PC_DEBUG
+        if ((tex1 >> 2) & 7) {   /* (PC: mipmaps asked for: TEX1.MXL, MMIN, L, K) */
+            char key[48];
+            snprintf(key, sizeof key, "mip%llx/%llx", (unsigned long long)((tex1 >> 2) & 7), (unsigned long long)((tex1 >> 6) & 7));
+            rt_log_once(key, "GS: mipmaps asked for: TEX1 %llx (MXL %u MMAG %u MMIN %u L %u K %d), tex0 %llx, step %u",
+                        (unsigned long long)tex1, (unsigned)((tex1 >> 2) & 7), (unsigned)((tex1 >> 5) & 1), (unsigned)((tex1 >> 6) & 7),
+                        (unsigned)((tex1 >> 19) & 3), (int)(((int64_t)(tex1 << 20)) >> 52), (unsigned long long)tex0, g_task_steps);
+        }
+#endif
         d->tfx = (uint8_t)((tex0 >> 35) & 3);
         d->tcc = d->tex == TEX_MOVIE ? 0 : (uint8_t)((tex0 >> 34) & 1);   /* (the picture's alpha: the vertices') */
         d->linear = (uint8_t)(((tex1 >> 5) & 1) | ((tex1 >> 6) & 1));
@@ -713,6 +728,11 @@ static void state_for(int ctx, DState *d) {
                     (unsigned long long)(test & 0xFFFFF), (unsigned)((test >> 15) & 1), (unsigned)(frame & 0x1FF),
                     (unsigned)((frame >> 24) & 0x3F), (unsigned long long)tex0, (unsigned long long)alpha, g_task_steps);
     }
+#endif
+#ifdef IW_PC_DEBUG
+    if ((prim >> 7) & 1)   /* (PC: PRIM.AA1, the GS's edge antialiasing: not done) */
+        rt_log_once("aa1", "GS: AA1 (edge antialiasing) asked for: PRIM %llx, FRAME %llx, ALPHA %llx, step %u", (unsigned long long)prim,
+                    (unsigned long long)frame, (unsigned long long)alpha, g_task_steps);
 #endif
     if (test & 1) {   /* ATE */
         d->ate = 1;
@@ -1073,6 +1093,7 @@ static uint32_t s_vc_id[8], s_vc_ix[8], s_vc_op = ~0u, s_vc_list = ~0u, s_vc_n, 
 static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     uint8_t where = g_gs_where;
     g_gs_where = GSW_STATE;
+    s_mip_hint = want_indexed == 2;
     List *L = &s_lists[s_fill];
     DState d;
     int cx = ctx & 1;
@@ -1436,6 +1457,13 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
         float32x4_t o8 = vextq_f32(u3, f3, 1);
         vst1q_f32(o, r0); vst1q_f32(o + 4, u0); vst1q_f32(o + 8, o2); vst1q_f32(o + 12, o3); vst1q_f32(o + 16, o4);
         vst1q_f32(o + 20, o5); vst1q_f32(o + 24, o6); vst1q_f32(o + 28, o7); vst1q_f32(o + 32, o8);
+    }
+#else
+    for (; v + 4 <= n; v += 4) {   /* (the PC: four at a time too, so that the function has the Vita's shape: PGO) */
+        hv_vertex(data, HV_SOA | soff << 3, v, w); memcpy(&hv[v], w, 36);
+        hv_vertex(data, HV_SOA | soff << 3, v + 1, w); memcpy(&hv[v + 1], w, 36);
+        hv_vertex(data, HV_SOA | soff << 3, v + 2, w); memcpy(&hv[v + 2], w, 36);
+        hv_vertex(data, HV_SOA | soff << 3, v + 3, w); memcpy(&hv[v + 3], w, 36);
     }
 #endif
     for (; v < n; v++) {
@@ -1941,6 +1969,7 @@ static const char *k_fs_var =
     "uniform float u_aref;\n"
     "uniform float u_fix;\n"
     "uniform vec4 u_fog;\n"
+    "uniform highp vec2 u_tsz;\n"
     "#if HALF\n"
     "#define CV4 half4\n"
     "#define CV3 half3\n"
@@ -1953,10 +1982,18 @@ static const char *k_fs_var =
     "void main() {\n"
     "  CV4 col = CV4(v_col);\n"
     "#if TEX\n"
-    "#if BOX == 1\n"
+    "#if BOX == 1 && SHARP\n"
+    "  highp vec2 sp = v_tc.xy * u_tsz;\n"
+    "  highp vec2 sc = floor(sp + 0.5);\n"
+    "  highp vec2 sfw = max(abs(dFdx(sp)) + abs(dFdy(sp)), vec2(0.001, 0.001));\n"
+    "  highp vec2 sq = (sc + clamp((sp - sc) / sfw, -0.5, 0.5)) / u_tsz;\n"
+    "  CV4 tx = CV4(texture2D(u_tex, clamp(sq, v_box.xy, v_box.zw)));\n"
+    "#elif BOX == 1\n"
     "  CV4 tx = CV4(texture2D(u_tex, clamp(v_tc.xy, v_box.xy, v_box.zw)));\n"
     "#elif BOX == 3\n"
     "  CV4 tx = CV4(texture2D(u_tex, v_tc.xy));\n"
+    "#elif BOX == 2 && MIPB\n"
+    "  CV4 tx = CV4(texture2D(u_tex, v_tc.xy / v_tc.z, MIPBIAS));\n"
     "#elif BOX == 2\n"
     "  CV4 tx = CV4(texture2D(u_tex, v_tc.xy / v_tc.z));\n"
     "#else\n"
@@ -2262,11 +2299,12 @@ static void target_region(RTgt *t, int sy1) {
     if (!on || rows <= t->vrows)
         return;
     t->vrows = rows;
-#ifdef PLATFORM_VITA
     int ph = rsy((int)rows);
-    vglFramebufferValidRegion(t->fbo, t->pw, ph > t->ph ? t->ph : ph);
+    ph = ph > t->ph ? t->ph : ph;
+#ifdef PLATFORM_VITA
+    vglFramebufferValidRegion(t->fbo, t->pw, ph);
 #endif
-    rt_log("GPU: target %03x: scenes cover its first %u rows", t->fbp, rows);
+    rt_log("GPU: target %03x: scenes cover its first %u rows (%d)", t->fbp, rows, ph);
 }
 static uint32_t s_rframe;
 
@@ -2357,15 +2395,15 @@ static struct {
 
 /* the programs: the general one and the variants (made when first wanted; one that does not build is not tried
    again and the general one stands in), each with its uniforms' locations and the values last given them */
-enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, NU };
+enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, U_TSZ, NU };
 static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
-                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul"};
+                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul", "u_tsz"};
 typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
 /* PV_BOX1: every vertex of the draw has its box (2D, q 1: the coordinates clamped, not divided); PV_BOX2: none has
    (divided, not clamped); neither: some have (both, as the general one) */
 /* (both bits, PV_BOX3: q 1 everywhere and no box: the coordinates as they come, a read the GPU starts itself);
-   PV_FIX: the alpha a fixed value (ALPHA.C 2) */
-enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, PV_BOX1 = 64, PV_BOX2 = 128, PV_BOX3 = 192, PV_FIX = 256, PV_PREMUL = 512, NPV = 1024 };
+   PV_FIX: the alpha a fixed value (ALPHA.C 2); PV_SHARP: a 2D draw's nearest texels read sharp (sharp_2d) */
+enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, PV_BOX1 = 64, PV_BOX2 = 128, PV_BOX3 = 192, PV_FIX = 256, PV_PREMUL = 512, PV_SHARP = 1024, NPV = 2048 };
 static int s_fs_half = -1, s_fs_box = -1;   /* IW_FS_HALF=1: colours in half precision; IW_FS_BOX=0: no box variants */
 static Prog s_uber, s_var[NPV];
 static Prog *s_cur;
@@ -2384,6 +2422,21 @@ static void prog_setup(Prog *P, GLuint p) {
     memset(P->u, 0xFF, sizeof P->u);
     s_cur = NULL;
 }
+/* The 3D draws' textures read from mipmaps a level sharper than the GPU would pick (a LOD bias of -1, IW_MIP_BIAS):
+   the textures were made to be seen with no mipmaps, and with the GPU's own choice the far cliffs, mountains and
+   ground went soft next to the PS2's picture; a level sharper keeps their detail and still takes most of the
+   shimmer away. (No effect on textures without mipmaps.) */
+static float mip_bias(void) {
+    static float b = 1.0f;
+    if (b > 0.5f) b = getenv("IW_MIP_BIAS") ? (float)atof(getenv("IW_MIP_BIAS")) : -1.0f;
+    if (b > 0.0f) b = 0.0f;
+    return b;
+}
+#ifdef PLATFORM_VITA
+static const char k_deriv_ext[] = "";   /* (vitaGL's translator drops #extension and has dFdx / dFdy) */
+#else
+static const char k_deriv_ext[] = "#extension GL_OES_standard_derivatives : enable\n";
+#endif
 /* the program for a draw state: its variant, or the general one */
 static Prog *prog_for(int key) {
     static int uber = -1;
@@ -2411,14 +2464,17 @@ static Prog *prog_for(int key) {
         static char src[4096];
         uint64_t t0 = rt_now_us();
         int box = (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
-        snprintf(src, sizeof src, "#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n#define PREMUL %d\n%s",
+        snprintf(src, sizeof src, "%s#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n#define PREMUL %d\n#define SHARP %d\n#define MIPB %d\n#define MIPBIAS %.2f\n%s",
+                 key & PV_SHARP ? k_deriv_ext : "",
                  key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
-                 s_fs_half > 0, key & PV_FIX ? 1 : 0, key & PV_PREMUL ? 1 : 0, k_fs_var);
+                 s_fs_half > 0, key & PV_FIX ? 1 : 0, key & PV_PREMUL ? 1 : 0, key & PV_SHARP ? 1 : 0, mip_bias() != 0.0f, mip_bias(), k_fs_var);
         prog_setup(P, program(k_vs, src, 0));
-        rt_log("GPU: fragment program variant %03x (texture %d, function %d, alpha %d, fog %d, alpha test %d, box %d%s%s) %s in %u ms", key,
+        rt_log("GPU: fragment program variant %03x (texture %d, function %d, alpha %d, fog %d, alpha test %d, box %d%s%s%s) %s in %u ms", key,
                key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
-               key & PV_FIX ? ", fixed alpha" : key & PV_PREMUL ? ", colour times alpha" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
+               key & PV_FIX ? ", fixed alpha" : key & PV_PREMUL ? ", colour times alpha" : "", key & PV_SHARP ? ", sharp" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
                (unsigned)((rt_now_us() - t0) / 1000));
+        if (P->st <= 0 && (key & PV_SHARP))   /* (a sharp variant that does not build: the nearest one) */
+            return prog_for(key & ~PV_SHARP);
         if (P->st <= 0 && (key & (PV_BOX1 | PV_BOX2)))   /* (a box variant that does not build: the plain one) */
             return prog_for(key & ~(PV_BOX1 | PV_BOX2));
     }
@@ -2432,6 +2488,49 @@ static void use_prog(Prog *P) {
     }
 }
 static uint32_t s_slot_param[SLOTS];   /* texture parameters set on each slot's texture (0: unknown) */
+static uint16_t s_slot_wh[SLOTS][2];    /* (render thread: each slot's texture's size, as last uploaded) */
+static uint8_t s_slot_mip[SLOTS];       /* (render thread: its texture has mipmaps, mip_3d) */
+volatile uint32_t g_rt_mips;
+
+/* Mipmaps for the 3D draws' textures (build 167): the game asks for none (TEX1.MXL 0 everywhere), so the PS2 reads
+   the full picture at any distance; the ground's grass, the cliffs and the buildings far off or at a grazing angle
+   shimmered and crawled as the camera moved (the Vita draws at 1.9 x the PS2's width, but the textures are minified
+   all the same). A texture first decoded for a homogeneous (3D) draw, 16x16 or bigger, gets its mipmaps when it is
+   uploaded (vitaGL: the GPU's transfer engine halves it level by level), and the 3D draws that filter it bilinearly
+   and have no alpha test (leaves and fences, cut out by their alpha, would thin out in the distance) read it from
+   its nearest level (a level sharper than the GPU's choice: mip_bias), bilinearly; 2D draws of the same texture
+   still read its full picture. A minified texture read from its smaller levels is also kinder to the GPU's texture
+   cache (r152a's samples: the GPU busy 36-52 ms a fight picture). IW_MIP=0: none; 1: trilinear (two reads a
+   pixel); 2: the nearest level (the default). IW_AB=mip: not read from them by turns. */
+static float mip_bias(void);
+static int mip_3d(void) {
+    static int m = -1;
+    if (m < 0) {
+        m = getenv("IW_MIP") ? atoi(getenv("IW_MIP")) : 2;
+        rt_log("GPU: 3D textures %s, LOD bias %.2f", m == 0 ? "without mipmaps (IW_MIP=0)" : m == 2 ? "mipmapped, read from the nearest level (IW_MIP=1: trilinearly, 0: none)" : "mipmapped, read trilinearly (IW_MIP=1)", mip_bias());
+    }
+    return m;
+}
+
+/* Upscaled 2D read sharp (build 167): the game's 2D pictures with nearest texels (TEX1 MMAG/MMIN 0: its lettering,
+   the HUD) drawn 1.875 x 1.214 bigger (the squeezed HUD of the wide screen 1.4 x 1.214) took each texel 1 or 2
+   screen pixels by turns, unevenly: thin letters (the small black lettering) uneven and broken up. Read with the
+   texture's bilinear filter at coordinates that stay on a texel's centre except within one screen pixel of a texel's
+   edge (the texel coordinate's derivatives, dFdx / dFdy), every texel the same width on the screen, its edges a
+   pixel's blend: sharp, even. 2D draws whose vertices all have their box (letters, sprites under 16 pixels, 2D
+   triangles; the box keeps the filter inside the picture), from uploaded textures. IW_SHARP=0: nearest as before. */
+static int sharp_2d(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = !(getenv("IW_SHARP") && atoi(getenv("IW_SHARP")) == 0);
+        rt_log("GPU: 2D pictures with nearest texels %s", on ? "read sharp (IW_SHARP=0: nearest)" : "read nearest (IW_SHARP=0)");
+    }
+#ifdef IW_PC_DEBUG
+    if (s_twice_off == 4)
+        return 0;
+#endif
+    return on;
+}
 
 static void gc_reset(void) {
     memset(&G, 0xFF, sizeof G);   /* nothing known */
@@ -2519,13 +2618,21 @@ static void blend_factors(const DState *d, GLenum *peq, GLenum *psf, GLenum *pdf
    sf * Cs worked out by the shader (PV_PREMUL) when sf is the source's alpha. The fights' cel shading needs it: each
    body part is drawn white-ish (its texture modulated), then again with Cd - Cs * As from a ramp of skin, cloth...
    colours, DATE / DATM 0: the face's texture has alpha 0x80 only in the eyes, so the eyes stay white. Without it
-   they were skin coloured. Other blends (Cs * As + Cd * (1 - As): the shadows' DATM 1) keep it undone.
-   0: not done, 1: done, 2: done with the colour times alpha in the shader. IW_DATE=0: never. */
+   they were skin coloured.
+   The shadows (build 167): the stage's ground drawn again with the shadow map (target 150) projected on it,
+   Cs * As + Cd * (1 - As), TEST.DATE DATM 1 (TEST 5c00d): drawn only where the frame's alpha is 0x80 (the ground
+   writes it), and the shadow's own alpha (under 0x80) written where drawn, so that a pixel is darkened once however
+   many pieces of the ground cover it. Without the test, ground pieces over others (the ground under its paths and
+   patches) were darkened again. Two passes (date3 in the draw loop): the frame's alpha first made P * As (alpha
+   only, P = Ad or 1 - Ad as above), then the colour blended by it, Cs * Ad' + Cd * (1 - Ad'). The alpha left is P *
+   As, which is the GS's As where drawn and 0 where not (it was under 0x80 there: the same for later tests). Only when
+   the frame's alpha is written (FBMSK) and the pass has no AFAIL. IW_DATE=1: the shadows' test left undone.
+   0: not done, 1: done, 2: done with the colour times alpha in the shader, 3: two passes. IW_DATE=0: never. */
 static int date_mode(const DState *d) {
     if (!d->date)
         return 0;
     static int on = -1;
-    if (on < 0) on = !(getenv("IW_DATE") && atoi(getenv("IW_DATE")) == 0);
+    if (on < 0) on = getenv("IW_DATE") ? atoi(getenv("IW_DATE")) : 2;
     if (!on)
         return 0;
     if (!d->abe)
@@ -2534,6 +2641,9 @@ static int date_mode(const DState *d) {
         return 0;
     GLenum eq, sf, df;
     blend_factors(d, &eq, &sf, &df);
+    extern volatile uint32_t g_ab_mask2;
+    if (eq == GL_FUNC_ADD && sf == GL_SRC_ALPHA && df == GL_ONE_MINUS_SRC_ALPHA)   /* (IW_AB=date3: by turns not) */
+        return on >= 2 && !d->mask_a && !(d->ate && d->atst != 1 && d->afail != 0) && !(g_ab_mask2 & (1u << 20))  ? 3 : 0;
     if (!(df == GL_ONE || (df == GL_ZERO && eq == GL_FUNC_ADD)))
         return 0;
     if (sf == GL_ONE)
@@ -2541,6 +2651,14 @@ static int date_mode(const DState *d) {
     if (sf == GL_SRC_ALPHA)
         return 2;
     return 0;
+}
+
+static void gc_blendf(GLenum eq, GLenum eqa, GLenum sf, GLenum df, GLenum sa, GLenum da) {
+    if (G.beq != eq || G.beqa != eqa) { G.beq = eq; G.beqa = eqa; glBlendEquationSeparate(eq, eqa); }
+    if (G.bsf != sf || G.bdf != df || G.bsa != sa || G.bda != da) {
+        G.bsf = sf; G.bdf = df; G.bsa = sa; G.bda = da;
+        glBlendFuncSeparate(sf, df, sa, da);
+    }
 }
 
 /* the GS blend as GL blending (with the destination alpha test where date_mode does it), through the cache */
@@ -2556,23 +2674,21 @@ static void gc_blend(const DState *d) {
         blend_factors(d, &eq, &sf, &df);
     GLenum sa = d->bc == 2 && d->abe ? GL_ZERO : GL_ONE, da = d->bc == 2 && d->abe ? GL_ONE : GL_ZERO;   /* alpha: the source's, or kept with FIX */
     GLenum eqa = eq;
-    if (dm) {
+    if (dm == 3) {   /* (the colour pass: the alpha pass before it made the frame's alpha P * As) */
+        sf = GL_DST_ALPHA; df = GL_ONE_MINUS_DST_ALPHA; sa = GL_ZERO; da = GL_ONE; eqa = eq = GL_FUNC_ADD;
+    } else if (dm) {
         GLenum P = d->date == 1 ? GL_ONE_MINUS_DST_ALPHA : GL_DST_ALPHA, nP = d->date == 1 ? GL_DST_ALPHA : GL_ONE_MINUS_DST_ALPHA;
         sf = P;
         df = df == GL_ONE ? GL_ONE : nP;
         if (sa == GL_ONE) { sa = P; da = nP; }   /* (the alpha written where drawn, kept where not) */
         eqa = GL_FUNC_ADD;
     }
-    if (G.beq != eq || G.beqa != eqa) { G.beq = eq; G.beqa = eqa; glBlendEquationSeparate(eq, eqa); }
-    if (G.bsf != sf || G.bdf != df || G.bsa != sa || G.bda != da) {
-        G.bsf = sf; G.bdf = df; G.bsa = sa; G.bda = da;
-        glBlendFuncSeparate(sf, df, sa, da);
-    }
+    gc_blendf(eq, eqa, sf, df, sa, da);
 }
 
 /* the perf report's render line (render thread) */
 volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
-volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_nodepth, g_rt_deflicker;
+volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_nodepth, g_rt_deflicker, g_rt_date2;
 
 /* The game's last step for every picture: the frame copied to the displayed buffer in 64-pixel strips, each strip
    drawn twice: as it is, then blended at half strength one line lower (alpha 64, t a texel on): the PS2's
@@ -2605,6 +2721,76 @@ static int deflicker_pass(const List *L, uint32_t i) {
     }
     return dt > 0.0f && dt < 0.004f;   /* (a texel of a 512 or 1024 high texture: 0.002 or 0.001) */
 }
+/* A target's scene, planned as it begins (the draws into it until the next target, other ops skipped):
+   - none tests or writes depth (2D: the final copy, the start screen's layers): its depth neither loaded nor stored;
+   - the scene covers only the rows its draws' scissors reach, rounded up to 32 (vglFramebufferValidRegion: the tiles
+     below neither drawn, loaded nor stored, their memory as it was), this scene's, not the most any scene reached
+     (build 167: a fight's frame 448 rows, not the 480 the title screen once reached);
+   - its first draw that touches depth clears it (sprites over the whole region, depth written, ZTST ALWAYS, no
+     alpha test: a fight's first draw): the depth not loaded (960 x 544 x 4 bytes a fight picture), still stored.
+   IW_SCENE_PLAN=0: the region the most ever reached and depth loaded whenever used, as before. IW_DEPTH_KEEP=1:
+   depth always loaded and stored. */
+volatile uint32_t g_rt_nodepth_load;
+static void scene_plan(const List *L, uint32_t i, RTgt *t) {
+    static int plan = -1, zkeep = -1;
+    if (plan < 0) {
+        plan = !(getenv("IW_SCENE_PLAN") && atoi(getenv("IW_SCENE_PLAN")) == 0);
+        zkeep = getenv("IW_DEPTH_KEEP") != NULL;
+    }
+    uint32_t fbp = L->st[L->op[i].state].fbp, rows = 0, cover = 0;
+    int zuse = 0, zload = 1, first = 1;
+    for (uint32_t j = i; j < L->nop; j++) {
+        const Op *oj = &L->op[j];
+        if (oj->kind != OP_DRAW)
+            continue;
+        const DState *dj = &L->st[oj->state];
+        if (dj->fbp != fbp)
+            break;
+        uint32_t r = (uint32_t)dj->sy1 + 1;
+        if (r > rows) rows = r;
+        if (dj->ztst == 1 && dj->zmsk)
+            continue;
+        zuse = 1;
+        if (!first)
+            continue;
+        first = 0;
+        /* (a depth clear: sprites, depth written everywhere they cover) */
+        if (!oj->hv && !oj->indexed && oj->prim == (uint8_t)GL_TRIANGLES && oj->count && !(oj->count % 6) && dj->ztst == 1 && !dj->zmsk &&
+            !(dj->ate && dj->atst != 1) && !dj->date) {
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (uint32_t k = 0; k < oj->count; k++) {
+                const V *v = &L->v[oj->first + k];
+                if (v->x < x0) x0 = v->x; if (v->x > x1) x1 = v->x; if (v->y < y0) y0 = v->y; if (v->y > y1) y1 = v->y;
+            }
+            if (x0 <= 0.0f && x1 >= (float)t->w && y0 <= 0.0f && y1 > 0.0f && dj->sx0 == 0 && dj->sy0 == 0 && dj->sx1 + 1 >= t->w)
+                cover = (uint32_t)(y1 < (float)dj->sy1 + 1.0f ? y1 : (float)dj->sy1 + 1.0f);
+        }
+    }
+    rows = (rows + 31) & ~31u;
+    if (rows > TGT_H) rows = TGT_H;
+    if (plan && rows) {
+        if (cover >= rows) zload = 0;
+        if (t->vrows != rows) {
+            t->vrows = rows;
+            int ph = rsy((int)rows);
+            ph = ph > t->ph ? t->ph : ph;
+#ifdef PLATFORM_VITA
+            vglFramebufferValidRegion(t->fbo, t->pw, ph);
+#else
+            (void)ph;
+#endif
+        }
+    }
+    if (!zuse) g_rt_nodepth++;
+    else if (!zload) g_rt_nodepth_load++;
+    int dl = (zuse && zload) || zkeep, ds = zuse || zkeep;
+#ifdef PLATFORM_VITA
+    vglFramebufferDepthMode(t->fbo, dl, ds);
+#else
+    (void)dl; (void)ds;
+#endif
+}
+
 static void vertex_format(int hv) {
     if (hv) {
         glBindBuffer(GL_ARRAY_BUFFER, s_arena && hv == 1 ? s_arenabo : s_hvbo);
@@ -2626,7 +2812,11 @@ static void vertex_format(int hv) {
 /* The GPU's time, scene by scene, for one list now and then (IW_GPU_PROF lists apart, 600 by default; 0 none):
    vitagl-iw.patch's vglProfileScenes waits for the GPU at the end of each scene of that list and its picture's
    showing. IW_GPU_PROF_OPS (lists apart, a multiple of IW_GPU_PROF; none by default): a list of at most 80 draws drawn a scene per draw,
-   each draw's time logged with what it is (the scenes' own loads and stores included: compare them). */
+   each draw's time logged with what it is (the scenes' own loads and stores included: compare them).
+   IW_GPU_PROF_CHUNKS=n (build 167; none by default): a profiled list of more draws cut into about n scenes of
+   equal draws, each logged with what its draws are (3D / blended / alpha-tested / textured from a target, their
+   vertices): where in a fight's picture the GPU's time goes (each cut adds a store and a load of the target: the
+   smallest chunk's time is about that). */
 #ifdef PLATFORM_VITA
 void vglProfileScenes(GLboolean on);
 int vglProfileRead(GLuint *fbs, uint32_t *us, int max);
@@ -2636,6 +2826,10 @@ static GLuint s_shown_fbo_id(void);
 static int s_prof_on, s_prof_ops;
 static uint32_t s_prof_list;
 static int s_prof_op_at[128], s_prof_nops;
+static const List *s_prof_L;
+static uint32_t s_prof_chunk, s_prof_cdraws, s_prof_cfirst, s_prof_lastfbp;
+static struct { uint32_t first, last, draws, hv, blend, ate, tgt, verts; } s_prof_c[64];
+static int s_prof_nc;
 static void prof_presented(void);
 static void prof_list_begin(const List *L) {
 #ifdef PLATFORM_VITA
@@ -2653,6 +2847,17 @@ static void prof_list_begin(const List *L) {
         draws += L->op[i].kind == OP_DRAW;
     s_prof_ops = ops_every > 0 && (s_rframe + 1) % (unsigned)ops_every == 0 && draws <= 80;
     s_prof_nops = 0;
+    {
+        static int chunks = -1;
+        if (chunks < 0) chunks = getenv("IW_GPU_PROF_CHUNKS") ? atoi(getenv("IW_GPU_PROF_CHUNKS")) : 0;
+        if (chunks > 60) chunks = 60;
+        s_prof_chunk = chunks > 1 && draws > 80 ? (draws + (uint32_t)chunks - 1) / (uint32_t)chunks : 0;
+        s_prof_cdraws = 0;
+        s_prof_nc = 0;
+        s_prof_cfirst = 0;
+        memset(s_prof_c, 0, sizeof s_prof_c);
+        s_prof_L = L;
+    }
     s_prof_on = 1;
     s_prof_list = s_rframe + 1;
     vglProfileScenes(GL_TRUE);
@@ -2662,6 +2867,31 @@ static void prof_list_begin(const List *L) {
 }
 static void prof_op_done(uint32_t i) {
 #ifdef PLATFORM_VITA
+    if (s_prof_chunk && s_prof_on && s_rframe == s_prof_list && s_prof_nc < 64) {   /* (IW_GPU_PROF_CHUNKS) */
+        const Op *o = &s_prof_L->op[i];
+        const DState *d = &s_prof_L->st[o->state];
+        if (s_prof_c[s_prof_nc].draws && d->fbp != s_prof_lastfbp) {   /* (another target: its own scene, its own chunk) */
+            s_prof_nc++;
+            s_prof_cdraws = 0;
+            if (s_prof_nc >= 64)
+                return;
+        }
+        s_prof_lastfbp = d->fbp;
+        typeof(s_prof_c[0]) *c = &s_prof_c[s_prof_nc];
+        if (!c->draws) c->first = i;
+        c->last = i;
+        c->draws++;
+        c->hv += o->hv != 0;
+        c->blend += d->abe;
+        c->ate += d->ate && d->atst != 1;
+        c->tgt += d->tex <= -2 && d->tex != TEX_MOVIE;
+        c->verts += o->indexed ? o->icount : o->count;
+        if (++s_prof_cdraws % s_prof_chunk == 0) {
+            glFlush();
+            s_prof_nc++;
+        }
+        return;
+    }
     if (!s_prof_ops || !s_prof_on || s_rframe != s_prof_list)   /* (build 56: the flag outlived its list, a scene
                                                                     per draw for 240 lists: 1 picture a second) */
         return;
@@ -2683,6 +2913,7 @@ static void prof_presented(void) {
     s_prof_on = 0;
     int ops = s_prof_ops;
     s_prof_ops = 0;
+    if (s_prof_chunk && s_prof_nc < 64 && s_prof_c[s_prof_nc].draws) s_prof_nc++;   /* (the last, part of a chunk) */
     char line[600];
     int o = snprintf(line, sizeof line, "gpu: list %u, %d scenes:", s_prof_list, n);
     uint32_t total = 0;
@@ -2701,6 +2932,12 @@ static void prof_presented(void) {
             rt_log("gpu op: list %u op %d (target %s): %.2f ms", s_prof_list, s_prof_op_at[opk], what, us[k] / 1000.0);
             opk++;
         }
+        if (s_prof_chunk && opk < 64 && s_prof_c[opk].draws && fbs[k] != 0 && fbs[k] != s_shown_fbo_id()) {
+            typeof(s_prof_c[0]) *c = &s_prof_c[opk];
+            rt_log("gpu chunk: list %u ops %u-%u (target %s): %.2f ms, %u draws (%u 3D, %u blended, %u alpha-tested, %u from a target), %u vertices",
+                   s_prof_list, c->first, c->last, what, us[k] / 1000.0, c->draws, c->hv, c->blend, c->ate, c->tgt, c->verts);
+            opk++;
+        }
         if (o < (int)sizeof line - 40)
             o += snprintf(line + o, sizeof line - o, " %s %.2f", what, us[k] / 1000.0);
     }
@@ -2714,6 +2951,167 @@ static void prof_presented(void) {
    by nothing after it in the list (no blend by the destination's alpha on that target, no draw from it with the
    texture's alpha); no depth written. IW_NOOP_DRAWS=0: drawn. ---- */
 volatile uint32_t g_rt_noop;
+/* Shadow maps drawn first (build 167): a fight's picture is drawn into its frame (070) in three pieces, each of the
+   two players' shadow maps (target 150: a clear, then the player's silhouette) drawn in between and read by that
+   player's shadow on the ground right after. On the Vita each change of target ends a scene: the frame's colour and
+   depth (2.2 MB each at the screen's size) stored and loaded back twice a picture, its scenes 11-17 + 5-7 + 7-15 ms of
+   the GPU's 36-52 a picture in r152a's samples. Here a target's runs of draws that start with a clear of what they
+   draw (a draw covering their scissor, no blend, no alpha test, all channels and depth written when they use
+   depth) and read no target are drawn at the list's start, each but the last into a target of its own (a renamed
+   copy: fbp 0x10000 | fbp << 4 | k), and the draws that read the target between one run and the next read that
+   run's copy: the frame drawn in one scene, the same pixels. Not when another op (an upload, a copy) lies in between,
+   when something reads the target before its first run, or for the frame shown. IW_HOIST=0: not; IW_AB=hoist: not
+   by turns. */
+static int s_hoist = -1;
+volatile uint32_t g_rt_hoisted;
+static int hoist_clear_ok(const List *L, uint32_t a, uint32_t b) {   /* (op a clears what ops a..b-1 draw) */
+    const Op *o = &L->op[a];
+    const DState *d = &L->st[o->state];
+    if (o->hv || o->indexed || o->prim != (uint8_t)GL_TRIANGLES || !o->count || d->abe || d->date ||
+        (d->ate && d->atst != 1) || d->mask_r || d->mask_g || d->mask_b || d->mask_a || d->ztst == 0)
+        return 0;
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    for (uint32_t k = 0; k < o->count; k++) {
+        const V *v = &L->v[o->first + k];
+        if (v->x < x0) x0 = v->x; if (v->x > x1) x1 = v->x; if (v->y < y0) y0 = v->y; if (v->y > y1) y1 = v->y;
+    }
+    if (o->count % 6 || x0 > (float)d->sx0 || x1 < (float)d->sx1 + 1.0f || y0 > (float)d->sy0 || y1 < (float)d->sy1 + 1.0f)
+        return 0;
+    for (uint32_t i = a + 1; i < b; i++) {
+        const DState *e = &L->st[L->op[i].state];
+        if (e->sx0 < d->sx0 || e->sx1 > d->sx1 || e->sy0 < d->sy0 || e->sy1 > d->sy1)
+            return 0;
+        if (!(e->ztst == 1 && e->zmsk) && d->zmsk)   /* (depth used, the clear does not write it) */
+            return 0;
+    }
+    return 1;
+}
+static uint32_t hoist_state(List *L, uint32_t si, uint32_t fbp, int tex) {
+    GROW(L->st, L->nst, L->cap_st, DState);
+    DState *n = &L->st[L->nst];
+    *n = L->st[si];
+    if (fbp != ~0u) n->fbp = fbp;
+    if (tex != 0) n->tex = tex;
+    return L->nst++;
+}
+static int hoist_segments(List *L, int apply) {
+    extern volatile uint32_t g_ab_mask2;
+    if (s_hoist < 0) {
+        s_hoist = !(getenv("IW_HOIST") && atoi(getenv("IW_HOIST")) == 0);
+        rt_log("GPU: shadow maps and other cleared targets drawn at a list's start %s", s_hoist ? "(IW_HOIST=0: where the game draws them)" : "off (IW_HOIST=0)");
+    }
+    if (!s_hoist || (g_ab_mask2 & (1u << 21)) || L->nop < 8)
+        return 0;
+    enum { MAXR = 64 };
+    uint32_t rs[MAXR], re[MAXR], rf[MAXR], nr = 0, first_draw = ~0u, cnt_main = 0, main_fbp = ~0u;
+    /* runs of draws by target; another op after the first draw: not this list */
+    for (uint32_t i = 0; i < L->nop;) {
+        if (L->op[i].kind != OP_DRAW) {
+            if (first_draw != ~0u)
+                return 0;
+            i++;
+            continue;
+        }
+        if (first_draw == ~0u) first_draw = i;
+        uint32_t f = L->st[L->op[i].state].fbp, j = i;
+        while (j < L->nop && L->op[j].kind == OP_DRAW && L->st[L->op[j].state].fbp == f) j++;
+        if (nr == MAXR)
+            return 0;
+        rs[nr] = i; re[nr] = j; rf[nr] = f; nr++;
+        i = j;
+    }
+    if (nr < 3)
+        return 0;
+    /* the frame: the target with the most draws */
+    for (uint32_t r = 0; r < nr; r++) {
+        uint32_t c = 0;
+        for (uint32_t q = 0; q < nr; q++)
+            if (rf[q] == rf[r]) c += re[q] - rs[q];
+        if (c > cnt_main) { cnt_main = c; main_fbp = rf[r]; }
+    }
+    uint8_t take[MAXR] = {0};
+    int any = 0;
+    for (uint32_t r = 0; r < nr; r++) {
+        uint32_t T = rf[r];
+        if (T == main_fbp || (L->has_display && T == L->disp_fbp) || T >= 0x200 || take[r])
+            continue;
+        /* every run of T a cleared one that reads no target; nothing reads T before its first run */
+        int ok = 1, nt = 0;
+        for (uint32_t q = 0; q < nr && ok; q++) {
+            if (rf[q] == T) {
+                nt++;
+                if (!hoist_clear_ok(L, rs[q], re[q]))
+                    ok = 0;
+                for (uint32_t i = rs[q]; i < re[q] && ok; i++)
+                    if (L->st[L->op[i].state].tex <= -2)
+                        ok = 0;
+            } else if (!nt) {
+                for (uint32_t i = rs[q]; i < re[q] && ok; i++)
+                    if (L->st[L->op[i].state].tex == -2 - (int)T)
+                        ok = 0;
+            }
+        }
+        if (!ok || (nt == 1 && r == 0))
+            continue;
+        for (uint32_t q = 0; q < nr; q++)
+            if (rf[q] == T) take[q] = 1;
+        any = 1;
+    }
+    if (!any || !apply)
+        return any;
+    /* the renamed copies: each taken run but the last of its target draws into its own; the reads between it and the
+       next run of that target read it */
+    uint32_t ost = L->nst;
+    for (uint32_t r = 0; r < nr; r++) {
+        if (!take[r])
+            continue;
+        uint32_t T = rf[r], next = nr, k = 0;
+        for (uint32_t q = r + 1; q < nr; q++)
+            if (rf[q] == T) { next = q; break; }
+        if (next == nr)
+            continue;   /* (the last: the target itself) */
+        for (uint32_t q = 0; q < r; q++)
+            if (rf[q] == T) k++;
+        uint32_t vf = 0x10000u | (T << 4) | (k & 15);
+        uint32_t memo_from[16], memo_to[16], nm = 0;
+        for (uint32_t i = rs[r]; i < re[r]; i++) {   /* (its draws into the copy) */
+            uint32_t si = L->op[i].state, m = 0;
+            for (; m < nm && memo_from[m] != si; m++) ;
+            if (m == nm) {
+                if (nm < 16) { memo_from[nm] = si; memo_to[nm] = hoist_state(L, si, vf, 0); nm++; }
+                else { L->op[i].state = hoist_state(L, si, vf, 0); continue; }
+            }
+            L->op[i].state = memo_to[m];
+        }
+        nm = 0;
+        for (uint32_t q = r + 1; q < next; q++)   /* (the reads of T before its next run: from the copy) */
+            for (uint32_t i = rs[q]; i < re[q]; i++) {
+                uint32_t si = L->op[i].state;
+                if (si >= ost || L->st[si].tex != -2 - (int)T)
+                    continue;
+                uint32_t m = 0;
+                for (; m < nm && memo_from[m] != si; m++) ;
+                if (m == nm) {
+                    if (nm < 16) { memo_from[nm] = si; memo_to[nm] = hoist_state(L, si, ~0u, -2 - (int)vf); nm++; }
+                    else { L->op[i].state = hoist_state(L, si, ~0u, -2 - (int)vf); continue; }
+                }
+                L->op[i].state = memo_to[m];
+            }
+    }
+    /* the order: what came before the first draw, the taken runs, the rest */
+    static Op *tmp;
+    static uint32_t tcap;
+    if (tcap < L->nop) { tcap = L->nop + 1024; tmp = realloc(tmp, sizeof(Op) * tcap); }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < first_draw; i++) tmp[n++] = L->op[i];
+    for (uint32_t r = 0; r < nr; r++)
+        if (take[r]) { for (uint32_t i = rs[r]; i < re[r]; i++) tmp[n++] = L->op[i]; g_rt_hoisted++; }
+    for (uint32_t r = 0; r < nr; r++)
+        if (!take[r]) for (uint32_t i = rs[r]; i < re[r]; i++) tmp[n++] = L->op[i];
+    memcpy(L->op, tmp, sizeof(Op) * n);
+    return 1;
+}
+
 static int noop_draw(const List *L, uint32_t i) {
     static int on = -1;
     if (on < 0)
@@ -2766,12 +3164,156 @@ static int noop_draw(const List *L, uint32_t i) {
     return 1;
 }
 
+#ifdef IW_PC_DEBUG
+/* IW_SEG_LOG=n (PC): every n-th list, its runs of draws by target (target, draws, what they read, the first draw's
+   area and blend / depth / masks), the other ops between */
+static void seg_log(const List *L) {
+        {
+            char buf[2048];
+            int bo = snprintf(buf, sizeof buf, "segs: list %u step %u, %u ops:", s_rframe, g_task_steps, L->nop);
+            uint32_t i = 0;
+            while (i < L->nop && bo < (int)sizeof buf - 200) {
+                const Op *o = &L->op[i];
+                if (o->kind != OP_DRAW) {
+                    bo += snprintf(buf + bo, sizeof buf - bo, " [%s %d]", o->kind == OP_UPLOAD ? "up" : o->kind == OP_FREE ? "free" : "copy", o->slot);
+                    i++;
+                    continue;
+                }
+                const DState *d = &L->st[o->state];
+                uint32_t j = i, n = 0, reads = 0;
+                int rd[4] = {-1, -1, -1, -1};
+                while (j < L->nop && L->op[j].kind == OP_DRAW && L->st[L->op[j].state].fbp == d->fbp) {
+                    const DState *dj = &L->st[L->op[j].state];
+                    if (dj->tex <= -2 && dj->tex != TEX_MOVIE) {
+                        int f = -2 - dj->tex, k = 0;
+                        for (; k < 4 && rd[k] != -1 && rd[k] != f; k++) ;
+                        if (k < 4) rd[k] = f;
+                        reads++;
+                    }
+                    j++; n++;
+                }
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+                if (!o->hv)
+                    for (uint32_t k = 0; k < o->count; k++) {
+                        const V *v = &L->v[o->first + k];
+                        if (v->x < x0) x0 = v->x; if (v->x > x1) x1 = v->x; if (v->y < y0) y0 = v->y; if (v->y > y1) y1 = v->y;
+                    }
+                bo += snprintf(buf + bo, sizeof buf - bo, " %03x x%u", d->fbp, n);
+                if (reads) {
+                    bo += snprintf(buf + bo, sizeof buf - bo, " r");
+                    for (int k = 0; k < 4 && rd[k] != -1; k++) bo += snprintf(buf + bo, sizeof buf - bo, "%s%03x", k ? "," : "", rd[k]);
+                }
+                if (!o->hv)
+                    bo += snprintf(buf + bo, sizeof buf - bo, " (%.0f-%.0f %.0f-%.0f sc %u-%u %u-%u t%d abe%u z%u/%u m%u%u%u%u)", x0, x1, y0, y1,
+                                   d->sx0, d->sx1, d->sy0, d->sy1, d->tex, d->abe, d->ztst, d->zmsk, d->mask_r, d->mask_g, d->mask_b, d->mask_a);
+                i = j;
+            }
+            rt_log("%s", buf);
+        }
+    }
+#endif
+#ifdef IW_PC_DEBUG
+/* IW_TWICE=n,what (PC): every n-th list that has no other op than draws (and, for hoist, one hoist_segments changes)
+   drawn twice, first with "what" off, then on (hoist, date3, mip, sharp), the frame and the shown target read back
+   after each and compared; IW_TWICE_DIR=dir: the first 12 pairs that differ (in under IW_TWICE_MAXPX pixels, 100000,
+   from list IW_TWICE_FROM on) written there (PAM, GL rows bottom up).
+   (Such a list clears what it draws, a fight's: the second drawing starts from the same.) */
+/* (s_twice_off: the feature IW_TWICE compares, off for its first drawing: 1 hoist, 2 date3, 3 mip, 4 sharp) */
+static void draw_list(List *L);
+static int twice_check(List *L) {
+    static int every = -1, what;
+    static unsigned seen, checked, differ, saved;
+    static const char *dir;
+    if (every < 0) {
+        char w[32] = "";
+        every = 0;
+        if (getenv("IW_TWICE")) sscanf(getenv("IW_TWICE"), "%d,%31s", &every, w);
+        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : 0;
+        if (!what) every = 0;
+        dir = getenv("IW_TWICE_DIR");
+    }
+    if (every <= 0 || (what == 1 && !hoist_segments(L, 0)))
+        return 0;
+    for (uint32_t i = 0; i < L->nop; i++)
+        if (L->op[i].kind != OP_DRAW)
+            return 0;
+    if (seen++ % (unsigned)every)
+        return 0;
+    uint32_t fbps[2] = {0x070, L->disp_fbp};
+    static uint8_t *px[2][2];
+    int w = rsx(512), h = rsy(448);
+    uint32_t ab0 = g_ab_mask2, bit = what == 1 ? 1u << 21 : what == 2 ? 1u << 20 : what == 3 ? 1u << 19 : 0;
+    for (int pass = 0; pass < 2; pass++) {
+        s_twice_off = pass == 0 ? what : 0;
+        g_ab_mask2 = pass == 0 ? ab0 | bit : ab0;
+        draw_list(L);
+        for (int k = 0; k < 2; k++) {
+            RTgt *t = rtarget(fbps[k], 0, 0);
+            if (!px[pass][k]) px[pass][k] = malloc((size_t)rsx(1024) * rsy(1024) * 4);
+            memset(px[pass][k], 0, (size_t)w * h * 4);
+            if (t) {
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+                glReadPixels(0, 0, w < t->pw ? w : t->pw, h < t->ph ? h : t->ph, GL_RGBA, GL_UNSIGNED_BYTE, px[pass][k]);
+            }
+        }
+    }
+    s_twice_off = 0;
+    checked++;
+    for (int k = 0; k < 2; k++) {
+        uint32_t nd = 0, maxd = 0, npx = 0;
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            int any = 0;
+            for (int c = 0; c < 3; c++) {   /* (colour only: the alpha the passes leave may differ on purpose) */
+                int d = abs((int)px[0][k][i * 4 + c] - (int)px[1][k][i * 4 + c]);
+                if (d) { nd++; any = 1; }
+                if ((uint32_t)d > maxd) maxd = (uint32_t)d;
+            }
+            npx += any;
+        }
+        if (npx && k == 0) { differ++; seg_log(L); }
+        rt_log("twice: list %u, target %03x: %u pixels differ (%u values, largest %u) with %s; %u checked, %u differing", s_rframe, fbps[k], npx, nd,
+               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : "sharp", checked, differ);
+        static int from = -1, maxpx;
+        if (from < 0) {
+            from = getenv("IW_TWICE_FROM") ? atoi(getenv("IW_TWICE_FROM")) : 0;
+            maxpx = getenv("IW_TWICE_MAXPX") ? atoi(getenv("IW_TWICE_MAXPX")) : 100000;
+        }
+        if (npx && k == 0 && dir && saved < 12 && (int)s_rframe >= from && (int)npx < maxpx) {
+            saved++;
+            for (int pass = 0; pass < 2; pass++) {
+                char fn[512];
+                snprintf(fn, sizeof fn, "%s/twice_%05u_%s.pam", dir, s_rframe, pass ? "on" : "off");
+                FILE *f = fopen(fn, "wb");
+                if (f) {
+                    fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", w, h);
+                    fwrite(px[pass][k], 4, (size_t)w * h, f);
+                    fclose(f);
+                }
+            }
+        }
+    }
+    return 1;
+}
+#endif
+
+#ifndef PLATFORM_VITA
+static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the arena's bookkeeping tested; GL has no buffer that reads our memory) */
+    if (!s_arena)
+        return;
+    glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
+    for (uint32_t i = 0; i < L->nop; i++)
+        if (L->op[i].kind == OP_DRAW && L->op[i].hv == 1 && L->op[i].count)
+            glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * sizeof(HV)), (GLsizeiptr)(L->op[i].count * sizeof(HV)),
+                            &s_arena[L->op[i].first]);
+}
+#endif
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
     s_area_in = area_every() > 0 && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi;   /* (the clock moves on while
                                                                                                          a long list is drawn) */
-#ifndef PLATFORM_VITA
+    hoist_segments(L, 1);
+#ifdef IW_PC_DEBUG   /* (PC debugging: not in the profile's build, so that draw_list has the Vita's shape) */
     {   /* IW_TGT_DUMP=fbp,step[,dir] (PC): that target's pixels as the lists before left them, once, at the first list
            from that logic step on (RGBA as a PAM; GL rows bottom up) */
         static int fbp = -2, at;
@@ -2839,6 +3381,14 @@ static void draw_list(List *L) {
             }
         }
     }
+#ifdef IW_PC_DEBUG
+    {
+        static int every = -1;
+        if (every < 0) every = getenv("IW_SEG_LOG") ? atoi(getenv("IW_SEG_LOG")) : 0;
+        if (every > 0 && s_rframe % (unsigned)every == 0)
+            seg_log(L);
+    }
+#endif
 #endif
     /* every vertex of the frame, once */
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
@@ -2852,13 +3402,7 @@ static void draw_list(List *L) {
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nhv * sizeof(HV)), L->hv, GL_STREAM_DRAW);
     }
 #ifndef PLATFORM_VITA
-    if (s_arena) {   /* (PC, IW_ARENA_HOST: the arena's bookkeeping tested; GL has no buffer that reads our memory) */
-        glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
-        for (uint32_t i = 0; i < L->nop; i++)
-            if (L->op[i].kind == OP_DRAW && L->op[i].hv == 1 && L->op[i].count)
-                glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * sizeof(HV)), (GLsizeiptr)(L->op[i].count * sizeof(HV)),
-                                &s_arena[L->op[i].first]);
-    }
+    arena_host_upload(L);
 #endif
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
@@ -2871,7 +3415,8 @@ static void draw_list(List *L) {
     RTgt *cur = NULL;
     uint32_t cur_state = ~0u;
     int cur_box = -1;
-    int ate_eff = 0, atst_eff = 0, two_pass = 0;
+    int ate_eff = 0, atst_eff = 0, two_pass = 0, date3 = 0, sharp = 0;
+    GLboolean d3m[4] = {0};   /* (date3: the colour pass's masks, RGB and depth) */
     for (uint32_t i = 0; i < L->nop; i++) {
         Op *o = &L->op[i];
         if (o->kind == OP_UPLOAD) {
@@ -2885,7 +3430,15 @@ static void draw_list(List *L) {
             }
             gc_tex((GLuint)s_slot_tex[o->slot]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
-#ifndef PLATFORM_VITA
+            s_slot_wh[o->slot][0] = (uint16_t)o->w;
+            s_slot_wh[o->slot][1] = (uint16_t)o->h;
+            s_slot_mip[o->slot] = 0;
+            if (o->hv && mip_3d()) {
+                glGenerateMipmap(GL_TEXTURE_2D);
+                s_slot_mip[o->slot] = 1;
+                g_rt_mips++;
+            }
+#ifdef IW_PC_DEBUG
             if (area_every() > 0 && s_area_vhi && s_area_in) {
                 uint32_t a0 = 0, hh = 2166136261u;
                 for (uint32_t k = 0; k < o->w * o->h; k++) { a0 += (o->pixels[k] >> 24) == 0; hh = (hh ^ o->pixels[k]) * 16777619u; }
@@ -2942,7 +3495,7 @@ static void draw_list(List *L) {
             continue;
         }
         const DState *d = &L->st[o->state];
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
         {   /* IW_SKIP_TEX=a,b,... (PC, finding what draws something): draws from those texture slots not drawn */
             static int skip[16], nskip = -1;
             if (nskip < 0) {
@@ -2982,6 +3535,8 @@ static void draw_list(List *L) {
         if (o->state != cur_state) {
             cur_state = o->state;
             RTgt *t = rtarget(d->fbp, d->fbw, 1);
+            if (t != cur)
+                scene_plan(L, i, t);
             target_region(t, d->sy1);
             if (t != cur) {
                 if (!cur || t->fbo != cur->fbo) {
@@ -2992,26 +3547,6 @@ static void draw_list(List *L) {
                 g_rt_switches++;
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
                 glViewport(0, 0, t->pw, t->ph);
-#ifdef PLATFORM_VITA
-                {   /* the draws to this target until the next one: none testing or writing depth (2D: the final copy,
-                       the start screen's layers), its depth neither loaded nor stored at the scene (960 x 583 x 4
-                       bytes each way) */
-                    int zuse = 0;
-                    for (uint32_t j = i; j < L->nop && !zuse; j++) {
-                        const Op *oj = &L->op[j];
-                        if (oj->kind != OP_DRAW)
-                            continue;
-                        const DState *dj = &L->st[oj->state];
-                        if (dj->fbp != d->fbp)
-                            break;
-                        zuse = !(dj->ztst == 1 && dj->zmsk);
-                    }
-                    static int zkeep = -1;
-                    if (zkeep < 0) zkeep = getenv("IW_DEPTH_KEEP") != NULL;
-                    vglFramebufferDepthMode(t->fbo, zuse || zkeep, zuse || zkeep);
-                    if (!zuse) g_rt_nodepth++;
-                }
-#endif
             }
             /* the fragment program for this state (the alpha test as worked out below: on unless it always passes,
                or never passes with AFAIL writing) */
@@ -3029,6 +3564,11 @@ static void draw_list(List *L) {
                     key |= PV_FIX;
                 if (date_mode(d) == 2)
                     key |= PV_PREMUL;
+                sharp = 0;
+                if ((key & PV_BOX3) == PV_BOX1 && d->tex >= 0 && !d->linear && sharp_2d() && prog_for(key | PV_SHARP) == &s_var[key | PV_SHARP]) {
+                    key |= PV_SHARP;
+                    sharp = 1;
+                }
                 use_prog(prog_for(key));
             }
             /* positions are in target pixels: -1..1 in the vertex shader */
@@ -3067,6 +3607,11 @@ static void draw_list(List *L) {
                         two_pass = d->afail;
                     }
                 }
+                date3 = !two_pass && date_mode(d) == 3;
+                if (date3) {
+                    d3m[0] = r; d3m[1] = g; d3m[2] = b; d3m[3] = z;
+                    a = GL_FALSE;
+                }
                 gc_masks(r, g, b, a, z);
             }
             if (d->tex == -1) {
@@ -3079,7 +3624,11 @@ static void draw_list(List *L) {
                 if (d->tex >= 0) {
                     tex = (GLuint)s_slot_tex[d->tex];
                     param = &s_slot_param[d->tex];
-                    want = 1u << 31 | d->linear | (uint32_t)d->wrap_s << 1 | (uint32_t)d->wrap_t << 3;
+                    want = 1u << 31 | (d->linear | sharp) | (uint32_t)d->wrap_s << 1 | (uint32_t)d->wrap_t << 3;
+                    if (o->hv && d->linear && !ate_eff && s_slot_mip[d->tex] && !(g_ab_mask2 & (1u << 19)))
+                        want |= 1u << 6;   /* (mip_3d: read from its mipmaps; IW_AB=mip: by turns not) */
+                    if (sharp)
+                        gc_u2(U_TSZ, (float)s_slot_wh[d->tex][0], (float)s_slot_wh[d->tex][1]);
                 } else if (d->tex == TEX_MOVIE) {
                     tex = movie_gl_texture();
                     if (!tex)
@@ -3115,8 +3664,9 @@ static void draw_list(List *L) {
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 } else if (!param || *param != want) {
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want & 64 ? (mip_3d() == 2 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR) :
+                                    want & 1 ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want & 1 ? GL_LINEAR : GL_NEAREST);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, d->tex >= 0 ? wrap_mode(d->wrap_s) : GL_CLAMP_TO_EDGE);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, d->tex >= 0 ? wrap_mode(d->wrap_t) : GL_CLAMP_TO_EDGE);
                     if (param) *param = want;
@@ -3149,6 +3699,14 @@ static void draw_list(List *L) {
         gc_cap(GL_CULL_FACE, &G.cull_on, o->hv && o->cull);
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
+        if (date3) {   /* (date_mode's two passes: the frame's alpha made P * As, then the colour blended by it) */
+            gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
+            gc_blendf(GL_FUNC_ADD, GL_FUNC_ADD, GL_ZERO, GL_ONE, d->date == 1 ? GL_ONE_MINUS_DST_ALPHA : GL_DST_ALPHA, GL_ZERO);
+            DRAW_OP();
+            g_rt_date2++;
+            gc_masks(d3m[0], d3m[1], d3m[2], GL_FALSE, d3m[3]);
+            gc_blend(d);
+        }
         DRAW_OP();
         prof_op_done(i);
         {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
@@ -3169,8 +3727,8 @@ static void draw_list(List *L) {
                     if (sv < s0) s0 = sv; if (sv > s1) s1 = sv; if (tv < t0) t0 = tv; if (tv > t1) t1 = tv;
                     if (v->a < a0) a0 = v->a; if (v->a > a1) a1 = v->a;
                 }
-                rt_log("area: list %u op %u: hv x %.1f-%.1f y %.1f-%.1f st %.3f-%.3f %.3f-%.3f alpha %u-%u mask %u%u%u%u fge %u linear %u",
-                       s_rframe, i, x0, x1, y0, y1, s0, s1, t0, t1, a0, a1, d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, d->linear);
+                rt_log("area: list %u op %u: hv x %.1f-%.1f y %.1f-%.1f st %.3f-%.3f %.3f-%.3f alpha %u-%u mask %u%u%u%u fge %u linear %u date %u",
+                       s_rframe, i, x0, x1, y0, y1, s0, s1, t0, t1, a0, a1, d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, d->linear, d->date);
             }
             if (every > 0 && s_rframe % (unsigned)every == 0 && !o->hv &&
                 (!vhi || s_area_in)) {
@@ -3193,10 +3751,10 @@ static void draw_list(List *L) {
                 }
                 rt_log("area: list %u op %u: z %.6f-%.6f, alpha up to %u", s_rframe, i, z0, z1, a1);
                 const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
-                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u linear %u wrap %u%u",
+                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u linear %u wrap %u%u date %u sharp %u",
                        s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe,
                        d->ba, d->bb, d->bc, d->bd, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->afail, d->ztst, d->zmsk,
-                       d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a, d->linear, d->wrap_s, d->wrap_t);
+                       d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a, d->linear, d->wrap_s, d->wrap_t, d->date, sharp);
                 if (getenv("IW_GPU_AREA_V"))
                     for (uint32_t k = 0; k < n && k < 96; k++) {
                         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
@@ -3529,6 +4087,7 @@ static void render_thread(void *arg) {
         }
         /* (textured: the 2D and the 3D ones; the one for draws with both, when one comes) */
         prog_for(common[i] | PV_BOX1);
+        if (sharp_2d() && !(common[i] & PV_FOG)) prog_for(common[i] | PV_BOX1 | PV_SHARP);
         prog_for(common[i] | PV_BOX2);
         prog_for(common[i] | PV_BOX3);
     }
@@ -3670,8 +4229,14 @@ static void render_thread(void *arg) {
             null_gpu = getenv("IW_GPU_NULL") != NULL || no_shaders;   /* host tests: the CPU side alone (nothing is drawn) */
         movie_render_begin();
         prof_list_begin(L);
-        if (!null_gpu)
+        if (!null_gpu) {
+#ifdef IW_PC_DEBUG
+            if (twice_check(L))
+                ;
+            else
+#endif
             draw_list(L);
+        }
         g_rt_draw_us += rt_now_us() - t0;
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
             uint32_t draws = 0, verts = 0, ups = 0;

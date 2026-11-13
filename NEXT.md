@@ -1,6 +1,73 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 166.
+Updated 2026-11-04, build 167.
+
+## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
+
+- The GPU is nearly as busy as the CPU in a fight: r152a's samples ("gpu: list" lines, IW_GPU_PROF) put a fight
+  picture at 36-52 ms of GPU time (070 11-17 + 5-7 + 7-15 ms, two shadow maps 2 ms each, the game's copy into 000
+  1.6, the screen 2.4) at ~20 drawn a second: 70-100% of the GPU. So the GPU's work counts now, not only the draw
+  thread's.
+- Shadow maps drawn first (gs_gles.c hoist_segments): each player's shadow map (target 150: a clear, the
+  silhouette) was drawn between pieces of the frame, so the frame took three scenes, its colour and depth (2.2 MB
+  each) stored and loaded back twice a picture. Now runs of draws into another target that start by clearing what
+  they draw and read no target go to the list's start, each but the last into a renamed copy (fbp 0x10000 | fbp <<
+  4 | k) that the draws reading it before the next run read instead: the frame in one scene (host IW_SEG_LOG:
+  "11500 x283, 150 x264, 070 x2122 r11500,150,000, 000 x16"). Not across other ops (uploads, copies), not when
+  something reads the target before its first run, never the frame shown. Host IW_TWICE=n,hoist (each n-th list
+  drawn in the game's order and then hoisted, both read back): 0 pixels different, except lists whose frame reads
+  the last picture (000: the after-images), where drawing twice is not a fair test. IW_HOIST=0 off, IW_AB=hoist by
+  turns; the render line counts "runs drawn first". The Vita's gpu lines should show 070 once a fight picture.
+- Scenes planned as they begin (scene_plan): a target's scene covers the rows its own draws' scissors reach (448 for
+  a fight's frame; before, the most any scene had reached: 480 once the title screen had drawn there), and when its
+  first draw that touches depth clears it (sprites over the whole region, depth written, ZTST ALWAYS: a fight's
+  first draw, and each shadow map's clear) the depth is not loaded at the scene (still stored): with the hoisting a
+  fight picture's 070, 150 and its copy load no depth. The render line counts "without its load" (host fight: 3.0
+  a list: the frame and the two shadow maps). IW_SCENE_PLAN=0: as before; IW_DEPTH_KEEP=1: always loaded and stored.
+- The profile's build now has the Vita's shape in more hot functions (scratchpad shape_cmp.sh file.c compiles both
+  and compares the PGO hashes): GsGpu_Packed and hv_from_soa have plain C twins of their NEON paths on the PC
+  (packed_vertex_neon, the four-at-a-time loop), draw_list's / dma_kick's / dma_to's / kernel_vblank's /
+  gs_dq_shadow_body's PC checks and logs are under IW_PC_DEBUG (the PC arena upload in a helper), prog_for's and
+  target_region's ?: out of their platform blocks. Still different: the NEON copies and hashes (qcopy, qcopy_pf,
+  bytes_equal, hash_blocks, qcopy_ahead), the Vita-only profiling and pacing, hfp_post (the VU worker, off).
+- The shadows' destination alpha test (date_mode 3, the draw loop's date3): the shadow is the ground drawn again
+  with the shadow map projected on it, Cs * As + Cd * (1 - As), TEST 5c00d (DATE, DATM 1, ATE GREATER 0): only
+  where the frame's alpha is 0x80 (the ground writes it), the shadow's own alpha (under 0x80) written where drawn,
+  so a pixel is darkened once however many ground pieces cover it. GL has no such test and the blend's destination
+  factor is neither 1 nor 0 (build 152's trick needs one): two passes, the alpha made P * As (alpha only; P = Ad,
+  or 1 - Ad for DATM 0), then the colour Cs * Ad' + Cd * (1 - Ad'). Host IW_TWICE=n,date3: in ~8% of a fight's
+  pictures a patch of shadow over two ground pieces was darkened twice (RGB 62,67,27 against 79,86,32 once); same
+  elsewhere. Costs 30-60 more small draws a picture (the alpha passes) over the shadowed ground: IW_AB=date3 on the
+  Vita says what it costs; IW_DATE=1: the shadows' test undone again.
+- Mipmaps for the 3D textures (mip_3d, mip_bias): the game asks for none (TEX1.MXL 0 throughout: host log "GS:
+  mipmaps asked for" never fired), so grass, cliffs and buildings far off shimmered. A texture first decoded for a
+  homogeneous draw, 16x16 or more, gets mipmaps at its upload (vitaGL glGenerateMipmap: the transfer engine), read
+  by 3D draws that filter bilinearly and have no alpha test (leaves and fences would thin out), from the nearest
+  level a level sharper than the GPU's pick (LOD bias -1 in the fragment program, texture2D's bias: with the GPU's
+  own pick the far mountains and cliffs went visibly soft next to the PS2's picture, host IW_TWICE=n,mip). Also
+  kinder to the GPU's texture cache. IW_MIP=0 none, 1 trilinear, 2 the nearest level (default); IW_MIP_BIAS;
+  IW_AB=mip by turns. The render line: "uploads (n mipmapped)".
+- Upscaled 2D with nearest texels read sharp (sharp_2d, fragment variant PV_SHARP): a texel 1 or 2 screen pixels by
+  turns at 1.875 x 1.214 is uneven; read with the bilinear filter at coordinates held on a texel's centre except
+  within a screen pixel of its edge (dFdx / dFdy, vitaGL's ddx / ddy). Only 2D draws whose vertices all have their
+  box, from uploaded textures, with TEX1 nearest: the host's logs show the game filters nearly all of its 2D
+  bilinearly (menus, HUD, lettering), so it touches few draws (the cel shading's ramps are 3D and nearest, left
+  alone). IW_SHARP=0: nearest. tools/cg/cgcheck.py also checks the box / half / sharp / bias / colour-times-alpha
+  variants now (all build under cgc).
+- PC tools: IW_TWICE=n,what (hoist / date3 / mip / sharp; IW_TWICE_DIR, IW_TWICE_FROM, IW_TWICE_MAXPX), IW_SEG_LOG=n.
+  PC logs, once each, of what the GPU's path does not model: DIMX / DTHE / COLCLAMP 0 / PABE / FBA 1
+  (gs_core.c gs_unmodelled), PRIM.AA1, TEX1 mipmaps: none fired from boot through the menus, character select,
+  stage select and fights.
+- PGO profile retaken on 167's sources (build/host-pgogen: the an85 sequence into the fight loop, 900 s, and
+  character select with the cursor going round, 420 s, merged: scratchpad pgorun.sh).
+- Queue for 167 (tools/vita/queue, iw-results/queue-ready): r167a 167c fight IW_AB=mip, r167b 167 (gcc) the same
+  (gcc against clang PGO), r167c character select IW_AB=mdec, r167d / r167e psp2prof on the draw / game thread
+  (0x2 / 0x4, never 0xF), r167f fight IW_AB=date3, r167g fight IW_AB=hoist (the fights with IW_GPU_PROF=120: a GPU
+  sample every 120 lists), r167h fight with IW_GPU_PROF=300 IW_GPU_PROF_CHUNKS=12 ("gpu chunk" lines: a profiled
+  picture cut into ~12 scenes, each with its time and what its draws are: where the GPU's time goes; each cut adds
+  a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
+  scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
+  ground (no shimmer, not soft), and everything listed below.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 

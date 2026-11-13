@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "pc_debug.h"
 
 /* IW_IPU_TRACE=n: the first n accesses to the IPU and its DMA channels, logged (movie debugging) */
 static int ipu_trace(void) {
@@ -144,7 +145,7 @@ static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
         uint32_t sadr = REG(s_dma_base[9] + D_SADR) & 0x3FF0, left = qwc * 16u;
         if (sadr == 0 && qwc == 0x400 && p >= g_ram && p + 0x4000 <= g_ram + IW_RAM_SIZE && spr_lazy_on()) {
             g_spr_lazy_src = (int)(p - g_ram);   /* (the whole of it: where its image is) */
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
             if (s_spr_check) memcpy(s_spr_shadow, p, 0x4000);
 #endif
             g_spr_skips++;
@@ -180,7 +181,7 @@ void dma_kick(int ch) {
     static unsigned n[10];   /* (by channel: one counter for all timed the same few kicks of a step's pattern) */
     int timed = ch >= 0 && ch < 10 ? (n[ch]++ & 7) == 0 : 0;
     uint64_t t0 = timed ? rt_now_us() : 0;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     {   /* (tests) the transfers of the decimation's undrawn steps (there should be none of the GS's) */
         extern int g_dec_active, g_dec_step_draw;
         static int logged;

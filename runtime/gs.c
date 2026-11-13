@@ -225,6 +225,8 @@ void gs_vblank(void) {
 /* the reference renderer: runtime/gsref, from the Tenkaichi 3 port */
 void GsRef_Gif(const uint8_t *p, uint32_t qwc);
 void GsRef_Vif1(const uint32_t *w, uint32_t count);
+int GsRef_Vif1Idle(void);
+extern volatile uint32_t g_ab_mask2;
 void GsRef_FrameEnd(void);
 int GsRef_On(void);
 static int s_ref;
@@ -691,7 +693,7 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
         }
     }
     if (kind == Q_VIF1REF) {
-        if (r->pad & 0x100)
+        if ((r->pad & 0x100) && ((r->tte[0] | r->tte[1]) || !GsRef_Vif1Idle()))
             GsRef_Vif1(r->tte, 2);
         GsRef_Vif1((const uint32_t *)p, r->bytes / 4);
     } else
@@ -744,8 +746,10 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
         if (mdump) {
             if (sg->type == MIX_DATA) {
                 const uint32_t *dw = (const uint32_t *)(q + MIXSEG_DATA_HDR);
-                fprintf(stderr, "MIX data %u bytes flags %x: %08x %08x %08x %08x\n", sg->bytes, sg->flags, dw[0], sg->bytes > 4 ? dw[1] : 0,
-                        sg->bytes > 8 ? dw[2] : 0, sg->bytes > 12 ? dw[3] : 0);
+                fprintf(stderr, "MIX data %u bytes flags %x:", sg->bytes, sg->flags);
+                for (uint32_t k = 0; k < sg->bytes / 4 && k < 12; k++) fprintf(stderr, " %08x", dw[k]);
+                if (sg->bytes / 4 > 12) fprintf(stderr, " ... last %08x %08x", dw[sg->bytes / 4 - 2], dw[sg->bytes / 4 - 1]);
+                fprintf(stderr, "\n");
             } else
                 fprintf(stderr, "MIX ref %u bytes off %08x flags %x tte %08x %08x\n", sg->bytes, sg->off, sg->flags, sg->tte[0], sg->tte[1]);
         }
@@ -754,6 +758,10 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
             la = mix_pf_step(la, end, base);
         if (sg->type == MIX_DATA) {
             q += MIXSEG_DATA_HDR;
+            if (sg->bytes == 8 && !sg->flags && !(((const uint32_t *)q)[0] | ((const uint32_t *)q)[1]) && GsRef_Vif1Idle()) {
+                q += 16;   /* (a tag without data whose codes are two NOPs, ~4 an object: nothing for the VIF to do) */
+                continue;
+            }
             if (sg->flags & 2)   /* (a tag's two VIF codes in the first quadword's upper half, its data after) */
                 GsRef_Vif1((const uint32_t *)(q + 8), (sg->bytes - 8) / 4);
             else
@@ -761,9 +769,9 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
             q += (sg->bytes + 15) & ~15u;
         } else {
             q += sizeof(MixSeg);
-            if (sg->flags & 1)
-                GsRef_Vif1(sg->tte, 2);
             const uint8_t *d = ((sg->flags & 4u) ? (const uint8_t *)g_ram : base) + sg->off;
+            if ((sg->flags & 1) && ((sg->tte[0] | sg->tte[1]) || !GsRef_Vif1Idle()))
+                GsRef_Vif1(sg->tte, 2);
             if (s_dma_check) {
                 int changed = dma_sum(d, sg->bytes) != sg->sum;
                 s_chk_bytes[3][changed] += sg->bytes;
@@ -1493,7 +1501,7 @@ int gs_dq_reached(uint32_t mark) {
    still to read up to the mark copied into the mirror, those references read there: 1; 0 (no mirror: wait) */
 void gs_dq_wait(uint32_t mark);
 /* (PC, IW_SH_HIST=1: the mirror's copies by megabyte of main memory, logged every 600 copies: what it protects) */
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
 static uint64_t s_sh_hist[32];
 static int s_sh_hist_on = -1;
 /* (and IW_SH_HIST=2: whether each copied reference's bytes are the same as the last time that place and length was
@@ -1575,7 +1583,7 @@ static int gs_dq_shadow_body(uint32_t mark) {
                     q += 16 + ((h->bytes + 15) & ~15u);
                     continue;
                 }
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
                 if (s_sh_img == 3 && r.bytes >= 4096) {
                     static unsigned nlog;
                     if (nlog++ < 40) {
@@ -1613,7 +1621,7 @@ static int gs_dq_shadow_body(uint32_t mark) {
                         m += sizeof(MixSeg);
                         continue;
                     }
-    #ifndef PLATFORM_VITA
+    #ifdef IW_PC_DEBUG
                     if (s_sh_img == 3 && sg->bytes >= 4096) {   /* (PC: what the image set holds near it) */
                         static unsigned nlog;
                         if (nlog++ < 40) {
@@ -1656,7 +1664,7 @@ static int gs_dq_shadow_body(uint32_t mark) {
     tr_ev('m', 0, copied >> 10);
     g_sh_bytes += copied;
     g_sh_count++;
-#ifndef PLATFORM_VITA
+#ifdef IW_PC_DEBUG
     if (s_sh_hist_on < 0) s_sh_hist_on = getenv("IW_SH_HIST") ? atoi(getenv("IW_SH_HIST")) : 0;
     if (s_sh_hist_on > 0 && g_sh_count % 600 == 0) {
         char b[700];

@@ -2121,6 +2121,19 @@ static void prim_update(void) {
     }
 }
 
+#ifdef IW_PC_DEBUG
+/* (PC: the registers the GPU's path does not model, once each when the game asks for something other than their
+   default: DIMX / DTHE dithering, COLCLAMP 0 (colours wrap), PABE, FBA 1) */
+static void __attribute__((noinline)) gs_unmodelled(uint32_t addr, uint64_t d) {
+    static const char *const nm[16] = {[4] = "DIMX", [5] = "DTHE", [6] = "COLCLAMP", [9] = "PABE", [10] = "FBA_1", [11] = "FBA_2"};
+    extern volatile uint32_t g_task_steps;
+    char key[32];
+    snprintf(key, sizeof key, "unmod%02x", addr);
+    rt_log_once(key, "GS: %s = %llx asked for (not done by the GPU's path), FRAME_1 %llx, step %u", nm[addr & 15] ? nm[addr & 15] : "?",
+                (unsigned long long)d, (unsigned long long)gs.frame[0], g_task_steps);
+}
+#endif
+
 static void reg_write(uint32_t addr, uint64_t d) {
     sStat[4]++;
     if (DUMPING && (addr == 0x4C || addr == 0x4D || addr == 0x18 || addr == 0x19 || addr == 0x40 || addr == 0x41 ||
@@ -2149,7 +2162,16 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x40: case 0x41: SETR(gs.scissor[addr - 0x40], d); break;
     case 0x42: case 0x43: SETR(gs.alpha[addr - 0x42], d); break;
     case 0x47: case 0x48: SETR(gs.test[addr - 0x47], d); break;
-    case 0x4A: case 0x4B: SETR(gs.fba[addr - 0x4A], d & 1); break;
+    case 0x4A: case 0x4B:
+#ifdef IW_PC_DEBUG
+        if (d & 1) gs_unmodelled(addr, d);
+#endif
+        SETR(gs.fba[addr - 0x4A], d & 1); break;
+#ifdef IW_PC_DEBUG
+    case 0x44: case 0x45: case 0x46: case 0x49:
+        if (addr == 0x46 ? (d & 1) == 0 : (d & 1) != 0) gs_unmodelled(addr, d);
+        break;
+#endif
     case 0x4C: case 0x4D: {
         extern volatile uint32_t g_frame_sets_all;
         g_frame_sets_all++;
@@ -2507,9 +2529,11 @@ static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, u
 }
 extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture skip) */
 int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n);
+static uint32_t s_vif_direct;   /* (vif_body) quadwords of GIF data still to come */
+static uint32_t s_vif_need;     /* (vif_body) words of data the command waiting for them needs */
+static uint8_t s_vif_wlgt;      /* (vif_body) the last STCYCL's WL above its CL: an unpack's words through GsVu1_UnpackWords */
 static void vif_body(const uint32_t *w, uint32_t count) {
-    static uint32_t direct;                    /* quadwords of GIF data still to come */
-    static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
+    static uint32_t pend, have, buf[2048];     /* a command waiting for `s_vif_need` words of data (s_vif_need) */
     static int part;                           /* its data unpacked piece by piece (GsVu1_UnpackPart), not collected */
     static uint32_t carry[4], carry_n;         /* (the words of a vector a piece ended in the middle of) */
     uint32_t i = 0;
@@ -2526,58 +2550,58 @@ static void vif_body(const uint32_t *w, uint32_t count) {
     while (i < count) {
         uint32_t code, cmd, num, imm;
 
-        if ((direct | need) == 0 && w[i] == 0) {
+        if ((s_vif_direct | s_vif_need) == 0 && w[i] == 0) {
             /* (a NOP: most DMA tags carry one of their two VIF codes as one, ~2.4 a batch in a fight; through the whole
                decode below they were ~6% of the draw thread's instructions, host callgrind) */
             i++;
             continue;
         }
-        if (direct != 0) {
-            uint32_t qwc = (count - i) / 4 < direct ? (count - i) / 4 : direct;
+        if (s_vif_direct != 0) {
+            uint32_t qwc = (count - i) / 4 < s_vif_direct ? (count - i) / 4 : s_vif_direct;
             if (qwc == 0) {
                 break; /* misaligned run: drop it */
             }
             sStat[2] += qwc;
             gs_stage_gif((const uint8_t *)&w[i], qwc);
             i += qwc * 4;
-            direct -= qwc;
+            s_vif_direct -= qwc;
             continue;
         }
-        if (need != 0 && have == 0 && count - i >= need && need <= 2048) {
+        if (s_vif_need != 0 && have == 0 && count - i >= s_vif_need && s_vif_need <= 2048) {
             /* The command's data is all here, which is the usual case: used where it lies. (Copying it to `buf`
                first was a fifth of all the copying of a frame; the vertex data is copied again by the unpack.) */
             const uint32_t *b = &w[i];
             uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
             extern volatile uint32_t g_ab_mask2;
-            if (s_vif_pf && !(g_ab_mask & 2) && need > 8 && !g_vu_skip_unpack) {
+            if (s_vif_pf && !(g_ab_mask & 2) && s_vif_need > 8 && !g_vu_skip_unpack) {
                 if (c == 0x4A && !(g_ab_mask2 & 32768u)) {
                     /* (a program piece: the upload pool has nearly all of them (r152a: 4780 of 5844 a second), and
                        GsVu1_Program then reads only the few words its key takes, not the 1-1.5 KB this read ahead
                        asked the memory for; IW_AB=vmpgpf: the whole piece asked for by turns) */
-                    __builtin_prefetch(&b[need / 3]);
-                    __builtin_prefetch(&b[need / 2]);
-                    __builtin_prefetch(&b[need - 1]);
+                    __builtin_prefetch(&b[s_vif_need / 3]);
+                    __builtin_prefetch(&b[s_vif_need / 2]);
+                    __builtin_prefetch(&b[s_vif_need - 1]);
                 } else
-                    vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
+                    vif_prefetch(w, i, count, s_vif_need * 4 < 1024 ? s_vif_need * 4 : 1024);
             }
             {   /* (the next command's line, past this one's data, asked for now: the loads of the commands were the
                    draw thread's longest waits (the host's perf: 57% of vif's own time on the instructions after the
                    load), the data's read-ahead reaching at most 1 KB in and the stream's 256 bytes past the command
                    before it; IW_AB=vifnext: not every other period) */
-                if (i + need < count && !(g_ab_mask2 & 4096u))
-                    __builtin_prefetch(&w[i + need]);
+                if (i + s_vif_need < count && !(g_ab_mask2 & 4096u))
+                    __builtin_prefetch(&w[i + s_vif_need]);
             }
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
-            else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, need); g_draw_where = DRW_PARSE; }
+            else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, s_vif_need); g_draw_where = DRW_PARSE; }
             else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_PARSE; }
-            i += need;
-            need = 0;
+            i += s_vif_need;
+            s_vif_need = 0;
             continue;
         }
-        if (need != 0) {
-            uint32_t n = count - i < need - have ? count - i : need - have;
+        if (s_vif_need != 0) {
+            uint32_t n = count - i < s_vif_need - have ? count - i : s_vif_need - have;
             if (have == 0) {   /* (the first piece: an UNPACK V4-32 is unpacked as it comes, a vector cut by the end of a
                                   piece carried over to the next) */
                 uint32_t c = (pend >> 24) & 0x7F;
@@ -2612,8 +2636,8 @@ static void vif_body(const uint32_t *w, uint32_t count) {
                 }
                 have += n;
                 i += n;
-                if (have == need)
-                    need = have = carry_n = 0;
+                if (have == s_vif_need)
+                    s_vif_need = have = carry_n = 0;
                 continue;
             }
             if (have + n <= 2048) {
@@ -2621,16 +2645,16 @@ static void vif_body(const uint32_t *w, uint32_t count) {
             }
             have += n;
             i += n;
-            if (have == need) {
+            if (have == s_vif_need) {
                 uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
-                if (need <= 2048) {
+                if (s_vif_need <= 2048) {
                     if (c == 0x20) { GsVu1_SetMask(buf[0]); }
                     else if (c == 0x30) { GsVu1_SetRow(buf); }
                     else if (c == 0x31) { GsVu1_SetCol(buf); }
-                    else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, buf, need); g_draw_where = DRW_PARSE; }
+                    else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, buf, s_vif_need); g_draw_where = DRW_PARSE; }
                     else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); g_draw_where = DRW_PARSE; }
                 }
-                need = have = 0;
+                s_vif_need = have = 0;
             }
             continue;
         }
@@ -2648,7 +2672,7 @@ static void vif_body(const uint32_t *w, uint32_t count) {
             fprintf(stderr, "  vif %02x num %3u imm %04x\n", cmd, num, imm);
         }
         switch (cmd) {
-        case 0x01: GsVu1_SetCycle(imm & 0xFF, (imm >> 8) & 0xFF); break;
+        case 0x01: GsVu1_SetCycle(imm & 0xFF, (imm >> 8) & 0xFF); s_vif_wlgt = ((imm >> 8) & 0xFF) > (imm & 0xFF); break;
         case 0x02: GsVu1_SetOffset(imm); break;
         case 0x03: GsVu1_SetBase(imm); break;
         case 0x04: GsVu1_SetItop(imm); break;
@@ -2659,20 +2683,21 @@ static void vif_body(const uint32_t *w, uint32_t count) {
         case 0x17:
             if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, i, count, vif_pf_ahead());
             g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_PARSE; break;
-        case 0x20: need = 1; break;
-        case 0x30: case 0x31: need = 4; break;
-        case 0x4A: need = (num ? num : 256) * 2; break;
+        case 0x20: s_vif_need = 1; break;
+        case 0x30: case 0x31: s_vif_need = 4; break;
+        case 0x4A: s_vif_need = (num ? num : 256) * 2; break;
         case 0x50: case 0x51:
-            direct = imm ? imm : 65536;
+            s_vif_direct = imm ? imm : 65536;
             {   /* (as above: the command after the GIF data) */
                 extern volatile uint32_t g_ab_mask2;
-                if (i + direct * 4 < count && !(g_ab_mask2 & 4096u))
-                    __builtin_prefetch(&w[i + direct * 4]);
+                if (i + s_vif_direct * 4 < count && !(g_ab_mask2 & 4096u))
+                    __builtin_prefetch(&w[i + s_vif_direct * 4]);
             }
             break;
         default:
             if (cmd >= 0x60) {
-                need = GsVu1_UnpackWords(cmd, num);
+                /* (V4-32, the usual one, without the call: four words a vector unless WL > CL) */
+                s_vif_need = cmd == 0x6C && !s_vif_wlgt ? (num ? num : 256) * 4u : GsVu1_UnpackWords(cmd, num);
             }
             break;
         }
@@ -3205,6 +3230,12 @@ void GsRef_Vif1(const uint32_t *w, uint32_t count) {
         return;
     vif(w, count);
 }
+/* (gs.c: the VIF waiting for no data, so that a DMA tag's two NOP codes may be passed over unseen: ~4 tags without
+   data an object of the effects' kind, each a call through vif before) */
+int GsRef_Vif1Idle(void) {
+    return (s_vif_direct | s_vif_need) == 0;
+}
+
 /* GIF data (PATH3 transfers, PATH2 through VIF1 DIRECT goes through vif()) */
 void GsRef_Gif(const uint8_t *p, uint32_t qwc) {
     if (!gs_on())
