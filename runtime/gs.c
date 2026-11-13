@@ -653,7 +653,7 @@ static volatile int s_wk_sleeping;
 static PlatMutex *s_wk_mx;
 static PlatCond *s_wk_cv;
 static int s_wk_on = -1;
-int g_vu_wk_mode = 1;   /* IW_VU_WORKER: 0 off, 1 on, 2 on and off by perf report period (the Vita's default for now) */
+int g_vu_wk_mode = 1;   /* IW_VU_WORKER: 0 off (the Vita's default), 1 on (the PC's), 2 on and off by perf report period */
 volatile int g_vu_wk_active = 1;
 volatile uint8_t g_vu_where;                    /* the worker: 1 at work (the profiler thread samples it) */
 volatile uint32_t g_wk_jobs;
@@ -700,7 +700,10 @@ static int wk_on(void) {
     if (s_wk_on < 0) {
         const char *e = getenv("IW_VU_WORKER");
 #ifdef PLATFORM_VITA
-        g_vu_wk_mode = e ? atoi(e) : 2;
+        /* (off: test 47 alternated it, and fights drew 12-15 pictures a second without it, 8-10 with it. Each
+           batch's split costs the draw thread more than the vertices it hands over (14 us a batch against 8.5),
+           and half the batches had to wake the worker, a system call each) */
+        g_vu_wk_mode = e ? atoi(e) : 0;
 #else
         g_vu_wk_mode = e ? atoi(e) : 1;
 #endif
