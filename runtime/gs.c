@@ -988,7 +988,9 @@ static void l2pf_thread(void *arg) {
     /* IW_L2PF_SEQ_KB: with nothing queued, the memory after the last reference read too (the game writes its packets
        one after another: the next transfer's are likely there, before it is kicked) */
     e = getenv("IW_L2PF_SEQ_KB");
-    uint32_t seq_lim = (e ? (uint32_t)atoi(e) : 0) << 10, seq_at = 0, seq_base = 0, seq_done = 0;
+    uint32_t seq_lim = (e ? (uint32_t)atoi(e) : 0) << 10, str_end = 0, pf_to = 0;
+    /* (the stream: the big references, a fight's skinned vertices the game writes one after another: their latest end,
+       and how far past it was read) */
     int idle = 0;
     for (;;) {
         if (s_cq_on || (g_ab_mask & 32)) {
@@ -1008,11 +1010,10 @@ static void l2pf_thread(void *arg) {
             g_l2pf_behind++;
         }
         uint32_t head = __atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE);
-        if (pos == head && seq_done < seq_lim && seq_at && seq_at + 4096 <= IW_RAM_SIZE && !(g_ab_mask & 128)) {
-            l2pf_touch(g_ram + seq_at, 4096);
+        if (pos == head && str_end && pf_to < str_end + seq_lim && pf_to + 4096 <= IW_RAM_SIZE && !(g_ab_mask & 128)) {
+            l2pf_touch(g_ram + pf_to, 4096);
             g_l2pf_seq_bytes += 4096;
-            seq_at += 4096;
-            seq_done += 4096;
+            pf_to += 4096;
             continue;
         }
         if (pos == head || out >= limit || eh - et >= L2PF_N) {
@@ -1046,15 +1047,15 @@ static void l2pf_thread(void *arg) {
             if (r.bytes <= (1u << 20) && r.off < IW_RAM_SIZE && r.off + r.bytes <= IW_RAM_SIZE) {
                 l2pf_touch(g_ram + r.off, r.bytes);
                 g_l2pf_bytes += r.bytes;
-                {   /* (inside what was read on already: as far past it as that went; else read on from its end) */
+                if (r.bytes >= 2048) {   /* (the stream goes on if it is within a megabyte of it; else a new one) */
                     uint32_t end = (r.off + r.bytes + 31) & ~31u;
-                    if (r.off >= seq_base && end <= seq_at)
-                        seq_done = seq_at - end;
-                    else {
-                        seq_base = r.off;
-                        seq_at = end;
-                        seq_done = 0;
-                    }
+                    if (str_end && r.off + (1u << 20) > str_end && r.off < str_end + (1u << 20)) {
+                        if (end > str_end)
+                            str_end = end;
+                    } else
+                        str_end = end;
+                    if (pf_to < str_end || pf_to > str_end + seq_lim + 4096)
+                        pf_to = str_end;
                 }
                 epos[eh % L2PF_N] = next;
                 ebytes[eh % L2PF_N] = r.bytes;

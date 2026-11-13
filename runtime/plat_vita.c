@@ -556,6 +556,16 @@ void plat_init(void) {
                      "Vita: memcpy %.0f MB/s, NEON copy %.0f MB/s, DMA copy %.0f MB/s, reading %.0f MB/s\n", 32.0 / ((double)(t1 - t0) / 1e6),
                      32.0 / ((double)(t4 - t3) / 1e6), 32.0 / ((double)(t5 - t4) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6 + 1e-9));
         }
+        {   /* the clock's own cost (the draw thread reads it for its timings) */
+            uint64_t c0 = sceKernelGetProcessTimeWide(), c1 = c0;
+            for (int k = 0; k < 10000; k++)
+                c1 = sceKernelGetProcessTimeWide();
+            SceUInt32 l0 = sceKernelGetProcessTimeLow(), l1 = l0;
+            for (int k = 0; k < 10000; k++)
+                l1 = sceKernelGetProcessTimeLow();
+            rt_log("Vita: the clock costs %.2f us a read (sceKernelGetProcessTimeWide), %.2f (Low)", (double)(c1 - c0) / 10000.0,
+                   (double)(l1 - l0) / 10000.0);
+        }
         free(a);
         free(b);
     }

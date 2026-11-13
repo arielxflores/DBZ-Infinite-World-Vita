@@ -631,6 +631,14 @@ static inline __attribute__((always_inline)) void soa_st4s_n(uint8_t *p, int str
     if (n > 1) STQ(p + stride, y);
     if (n > 2) STQ(p + 2 * stride, z);
 }
+/* the first min(n, 4) of the four: the whole groups and the last one through one body (VUSOA_UNIFIED) */
+static inline __attribute__((always_inline)) void soa_st4s_m(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w, uint32_t n) {
+    if (__builtin_expect(n >= 4, 1)) {
+        soa_st4s(p, stride, x, y, z, w);
+        return;
+    }
+    soa_st4s_n(p, stride, x, y, z, w, n);
+}
 #else
 static inline __attribute__((always_inline)) void soa_ld4(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
     v4sf a = LDQ(p0), b = LDQ(p1), c = LDQ(p2), d = LDQ(p3);
@@ -661,6 +669,13 @@ static inline __attribute__((always_inline)) void soa_st4s_n(uint8_t *p, int str
     STQ(p, __builtin_shuffle(t0, t2, (v4si){0, 1, 4, 5}));
     if (n > 1) STQ(p + stride, __builtin_shuffle(t0, t2, (v4si){2, 3, 6, 7}));
     if (n > 2) STQ(p + 2 * stride, __builtin_shuffle(t1, t3, (v4si){0, 1, 4, 5}));
+}
+static inline __attribute__((always_inline)) void soa_st4s_m(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w, uint32_t n) {
+    if (n >= 4) {
+        soa_st4s(p, stride, x, y, z, w);
+        return;
+    }
+    soa_st4s_n(p, stride, x, y, z, w, n);
 }
 #endif
 static inline v4su soa_ldu(const uint32_t *p) { v4su v; memcpy(&v, p, 16); return v; }

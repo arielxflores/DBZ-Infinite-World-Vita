@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
+uint64_t rt_now_us(void);
 #include "gs_internal.h"
 void rt_log(const char *fmt, ...);
 int rt_log_once(const char *key, const char *fmt, ...);
@@ -165,8 +167,11 @@ static void rec_match(void) {
             }
             if (sRecWords[i]) {
                 sRecIs[i] = bytes_equal(&vu.micro[start], sRecWords[i], end - start);
+                if (sRecIs[i])   /* (the equal ones read all of it; most differ in the first few words) */
+                    sCmpBytes[start >= sDirtyLo && end <= sDirtyHi ? 1 : 2] += end - start;
                 continue;
             }
+            sCmpBytes[3] += end - pos;
             for (; pos < end; pos += 4) {
                 uint32_t w;
                 memcpy(&w, &vu.micro[pos], 4);
@@ -375,6 +380,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     /* (the same words as micro memory has already, as the game sends its programs again and again: nothing to
        look up again) */
     sUploads++;
+    sCmpBytes[0] += count * 4;
     if ((addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4)) {
         sUploadsSame++;
     } else {
@@ -1301,7 +1307,34 @@ static int hfp_call(const VuNativeProg *np) {
         uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
         d = gs_stage_reserve(48 + (room > room4 ? room : room4));
         g_draw_where = DRW_HFP;
-        r = np->hfn(d + 48);
+        static int warm = -1;
+        if (warm < 0)
+            warm = getenv("IW_VU_WARM") ? atoi(getenv("IW_VU_WARM")) : 0;
+        static unsigned wtick;
+        if (warm > 0 && (++wtick % (unsigned)warm) == 0) {
+            /* IW_VU_WARM=n (a test): one batch in n run twice from the same state, each timed: as it comes (its code
+               and data as the caches have them) and again at once (both in the caches) */
+            static uint8_t sregs[offsetof(VuState, mem)], smem[0x4000], stail[sizeof(VuState) - offsetof(VuState, top)];
+            memcpy(sregs, &vu, sizeof sregs);
+            memcpy(smem, vu.mem, sizeof smem);
+            memcpy(stail, &vu.top, sizeof stail);
+            uint64_t t0 = rt_now_us();
+            r = np->hfn(d + 48);
+            uint64_t t1 = rt_now_us();
+            if (r) {
+                memcpy(&vu, sregs, sizeof sregs);
+                memcpy(vu.mem, smem, sizeof smem);
+                memcpy(&vu.top, stail, sizeof stail);
+                uint64_t t2 = rt_now_us();
+                r = np->hfn(d + 48);
+                uint64_t t3 = rt_now_us();
+                sWarmCold += t1 - t0;
+                sWarmWarm += t3 - t2;
+                sWarmN++;
+                sWarmVerts += n;
+            }
+        } else
+            r = np->hfn(d + 48);
         g_draw_where = DRW_VU;
         if (!r)
             return 0;   /* (the space reserved is not committed: the next reserve takes it again) */

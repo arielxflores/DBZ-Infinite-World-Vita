@@ -2227,7 +2227,14 @@ static void vif(const uint32_t *w, uint32_t count) {
     static uint32_t carry[4], carry_n;         /* (the words of a vector a piece ended in the middle of) */
     uint32_t i = 0;
     if (s_vif_pf < 0)
-        s_vif_pf = !(getenv("IW_VIF_PREFETCH") && atoi(getenv("IW_VIF_PREFETCH")) == 0);
+    {   /* (the Vita: off, the L2 prefetcher thread reads the data ahead instead: r75d drew 5% more with these off) */
+        const char *e = getenv("IW_VIF_PREFETCH");
+#ifdef PLATFORM_VITA
+        s_vif_pf = e ? atoi(e) != 0 : 0;
+#else
+        s_vif_pf = e ? atoi(e) != 0 : 1;
+#endif
+    }
 
     while (i < count) {
         uint32_t code, cmd, num, imm;

@@ -471,7 +471,28 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                     i += 1
                 w('    {')
                 w('    uint32_t k = %d;' % front)
-                if soa:
+                tailok = soa and soal and P == 1 and os.environ.get('VUSOA_TAIL', '1') != '0' and \
+                    not any(x in l for l in soa[1] for x in ('soa_stu(', 'soa_stf(', 'STQ(', 'memcpy(', 'soa_st4(', 'hv_put4('))
+                if soa and tailok and os.environ.get('VUSOA_UNIFIED', '1') != '0':
+                    # one body for the whole groups and the last one (fewer than four: its VU memory stores masked,
+                    # the lanes past the batch's end stored only into the vertex block's last group): the code a
+                    # batch runs, once each time, half as long (the instruction cache: some 50 batch functions a
+                    # picture, 2-4 KB each, against 32 KB)
+                    ext = 4 * max(vn.IS, vn.OS)
+                    w('    {')
+                    for l in soa[0]: w('    ' + l)
+                    w('    if (g_vu_soa && top + span + %du <= 1024u) {' % ext)
+                    w('    for (; k < n - %d; k += 4) {' % back)
+                    w('        const uint32_t rem_ = n - %d - k;' % back)
+                    for l in soa[1]:
+                        if l.startswith('soa_st4s(') and l.endswith(');'):
+                            l = 'soa_st4s_m(' + l[len('soa_st4s('):-2] + ', rem_);'
+                        w('        ' + l)
+                    w('    }')
+                    w('    k = n - %d;' % back)
+                    w('    }')
+                    w('    }')
+                elif soa:
                     w('    {')
                     for l in soa[0]: w('    ' + l)
                     w('    if (g_vu_soa && top + span <= 1024u)')
