@@ -63,6 +63,33 @@ static int role_mask(const char *name) {
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
 }
 
+/* the threads made here, for the CPU report (perf lines: each thread's share of its core, and the core) */
+static struct { SceUID id; char name[16]; SceKernelSysClock last; } s_thr[48];
+static int s_nthr;
+
+/* "cpu: game 97% (core 2) draw 64% (1) ...": run time of each thread since the last report, over wall_us */
+int plat_cpu_report(char *buf, int n, uint64_t wall_us) {
+    int k = snprintf(buf, n, "cpu:");
+    double core[4] = {0, 0, 0, 0};
+    for (int i = 0; i < s_nthr && k < n - 32; i++) {
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof info);
+        info.size = sizeof info;
+        if (sceKernelGetThreadInfo(s_thr[i].id, &info) < 0)
+            continue;
+        SceKernelSysClock d = info.runClocks - s_thr[i].last;
+        s_thr[i].last = info.runClocks;
+        double pct = wall_us ? 100.0 * (double)d / (double)wall_us : 0.0;
+        if (info.lastExecutedCpuId >= 0 && info.lastExecutedCpuId < 4)
+            core[info.lastExecutedCpuId] += pct;
+        if (pct >= 0.5)
+            k += snprintf(buf + k, n - k, " %s %.0f%% (%d)", s_thr[i].name, pct, info.lastExecutedCpuId);
+    }
+    if (k < n - 64)
+        k += snprintf(buf + k, n - k, " | cores %.0f%% %.0f%% %.0f%% %.0f%%", core[0], core[1], core[2], core[3]);
+    return k;
+}
+
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core) {
     PlatThread *t = calloc(1, sizeof *t);
     t->fn = fn;
@@ -74,6 +101,11 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);
+    if (s_nthr < 48) {
+        s_thr[s_nthr].id = t->id;
+        snprintf(s_thr[s_nthr].name, sizeof s_thr[s_nthr].name, "%s", name);
+        s_nthr++;
+    }
     sceKernelStartThread(t->id, sizeof t, &t);
     return t;
 }

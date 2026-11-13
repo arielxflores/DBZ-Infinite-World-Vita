@@ -416,6 +416,12 @@ static void perf_sample(void) {
            (gGpuTexDecodes - dec0) / s, (gGpuTexHits - hit0) / s, (gGpuTexById - id0) / s, (gGpuTexHashed - ha0) / s,
            (gGsUploadsSkipped + gGsUploadsWritten - us0 - uw0) / s, pics > 0 ? (double)(gGsUploadBytes - ub0) / 1024.0 / s / pics : 0.0,
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
+    {
+        int plat_cpu_report(char *buf, int n, uint64_t wall_us);
+        char cb[512];
+        if (plat_cpu_report(cb, sizeof cb, now - t0) > 0)
+            rt_log("%s", cb);
+    }
     de0 = gGsUploadsDeferred;
     ma0 = gGsUploadsMaterialized;
     ub0 = gGsUploadBytes;

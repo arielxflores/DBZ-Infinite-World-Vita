@@ -314,3 +314,6 @@ void plat_audio_output(const int16_t *frames) {
     else if (now - s_next_us > 200000)
         s_next_us = now;   /* far behind (a debugger stop): start again from now */
 }
+
+/* (the Vita's per-thread CPU report; nothing on the PC) */
+int plat_cpu_report(char *buf, int n, uint64_t wall_us) { (void)buf; (void)n; (void)wall_us; return 0; }
