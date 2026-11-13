@@ -53,5 +53,7 @@ $(VITA_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h
 .PHONY: host vita
 # the compiled VU1 programs: NEON for float vectors needs this on ARMv7 (NEON is not IEEE; neither is the VU)
 $(VITA_DIR)/$(GEN)/vu1_rec.o: VITA_CFLAGS += -funsafe-math-optimizations
+# the GS / GPU / VU code optimised on the PC too (it is what the host tests measure)
+$(HOST_DIR)/$(RT)/gsref/%.o $(HOST_DIR)/$(RT)/gpu/%.o $(HOST_DIR)/$(GEN)/vu1_rec.o: HOST_CFLAGS += -O2
 # header dependencies (written by -MMD)
 -include $(HOST_OBJS:.o=.d) $(VITA_OBJS:.o=.d)

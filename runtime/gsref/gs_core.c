@@ -716,12 +716,47 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick, uint32_t f) {
     v.q = gs.q;
     v.u = gs.uv & 0x3FFF; v.v = (gs.uv >> 16) & 0x3FFF;
     v.f = (uint8_t)f;
+    {
+        static uint32_t next_id;
+        v.id = ++next_id;
+    }
     if (gs.vcount < 3) {
         gs.vtx[gs.vcount++] = v;
     } else {
         gs.vtx[0] = gs.vtx[1]; gs.vtx[1] = gs.vtx[2]; gs.vtx[2] = v;
     }
     gs.strip++;
+    if (sGpu && sDrawFrom == 0 && !DUMPING) {
+        /* the GPU back end, nothing being debugged: straight to it */
+        static int plain = -1;
+        if (plain < 0) {
+            plain = getenv("BT3_GS_STOP") == NULL && getenv("BT3_GS_ZDUMP") == NULL;
+        }
+        if (plain) {
+            switch (type) {
+            case 0: if (kick) GsGpu_Draw(0, ctx, &v); gs.vcount = 0; return;
+            case 1: if (gs.vcount == 2) { if (kick) GsGpu_Draw(1, ctx, gs.vtx); gs.vcount = 0; } return;
+            case 2: if (gs.vcount == 2) { if (kick) GsGpu_Draw(1, ctx, gs.vtx); gs.vtx[0] = gs.vtx[1]; gs.vcount = 1; } return;
+            case 3: if (gs.vcount == 3) { if (kick) GsGpu_Draw(3, ctx, gs.vtx); gs.vcount = 0; } return;
+            case 4: if (gs.vcount == 3 && kick) GsGpu_Draw(3, ctx, gs.vtx); return;
+            case 5:
+                if (gs.vcount == 3) {
+                    if (kick) GsGpu_Draw(3, ctx, gs.vtx);
+                    gs.vtx[1] = gs.vtx[2];
+                    gs.vcount = 2;
+                }
+                return;
+            case 6:
+                if (gs.vcount == 2 && !(kick && ((gs.frame[ctx] >> 16) & 0x3F) == 1 && gGsPageGen[gs.frame[ctx] & 0x1FF] != 0)) {
+                    if (kick) GsGpu_Draw(6, ctx, gs.vtx);
+                    gs.vcount = 0;
+                    return;
+                }
+                break;   /* (a palette paint into GS memory: below) */
+            default: return;
+            }
+        }
+    }
     sf = target_get(gs.frame[ctx] & 0x1FF);
     {   /* BT3_GS_STOP=<n>: in the frame named by BT3_GS_FROM, draw only the first n primitives (to find what covers what) */
         static int stop = -1;
@@ -839,6 +874,7 @@ uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
 
 static void transfer_write(const uint8_t *p, uint32_t bytes);
 static void transfer_stage_begin(void);
+int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc);
 static uint8_t *sStage;
 static uint32_t sStageLen;
 static int sStaging;
@@ -1167,8 +1203,11 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
                 if (!id) { gGsIdFailX = x; gGsIdFailY = y; gGsIdFailBlk = blk; return 0; }
                 if (id != last) { f = (f ^ id) * 0x9E3779B97F4A7C15ull; last = id; }
             } else {
+                /* the block's place in the upload, not its address: the same picture uploaded elsewhere (the game
+                   moves its textures and palettes around from frame to frame) is the same blocks */
+                uint64_t id = mark + (uint64_t)((blk - bp) & 0x3FFF) * 0x9E3779B97F4A7C15ull;
                 block_owner(blk, seq);
-                sBlockId[blk] = mark;
+                sBlockId[blk] = id ? id : 1;
             }
         }
     if (fold) *fold = f;
@@ -1194,8 +1233,8 @@ static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, 
     }
     uint64_t id = 0;
     if (hash) {
-        id = (hash ^ ((uint64_t)dbp | (uint64_t)dbw << 14 | (uint64_t)dpsm << 20 | (uint64_t)x << 26 | (uint64_t)y << 37)) *
-             0xC2B2AE3D27D4EB4Full;
+        id = (hash ^ ((uint64_t)dbw << 14 | (uint64_t)dpsm << 20 | (uint64_t)x << 26 | (uint64_t)y << 37)) *
+             0xC2B2AE3D27D4EB4Full;   /* (not dbp: see rect_blocks) */
         id ^= ((uint64_t)w << 32 | h) * 0x165667B19E3779F9ull;
         if (!id) id = 1;
     }
@@ -1426,6 +1465,18 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
             reg = 0;
             if (loops != 0 && ((tag_lo >> 46) & 1) && ((tag_lo >> 58) & 3) == 0) {
                 reg_write(0, (tag_lo >> 47) & 0x7FF);
+            }
+            if (loops != 0 && ((tag_lo >> 58) & 3) == 0 && sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE) {
+                /* the vertices of the VU programs' packets: straight to the GPU back end, all of them at once */
+                uint32_t nr = (uint32_t)(tag_lo >> 60) & 15;
+                int used = GsGpu_Packed(q, loops, nr ? nr : 16, tag_hi, qwc);
+                if (used > 0) {
+                    sStat[5] += loops;
+                    q += 2 * (uint32_t)used;
+                    qwc -= (uint32_t)used;
+                    loops = 0;
+                    continue;
+                }
             }
             continue;
         }

@@ -11,6 +11,7 @@ typedef struct GsVertex {
     int u, v;         /* texel coordinates, 12.4, when PRIM.FST = 1 */
     uint8_t r, g, b, a;
     uint8_t f;        /* fog coefficient (XYZF2 / XYZF3, or the FOG register): 255 = no fog */
+    uint32_t id;      /* which vertex this is (counting on): the GPU back end shares a strip's vertices by it */
 } GsVertex;
 
 typedef struct GsState {

@@ -65,6 +65,8 @@ typedef struct Op {
     uint8_t prim;            /* GL_TRIANGLES / GL_LINES / GL_POINTS */
     uint32_t state;          /* index into states */
     uint32_t first, count;   /* vertices */
+    uint8_t indexed;         /* triangles through indices (shared vertices of strips): ifirst / icount */
+    uint32_t ifirst, icount;
     /* uploads: a texture slot gets new pixels; copies: pixels drawn into a render target */
     int slot;
     uint32_t w, h, x, y;
@@ -78,6 +80,8 @@ typedef struct List {
     uint32_t nst, cap_st;
     Op *op;
     uint32_t nop, cap_op;
+    uint32_t *ix;            /* indices of the indexed draws */
+    uint32_t nix, cap_ix;
     uint32_t disp_fbp, disp_fbw, disp_w, disp_h, disp_dbx, disp_dby;
     int has_display;
     int present;             /* show the display buffer after this list (it was drawn into) */
@@ -151,13 +155,16 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
     if (tw > 1024) tw = 1024;
     if (th > 1024) th = 1024;
-    uint64_t key = t0 & 0x07FFFFFFFFFFFFFFull & ~(3ull << 34);   /* without TCC / TFX (shader state) */
+    uint64_t mkey = t0 & 0x07FFFFFFFFFFFFFFull & ~(3ull << 34);   /* without TCC / TFX (shader state) */
+    /* the slot's key: the texture's shape and formats, not where it is (TBP, CBP, CSA, CLD): what it holds is told
+       by its identity, the same wherever the game put it this frame */
+    uint64_t key = t0 & ~0x3FFFull & ~(0x3FFFull << 37) & ~(0x1FFull << 56) & ~(3ull << 34);
     int bits = Gs_PsmBits(psm);
     uint64_t ktexa = (bits == 24 || bits == 16 || (bits <= 8 && ((t0 >> 51) & 15) != 0)) ? texa : 0;
     /* nothing written to GS memory since this TEX0 was last looked up: the same slot */
     static struct { uint64_t key, texa; unsigned upseq; int slot; } memo[256];
-    uint32_t mh = (uint32_t)((key ^ (key >> 29) ^ ktexa) * 0x9E3779B97F4A7C15ull >> 56);
-    if (memo[mh].upseq == gGsUploadSeq && memo[mh].key == key && memo[mh].texa == ktexa) {
+    uint32_t mh = (uint32_t)((mkey ^ (mkey >> 29) ^ ktexa) * 0x9E3779B97F4A7C15ull >> 56);
+    if (memo[mh].upseq == gGsUploadSeq && memo[mh].key == mkey && memo[mh].texa == ktexa) {
         Slot *s = &s_slots[memo[mh].slot];
         if (s->used && s->key_tex0 == key && s->key_texa == ktexa) {
             s->last_frame = s_frame;
@@ -186,6 +193,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
         ch = Gs_PagesHash(first, n);
         if (bits <= 8)
             ch = (ch ^ Gs_PagesHash(cbp / 32, 1)) * 1099511628211ull;
+        ch = (ch ^ ((uint64_t)tbp << 20 | cbp)) * 0x9E3779B97F4A7C15ull;   /* (pages read from this place) */
         ch |= 1;   /* (never equal to an identity: those are even) */
     }
     uint32_t h = (uint32_t)((key ^ (key >> 29) ^ ktexa ^ ch) * 0x9E3779B97F4A7C15ull >> 40) % SLOTS;
@@ -196,7 +204,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
         if (s->used && s->key_tex0 == key && s->key_texa == ktexa && s->chash == ch) {
             s->last_frame = s_frame;
             gGpuTexHits++;
-            memo[mh].key = key; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = i;
+            memo[mh].key = mkey; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = i;
             return i;
         }
         if (!s->used && free_slot < 0)
@@ -214,7 +222,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     s->w = tw;
     s->h = th;
     s->last_frame = s_frame;
-    memo[mh].key = key; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = free_slot;
+    memo[mh].key = mkey; memo[mh].texa = ktexa; memo[mh].upseq = gGsUploadSeq; memo[mh].slot = free_slot;
     List *L = &s_lists[s_fill];
     GROW(L->op, L->nop, L->cap_op, Op);
     Op *o = &L->op[L->nop++];
@@ -226,6 +234,12 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->pixels = malloc((size_t)tw * th * 4);
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
     gGpuTexDecodes++;
+    if (getenv("IW_TEX_DEBUG")) {
+        static unsigned shown;
+        if (shown++ % 50 == 0)
+            rt_log("GPU: decode #%u: tbp %04x tbw %u psm %02x %ux%u cbp %04x id %016llx (%s)", shown, tbp, tbw, psm, tw, th, cbp,
+                   (unsigned long long)ch, (ch & 1) ? "by memory" : "by upload");
+    }
     return free_slot;
 }
 
@@ -397,36 +411,59 @@ static void put(List *L, const GsVertex *g, const GsVertex *col, float tw, float
     (void)ti;
 }
 
-void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
-    if (!s_ready)
-        return;
+/* ---- the draw for a primitive: the state (only when something it reads changed), the op it goes into ---- */
+typedef struct DrawCtx {
+    Op *o;
+    float tw, th, zscale;
+    int fst, flat, ti;
+} DrawCtx;
+
+static DState s_cached[2];
+static unsigned s_cached_serial[2], s_cached_list[2];
+static float s_c_tw[2], s_c_th[2], s_c_zscale[2];
+static int s_c_fst[2];
+
+/* the vertices made for the current indexed draw, by GS vertex id: a strip's next triangle shares two of them */
+static uint32_t s_vc_id[8], s_vc_ix[8], s_vc_op = ~0u, s_vc_list = ~0u, s_vc_n, s_vc_next;
+
+static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     List *L = &s_lists[s_fill];
-    /* the draw state only when something it reads changed (gGsStateSerial): not for every primitive */
-    static DState cached[2];
-    static unsigned cached_serial[2], cached_list[2];
     DState d;
-    if (cached_serial[ctx & 1] == gGsStateSerial && cached_list[ctx & 1] == s_frame) {
-        d = cached[ctx & 1];
+    int cx = ctx & 1;
+    if (s_cached_serial[cx] == gGsStateSerial && s_cached_list[cx] == s_frame) {
+        d = s_cached[cx];
     } else {
         unsigned before = gGsStateSerial;
         state_for(ctx, &d);
+        uint64_t tex0 = gGs.tex0[ctx];
+        uint32_t zpsm = (uint32_t)((gGs.zbuf[ctx] >> 24) & 15);
+        s_c_tw[cx] = (float)(1u << ((tex0 >> 26) & 15));
+        s_c_th[cx] = (float)(1u << ((tex0 >> 30) & 15));
+        s_c_fst[cx] = (int)((gGs.prim >> 8) & 1);
+        s_c_zscale[cx] = zpsm == 0 ? 1.0f / 4294967296.0f : zpsm == 1 ? 1.0f / 16777216.0f : 1.0f / 65536.0f;
         if (target_note(d.fbp, d.fbw) < 0 || before != gGsStateSerial) {
-            cached_serial[ctx & 1] = 0;
+            s_cached_serial[cx] = 0;
         } else {
-            cached[ctx & 1] = d;
-            cached_serial[ctx & 1] = gGsStateSerial;
-            cached_list[ctx & 1] = s_frame;
+            s_cached[cx] = d;
+            s_cached_serial[cx] = gGsStateSerial;
+            s_cached_list[cx] = s_frame;
         }
     }
-    if (!s_have_cur || memcmp(&d, &s_cur, sizeof d) != 0) {
+    static int cur_cx = -1;
+    static unsigned cur_serial;
+    if (!(s_have_cur && cur_cx == cx && cur_serial == gGsStateSerial && s_cached_serial[cx] == gGsStateSerial) &&
+        (!s_have_cur || memcmp(&d, &s_cur, sizeof d) != 0)) {
         GROW(L->st, L->nst, L->cap_st, DState);
         L->st[L->nst++] = d;
         s_cur = d;
         s_have_cur = 1;
     }
+    cur_cx = cx;
+    cur_serial = gGsStateSerial;
     GLenum prim = type == 0 ? GL_POINTS : type == 1 ? GL_LINES : GL_TRIANGLES;
+    uint8_t indexed = want_indexed && d.iip;   /* gouraud triangles through indices */
     Op *o = L->nop ? &L->op[L->nop - 1] : NULL;
-    if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF)) {
+    if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF) || o->indexed != indexed) {
         GROW(L->op, L->nop, L->cap_op, Op);
         o = &L->op[L->nop++];
         memset(o, 0, sizeof *o);
@@ -434,14 +471,49 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         o->prim = (uint8_t)prim;
         o->state = L->nst - 1;
         o->first = L->nv;
+        o->indexed = indexed;
+        o->ifirst = L->nix;
     }
-    uint64_t tex0 = gGs.tex0[ctx];
-    float tw = (float)(1u << ((tex0 >> 26) & 15)), th = (float)(1u << ((tex0 >> 30) & 15));
-    int fst = (int)((gGs.prim >> 8) & 1);
-    uint32_t zpsm = (uint32_t)((gGs.zbuf[ctx] >> 24) & 15);
-    float zscale = zpsm == 0 ? 1.0f / 4294967296.0f : zpsm == 1 ? 1.0f / 16777216.0f : 1.0f / 65536.0f;
-    int ti = d.tex;
-    int flat = !d.iip;
+    uint32_t opi = (uint32_t)(o - L->op);
+    if (indexed && (s_vc_op != opi || s_vc_list != s_frame)) {
+        s_vc_op = opi;
+        s_vc_list = s_frame;
+        s_vc_n = s_vc_next = 0;
+    }
+    dc->o = o;
+    dc->tw = s_c_tw[cx];
+    dc->th = s_c_th[cx];
+    dc->zscale = s_c_zscale[cx];
+    dc->fst = s_c_fst[cx];
+    dc->flat = !d.iip;
+    dc->ti = d.tex;
+    return indexed;
+}
+
+/* the index of a GS vertex in the current indexed draw (made now if it is not there yet) */
+static inline uint32_t vertex_index(List *L, DrawCtx *dc, const GsVertex *g) {
+    for (uint32_t j = 0; j < s_vc_n; j++)
+        if (s_vc_id[j] == g->id)
+            return s_vc_ix[j];
+    put(L, g, g, dc->tw, dc->th, dc->fst, dc->zscale, dc->ti, g->x, g->y);
+    uint32_t idx = L->nv - 1;
+    dc->o->count++;
+    s_vc_id[s_vc_next] = g->id;
+    s_vc_ix[s_vc_next] = idx;
+    s_vc_next = (s_vc_next + 1) & 7;
+    if (s_vc_n < 8) s_vc_n++;
+    return idx;
+}
+
+void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
+    if (!s_ready)
+        return;
+    List *L = &s_lists[s_fill];
+    DrawCtx dc;
+    int indexed = draw_begin(type, ctx, type == 3, &dc);
+    Op *o = dc.o;
+    float tw = dc.tw, th = dc.th, zscale = dc.zscale;
+    int fst = dc.fst, ti = dc.ti, flat = dc.flat;
     switch (type) {
     case 0:
         put(L, &gv[0], &gv[0], tw, th, fst, zscale, ti, gv[0].x, gv[0].y);
@@ -453,9 +525,18 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         o->count += 2;
         break;
     case 3:
-        for (int k = 0; k < 3; k++)
-            put(L, &gv[k], flat ? &gv[2] : &gv[k], tw, th, fst, zscale, ti, gv[k].x, gv[k].y);
-        o->count += 3;
+        if (indexed) {
+            GROW(L->ix, L->nix + 2, L->cap_ix, uint32_t);
+            uint32_t i0 = vertex_index(L, &dc, &gv[0]), i1 = vertex_index(L, &dc, &gv[1]), i2 = vertex_index(L, &dc, &gv[2]);
+            L->ix[L->nix++] = i0;
+            L->ix[L->nix++] = i1;
+            L->ix[L->nix++] = i2;
+            o->icount += 3;
+        } else {
+            for (int k = 0; k < 3; k++)
+                put(L, &gv[k], flat ? &gv[2] : &gv[k], tw, th, fst, zscale, ti, gv[k].x, gv[k].y);
+            o->count += 3;
+        }
         break;
     case 6: {
         /* a sprite: two corners; colour and depth of the second */
@@ -481,6 +562,102 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         break;
     }
     }
+}
+
+/* ---- The VU1 programs' packets, fast: a PACKED GIF tag of vertices (ST, RGBAQ, UV, XYZ2 / XYZF2 / XYZ3 / XYZF3,
+   FOG, NOP) for gouraud triangles, lists, strips or fans. The same as the registers one at a time through
+   gs_core.c's vertex() and GsGpu_Draw, without them: each vertex is made once, the triangles are indices. The GS's
+   vertex queue is handed back as the general path keeps it. Returns 0 when the tag is not one of those. ---- */
+int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc) {
+    if (!s_ready || (uint64_t)loops * nreg > qwc || loops == 0)
+        return 0;
+    uint32_t type = (uint32_t)(gGs.prim & 7);
+    if (type < 3 || type > 5 || !((gGs.prim >> 3) & 1))
+        return 0;
+    for (uint32_t r = 0; r < nreg; r++) {
+        uint32_t id = (uint32_t)(regs >> (4 * r)) & 15;
+        if (!(id == 1 || id == 2 || id == 3 || id == 4 || id == 5 || id == 0xA || id == 0xC || id == 0xD || id == 0xF))
+            return 0;
+    }
+    int ctx = (int)((gGs.prim >> 9) & 1);
+    List *L = &s_lists[s_fill];
+    DrawCtx dc;
+    if (!draw_begin(3, ctx, 1, &dc))
+        return 0;   /* (not gouraud after all) */
+    float xo = (float)(gGs.xyoffset[ctx] & 0xFFFF), yo = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF);
+    uint64_t rgbaq = gGs.rgbaq, st = gGs.st, uv = gGs.uv, fog = gGs.fog;
+    float qv = gGs.q;
+    /* the queue so far, as indices (the general path's vertices, found or made through their ids) */
+    uint32_t qi[3];
+    GsVertex qg[3];
+    int n = gGs.vcount;
+    for (int k = 0; k < n; k++) {
+        qg[k] = gGs.vtx[k];
+        qi[k] = vertex_index(L, &dc, &qg[k]);
+    }
+    static uint32_t next_id = 0x80000000u;   /* (ids of their own: never the same as vertex()'s) */
+    for (uint32_t l = 0; l < loops; l++) {
+        for (uint32_t r = 0; r < nreg; r++, q += 2) {
+            uint32_t id = (uint32_t)(regs >> (4 * r)) & 15;
+            uint64_t lo = q[0], hi = q[1];
+            if (id == 1) {
+                rgbaq = (lo & 0xFF) | ((lo >> 32) & 0xFF) << 8 | (hi & 0xFF) << 16 | ((hi >> 32) & 0xFF) << 24 | (rgbaq & 0xFFFFFFFF00000000ull);
+                { uint32_t qq; memcpy(&qq, &qv, 4); rgbaq = (rgbaq & 0xFFFFFFFFull) | (uint64_t)qq << 32; }
+                continue;
+            }
+            if (id == 2) { st = lo; { uint32_t qq = (uint32_t)hi; memcpy(&qv, &qq, 4); } continue; }
+            if (id == 3) { uv = (lo & 0x3FFF) | ((lo >> 32) & 0x3FFF) << 16; continue; }
+            if (id == 0xA) { fog = ((hi >> 36) & 0xFF) << 56; continue; }
+            if (id == 0xF) continue;
+            /* a vertex */
+            GsVertex g;
+            int kick;
+            uint32_t z, f;
+            if (id == 4 || id == 0xC) { z = (uint32_t)((hi >> 4) & 0xFFFFFF); f = (uint32_t)(hi >> 36) & 0xFF; }
+            else { z = (uint32_t)hi; f = (uint32_t)(fog >> 56); }
+            kick = (id == 4 || id == 5) && !((hi >> 47) & 1);
+            g.x = ((float)(int)(lo & 0xFFFF) - xo) / 16.0f;
+            g.y = ((float)(int)((lo >> 32) & 0xFFFF) - yo) / 16.0f;
+            g.z = z;
+            g.r = rgbaq & 0xFF; g.g = (rgbaq >> 8) & 0xFF; g.b = (rgbaq >> 16) & 0xFF; g.a = (rgbaq >> 24) & 0xFF;
+            memcpy(&g.s, &st, 4);
+            { uint32_t tt = (uint32_t)(st >> 32); memcpy(&g.t, &tt, 4); }
+            g.q = qv;
+            g.u = (int)(uv & 0x3FFF);
+            g.v = (int)((uv >> 16) & 0x3FFF);
+            g.f = (uint8_t)f;
+            g.id = ++next_id;
+            put(L, &g, &g, dc.tw, dc.th, dc.fst, dc.zscale, dc.ti, g.x, g.y);
+            uint32_t idx = L->nv - 1;
+            dc.o->count++;
+            /* the queue, as vertex() keeps it */
+            if (n < 3) { qg[n] = g; qi[n] = idx; n++; }
+            else { qg[0] = qg[1]; qg[1] = qg[2]; qg[2] = g; qi[0] = qi[1]; qi[1] = qi[2]; qi[2] = idx; }
+            if (n == 3) {
+                if (kick) {
+                    GROW(L->ix, L->nix + 2, L->cap_ix, uint32_t);
+                    L->ix[L->nix++] = qi[0];
+                    L->ix[L->nix++] = qi[1];
+                    L->ix[L->nix++] = qi[2];
+                    dc.o->icount += 3;
+                }
+                if (type == 3) n = 0;
+                else if (type == 5) { qg[1] = qg[2]; qi[1] = qi[2]; n = 2; }
+            }
+        }
+    }
+    /* back to the GS: its registers and its queue (the vertices' ids known to the indexed draw) */
+    gGs.rgbaq = rgbaq; gGs.st = st; gGs.uv = uv; gGs.fog = fog; gGs.q = qv;
+    for (int k = 0; k < n; k++) {
+        gGs.vtx[k] = qg[k];
+        s_vc_id[s_vc_next] = qg[k].id;
+        s_vc_ix[s_vc_next] = qi[k];
+        s_vc_next = (s_vc_next + 1) & 7;
+        if (s_vc_n < 8) s_vc_n++;
+    }
+    gGs.vcount = n;
+    gGs.strip += (int)loops;
+    return (int)(loops * nreg);
 }
 
 /* pixels written into GS memory where a render target lives: copy them into the target, in draw order */
@@ -511,7 +688,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_prog, s_vbo, s_white, s_blit_prog;
+static GLuint s_prog, s_vbo, s_ibo, s_white, s_blit_prog;
 static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
@@ -804,6 +981,10 @@ static void draw_list(List *L) {
     /* every vertex of the frame, once */
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nv * sizeof(V)), L->v, GL_STREAM_DRAW);
+    if (L->nix) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(L->nix * sizeof(uint32_t)), L->ix, GL_STREAM_DRAW);
+    }
     glUseProgram(s_prog);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
@@ -931,7 +1112,9 @@ static void draw_list(List *L) {
             gc_u4(8, u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
         }
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
-        glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count);
+#define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
+                              : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
+        DRAW_OP();
         if (two_pass) {
             /* the pixels that failed: the opposite test, the writes AFAIL allows */
             static const uint8_t inv[8] = {1, 0, 5, 6, 7, 2, 3, 4};
@@ -939,7 +1122,7 @@ static void draw_list(List *L) {
             if (two_pass == 1) gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, !d->mask_a, GL_FALSE);
             else if (two_pass == 2) gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE, !d->zmsk);
             else gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, GL_FALSE, GL_FALSE);
-            glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count);
+            DRAW_OP();
             cur_state = ~0u;   /* the next draw sets its state again */
         }
     }
@@ -1052,6 +1235,7 @@ static void render_thread(void *arg) {
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
     glGenBuffers(1, &s_vbo);
+    glGenBuffers(1, &s_ibo);
     uint32_t white = 0xFFFFFFFFu;
     glGenTextures(1, &s_white);
     glBindTexture(GL_TEXTURE_2D, s_white);
@@ -1105,7 +1289,7 @@ static void render_thread(void *arg) {
             g_perf_pictures++;
         for (uint32_t i = 0; i < L->nop; i++)
             free(L->op[i].pixels);
-        L->nv = L->nst = L->nop = 0;
+        L->nv = L->nst = L->nop = L->nix = 0;
         plat_mutex_lock(s_mx);
         s_pending = -1;
         s_busy = 0;
