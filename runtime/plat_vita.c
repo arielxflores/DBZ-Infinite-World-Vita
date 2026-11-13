@@ -863,7 +863,7 @@ void plat_init(void) {
             uint64_t t3 = sceKernelGetProcessTimeWide();
             for (int k = 0; k < 20000; k++) (void)sceKernelGetProcessTimeWide();
             uint64_t t4 = sceKernelGetProcessTimeWide();
-            rt_log("Vita: an LwMutex lock + unlock %.0f ns, a cond signal (none waiting) %.0f ns, an atomic lock + unlock %.0f ns, the clock %.0f ns",
+            startup_log("Vita: an LwMutex lock + unlock %.0f ns, a cond signal (none waiting) %.0f ns, an atomic lock + unlock %.0f ns, the clock %.0f ns",
                    (double)(t1 - t0) * 1000.0 / 20000, (double)(t2 - t1) * 1000.0 / 20000, (double)(t3 - t2) * 1000.0 / 20000,
                    (double)(t4 - t3) * 1000.0 / 20000);
         }

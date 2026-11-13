@@ -328,11 +328,22 @@ static void run_cbs_locked(void) {
     }
 }
 
+/* (the clock is a system call on the Vita, and deliver_locked looks twice an interrupt, ~4000 a second in a fight:
+   not read while no alarm is set) */
+static int s_alarm_any;
 static int alarm_due(void) {
+    if (!s_alarm_any)
+        return 0;
     uint64_t now = rt_now_us();
+    int used = 0;
     for (int i = 0; i < MAX_ALARMS; i++)
-        if (s_alarms[i].used && s_alarms[i].due_us <= now)
-            return 1;
+        if (s_alarms[i].used) {
+            used = 1;
+            if (s_alarms[i].due_us <= now)
+                return 1;
+        }
+    if (!used)
+        s_alarm_any = 0;
     return 0;
 }
 
@@ -1506,6 +1517,7 @@ static void iw_syscall_body(CPU *c, uint8_t *m, uint32_t pc) {
         for (int i = 0; i < MAX_ALARMS; i++) {
             if (!s_alarms[i].used) {
                 s_alarms[i] = (Alarm){1, rt_now_us() + (uint64_t)(a0(c) & 0xFFFF) * 64u, a1(c), a2(c), a0(c)};
+                s_alarm_any = 1;
                 ret = (uint32_t)i;
                 break;
             }
