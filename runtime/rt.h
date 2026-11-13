@@ -75,6 +75,13 @@ void iop_init(void);
 int cd_open_image(const char *path);
 int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst);
 int cd_find_file(const char *path, uint32_t *lsn, uint32_t *size);
+uint8_t *iop_ram(void);                                        /* the stand-in IOP memory (2 MB) */
+/* CRI ADX, the IOP half (cri.c) */
+int cri_rpc(uint32_t fno, const uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize);
+void cri_sif_dma(uint32_t dst, uint32_t size);
+void cri_mix(int32_t *acc, int frames);
+/* sound output (audio.c): a thread mixing the sources at 48 kHz */
+void audio_init(void);
 
 /* ------------------------------------------------------------------ platform (plat_*.c) */
 typedef struct PlatThread PlatThread;
@@ -101,5 +108,7 @@ void *plat_alloc_ram(size_t size);
 void *plat_file_open(const char *path);                       /* read-only, large files */
 long plat_file_pread(void *f, void *buf, size_t n, uint64_t off);
 void plat_file_close(void *f);
+int plat_audio_open(int rate, int grain);                      /* 0 = ok; stereo 16-bit */
+void plat_audio_output(const int16_t *frames);                 /* one grain; blocks until it is taken */
 
 #endif

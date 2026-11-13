@@ -355,6 +355,31 @@ static uint32_t texel(int ctx, int u, int v) {
     return Gs_Expand(vram_rw(cbp, 1, cpsm, c & 7, c >> 3, 0, 0), cpsm);
 }
 
+/* For the GPU back end: decode w x h texels of the texture TEX0 describes (TEXA for 24 / 16-bit alpha), RGBA. */
+void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32_t *out) {
+    uint64_t keep = gs.texa;
+    uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
+    uint32_t cbp = (t0 >> 37) & 0x3FFF, cpsm = (t0 >> 51) & 15;
+    int bits = Gs_PsmBits(psm);
+    uint32_t clut[256];
+    gs.texa = texa;
+    if (bits == 8) {
+        for (uint32_t c = 0; c < 256; c++) {
+            uint32_t k = (c & 0xE7) | ((c & 8) << 1) | ((c & 0x10) >> 1);
+            clut[c] = Gs_Expand(vram_rw(cbp, 1, cpsm, k & 15, k >> 4, 0, 0), cpsm);
+        }
+    } else if (bits == 4) {
+        for (uint32_t c = 0; c < 16; c++)
+            clut[c] = Gs_Expand(vram_rw(cbp, 1, cpsm, c & 7, c >> 3, 0, 0), cpsm);
+    }
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t c = vram_rw(tbp, tbw, psm, x, y, 0, 0);
+            out[y * w + x] = bits > 8 ? Gs_Expand(c, psm) : clut[c & (bits == 8 ? 255 : 15)];
+        }
+    gs.texa = keep;
+}
+
 /* ------------------------------------------------------------------------------------------------ pixels */
 
 static void pixel(Target *sf, int ctx, int x, int y, uint32_t z, uint32_t src) {
@@ -776,6 +801,10 @@ static void transfer_data(const uint8_t *p, uint32_t bytes) {
         default: c = (p[i / 2] >> ((i & 1) * 4)) & 15; break;
         }
         vram_rw(dbp, dbw, dpsm, x, y, 1, c);
+    }
+    if (sGpu && gs.tpos >= total) {
+        extern void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+        GsGpu_Transfer(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th);
     }
     /* which pages changed: every page the rectangle can touch (pages are 8 KB = 32 blocks) */
     {
@@ -1551,7 +1580,9 @@ void GsRef_FrameEnd(void) {
     static unsigned n;
     if (!gs_on())
         return;
-    if (n++ % 3 == 0)   /* the picture is converted every third frame (it is slow in software) */
+    if (sGpu)
+        GsGpu_FrameEnd();
+    else if (n++ % 3 == 0)   /* the picture is converted every third frame (it is slow in software) */
         show_display();
     memset(sPix, 0, sizeof(sPix));
     memset(sStat, 0, sizeof(sStat));

@@ -3,6 +3,7 @@
  * and a text screen (VitaSDK's debugScreen) while there is no picture yet, the buttons, the data folder.
  * Clock: whatever the system runs apps at (no overclock).
  */
+#include <psp2/audioout.h>
 #include <psp2/ctrl.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -15,7 +16,7 @@
 #include "rt.h"
 #include "vita/debugScreen.h"
 
-int _newlib_heap_size_user = 300 * 1024 * 1024;
+int _newlib_heap_size_user = 192 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 2 * 1024 * 1024;
 
 struct PlatMutex { SceKernelLwMutexWork m; };
@@ -36,7 +37,7 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : SCE_KERNEL_CPU_MASK_USER_ALL;
     /* the timer must get the CPU even while guest code spins in a polling loop: it runs at a higher priority
        (a smaller number) than the guest threads (160, as the main thread) */
-    int prio = !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
+    int prio = !strcmp(name, "audio") ? 64 : !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);
@@ -147,16 +148,38 @@ void plat_present_picture(const uint32_t *rgba, int w, int h) {
     s_picture_time = plat_time_us();
 }
 
+static volatile int s_gl_active;   /* vitaGL owns the display: no more text screen */
+
 static void screen_thread(void *arg) {
     (void)arg;
     for (;;) {
-        plat_present_text();
+        if (!s_gl_active)
+            plat_present_text();
         sceKernelDelayThread(200000);
     }
 }
 
+/* ------------------------------------------------------------------ GL (vitaGL), on the render thread */
+#include <vitaGL.h>
+int plat_gl_init(void) {
+    s_gl_active = 1;
+    sceKernelDelayThread(250000);   /* let the text screen thread finish its last frame */
+    vglSetupRuntimeShaderCompiler(SHARK_OPT_DEFAULT, GL_TRUE, GL_FALSE, GL_FALSE);
+    if (!vglInitExtended(0, 960, 544, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
+        rt_log("vitaGL: init failed");
+        return -1;
+    }
+    return 0;
+}
+void plat_gl_screen(int *w, int *h) { *w = 960; *h = 544; }
+void plat_gl_present(int w, int h) {
+    (void)w;
+    (void)h;
+    vglSwapBuffers(GL_FALSE);
+}
+
 void plat_init(void) {
-    setenv("BT3_GS", "1", 0);   /* the reference renderer draws (in software, for now) */
+    setenv("BT3_GS", "gpu", 0);   /* the GPU back end draws (runtime/gpu/gs_gles.c on vitaGL) */
     sceIoMkdir("ux0:data/iw", 0777);
     s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
     psvDebugScreenInit();
@@ -224,4 +247,22 @@ int main(int argc, char **argv) {
     iw_main(argc, argv);
     sceKernelExitProcess(0);
     return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ sound */
+static int s_audio_port = -1;
+
+int plat_audio_open(int rate, int grain) {
+    s_audio_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, grain, rate, SCE_AUDIO_OUT_MODE_STEREO);
+    if (s_audio_port < 0) {
+        rt_log("audio: sceAudioOutOpenPort failed (%08x)", s_audio_port);
+        return -1;
+    }
+    int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
+    sceAudioOutSetVolume(s_audio_port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
+    return 0;
+}
+
+void plat_audio_output(const int16_t *frames) {
+    sceAudioOutOutput(s_audio_port, frames);
 }

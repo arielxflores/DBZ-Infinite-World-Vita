@@ -312,6 +312,7 @@ int iw_main(int argc, char **argv) {
         return 0;
     }
 #endif
+    audio_init();
     kernel_init();
     rt_log("entry %08x", entry);
     kernel_start_main(entry);

@@ -62,7 +62,7 @@
 0010f7e0 hle_scePadSetWarningLevel
 # sound (libsd remote)
 0010f9a0 hle_sceSdRemoteInit
-0010fa50 hle_sceSdTransToIOP
+0010fa50 hle_sif_send
 0010faf8 hle_sceSdRemote
 # memory card
 00111a40 hle_sceMcInit

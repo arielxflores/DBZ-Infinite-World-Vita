@@ -24,6 +24,7 @@
 #define HLE(name) void name(CPU *restrict c, uint8_t *restrict m)
 
 static uint8_t *s_ioram;          /* stand-in for the IOP's 2 MB */
+uint8_t *iop_ram(void) { return s_ioram; }
 static uint32_t s_ioheap = 0x100000;
 
 void iop_init(void) {
@@ -109,10 +110,24 @@ HLE(hle_sceSifSetDma) {
         uint32_t src = g_r32(p + i * 16), dst = g_r32(p + i * 16 + 4), size = g_r32(p + i * 16 + 8);
         uint8_t *s = gptr(src);
         dst &= 0x1FFFFF;
-        if (s && dst + size <= 0x200000)
+        if (s && dst + size <= 0x200000) {
             memcpy(s_ioram + dst, s, size);
+            cri_sif_dma(dst, size);
+        }
     }
     set_ret(c, 1);
+}
+
+/* the game's SIF DMA helper (0x10fa50): (EE source, IOP destination, size, wait) -> 0 */
+HLE(hle_sif_send) {
+    (void)m;
+    uint32_t src = A0, dst = A1 & 0x1FFFFF, size = A2;
+    uint8_t *s = gptr(src);
+    if (s && dst + size <= 0x200000) {
+        memcpy(s_ioram + dst, s, size);
+        cri_sif_dma(dst, size);
+    }
+    set_ret(c, 0);
 }
 
 HLE(hle_sceSifDmaStat) { (void)m; set_ret(c, (uint32_t)-1); }
@@ -153,7 +168,7 @@ HLE(hle_sceSifAllocIopHeap) {
     (void)m;
     uint32_t size = (A0 + 63) & ~63u;
     uint32_t a = s_ioheap;
-    if (a + size > 0x1F0000) {
+    if (a + size > 0x1E0000) {
         rt_log("IOP heap: out of memory (%u bytes)", size);
         set_ret(c, 0);
         return;
@@ -294,30 +309,59 @@ static int cdvd_server(uint32_t server, uint32_t fno, uint8_t *send, uint32_t ss
 
 /* ------------------------------------------------------------------------------------------------ sound and others: silent for now */
 
+/* The game's own sound driver (AMSOUND.IRX with Sony's MODHSYN / MODSESQ under it), server 0x11: sound banks
+   and streamed data are uploaded by SIF DMA into IOP memory the driver names, then registered; commands
+   (function 3, 64 bytes) play the effects. Not played yet: the upload hand-shakes are answered so that the
+   game's loader (0x13e7c0) moves on, and the traffic is logged. */
+#define AMS_BANK 0x010000u      /* below the stand-in IOP heap */
+#define AMS_STREAM0 0x1E0000u
+#define AMS_STREAM1 0x1E8000u
+static int amsound_server(uint32_t fno, const uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize) {
+    static int32_t status = -1;
+    static uint32_t total, got;
+    uint32_t a[16] = {0}, ret[4] = {0};
+    if (send)
+        memcpy(a, send, ssize < sizeof a ? ssize : sizeof a);
+    switch (fno) {
+    case 1: rt_log("AMSOUND: init"); break;
+    case 3: {
+        char key[32];
+        snprintf(key, sizeof key, "ams3_%x", a[0]);
+        rt_log_once(key, "AMSOUND: command %08x %08x %08x %08x %08x %08x %08x %08x", a[0], a[1], a[2], a[3], a[4], a[5],
+                    a[6], a[7]);
+        break;
+    }
+    case 4: case 0x11:   /* upload a bank: {?, size, EE source, -} -> IOP address */
+        ret[0] = AMS_BANK;
+        rt_log("AMSOUND: bank upload (function %x): %08x, %u bytes from %08x", fno, a[0], a[1], a[2]);
+        break;
+    case 5: case 0x12: rt_log("AMSOUND: bank registered (function %x): %08x %08x %08x %08x", fno, a[0], a[1], a[2], a[3]); break;
+    case 0x17:   /* upload in two parts, the second streamed through two buffers */
+        ret[0] = AMS_BANK;
+        ret[1] = AMS_STREAM0;
+        ret[2] = AMS_STREAM1;
+        rt_log("AMSOUND: streamed upload: %08x, %u + %u bytes from %08x / %08x", a[0], a[1], a[2], a[3], a[4]);
+        break;
+    case 0x18: total = a[2]; got = total < 0x8000 ? total : 0x8000; status = got >= total ? -1 : 0; break;
+    case 0x1a: got += a[1]; status = got >= total ? -1 : (int32_t)a[0]; break;
+    case 0x19: ret[0] = (uint32_t)status; break;
+    default: {
+        char key[32];
+        snprintf(key, sizeof key, "ams%x", fno);
+        rt_log_once(key, "AMSOUND: function %x (%08x %08x %08x %08x)", fno, a[0], a[1], a[2], a[3]);
+        break;
+    }
+    }
+    if (recv && rsize)
+        memcpy(recv, ret, rsize < sizeof ret ? rsize : sizeof ret);
+    return 1;
+}
+
 static int sound_server(uint32_t server, uint32_t fno, uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize) {
-    (void)send;
-    (void)ssize;
-    if (server == 0x11) {
-        return 1;   /* the game's sound server: accepted */
-    }
-    if (server == 0x90000200) {
-        /* CRI's DTX (data transfer to the IOP, under ADX): function 2 creates a channel and answers its handle */
-        static uint32_t next = 1;
-        uint32_t a[8] = {0};
-        if (send)
-            memcpy(a, send, ssize < sizeof a ? ssize : sizeof a);
-        if ((fno == 2 || fno == 0x400 || fno == 0x408 || fno == 0x422) && recv && rsize >= 4) {
-            uint32_t h = 0x00180000u + 0x100u * next++;
-            memcpy(recv, &h, 4);
-            LOGV("CRI DTX: function %x (%08x %08x %08x) -> handle %08x", fno, a[0], a[1], a[2], h);
-        } else {
-            char key[32];
-            snprintf(key, sizeof key, "cri%x", fno);
-            rt_log_once(key, "CRI IOP function %x (args %08x %08x %08x %08x, %u bytes back): answered 0", fno,
-                        a[0], a[1], a[2], a[3], rsize);
-        }
-        return 1;
-    }
+    if (server == 0x11)
+        return amsound_server(fno, send, ssize, recv, rsize);
+    if (server == 0x90000200)
+        return cri_rpc(fno, send, ssize, recv, rsize);   /* CRI ADX (cri.c) */
     (void)fno;
     return 0;
 }

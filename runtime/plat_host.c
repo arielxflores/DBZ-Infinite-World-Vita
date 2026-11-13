@@ -137,3 +137,96 @@ void plat_file_close(void *f) {
 
 int iw_main(int argc, char **argv);
 int main(int argc, char **argv) { return iw_main(argc, argv); }
+
+/* ------------------------------------------------------------------ GL (headless: EGL pbuffer, for the GPU back end's tests) */
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+static EGLDisplay s_egl_dpy;
+static EGLSurface s_egl_surf;
+int plat_gl_init(void) {
+    PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    s_egl_dpy = gpd ? gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL) : eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLint maj, min;
+    if (!eglInitialize(s_egl_dpy, &maj, &min))
+        return -1;
+    eglBindAPI(EGL_OPENGL_ES_API);
+    EGLint ca[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8,
+                   EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE};
+    EGLConfig cfg;
+    EGLint n = 0;
+    eglChooseConfig(s_egl_dpy, ca, &cfg, 1, &n);
+    if (!n)
+        return -1;
+    EGLint pa[] = {EGL_WIDTH, 960, EGL_HEIGHT, 544, EGL_NONE};
+    s_egl_surf = eglCreatePbufferSurface(s_egl_dpy, cfg, pa);
+    EGLint cta[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext ctx = eglCreateContext(s_egl_dpy, cfg, EGL_NO_CONTEXT, cta);
+    return eglMakeCurrent(s_egl_dpy, s_egl_surf, s_egl_surf, ctx) ? 0 : -1;
+}
+void plat_gl_screen(int *w, int *h) { *w = 960; *h = 544; }
+/* IW_SHOW=n: every n-th frame shown is written to shots/gpu_<frame>.ppm */
+void plat_gl_present(int w, int h) {
+    static int every = -1, count;
+    if (every < 0)
+        every = getenv("IW_SHOW") ? atoi(getenv("IW_SHOW")) : 0;
+    if (every <= 0 || count++ % every)
+        return;
+    uint8_t *px = malloc((size_t)w * h * 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    char name[64];
+    snprintf(name, sizeof name, "shots/gpu_%05u.ppm", g_frame_count);
+    FILE *f = fopen(name, "wb");
+    if (f) {
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (int y = h - 1; y >= 0; y--)
+            for (int x = 0; x < w; x++)
+                fwrite(px + ((size_t)y * w + x) * 4, 1, 3, f);
+        fclose(f);
+    }
+    free(px);
+}
+
+/* ------------------------------------------------------------------------------------------------ sound */
+/* Paced to real time; IW_WAV=<file> also records it (a WAV header with sizes filled in at each grain). */
+static FILE *s_wav;
+static int s_grain, s_rate;
+static uint64_t s_next_us, s_wav_bytes;
+
+static void wav_header(void) {
+    uint8_t h[44];
+    uint32_t v;
+    memcpy(h, "RIFF", 4); v = (uint32_t)(36 + s_wav_bytes); memcpy(h + 4, &v, 4);
+    memcpy(h + 8, "WAVEfmt ", 8); v = 16; memcpy(h + 16, &v, 4);
+    uint16_t w = 1; memcpy(h + 20, &w, 2); w = 2; memcpy(h + 22, &w, 2);
+    v = (uint32_t)s_rate; memcpy(h + 24, &v, 4); v = (uint32_t)s_rate * 4; memcpy(h + 28, &v, 4);
+    w = 4; memcpy(h + 32, &w, 2); w = 16; memcpy(h + 34, &w, 2);
+    memcpy(h + 36, "data", 4); v = (uint32_t)s_wav_bytes; memcpy(h + 40, &v, 4);
+    fseek(s_wav, 0, SEEK_SET);
+    fwrite(h, 1, 44, s_wav);
+    fseek(s_wav, 0, SEEK_END);
+}
+
+int plat_audio_open(int rate, int grain) {
+    s_rate = rate;
+    s_grain = grain;
+    const char *w = getenv("IW_WAV");
+    if (w && (s_wav = fopen(w, "wb")) != NULL)
+        wav_header();
+    s_next_us = plat_time_us();
+    return 0;
+}
+
+void plat_audio_output(const int16_t *frames) {
+    if (s_wav) {
+        fwrite(frames, 4, (size_t)s_grain, s_wav);
+        s_wav_bytes += (uint64_t)s_grain * 4;
+        wav_header();
+    }
+    s_next_us += (uint64_t)s_grain * 1000000u / (uint64_t)s_rate;
+    uint64_t now = plat_time_us();
+    if (s_next_us > now)
+        plat_sleep_us((uint32_t)(s_next_us - now));
+    else if (now - s_next_us > 200000)
+        s_next_us = now;   /* far behind (a debugger stop): start again from now */
+}

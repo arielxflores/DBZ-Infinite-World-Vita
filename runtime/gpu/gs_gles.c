@@ -1,0 +1,933 @@
+/*
+ * GS on the GPU (OpenGL ES 2: vitaGL on the Vita, Mesa on the PC for tests).
+ *
+ * The GS front end (gsref/gs_core.c) still reads the game's GIF data, keeps the GS registers and GS memory and
+ * assembles primitives; with BT3_GS=gpu it hands every primitive here (GsGpu_Draw) instead of rasterising it.
+ *
+ *   game thread   records the frame: vertices (in render-target pixels), a state block per change (target,
+ *                 texture, blending, tests, scissor), texture uploads (decoded from GS memory when a texture
+ *                 is first used or has changed: the decode sees GS memory as it is at that draw)
+ *   render thread replays a finished frame's list with GL and shows the frame buffer DISPFB points at
+ *
+ * Render targets: one per GS frame-buffer address (FRAME.FBP), FBW * 64 x 1024 pixels, colour + depth. A texture
+ * whose address is a render target's (or lies whole page rows inside one) is sampled from that target.
+ * Colour as the GS has it: 0x80 = 1.0 for vertex colour and alpha (the shader rescales). Alpha is stored / 128.
+ */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../gsref/gs_internal.h"
+
+#ifdef PLATFORM_VITA
+#include <vitaGL.h>
+#else
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#endif
+
+void rt_log(const char *fmt, ...);
+extern uint32_t gs_priv_read32(uint32_t a);
+void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32_t *out);
+int plat_gl_init(void);                     /* the GL context, current on the calling thread */
+void plat_gl_present(int w, int h);         /* the default framebuffer (w x h) is complete */
+void plat_gl_screen(int *w, int *h);
+
+/* ------------------------------------------------------------------------------------------------ the list */
+
+typedef struct V {
+    float x, y, z;
+    float s, t, q;
+    uint8_t r, g, b, a;
+} V;
+
+typedef struct DState {
+    uint32_t fbp, fbw;
+    int tex;                 /* -1 none, >= 0 texture slot, <= -2: render target with fbp = -2 - tex */
+    float tsu, tsv, tov;     /* texture coordinate scale (render-target textures) and v offset */
+    uint8_t tfx, tcc, linear, wrap_s, wrap_t;
+    uint8_t ate, atst, aref, afail;
+    uint8_t abe, ba, bb, bc, bd, fix;
+    uint8_t zte, ztst, zmsk, iip;
+    uint8_t mask_r, mask_g, mask_b, mask_a;
+    uint16_t sx0, sx1, sy0, sy1;
+} DState;
+
+enum { OP_DRAW, OP_UPLOAD, OP_COPY_TO_TARGET };
+
+typedef struct Op {
+    uint8_t kind;
+    uint8_t prim;            /* GL_TRIANGLES / GL_LINES / GL_POINTS */
+    uint32_t state;          /* index into states */
+    uint32_t first, count;   /* vertices */
+    /* uploads: a texture slot gets new pixels; copies: pixels drawn into a render target */
+    int slot;
+    uint32_t w, h, x, y;
+    uint32_t *pixels;
+} Op;
+
+typedef struct List {
+    V *v;
+    uint32_t nv, cap_v;
+    DState *st;
+    uint32_t nst, cap_st;
+    Op *op;
+    uint32_t nop, cap_op;
+    uint32_t disp_fbp, disp_fbw, disp_w, disp_h, disp_dbx, disp_dby;
+    int has_display;
+} List;
+
+static List s_lists[2];
+static int s_fill;               /* the list the game thread is filling */
+static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
+static int s_pending = -1;        /* list handed to the render thread, -1 none */
+static int s_busy;
+static int s_ready;
+
+#define GROW(arr, n, cap, T) do { if ((n) >= (cap)) { (cap) = (cap) ? (cap) * 2 : 1024; (arr) = realloc((arr), sizeof(T) * (cap)); } } while (0)
+
+/* ------------------------------------------------------------------------------------------------ textures (game side) */
+
+#define SLOTS 1024
+typedef struct Slot {
+    uint64_t key_tex0, key_texa;
+    uint32_t gen;            /* sum of the page generations it was decoded at */
+    uint32_t w, h;
+    uint32_t last_frame;
+    int used;
+} Slot;
+static Slot s_slots[SLOTS];
+static uint32_t s_frame;
+
+static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, uint32_t cbp) {
+    int bits = Gs_PsmBits(psm);
+    uint32_t rowbytes = (tbw ? tbw : 1) * 64 * (uint32_t)bits / 8;
+    uint32_t first = tbp / 32, last = tbp / 32 + (h * rowbytes + 8191) / 8192 + 1;
+    uint32_t sum = 0;
+    for (uint32_t p = first; p <= last && p < first + 64; p++)
+        sum = sum * 31 + gGsPageGen[p & 511];
+    if (bits <= 8)
+        sum = sum * 31 + gGsPageGen[(cbp / 32) & 511];
+    return sum;
+}
+
+/* the texture slot for TEX0 (decoded now if new or changed); records the upload */
+static int texture_slot(uint64_t t0, uint64_t texa) {
+    uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
+    uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
+    if (tw > 1024) tw = 1024;
+    if (th > 1024) th = 1024;
+    uint64_t key = t0 & 0x07FFFFFFFFFFFFFFull & ~(3ull << 34);   /* without TCC / TFX (shader state) */
+    int bits = Gs_PsmBits(psm);
+    uint64_t ktexa = (bits == 24 || bits == 16 || (bits <= 8 && ((t0 >> 51) & 15) != 0)) ? texa : 0;
+    uint32_t gen = page_gen_sum(tbp, tbw, psm, th, cbp);
+    uint32_t h = (uint32_t)(key ^ (key >> 29) ^ ktexa) % SLOTS;
+    int free_slot = -1, oldest = -1;
+    for (int k = 0; k < 16; k++) {
+        int i = (int)((h + (uint32_t)k) % SLOTS);
+        Slot *s = &s_slots[i];
+        if (s->used && s->key_tex0 == key && s->key_texa == ktexa) {
+            s->last_frame = s_frame;
+            if (s->gen == gen)
+                return i;
+            free_slot = i;   /* same texture, new contents */
+            break;
+        }
+        if (!s->used && free_slot < 0)
+            free_slot = i;
+        if (oldest < 0 || s->last_frame < s_slots[oldest].last_frame)
+            oldest = i;
+    }
+    if (free_slot < 0)
+        free_slot = oldest;
+    Slot *s = &s_slots[free_slot];
+    s->used = 1;
+    s->key_tex0 = key;
+    s->key_texa = ktexa;
+    s->gen = gen;
+    s->w = tw;
+    s->h = th;
+    s->last_frame = s_frame;
+    List *L = &s_lists[s_fill];
+    GROW(L->op, L->nop, L->cap_op, Op);
+    Op *o = &L->op[L->nop++];
+    memset(o, 0, sizeof *o);
+    o->kind = OP_UPLOAD;
+    o->slot = free_slot;
+    o->w = tw;
+    o->h = th;
+    o->pixels = malloc((size_t)tw * th * 4);
+    Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
+    return free_slot;
+}
+
+/* ------------------------------------------------------------------------------------------------ render targets (both sides) */
+
+#define TARGETS 24
+#define TGT_H 1024
+typedef struct Tgt {
+    uint32_t fbp, fbw;
+    int used;
+    GLuint tex, fbo, depth;      /* render thread only */
+    int w, h;
+    uint32_t last_frame;
+} Tgt;
+static Tgt s_tgt[TARGETS];       /* game-side view: which fbp are targets (the GL objects are created by the render thread) */
+
+static int target_find(uint32_t fbp) {
+    for (int i = 0; i < TARGETS; i++)
+        if (s_tgt[i].used && s_tgt[i].fbp == fbp)
+            return i;
+    return -1;
+}
+
+static int target_note(uint32_t fbp, uint32_t fbw) {
+    int i = target_find(fbp);
+    if (i >= 0) {
+        if (fbw > s_tgt[i].fbw)
+            s_tgt[i].fbw = fbw;
+        s_tgt[i].last_frame = s_frame;
+        return i;
+    }
+    for (i = 0; i < TARGETS; i++)
+        if (!s_tgt[i].used)
+            break;
+    if (i == TARGETS) {
+        i = 0;
+        for (int k = 1; k < TARGETS; k++)
+            if (s_tgt[k].last_frame < s_tgt[i].last_frame)
+                i = k;
+    }
+    s_tgt[i].used = 1;
+    s_tgt[i].fbp = fbp;
+    s_tgt[i].fbw = fbw ? fbw : 10;
+    s_tgt[i].last_frame = s_frame;
+    return i;
+}
+
+static int target_width(uint32_t fbw) { return (int)(fbw ? fbw : 10) * 64; }
+
+/* ------------------------------------------------------------------------------------------------ recording (game thread) */
+
+static DState s_cur;
+static int s_have_cur;
+
+static void state_for(int ctx, DState *d) {
+    uint64_t prim = gGs.prim;
+    uint64_t frame = gGs.frame[ctx], zbuf = gGs.zbuf[ctx], test = gGs.test[ctx], alpha = gGs.alpha[ctx];
+    uint64_t tex0 = gGs.tex0[ctx], tex1 = gGs.tex1[ctx], clamp = gGs.clamp[ctx], sc = gGs.scissor[ctx];
+    memset(d, 0, sizeof *d);
+    d->fbp = (uint32_t)(frame & 0x1FF);
+    d->fbw = (uint32_t)((frame >> 16) & 0x3F);
+    d->tex = -1;
+    d->tsu = d->tsv = 1.0f;
+    if ((prim >> 4) & 1) {   /* TME */
+        uint32_t tbp = tex0 & 0x3FFF;
+        int t = -1;
+        /* a render target as texture: its base exactly, else whole page rows inside one */
+        for (int i = 0; i < TARGETS && t < 0; i++) {
+            if (s_tgt[i].used && s_tgt[i].fbp * 32 == tbp && Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) >= 16) {
+                t = i;
+                uint32_t tw = 1u << ((tex0 >> 26) & 15), th = 1u << ((tex0 >> 30) & 15);
+                d->tex = -2 - (int)s_tgt[i].fbp;
+                d->tsu = (float)tw / (float)target_width(s_tgt[i].fbw);
+                d->tsv = (float)th / (float)TGT_H;
+                d->tov = 0;
+            }
+        }
+        for (int i = 0; i < TARGETS && t < 0; i++) {
+            if (!s_tgt[i].used)
+                continue;
+            uint32_t base = s_tgt[i].fbp * 32, rowblocks = 32 * (s_tgt[i].fbw ? s_tgt[i].fbw : 10);
+            if (tbp >= base && tbp < base + rowblocks * (TGT_H / 32) && (tbp - base) % rowblocks == 0 &&
+                Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) >= 16) {
+                t = i;
+                uint32_t tw = 1u << ((tex0 >> 26) & 15), th = 1u << ((tex0 >> 30) & 15);
+                d->tex = -2 - (int)s_tgt[i].fbp;
+                d->tsu = (float)tw / (float)target_width(s_tgt[i].fbw);
+                d->tsv = (float)th / (float)TGT_H;
+                d->tov = (float)((tbp - base) / rowblocks * 32) / (float)TGT_H;
+            }
+        }
+        if (t < 0)
+            d->tex = texture_slot(tex0, gGs.texa);
+        d->tfx = (uint8_t)((tex0 >> 35) & 3);
+        d->tcc = (uint8_t)((tex0 >> 34) & 1);
+        d->linear = (uint8_t)(((tex1 >> 5) & 1) | ((tex1 >> 6) & 1));
+        d->wrap_s = (uint8_t)(clamp & 3);
+        d->wrap_t = (uint8_t)((clamp >> 2) & 3);
+    }
+    if (test & 1) {   /* ATE */
+        d->ate = 1;
+        d->atst = (uint8_t)((test >> 1) & 7);
+        d->aref = (uint8_t)((test >> 4) & 0xFF);
+        d->afail = (uint8_t)((test >> 12) & 3);
+    }
+    if ((prim >> 6) & 1) {   /* ABE */
+        d->abe = 1;
+        d->ba = (uint8_t)(alpha & 3);
+        d->bb = (uint8_t)((alpha >> 2) & 3);
+        d->bc = (uint8_t)((alpha >> 4) & 3);
+        d->bd = (uint8_t)((alpha >> 6) & 3);
+        d->fix = (uint8_t)((alpha >> 32) & 0xFF);
+    }
+    if ((test >> 16) & 1) {   /* ZTE */
+        d->zte = 1;
+        d->ztst = (uint8_t)((test >> 17) & 3);
+    } else
+        d->ztst = 1;
+    d->zmsk = (uint8_t)((zbuf >> 32) & 1);
+    d->iip = (uint8_t)((prim >> 3) & 1);
+    uint32_t fbmsk = (uint32_t)(frame >> 32);
+    d->mask_r = (fbmsk & 0xFF) == 0xFF;
+    d->mask_g = (fbmsk & 0xFF00) == 0xFF00;
+    d->mask_b = (fbmsk & 0xFF0000) == 0xFF0000;
+    d->mask_a = (fbmsk & 0xFF000000u) == 0xFF000000u;
+    d->sx0 = (uint16_t)(sc & 0x7FF);
+    d->sx1 = (uint16_t)((sc >> 16) & 0x7FF);
+    d->sy0 = (uint16_t)((sc >> 32) & 0x7FF);
+    d->sy1 = (uint16_t)((sc >> 48) & 0x7FF);
+}
+
+static void put(List *L, const GsVertex *g, const GsVertex *col, float tw, float th, int fst, float zscale, int ti, float x, float y) {
+    GROW(L->v, L->nv, L->cap_v, V);
+    V *v = &L->v[L->nv++];
+    v->x = x;
+    v->y = y;
+    v->z = (float)g->z * zscale;
+    if (fst) {
+        v->s = (float)g->u / 16.0f / tw;
+        v->t = (float)g->v / 16.0f / th;
+        v->q = 1.0f;
+    } else {
+        v->s = g->s;
+        v->t = g->t;
+        v->q = g->q != 0.0f ? g->q : 1.0f;
+    }
+    v->r = col->r;
+    v->g = col->g;
+    v->b = col->b;
+    v->a = col->a;
+    (void)ti;
+}
+
+void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
+    if (!s_ready)
+        return;
+    List *L = &s_lists[s_fill];
+    DState d;
+    state_for(ctx, &d);
+    target_note(d.fbp, d.fbw);
+    if (!s_have_cur || memcmp(&d, &s_cur, sizeof d) != 0) {
+        GROW(L->st, L->nst, L->cap_st, DState);
+        L->st[L->nst++] = d;
+        s_cur = d;
+        s_have_cur = 1;
+    }
+    GLenum prim = type == 0 ? GL_POINTS : type == 1 ? GL_LINES : GL_TRIANGLES;
+    Op *o = L->nop ? &L->op[L->nop - 1] : NULL;
+    if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF)) {
+        GROW(L->op, L->nop, L->cap_op, Op);
+        o = &L->op[L->nop++];
+        memset(o, 0, sizeof *o);
+        o->kind = OP_DRAW;
+        o->prim = (uint8_t)prim;
+        o->state = L->nst - 1;
+        o->first = L->nv;
+    }
+    uint64_t tex0 = gGs.tex0[ctx];
+    float tw = (float)(1u << ((tex0 >> 26) & 15)), th = (float)(1u << ((tex0 >> 30) & 15));
+    int fst = (int)((gGs.prim >> 8) & 1);
+    uint32_t zpsm = (uint32_t)((gGs.zbuf[ctx] >> 24) & 15);
+    float zscale = zpsm == 0 ? 1.0f / 4294967296.0f : zpsm == 1 ? 1.0f / 16777216.0f : 1.0f / 65536.0f;
+    int ti = d.tex;
+    int flat = !d.iip;
+    switch (type) {
+    case 0:
+        put(L, &gv[0], &gv[0], tw, th, fst, zscale, ti, gv[0].x, gv[0].y);
+        o->count += 1;
+        break;
+    case 1:
+        put(L, &gv[0], flat ? &gv[1] : &gv[0], tw, th, fst, zscale, ti, gv[0].x, gv[0].y);
+        put(L, &gv[1], &gv[1], tw, th, fst, zscale, ti, gv[1].x, gv[1].y);
+        o->count += 2;
+        break;
+    case 3:
+        for (int k = 0; k < 3; k++)
+            put(L, &gv[k], flat ? &gv[2] : &gv[k], tw, th, fst, zscale, ti, gv[k].x, gv[k].y);
+        o->count += 3;
+        break;
+    case 6: {
+        /* a sprite: two corners; colour and depth of the second */
+        GsVertex a = gv[0], b = gv[1];
+        GsVertex c1 = a, c2 = b;   /* (x of a, y of b) and (x of b, y of a) */
+        c1.y = b.y; c1.v = b.v; c1.t = b.t;
+        c2.y = a.y; c2.v = a.v; c2.t = a.t;
+        a.z = b.z; c1.z = b.z; c2.z = b.z;
+        put(L, &a, &gv[1], tw, th, fst, zscale, ti, a.x, a.y);
+        put(L, &c2, &gv[1], tw, th, fst, zscale, ti, b.x, a.y);
+        put(L, &b, &gv[1], tw, th, fst, zscale, ti, b.x, b.y);
+        put(L, &a, &gv[1], tw, th, fst, zscale, ti, a.x, a.y);
+        put(L, &b, &gv[1], tw, th, fst, zscale, ti, b.x, b.y);
+        put(L, &c1, &gv[1], tw, th, fst, zscale, ti, a.x, b.y);
+        /* the texture coordinates of the other two corners: u of one, v of the other */
+        V *q = &L->v[L->nv - 6];
+        q[1].s = q[2].s;
+        q[1].t = q[0].t;
+        q[5].s = q[0].s;
+        q[5].t = q[2].t;
+        o->count += 6;
+        break;
+    }
+    }
+}
+
+/* pixels written into GS memory where a render target lives: copy them into the target, in draw order */
+void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!s_ready || w == 0 || h == 0)
+        return;
+    for (int i = 0; i < TARGETS; i++) {
+        if (!s_tgt[i].used || s_tgt[i].fbp * 32 != dbp || Gs_PsmBits(dpsm) < 16)
+            continue;
+        List *L = &s_lists[s_fill];
+        GROW(L->op, L->nop, L->cap_op, Op);
+        Op *o = &L->op[L->nop++];
+        memset(o, 0, sizeof *o);
+        o->kind = OP_COPY_TO_TARGET;
+        o->slot = (int)s_tgt[i].fbp;
+        o->x = x;
+        o->y = y;
+        o->w = w;
+        o->h = h;
+        o->pixels = malloc((size_t)w * h * 4);
+        for (uint32_t yy = 0; yy < h; yy++)
+            for (uint32_t xx = 0; xx < w; xx++)
+                o->pixels[yy * w + xx] = Gs_Expand(Gs_VramRead(dbp, dbw, dpsm, x + xx, y + yy), dpsm);
+        s_have_cur = 0;
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ the render thread */
+
+static GLuint s_prog, s_vbo, s_white, s_blit_prog;
+static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix;
+static GLint s_slot_tex[SLOTS];
+static int s_screen_w = 960, s_screen_h = 544;
+
+static const char *k_vs =
+    "attribute vec3 a_pos;\n"
+    "attribute vec3 a_tc;\n"
+    "attribute vec4 a_col;\n"
+    "varying vec3 v_tc;\n"
+    "varying vec4 v_col;\n"
+    "void main() {\n"
+    "  gl_Position = vec4(a_pos.xy, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "  gl_PointSize = 1.0;\n"
+    "  v_tc = a_tc;\n"
+    "  v_col = a_col;\n"
+    "}\n";
+
+/* colours in the GS's 0..255 range, 0x80 = 1.0 */
+static const char *k_fs =
+    "precision mediump float;\n"
+    "varying vec3 v_tc;\n"
+    "varying vec4 v_col;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform float u_textured;\n"
+    "uniform float u_tfx;\n"
+    "uniform float u_tcc;\n"
+    "uniform float u_ate;\n"
+    "uniform float u_atst;\n"
+    "uniform float u_aref;\n"
+    "uniform vec3 u_tscale;\n"
+    "uniform float u_fix;\n"
+    "void main() {\n"
+    "  vec4 vc = v_col * 255.0;\n"
+    "  vec4 c = vc;\n"
+    "  if (u_textured > 0.5) {\n"
+    "    vec2 st = v_tc.xy / v_tc.z;\n"
+    "    vec4 t = texture2D(u_tex, vec2(st.x * u_tscale.x, st.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
+    "    if (u_tfx < 0.5) { c.rgb = t.rgb * vc.rgb / 128.0; c.a = u_tcc > 0.5 ? t.a * vc.a / 128.0 : vc.a; }\n"
+    "    else if (u_tfx < 1.5) { c.rgb = t.rgb; c.a = u_tcc > 0.5 ? t.a : vc.a; }\n"
+    "    else if (u_tfx < 2.5) { c.rgb = t.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? t.a + vc.a : vc.a; }\n"
+    "    else { c.rgb = t.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? t.a : vc.a; }\n"
+    "  }\n"
+    "  if (u_ate > 0.5) {\n"
+    "    float a = floor(c.a + 0.5);\n"
+    "    bool pass = true;\n"
+    "    if (u_atst < 0.5) pass = false;\n"
+    "    else if (u_atst < 1.5) pass = true;\n"
+    "    else if (u_atst < 2.5) pass = a < u_aref;\n"
+    "    else if (u_atst < 3.5) pass = a <= u_aref;\n"
+    "    else if (u_atst < 4.5) pass = a == u_aref;\n"
+    "    else if (u_atst < 5.5) pass = a >= u_aref;\n"
+    "    else if (u_atst < 6.5) pass = a > u_aref;\n"
+    "    else pass = a != u_aref;\n"
+    "    if (!pass) discard;\n"
+    "  }\n"
+    "  float oa = u_fix >= 0.0 ? u_fix : c.a;\n"
+    "  gl_FragColor = vec4(clamp(c.rgb / 255.0, 0.0, 1.0), clamp(oa / 128.0, 0.0, 1.0));\n"
+    "}\n";
+
+static const char *k_blit_vs =
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "varying vec2 v_uv;\n"
+    "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_uv = a_uv; }\n";
+static const char *k_blit_fs =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
+
+static GLuint compile(GLenum kind, const char *src) {
+    GLuint s = glCreateShader(kind);
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = "";
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        rt_log("GPU: shader does not compile: %s", log);
+    }
+    return s;
+}
+
+static GLuint program(const char *vs, const char *fs, int blit) {
+    GLuint p = glCreateProgram();
+    glAttachShader(p, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(p, compile(GL_FRAGMENT_SHADER, fs));
+    if (blit) {
+        glBindAttribLocation(p, 0, "a_pos");
+        glBindAttribLocation(p, 1, "a_uv");
+    } else {
+        glBindAttribLocation(p, 0, "a_pos");
+        glBindAttribLocation(p, 1, "a_tc");
+        glBindAttribLocation(p, 2, "a_col");
+    }
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = "";
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        rt_log("GPU: program does not link: %s", log);
+    }
+    return p;
+}
+
+typedef struct RTgt {
+    uint32_t fbp;
+    int used;
+    GLuint tex, fbo, depth;
+    int w, h;
+    uint32_t last;
+} RTgt;
+static RTgt s_rt[TARGETS];
+static uint32_t s_rframe;
+
+static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
+    int w = target_width(fbw);
+    for (int i = 0; i < TARGETS; i++)
+        if (s_rt[i].used && s_rt[i].fbp == fbp) {
+            if (w > s_rt[i].w && create) {
+                /* wider than before: make it again (the content is lost; rare) */
+                glDeleteFramebuffers(1, &s_rt[i].fbo);
+                glDeleteTextures(1, &s_rt[i].tex);
+                glDeleteRenderbuffers(1, &s_rt[i].depth);
+                s_rt[i].used = 0;
+                break;
+            }
+            s_rt[i].last = s_rframe;
+            return &s_rt[i];
+        }
+    if (!create)
+        return NULL;
+    int k = -1;
+    for (int i = 0; i < TARGETS; i++)
+        if (!s_rt[i].used) { k = i; break; }
+    if (k < 0) {
+        k = 0;
+        for (int i = 1; i < TARGETS; i++)
+            if (s_rt[i].last < s_rt[k].last) k = i;
+        glDeleteFramebuffers(1, &s_rt[k].fbo);
+        glDeleteTextures(1, &s_rt[k].tex);
+        glDeleteRenderbuffers(1, &s_rt[k].depth);
+    }
+    RTgt *t = &s_rt[k];
+    memset(t, 0, sizeof *t);
+    t->used = 1;
+    t->fbp = fbp;
+    t->w = w;
+    t->h = TGT_H;
+    t->last = s_rframe;
+    glGenTextures(1, &t->tex);
+    glBindTexture(GL_TEXTURE_2D, t->tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenRenderbuffers(1, &t->depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, t->depth);
+#if defined(PLATFORM_VITA)
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, t->w, t->h);
+#elif defined(GL_DEPTH_COMPONENT24_OES)
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, t->w, t->h);
+#else
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, t->w, t->h);
+#endif
+    glGenFramebuffers(1, &t->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t->depth);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE)
+        rt_log("GPU: render target %03x (%dx%d) incomplete: %x", fbp, t->w, t->h, st);
+    glViewport(0, 0, t->w, t->h);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glClearColor(0, 0, 0, 0);
+    glClearDepthf(0.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    rt_log("GPU: render target %03x, %dx%d", fbp, t->w, t->h);
+    return t;
+}
+
+/* the GS blend equation ((A - B) * C >> 7) + D as GL blending; X is C's factor */
+static void apply_blend(const DState *d) {
+    if (!d->abe) {
+        glDisable(GL_BLEND);
+        return;
+    }
+    glEnable(GL_BLEND);
+    GLenum x, omx;
+    switch (d->bc) {
+    case 0: x = GL_SRC_ALPHA; omx = GL_ONE_MINUS_SRC_ALPHA; break;
+    case 1: x = GL_DST_ALPHA; omx = GL_ONE_MINUS_DST_ALPHA; break;
+    default:
+        /* FIX: the shader writes FIX as the source alpha (vitaGL has no constant blend colour) */
+        x = GL_SRC_ALPHA;
+        omx = GL_ONE_MINUS_SRC_ALPHA;
+        break;
+    }
+    int a = d->ba, b = d->bb, dd = d->bd;   /* 0 Cs, 1 Cd, 2 zero */
+    GLenum eq = GL_FUNC_ADD, sf = GL_ONE, df = GL_ZERO;
+    if (a == b) {
+        sf = dd == 0 ? GL_ONE : GL_ZERO;
+        df = dd == 1 ? GL_ONE : GL_ZERO;
+    } else if (a == 0 && b == 1) {
+        if (dd == 1) { sf = x; df = omx; }                 /* Cs*X + Cd*(1-X) */
+        else if (dd == 2) { eq = GL_FUNC_SUBTRACT; sf = x; df = x; }   /* (Cs - Cd) X */
+        else { sf = x; df = omx; }                          /* approx. */
+    } else if (a == 0 && b == 2) {
+        sf = x;
+        df = dd == 1 ? GL_ONE : GL_ZERO;                    /* Cs*X (+ Cd) */
+        if (dd == 0) { sf = GL_ONE; df = GL_ZERO; }        /* approx. Cs*(1+X) */
+    } else if (a == 1 && b == 0) {
+        if (dd == 0) { sf = omx; df = x; }                 /* Cs*(1-X) + Cd*X */
+        else if (dd == 2) { eq = GL_FUNC_REVERSE_SUBTRACT; sf = x; df = x; }   /* (Cd - Cs) X */
+        else { sf = GL_ZERO; df = GL_ONE; }                /* approx. */
+    } else if (a == 1 && b == 2) {
+        df = x;
+        sf = dd == 0 ? GL_ONE : GL_ZERO;                    /* Cd*X (+ Cs) */
+        if (dd == 1) { sf = GL_ZERO; df = GL_ONE; }
+    } else if (a == 2 && b == 0) {
+        if (dd == 1) { eq = GL_FUNC_REVERSE_SUBTRACT; sf = x; df = GL_ONE; }   /* Cd - Cs*X */
+        else { sf = GL_ZERO; df = GL_ZERO; }
+    } else if (a == 2 && b == 1) {
+        if (dd == 1) { sf = GL_ZERO; df = omx; }           /* Cd*(1-X) */
+        else if (dd == 0) { eq = GL_FUNC_SUBTRACT; sf = GL_ONE; df = x; }   /* Cs - Cd*X */
+        else { sf = GL_ZERO; df = GL_ZERO; }
+    }
+    glBlendEquation(eq);
+    /* alpha is not blended: the source alpha is written (with FIX the destination's is kept) */
+    if (d->bc == 2)
+        glBlendFuncSeparate(sf, df, GL_ZERO, GL_ONE);
+    else
+        glBlendFuncSeparate(sf, df, GL_ONE, GL_ZERO);
+}
+
+static GLenum wrap_mode(int m) { return (m == 1 || m == 2) ? GL_CLAMP_TO_EDGE : GL_REPEAT; }
+
+static void draw_list(List *L) {
+    s_rframe++;
+    /* every vertex of the frame, once */
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nv * sizeof(V)), L->v, GL_STREAM_DRAW);
+    glUseProgram(s_prog);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)12);
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)24);
+    glUniform1i(u_tex, 0);
+    glActiveTexture(GL_TEXTURE0);
+    RTgt *cur = NULL;
+    uint32_t cur_state = ~0u;
+    for (uint32_t i = 0; i < L->nop; i++) {
+        Op *o = &L->op[i];
+        if (o->kind == OP_UPLOAD) {
+            if (!s_slot_tex[o->slot]) {
+                GLuint t;
+                glGenTextures(1, &t);
+                s_slot_tex[o->slot] = (GLint)t;
+            }
+            glBindTexture(GL_TEXTURE_2D, (GLuint)s_slot_tex[o->slot]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
+            cur_state = ~0u;
+            continue;
+        }
+        if (o->kind == OP_COPY_TO_TARGET) {
+            RTgt *t = rtarget((uint32_t)o->slot, (uint32_t)(s_tgt[target_find((uint32_t)o->slot) >= 0 ? target_find((uint32_t)o->slot) : 0].fbw), 1);
+            glBindTexture(GL_TEXTURE_2D, t->tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
+                            GL_UNSIGNED_BYTE, o->pixels);
+            cur_state = ~0u;
+            continue;
+        }
+        const DState *d = &L->st[o->state];
+        if (o->state != cur_state) {
+            cur_state = o->state;
+            RTgt *t = rtarget(d->fbp, d->fbw, 1);
+            if (t != cur) {
+                cur = t;
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+                glViewport(0, 0, t->w, t->h);
+            }
+            /* positions are in target pixels: the vertex shader wants -1..1 */
+            /* (done on the CPU below, per draw, with the target's size) */
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(d->sx0, d->sy0, d->sx1 >= d->sx0 ? d->sx1 - d->sx0 + 1 : 0, d->sy1 >= d->sy0 ? d->sy1 - d->sy0 + 1 : 0);
+            apply_blend(d);
+            if (d->ztst == 0) {
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(GL_NEVER);
+            } else if (d->ztst == 1 && d->zmsk) {
+                glDisable(GL_DEPTH_TEST);
+            } else {
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(d->ztst == 1 ? GL_ALWAYS : d->ztst == 2 ? GL_GEQUAL : GL_GREATER);
+            }
+            glDepthMask(d->zmsk ? GL_FALSE : GL_TRUE);
+            glColorMask(!d->mask_r, !d->mask_g, !d->mask_b, !d->mask_a);
+            if (d->tex == -1) {
+                glUniform1f(u_textured, 0.0f);
+                glBindTexture(GL_TEXTURE_2D, s_white);
+            } else {
+                GLuint tex;
+                float su = 1, sv = 1, ov = 0;
+                if (d->tex >= 0) {
+                    tex = (GLuint)s_slot_tex[d->tex];
+                } else {
+                    RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
+                    tex = src ? src->tex : s_white;
+                    su = d->tsu;
+                    sv = d->tsv;
+                    ov = d->tov;
+                }
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, d->tex >= 0 ? wrap_mode(d->wrap_s) : GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, d->tex >= 0 ? wrap_mode(d->wrap_t) : GL_CLAMP_TO_EDGE);
+                glUniform1f(u_textured, 1.0f);
+                glUniform3f(u_tscale, su, sv, ov);
+            }
+            glUniform1f(u_tfx, (float)d->tfx);
+            glUniform1f(u_tcc, (float)d->tcc);
+            glUniform1f(u_ate, (float)d->ate);
+            glUniform1f(u_atst, (float)d->atst);
+            glUniform1f(u_aref, (float)d->aref);
+            glUniform1f(u_fix, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
+        }
+        glDrawArrays(o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS,
+                     (GLint)o->first, (GLsizei)o->count);
+    }
+}
+
+/* the frame buffer on screen: 4:3 in the middle of the screen, upside down (GS row 0 is at the bottom of the target) */
+static void present(List *L) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, s_screen_w, s_screen_h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    RTgt *t = L->has_display ? rtarget(L->disp_fbp, 0, 0) : NULL;
+    if (t) {
+        float dw = (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
+        float u0 = (float)L->disp_dbx / (float)t->w, u1 = (float)(L->disp_dbx + L->disp_w) / (float)t->w;
+        float v0 = (float)L->disp_dby / (float)t->h, v1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
+        float q[] = {-dw, 1, u0, v0, dw, 1, u1, v0, -dw, -1, u0, v1, dw, -1, u1, v1};
+        glUseProgram(s_blit_prog);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, t->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glDisableVertexAttribArray(2);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    plat_gl_present(s_screen_w, s_screen_h);
+}
+
+/* vertex positions to clip space, per draw, with the size of its target (on the render thread) */
+static void to_clip(List *L) {
+    uint32_t cur_state = ~0u;
+    float sx = 1, sy = 1;
+    for (uint32_t i = 0; i < L->nop; i++) {
+        Op *o = &L->op[i];
+        if (o->kind != OP_DRAW)
+            continue;
+        if (o->state != cur_state) {
+            cur_state = o->state;
+            const DState *d = &L->st[o->state];
+            sx = 2.0f / (float)target_width(d->fbw);
+            sy = 2.0f / (float)TGT_H;
+        }
+        for (uint32_t k = 0; k < o->count; k++) {
+            V *v = &L->v[o->first + k];
+            /* + 0.5: GS pixel centres sit at .5 like GL's, but the GS samples at the integer corner (top-left rule) */
+            v->x = v->x * sx - 1.0f;
+            v->y = v->y * sy - 1.0f;
+        }
+    }
+}
+
+static void *render_thread(void *arg) {
+    (void)arg;
+    if (plat_gl_init() != 0) {
+        rt_log("GPU: no GL context");
+        return NULL;
+    }
+    plat_gl_screen(&s_screen_w, &s_screen_h);
+    rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
+    s_prog = program(k_vs, k_fs, 0);
+    s_blit_prog = program(k_blit_vs, k_blit_fs, 1);
+    u_tex = glGetUniformLocation(s_prog, "u_tex");
+    u_tfx = glGetUniformLocation(s_prog, "u_tfx");
+    u_tcc = glGetUniformLocation(s_prog, "u_tcc");
+    u_textured = glGetUniformLocation(s_prog, "u_textured");
+    u_ate = glGetUniformLocation(s_prog, "u_ate");
+    u_atst = glGetUniformLocation(s_prog, "u_atst");
+    u_aref = glGetUniformLocation(s_prog, "u_aref");
+    u_tscale = glGetUniformLocation(s_prog, "u_tscale");
+    u_fix = glGetUniformLocation(s_prog, "u_fix");
+    glUseProgram(s_blit_prog);
+    glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
+    glGenBuffers(1, &s_vbo);
+    uint32_t white = 0xFFFFFFFFu;
+    glGenTextures(1, &s_white);
+    glBindTexture(GL_TEXTURE_2D, s_white);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    pthread_mutex_lock(&s_mx);
+    s_ready = 1;
+    pthread_cond_broadcast(&s_cv);
+    for (;;) {
+        while (s_pending < 0)
+            pthread_cond_wait(&s_cv, &s_mx);
+        int idx = s_pending;
+        s_busy = 1;
+        pthread_mutex_unlock(&s_mx);
+        List *L = &s_lists[idx];
+        to_clip(L);
+        draw_list(L);
+        if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
+            uint32_t draws = 0, verts = 0, ups = 0;
+            for (uint32_t i = 0; i < L->nop; i++) {
+                if (L->op[i].kind == OP_DRAW) { draws++; verts += L->op[i].count; } else ups++;
+            }
+            RTgt *t = rtarget(L->disp_fbp, 0, 0);
+            uint32_t px[4] = {0};
+            if (t) {
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+                glReadPixels(256, 256, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            }
+            rt_log("GPU debug: frame %u: %u draws, %u vertices, %u uploads, %u states; display fbp %03x (%ux%u at %u,%u) %s; pixel(256,256) %08x; glError %x",
+                   s_rframe, draws, verts, ups, L->nst, L->disp_fbp, L->disp_w, L->disp_h, L->disp_dbx, L->disp_dby,
+                   t ? "found" : "missing", px[0], glGetError());
+            for (uint32_t i = 0; i < L->nst && i < 6; i++) {
+                DState *d = &L->st[i];
+                rt_log("  state %u: fbp %03x fbw %u tex %d tfx %u tcc %u ate %u/%u/%u abe %u (%u%u%u%u fix %u) z %u/%u/%u scissor %u-%u,%u-%u mask %u%u%u%u",
+                       i, d->fbp, d->fbw, d->tex, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->abe, d->ba, d->bb, d->bc, d->bd, d->fix,
+                       d->zte, d->ztst, d->zmsk, d->sx0, d->sx1, d->sy0, d->sy1, d->mask_r, d->mask_g, d->mask_b, d->mask_a);
+            }
+            for (uint32_t i = 0; i < L->nv && i < 6; i++)
+                rt_log("  v%u: %.3f %.3f z %.5f st %.3f %.3f %.3f rgba %u %u %u %u", i, L->v[i].x, L->v[i].y, L->v[i].z,
+                       L->v[i].s, L->v[i].t, L->v[i].q, L->v[i].r, L->v[i].g, L->v[i].b, L->v[i].a);
+        }
+        present(L);
+        for (uint32_t i = 0; i < L->nop; i++)
+            free(L->op[i].pixels);
+        L->nv = L->nst = L->nop = 0;
+        pthread_mutex_lock(&s_mx);
+        s_pending = -1;
+        s_busy = 0;
+        pthread_cond_broadcast(&s_cv);
+    }
+    return NULL;
+}
+
+int GsGpu_Init(void) {
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 512 * 1024);
+    pthread_create(&t, &at, render_thread, NULL);
+    pthread_mutex_lock(&s_mx);
+    while (!s_ready)
+        pthread_cond_wait(&s_cv, &s_mx);
+    pthread_mutex_unlock(&s_mx);
+    return 1;
+}
+
+/* the end of a frame on the game thread: hand the list over (waiting for the previous one to be drawn) */
+void GsGpu_FrameEnd(void) {
+    if (!s_ready)
+        return;
+    List *L = &s_lists[s_fill];
+    uint32_t pmode = gs_priv_read32(0x12000000);
+    uint32_t off = (pmode & 2) ? 0x90 : 0x70;
+    uint64_t dispfb = gs_priv_read32(0x12000000 + off) | (uint64_t)gs_priv_read32(0x12000004 + off) << 32;
+    uint64_t display = gs_priv_read32(0x12000010 + off) | (uint64_t)gs_priv_read32(0x12000014 + off) << 32;
+    L->disp_fbp = (uint32_t)(dispfb & 0x1FF);
+    L->disp_fbw = (uint32_t)((dispfb >> 9) & 0x3F);
+    L->disp_dbx = (uint32_t)((dispfb >> 32) & 0x7FF);
+    L->disp_dby = (uint32_t)((dispfb >> 43) & 0x7FF);
+    uint32_t magh = (uint32_t)((display >> 23) & 15) + 1, magv = (uint32_t)((display >> 27) & 3) + 1;
+    L->disp_w = (uint32_t)(((display >> 32) & 0xFFF) + 1) / magh;
+    L->disp_h = (uint32_t)(((display >> 44) & 0x7FF) + 1) / magv;
+    if (L->disp_w == 0 || L->disp_w > 640) L->disp_w = 640;
+    if (L->disp_h == 0 || L->disp_h > 512) L->disp_h = 448;
+    L->has_display = target_find(L->disp_fbp) >= 0;
+    pthread_mutex_lock(&s_mx);
+    while (s_pending >= 0)
+        pthread_cond_wait(&s_cv, &s_mx);
+    s_pending = s_fill;
+    s_fill ^= 1;
+    pthread_cond_broadcast(&s_cv);
+    pthread_mutex_unlock(&s_mx);
+    s_have_cur = 0;
+    s_frame++;
+}
+
+/* the rest of the back-end interface the front end knows */
+void GsGpu_DrawVu0(int layer, int ctx, const float *v, uint32_t n, const float *k) { (void)layer; (void)ctx; (void)v; (void)n; (void)k; }
+void GsGpu_DrawVu4(int ctx, const float *v, uint32_t n, const float *k) { (void)ctx; (void)v; (void)n; (void)k; }
+void GsGpu_DrawVu6(int ctx, const float *v, uint32_t n, const float *k) { (void)ctx; (void)v; (void)n; (void)k; }
+void GsGpu_Native(int effect) { (void)effect; }
+void GsGpu_FbUpload(int second) { (void)second; }
+void GsGpu_PagesMoved(uint32_t delta) { (void)delta; }
+int GsGpu_ReadFrame(uint32_t fbp, uint8_t *rgba) { (void)fbp; (void)rgba; return 0; }
+int GsGpu_Snapshot(uint32_t fbp) { (void)fbp; return 0; }
