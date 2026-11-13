@@ -540,22 +540,42 @@ typedef uint32_t v4su __attribute__((vector_size(16)));
 typedef int32_t v4si __attribute__((vector_size(16)));
 #define VF0 ((v4sf){0.0f, 0.0f, 0.0f, 1.0f})
 #define SPL(x) ((v4sf){(x), (x), (x), (x)})
-#define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
 #define SH(v, a, b, c, d) __builtin_shuffle((v), (v4si){a, b, c, d})
 #define SEL(m, a, b) ((v4sf)(((v4su)(a) & (m)) | ((v4su)(b) & ~(m))))
 #define VUMEM(a) (gVu1.mem + (((uint32_t)(a)) & 0x3FFu) * 16)
+/* No infinities (nor NaNs): the largest finite value instead, as the interpreter's clampf. On the Vita NEON's
+   min / max (this file is built with -funsafe-math-optimizations, so that GCC uses NEON for the float vectors at
+   all), on the PC SSE's. A NaN, which the VU never makes from clamped values, becomes a large value either way. */
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+static inline v4sf CL(v4sf x) {
+    return (v4sf)vminq_f32(vmaxq_f32((float32x4_t)x, vdupq_n_f32(-3.40282347e38f)), vdupq_n_f32(3.40282347e38f));
+}
+static inline v4sf bc0(v4sf v) { return (v4sf)vdupq_lane_f32(vget_low_f32((float32x4_t)v), 0); }
+static inline v4sf bc1(v4sf v) { return (v4sf)vdupq_lane_f32(vget_low_f32((float32x4_t)v), 1); }
+static inline v4sf bc2(v4sf v) { return (v4sf)vdupq_lane_f32(vget_high_f32((float32x4_t)v), 0); }
+static inline v4sf bc3(v4sf v) { return (v4sf)vdupq_lane_f32(vget_high_f32((float32x4_t)v), 1); }
+#define BC(v, n) bc##n(v)
+#elif defined(__SSE__)
+#include <xmmintrin.h>
+static inline v4sf CL(v4sf x) {
+    return (v4sf)_mm_min_ps(_mm_max_ps((__m128)x, _mm_set1_ps(-3.40282347e38f)), _mm_set1_ps(3.40282347e38f));
+}
+#define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
+#else
+static inline v4sf CL(v4sf x) {
+    v4su u = (v4su)x;
+    v4su e = (v4su)((u & 0x7F800000u) == 0x7F800000u);
+    return (v4sf)((e & ((u & 0x80000000u) | 0x7F7FFFFFu)) | (~e & u));
+}
+#define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
+#endif
 static inline uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t ld32(const uint8_t *p) { uint32_t u; memcpy(&u, p, 4); return u; }
 static inline void st32(uint8_t *p, uint32_t u) { memcpy(p, &u, 4); }
 static inline v4sf LDQ(const uint8_t *p) { v4sf v; memcpy(&v, p, 16); return v; }
 static inline void STQ(uint8_t *p, v4sf v) { memcpy(p, &v, 16); }
-/* no infinities or NaNs: the largest finite value of the same sign instead (as the interpreter's clampf) */
-static inline v4sf CL(v4sf x) {
-    v4su u = (v4su)x;
-    v4su e = (v4su)((u & 0x7F800000u) == 0x7F800000u);
-    return (v4sf)((e & ((u & 0x80000000u) | 0x7F7FFFFFu)) | (~e & u));
-}
 static inline v4sf VMAX(v4sf a, v4sf b) { return SEL((v4su)(a > b), a, b); }
 static inline v4sf VMIN(v4sf a, v4sf b) { return SEL((v4su)(a < b), a, b); }
 static inline int32_t ftoi1(double v) { return v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (int32_t)0x80000000u : (int32_t)v; }

@@ -617,6 +617,7 @@ typedef struct RTgt {
     GLuint tex, fbo, depth;
     int w, h;
     uint32_t last;
+    uint32_t param;   /* texture parameters last set on its texture (draw_list) */
 } RTgt;
 static RTgt s_rt[TARGETS];
 static uint32_t s_rframe;
@@ -690,22 +691,60 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     return t;
 }
 
-/* the GS blend equation ((A - B) * C >> 7) + D as GL blending; X is C's factor */
-static void apply_blend(const DState *d) {
+static GLenum wrap_mode(int m) { return (m == 1 || m == 2) ? GL_CLAMP_TO_EDGE : GL_REPEAT; }
+
+/* ---- GL state as last set by draw_list: calls that would not change anything are not made (vitaGL's calls cost
+   on the Vita's CPU, and the game changes its draw state every few primitives). Reset at the start of each list:
+   other code (targets, the picture) sets state behind its back. ---- */
+static struct {
+    int scissor_on, blend_on, depth_on;
+    GLint sc[4];
+    GLenum beq, bsf, bdf, bsa, bda, dfunc;
+    int dmask, cmask;
+    GLuint tex;
+    float u[16][4];
+} G;
+static uint32_t s_slot_param[SLOTS];   /* texture parameters set on each slot's texture (0: unknown) */
+
+static void gc_reset(void) {
+    memset(&G, 0xFF, sizeof G);   /* nothing known */
+}
+static void gc_cap(GLenum cap, int *known, int on) {
+    if (*known != on) { *known = on; if (on) glEnable(cap); else glDisable(cap); }
+}
+static void gc_u1(int k, GLint loc, float x) {
+    if (G.u[k][0] != x) { G.u[k][0] = x; glUniform1f(loc, x); }
+}
+static void gc_u3(int k, GLint loc, float x, float y, float z) {
+    if (G.u[k][0] != x || G.u[k][1] != y || G.u[k][2] != z) { G.u[k][0] = x; G.u[k][1] = y; G.u[k][2] = z; glUniform3f(loc, x, y, z); }
+}
+static void gc_u4(int k, GLint loc, float x, float y, float z, float w) {
+    if (G.u[k][0] != x || G.u[k][1] != y || G.u[k][2] != z || G.u[k][3] != w) {
+        G.u[k][0] = x; G.u[k][1] = y; G.u[k][2] = z; G.u[k][3] = w;
+        glUniform4f(loc, x, y, z, w);
+    }
+}
+static void gc_tex(GLuint t) {
+    if (G.tex != t) { G.tex = t; glBindTexture(GL_TEXTURE_2D, t); }
+}
+static void gc_masks(GLboolean r, GLboolean g, GLboolean b, GLboolean a, GLboolean z) {
+    int c = r | g << 1 | b << 2 | a << 3;
+    if (G.cmask != c) { G.cmask = c; glColorMask(r, g, b, a); }
+    if (G.dmask != (int)z) { G.dmask = z; glDepthMask(z); }
+}
+
+/* the GS blend equation ((A - B) * C >> 7) + D as GL blending, through the cache */
+static void gc_blend(const DState *d) {
     if (!d->abe) {
-        glDisable(GL_BLEND);
+        gc_cap(GL_BLEND, &G.blend_on, 0);
         return;
     }
-    glEnable(GL_BLEND);
+    gc_cap(GL_BLEND, &G.blend_on, 1);
     GLenum x, omx;
     switch (d->bc) {
     case 0: x = GL_SRC_ALPHA; omx = GL_ONE_MINUS_SRC_ALPHA; break;
     case 1: x = GL_DST_ALPHA; omx = GL_ONE_MINUS_DST_ALPHA; break;
-    default:
-        /* FIX: the shader writes FIX as the source alpha (vitaGL has no constant blend colour) */
-        x = GL_SRC_ALPHA;
-        omx = GL_ONE_MINUS_SRC_ALPHA;
-        break;
+    default: x = GL_SRC_ALPHA; omx = GL_ONE_MINUS_SRC_ALPHA; break;   /* FIX: the shader writes it as the source alpha */
     }
     int a = d->ba, b = d->bb, dd = d->bd;   /* 0 Cs, 1 Cd, 2 zero */
     GLenum eq = GL_FUNC_ADD, sf = GL_ONE, df = GL_ZERO;
@@ -713,41 +752,40 @@ static void apply_blend(const DState *d) {
         sf = dd == 0 ? GL_ONE : GL_ZERO;
         df = dd == 1 ? GL_ONE : GL_ZERO;
     } else if (a == 0 && b == 1) {
-        if (dd == 1) { sf = x; df = omx; }                 /* Cs*X + Cd*(1-X) */
-        else if (dd == 2) { eq = GL_FUNC_SUBTRACT; sf = x; df = x; }   /* (Cs - Cd) X */
-        else { sf = x; df = omx; }                          /* approx. */
+        if (dd == 1) { sf = x; df = omx; }
+        else if (dd == 2) { eq = GL_FUNC_SUBTRACT; sf = x; df = x; }
+        else { sf = x; df = omx; }
     } else if (a == 0 && b == 2) {
         sf = x;
-        df = dd == 1 ? GL_ONE : GL_ZERO;                    /* Cs*X (+ Cd) */
-        if (dd == 0) { sf = GL_ONE; df = GL_ZERO; }        /* approx. Cs*(1+X) */
+        df = dd == 1 ? GL_ONE : GL_ZERO;
+        if (dd == 0) { sf = GL_ONE; df = GL_ZERO; }
     } else if (a == 1 && b == 0) {
-        if (dd == 0) { sf = omx; df = x; }                 /* Cs*(1-X) + Cd*X */
-        else if (dd == 2) { eq = GL_FUNC_REVERSE_SUBTRACT; sf = x; df = x; }   /* (Cd - Cs) X */
-        else { sf = GL_ZERO; df = GL_ONE; }                /* approx. */
+        if (dd == 0) { sf = omx; df = x; }
+        else if (dd == 2) { eq = GL_FUNC_REVERSE_SUBTRACT; sf = x; df = x; }
+        else { sf = GL_ZERO; df = GL_ONE; }
     } else if (a == 1 && b == 2) {
         df = x;
-        sf = dd == 0 ? GL_ONE : GL_ZERO;                    /* Cd*X (+ Cs) */
+        sf = dd == 0 ? GL_ONE : GL_ZERO;
         if (dd == 1) { sf = GL_ZERO; df = GL_ONE; }
     } else if (a == 2 && b == 0) {
-        if (dd == 1) { eq = GL_FUNC_REVERSE_SUBTRACT; sf = x; df = GL_ONE; }   /* Cd - Cs*X */
+        if (dd == 1) { eq = GL_FUNC_REVERSE_SUBTRACT; sf = x; df = GL_ONE; }
         else { sf = GL_ZERO; df = GL_ZERO; }
     } else if (a == 2 && b == 1) {
-        if (dd == 1) { sf = GL_ZERO; df = omx; }           /* Cd*(1-X) */
-        else if (dd == 0) { eq = GL_FUNC_SUBTRACT; sf = GL_ONE; df = x; }   /* Cs - Cd*X */
+        if (dd == 1) { sf = GL_ZERO; df = omx; }
+        else if (dd == 0) { eq = GL_FUNC_SUBTRACT; sf = GL_ONE; df = x; }
         else { sf = GL_ZERO; df = GL_ZERO; }
     }
-    glBlendEquation(eq);
-    /* alpha is not blended: the source alpha is written (with FIX the destination's is kept) */
-    if (d->bc == 2)
-        glBlendFuncSeparate(sf, df, GL_ZERO, GL_ONE);
-    else
-        glBlendFuncSeparate(sf, df, GL_ONE, GL_ZERO);
+    GLenum sa = d->bc == 2 ? GL_ZERO : GL_ONE, da = d->bc == 2 ? GL_ONE : GL_ZERO;   /* alpha: the source's, or kept with FIX */
+    if (G.beq != eq) { G.beq = eq; glBlendEquation(eq); }
+    if (G.bsf != sf || G.bdf != df || G.bsa != sa || G.bda != da) {
+        G.bsf = sf; G.bdf = df; G.bsa = sa; G.bda = da;
+        glBlendFuncSeparate(sf, df, sa, da);
+    }
 }
-
-static GLenum wrap_mode(int m) { return (m == 1 || m == 2) ? GL_CLAMP_TO_EDGE : GL_REPEAT; }
 
 static void draw_list(List *L) {
     s_rframe++;
+    gc_reset();
     /* every vertex of the frame, once */
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nv * sizeof(V)), L->v, GL_STREAM_DRAW);
@@ -772,15 +810,18 @@ static void draw_list(List *L) {
                 GLuint t;
                 glGenTextures(1, &t);
                 s_slot_tex[o->slot] = (GLint)t;
+                s_slot_param[o->slot] = 0;
             }
-            glBindTexture(GL_TEXTURE_2D, (GLuint)s_slot_tex[o->slot]);
+            gc_tex((GLuint)s_slot_tex[o->slot]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
             cur_state = ~0u;
             continue;
         }
         if (o->kind == OP_COPY_TO_TARGET) {
             RTgt *t = rtarget((uint32_t)o->slot, (uint32_t)(s_tgt[target_find((uint32_t)o->slot) >= 0 ? target_find((uint32_t)o->slot) : 0].fbw), 1);
-            glBindTexture(GL_TEXTURE_2D, t->tex);
+            gc_reset();   /* (a new target sets state of its own) */
+            glUseProgram(s_prog);
+            gc_tex(t->tex);
             glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
                             GL_UNSIGNED_BYTE, o->pixels);
             cur_state = ~0u;
@@ -791,23 +832,29 @@ static void draw_list(List *L) {
             cur_state = o->state;
             RTgt *t = rtarget(d->fbp, d->fbw, 1);
             if (t != cur) {
+                if (!cur || t->fbo != cur->fbo) {
+                    gc_reset();   /* (a new target may have been made: rtarget sets state of its own) */
+                    glUseProgram(s_prog);
+                }
                 cur = t;
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
                 glViewport(0, 0, t->w, t->h);
             }
-            /* positions are in target pixels: the vertex shader wants -1..1 */
-            /* (done on the CPU below, per draw, with the target's size) */
-            glEnable(GL_SCISSOR_TEST);
-            glScissor(d->sx0, d->sy0, d->sx1 >= d->sx0 ? d->sx1 - d->sx0 + 1 : 0, d->sy1 >= d->sy0 ? d->sy1 - d->sy0 + 1 : 0);
-            apply_blend(d);
-            if (d->ztst == 0) {
-                glEnable(GL_DEPTH_TEST);
-                glDepthFunc(GL_NEVER);
-            } else if (d->ztst == 1 && d->zmsk) {
-                glDisable(GL_DEPTH_TEST);
-            } else {
-                glEnable(GL_DEPTH_TEST);
-                glDepthFunc(d->ztst == 1 ? GL_ALWAYS : d->ztst == 2 ? GL_GEQUAL : GL_GREATER);
+            /* positions are in target pixels (made -1..1 per draw on the CPU, to_clip) */
+            gc_cap(GL_SCISSOR_TEST, &G.scissor_on, 1);
+            {
+                GLint sc[4] = {d->sx0, d->sy0, d->sx1 >= d->sx0 ? d->sx1 - d->sx0 + 1 : 0, d->sy1 >= d->sy0 ? d->sy1 - d->sy0 + 1 : 0};
+                if (memcmp(sc, G.sc, sizeof sc)) { memcpy(G.sc, sc, sizeof sc); glScissor(sc[0], sc[1], sc[2], sc[3]); }
+            }
+            gc_blend(d);
+            {
+                GLenum f = 0;
+                int on = 1;
+                if (d->ztst == 0) f = GL_NEVER;
+                else if (d->ztst == 1 && d->zmsk) on = 0;
+                else f = d->ztst == 1 ? GL_ALWAYS : d->ztst == 2 ? GL_GEQUAL : GL_GREATER;
+                gc_cap(GL_DEPTH_TEST, &G.depth_on, on);
+                if (on && G.dfunc != f) { G.dfunc = f; glDepthFunc(f); }
             }
             /* the alpha test with TEST.AFAIL: what a failing pixel still writes (frame buffer only, depth only, RGB
                only). "Never" with AFAIL is a plain draw with fewer writes (the HUD draws that way); a real test with
@@ -827,50 +874,56 @@ static void draw_list(List *L) {
                         two_pass = d->afail;
                     }
                 }
-                glDepthMask(z);
-                glColorMask(r, g, b, a);
+                gc_masks(r, g, b, a, z);
             }
             if (d->tex == -1) {
-                glUniform1f(u_textured, 0.0f);
-                glBindTexture(GL_TEXTURE_2D, s_white);
+                gc_u1(0, u_textured, 0.0f);
+                gc_tex(s_white);
             } else {
                 GLuint tex;
                 float su = 1, sv = 1, ov = 0;
+                uint32_t *param = NULL, want;
                 if (d->tex >= 0) {
                     tex = (GLuint)s_slot_tex[d->tex];
+                    param = &s_slot_param[d->tex];
+                    want = 1u << 31 | d->linear | (uint32_t)d->wrap_s << 1 | (uint32_t)d->wrap_t << 3;
                 } else {
                     RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
                     tex = src ? src->tex : s_white;
+                    param = src ? &src->param : NULL;
+                    want = 1u << 31 | d->linear | 1u << 5;
                     su = d->tsu;
                     sv = d->tsv;
                     ov = d->tov;
                 }
-                glBindTexture(GL_TEXTURE_2D, tex);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, d->tex >= 0 ? wrap_mode(d->wrap_s) : GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, d->tex >= 0 ? wrap_mode(d->wrap_t) : GL_CLAMP_TO_EDGE);
-                glUniform1f(u_textured, 1.0f);
-                glUniform3f(u_tscale, su, sv, ov);
+                gc_tex(tex);
+                if (!param || *param != want) {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, d->linear ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, d->tex >= 0 ? wrap_mode(d->wrap_s) : GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, d->tex >= 0 ? wrap_mode(d->wrap_t) : GL_CLAMP_TO_EDGE);
+                    if (param) *param = want;
+                }
+                gc_u1(0, u_textured, 1.0f);
+                gc_u3(1, u_tscale, su, sv, ov);
             }
-            glUniform1f(u_tfx, (float)d->tfx);
-            glUniform1f(u_tcc, (float)d->tcc);
-            glUniform1f(u_ate, (float)ate_eff);
-            glUniform1f(u_atst, (float)atst_eff);
-            glUniform1f(u_aref, (float)d->aref);
-            glUniform1f(u_fix, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
-            glUniform4f(u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
+            gc_u1(2, u_tfx, (float)d->tfx);
+            gc_u1(3, u_tcc, (float)d->tcc);
+            gc_u1(4, u_ate, (float)ate_eff);
+            gc_u1(5, u_atst, (float)atst_eff);
+            gc_u1(6, u_aref, (float)d->aref);
+            gc_u1(7, u_fix, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
+            gc_u4(8, u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
         }
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
         glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count);
         if (two_pass) {
             /* the pixels that failed: the opposite test, the writes AFAIL allows */
             static const uint8_t inv[8] = {1, 0, 5, 6, 7, 2, 3, 4};
-            const DState *d = &L->st[o->state];
-            glUniform1f(u_atst, (float)inv[d->atst & 7]);
-            if (two_pass == 1) { glDepthMask(GL_FALSE); }
-            else if (two_pass == 2) { glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE); }
-            else { glDepthMask(GL_FALSE); glColorMask(!d->mask_r, !d->mask_g, !d->mask_b, GL_FALSE); }
+            gc_u1(5, u_atst, (float)inv[d->atst & 7]);
+            if (two_pass == 1) gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, !d->mask_a, GL_FALSE);
+            else if (two_pass == 2) gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE, !d->zmsk);
+            else gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, GL_FALSE, GL_FALSE);
             glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count);
             cur_state = ~0u;   /* the next draw sets its state again */
         }
