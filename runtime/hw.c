@@ -698,7 +698,7 @@ void hw_write32(uint32_t a, uint32_t v) {
         return;
     }
     switch (a) {
-    case 0x1000F000: g_intc_stat &= ~v; return;
+    case 0x1000F000: __atomic_fetch_and(&g_intc_stat, ~v, __ATOMIC_ACQ_REL); return;
     case 0x1000F010: g_intc_mask ^= v; return;
     case 0x1000E010: {   /* D_STAT: 1 clears a status bit, 1 toggles a mask bit */
         uint32_t s = REG(a);

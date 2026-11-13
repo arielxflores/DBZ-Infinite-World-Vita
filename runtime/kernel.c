@@ -426,13 +426,17 @@ static void deliver_locked(void) {
         return;
     s_in_irq = 1;
     for (;;) {
-        uint32_t intc = s_irq_bits & g_intc_mask;
-        uint32_t dmac = s_dmac_bits;
+        /* (the raises set their bits without the lock (kernel_raise_intc / dmac): the pending flag cleared before
+           the bits are looked at, so that one raised after the look sets it again) */
+        iw_pending = 0;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        uint32_t intc = __atomic_load_n(&s_irq_bits, __ATOMIC_ACQUIRE) & g_intc_mask;
+        uint32_t dmac = __atomic_exchange_n(&s_dmac_bits, 0, __ATOMIC_ACQ_REL);
         int alarms = alarm_due();
         if (!intc && !dmac && !alarms && !s_ncbs)
             break;
-        s_irq_bits &= ~intc;
-        s_dmac_bits = 0;
+        if (intc)
+            __atomic_fetch_and(&s_irq_bits, ~intc, __ATOMIC_ACQ_REL);
         /* (s_wake: the first of these whose handler made a thread ready while the EE was idle) */
 #define WAKE_NOTE(w) do { if (!s_current && !s_wake && pick_next()) s_wake = (uint8_t)(w); } while (0)
         for (int line = 0; line < 15; line++)
@@ -465,7 +469,6 @@ static void deliver_locked(void) {
 #undef WAKE_NOTE
     }
     s_in_irq = 0;
-    iw_pending = 0;
 }
 
 /* safe point in recompiled code */
@@ -485,17 +488,27 @@ void iw_irq(CPU *c, uint8_t *m) {
 volatile uint8_t g_ee_where;
 
 void kernel_raise_intc(int line) {
-    plat_mutex_lock(K);
-    s_irq_bits |= 1u << line;
-    g_intc_stat |= 1u << line;
+    /* (without the lock while a guest thread runs: it looks at iw_pending at its next safe point; when the EE is
+       idle, the lock for the timer thread's wake) */
+    __atomic_fetch_or(&s_irq_bits, 1u << line, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(&g_intc_stat, 1u << line, __ATOMIC_ACQ_REL);
     if (g_intc_mask & (1u << line))
         iw_pending = 1;
-    if (!s_current)
-        plat_cond_broadcast(s_idle_cond);
-    plat_mutex_unlock(K);
+    if (!__atomic_load_n(&s_current, __ATOMIC_ACQUIRE)) {
+        plat_mutex_lock(K);
+        if (!s_current)
+            plat_cond_broadcast(s_idle_cond);
+        plat_mutex_unlock(K);
+    }
 }
 
 void kernel_raise_dmac(int ch) {
+    if (__atomic_load_n(&s_current, __ATOMIC_ACQUIRE)) {   /* (a guest thread runs: no lock, as kernel_raise_intc) */
+        __atomic_fetch_or(&s_dmac_bits, 1u << ch, __ATOMIC_ACQ_REL);
+        iw_pending = 1;
+        if (__atomic_load_n(&s_current, __ATOMIC_ACQUIRE))
+            return;
+    }
     plat_mutex_lock(K);
     if (!s_current && s_idle_t0 && s_idle_pipe && !gs_pipe_busy()) {
         /* (the EE idle, its last transfer with the draw thread done now: only that part was a wait for drawing;
@@ -503,7 +516,7 @@ void kernel_raise_dmac(int ch) {
         g_ee_wait_pipe_us += rt_now_us() - s_idle_t0;
         s_idle_pipe = 0;
     }
-    s_dmac_bits |= 1u << ch;
+    __atomic_fetch_or(&s_dmac_bits, 1u << ch, __ATOMIC_ACQ_REL);
     iw_pending = 1;
     if (!s_current)
         plat_cond_broadcast(s_idle_cond);
