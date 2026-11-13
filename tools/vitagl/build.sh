@@ -3,7 +3,9 @@
 # vitagl-iw.patch: a framebuffer with a depth renderbuffer keeps its depth
 # from one scene to the next, as in GL (vitaGL's default starts every scene at the background depth: a frame drawn
 # in several scenes lost its depth test against what it had drawn before, so the game's later draws in that frame
-# failed it); with HAVE_SHADER_CACHE, a shader that does not compile is not cached. (The cache itself stays off: in
+# failed it); vglFramebufferValidRegion(fb, w, h): a framebuffer's scenes cover only its first w columns and h rows
+# (the GPU neither draws nor loads and stores the tiles beyond); with HAVE_SHADER_CACHE, a shader that does not
+# compile is not cached. (The cache itself stays off: in
 # the shader-pair mode a vertex shader taken from it is not translated, and the fragment shader compiled next pairs
 # its varyings with whichever vertex shader was translated last.)
 set -e

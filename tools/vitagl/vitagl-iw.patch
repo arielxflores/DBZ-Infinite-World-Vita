@@ -24,14 +24,15 @@ index e5b3d82..9c733f2 100644
  }
  
 diff --git a/source/framebuffers.c b/source/framebuffers.c
-index 15e59ea..c35bbbc 100644
+index 15e59ea..273c525 100644
 --- a/source/framebuffers.c
 +++ b/source/framebuffers.c
-@@ -214,6 +214,21 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
+@@ -214,6 +214,22 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
  			ids[j++] = (GLuint)&framebuffers[i];
  			framebuffers[i].active = GL_TRUE;
  			framebuffers[i].depthbuffer_state = DEPTHBUFFER_MISSING;
 +			framebuffers[i].keep_depth = GL_FALSE;
++			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
 +			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
 +			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
 +			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
@@ -49,7 +50,7 @@ index 15e59ea..c35bbbc 100644
  			framebuffers[i].depthbuffer_ptr = NULL;
  			framebuffers[i].target = NULL;
  			framebuffers[i].tex = NULL;
-@@ -375,6 +390,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+@@ -375,6 +391,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
  	case GL_DEPTH_ATTACHMENT:
  	case GL_STENCIL_ATTACHMENT:
  		fb->depthbuffer_state = (rb && ((renderbuffer *)rb)->wants_stencil) ? DEPTHBUFFER_WANTS_STENCIL : DEPTHBUFFER_MISSING;
@@ -57,7 +58,7 @@ index 15e59ea..c35bbbc 100644
  		break;
  	default:
  		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
-@@ -407,6 +423,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+@@ -407,6 +424,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
  	case GL_DEPTH_ATTACHMENT:
  	case GL_STENCIL_ATTACHMENT:
  		fb->depthbuffer_state = (rb && ((renderbuffer *)rb)->wants_stencil) ? DEPTHBUFFER_WANTS_STENCIL : DEPTHBUFFER_MISSING;
@@ -422,14 +423,15 @@ index 7bcce62..ec504aa 100644
  	vgl_display_cb = cb;
  }
 diff --git a/source/shared.h b/source/shared.h
-index 6954fa3..7ac64f9 100644
+index 6954fa3..44cac93 100644
 --- a/source/shared.h
 +++ b/source/shared.h
-@@ -596,6 +596,21 @@ typedef struct {
+@@ -596,6 +596,22 @@ typedef struct {
  	GLboolean active;
  	GLboolean is_float;
  	uint8_t depthbuffer_state;
 +	uint8_t keep_depth; // (IW port) a depth renderbuffer is attached: its depth is kept from one scene to the next
++	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)
 +	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)
 +	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
 +	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)

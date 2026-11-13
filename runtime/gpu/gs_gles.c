@@ -13,6 +13,7 @@
  * whose address is a render target's (or lies whole page rows inside one) is sampled from that target.
  * Colour as the GS has it: 0x80 = 1.0 for vertex colour and alpha (the shader rescales). Alpha is stored / 128.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,8 @@
    25 cuts a quarter and stretches nothing. IW_MOVIE_43=1: shown 4:3 in the middle of the screen. (A cut is in the
    movie's own texture: the subtitles the game draws over it stay.) */
 int iw_wide(void);   /* (wide.c) */
+static void res_init(void);
+static float s_rsx, s_rsy;
 static int movie_43(void) {
     static int v = -1;
     if (v < 0)
@@ -285,6 +288,24 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->pixels = malloc((size_t)tw * th * 4);
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
     gGpuTexDecodes++;
+#ifndef PLATFORM_VITA
+    {   /* IW_TEX_DUMP=dir (PC): each texture decoded, as a PAM picture (RGBA) named by its pixels' hash */
+        static const char *dir = (const char *)-1;
+        if (dir == (const char *)-1) dir = getenv("IW_TEX_DUMP");
+        if (dir) {
+            uint64_t hh = 1469598103934665603ull;
+            for (uint32_t k = 0; k < tw * th; k++) hh = (hh ^ o->pixels[k]) * 1099511628211ull;
+            char fn[512];
+            snprintf(fn, sizeof fn, "%s/%016llx_%ux%u.pam", dir, (unsigned long long)hh, tw, th);
+            FILE *f = fopen(fn, "rb");
+            if (!f && (f = fopen(fn, "wb"))) {
+                fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", tw, th);
+                fwrite(o->pixels, 4, (size_t)tw * th, f);
+            }
+            if (f) fclose(f);
+        }
+    }
+#endif
     if (getenv("IW_TEX_DEBUG")) {
         static unsigned shown;
         if (shown++ % 50 == 0)
@@ -683,6 +704,55 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         q[1].t = q[0].t;
         q[5].s = q[0].s;
         q[5].t = q[2].t;
+        if (s_rsx <= 0.0f)
+            res_init();
+        if (s_rsx != 1.0f || s_rsy != 1.0f) {
+            /* drawn bigger than the GS draws it: the edges on whole GS pixels, the pixels it covers at the PS2's
+               resolution (sprites side by side, a picture in tiles, meet without a gap or an overlap between them at
+               any scale), the texture coordinates moved with them */
+            /* and the texture's edge texels sampled at their centres by the edge pixels: drawn bigger, the outermost
+               pixels' samples would reach past them, into the next texel or (wrapping) the texture's other side,
+               a line along a tile's edge */
+            float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
+            if (x1 != x0) {
+                float nx0 = ceilf(x0 - 0.5f), nx1 = ceilf(x1 - 0.5f);
+                float s0 = q[0].s, s1 = q[2].s, k = (s1 - s0) / (x1 - x0);
+                float ns0 = s0 + k * (nx0 - x0), ns1 = s0 + k * (nx1 - x0);
+                if (nx1 != nx0 && q[0].q == 1.0f) {
+                    float tex = (ns1 - ns0) * tw / q[0].q, px = (nx1 - nx0) * s_rsx;   /* texels and pixels across */
+                    float in = 0.5f - 0.5f * fabsf(tex) / fabsf(px);                /* texels to move each end in */
+                    if (in > 0.0f && fabsf(tex) > 2.0f * in) {
+                        float d = copysignf(in / tw, ns1 - ns0);
+                        ns0 += d;
+                        ns1 -= d;
+                    }
+                }
+                for (int j = 0; j < 6; j++) {
+                    int at0 = q[j].x == x0;
+                    q[j].x = at0 ? nx0 : nx1;
+                    q[j].s = at0 ? ns0 : ns1;
+                }
+            }
+            if (y1 != y0) {
+                float ny0 = ceilf(y0 - 0.5f), ny1 = ceilf(y1 - 0.5f);
+                float t0 = q[0].t, t1 = q[2].t, k = (t1 - t0) / (y1 - y0);
+                float nt0 = t0 + k * (ny0 - y0), nt1 = t0 + k * (ny1 - y0);
+                if (ny1 != ny0 && q[0].q == 1.0f) {
+                    float tex = (nt1 - nt0) * th, px = (ny1 - ny0) * s_rsy;
+                    float in = 0.5f - 0.5f * fabsf(tex) / fabsf(px);
+                    if (in > 0.0f && fabsf(tex) > 2.0f * in) {
+                        float d = copysignf(in / th, nt1 - nt0);
+                        nt0 += d;
+                        nt1 -= d;
+                    }
+                }
+                for (int j = 0; j < 6; j++) {
+                    int at0 = q[j].y == y0;
+                    q[j].y = at0 ? ny0 : ny1;
+                    q[j].t = at0 ? nt0 : nt1;
+                }
+            }
+        }
         o->count += 6;
         break;
     }
@@ -1283,11 +1353,59 @@ typedef struct RTgt {
     uint32_t fbp;
     int used;
     GLuint tex, fbo, depth;
-    int w, h;
+    int w, h;          /* in GS pixels */
+    int pw, ph;        /* its GL texture's size: times the resolution scale */
+    uint32_t vrows;    /* the GS rows its scenes cover (0: all; target_region) */
     uint32_t last;
     uint32_t param;   /* texture parameters last set on its texture (draw_list) */
 } RTgt;
 static RTgt s_rt[TARGETS];
+
+/* The resolution the targets are drawn at: the game draws 512 x 448 pictures (the PS2's TV stretched them); here
+   every target is that many times bigger in GL pixels, so that a picture comes out at the screen's own 960 x 544 and
+   goes up without being stretched (one filter instead of two, and edges, text and textures drawn at the screen's
+   resolution). Positions are in GS pixels mapped to -1..1 by the target's GS size, texture coordinates are
+   normalised: only the GL sizes, viewports, scissors and the CPU's writes into targets see the scale.
+   IW_RES=1: the PS2's resolution (as before); IW_RES=x: x times; default: the screen's (1.875 x 1.214). */
+static void res_init(void) {
+    if (s_rsx > 0.0f)
+        return;
+    const char *e = getenv("IW_RES");
+    float f = e ? (float)atof(e) : 0.0f;
+    if (f > 0.25f && f <= 4.0f) {
+        s_rsx = s_rsy = f;
+    } else {
+        s_rsx = 960.0f / 512.0f;
+        s_rsy = 544.0f / 448.0f;
+    }
+    rt_log("GPU: targets drawn at %.3f x %.3f the PS2's resolution%s", s_rsx, s_rsy, e ? " (IW_RES)" : " (the screen's)");
+}
+static inline int rsx(int x) { return (int)((float)x * s_rsx + 0.5f); }
+static inline int rsy(int y) { return (int)((float)y * s_rsy + 0.5f); }
+
+/* A target is GS memory's 1024 rows deep, its pictures 448: the GPU's scenes cover only the rows the draws into it
+   reach (their scissors, rounded up to 32), not the whole surface: the tiles below are neither drawn nor loaded and
+   stored at each scene (vitagl-iw.patch's vglFramebufferValidRegion; it grows when a draw reaches further, a new
+   scene then). IW_VALID_REGION=0: all of it. */
+#ifdef PLATFORM_VITA
+void vglFramebufferValidRegion(GLuint fb, GLint w, GLint h);
+#endif
+static void target_region(RTgt *t, int sy1) {
+    static int on = -1;
+    if (on < 0)
+        on = !(getenv("IW_VALID_REGION") && atoi(getenv("IW_VALID_REGION")) == 0);
+    uint32_t rows = sy1 < 0 ? 1u : (uint32_t)sy1 + 1;
+    rows = (rows + 31) & ~31u;
+    if (rows > TGT_H) rows = TGT_H;
+    if (!on || rows <= t->vrows)
+        return;
+    t->vrows = rows;
+#ifdef PLATFORM_VITA
+    int ph = rsy((int)rows);
+    vglFramebufferValidRegion(t->fbo, t->pw, ph > t->ph ? t->ph : ph);
+#endif
+    rt_log("GPU: target %03x: scenes cover its first %u rows", t->fbp, rows);
+}
 static uint32_t s_rframe;
 
 static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
@@ -1324,10 +1442,13 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     t->fbp = fbp;
     t->w = w;
     t->h = TGT_H;
+    res_init();
+    t->pw = rsx(t->w);
+    t->ph = rsy(t->h);
     t->last = s_rframe;
     glGenTextures(1, &t->tex);
     glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->pw, t->ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1335,11 +1456,11 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     glGenRenderbuffers(1, &t->depth);
     glBindRenderbuffer(GL_RENDERBUFFER, t->depth);
 #if defined(PLATFORM_VITA)
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, t->w, t->h);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, t->pw, t->ph);
 #elif defined(GL_DEPTH_COMPONENT24_OES)
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, t->w, t->h);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, t->pw, t->ph);
 #else
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, t->w, t->h);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, t->pw, t->ph);
 #endif
     glGenFramebuffers(1, &t->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
@@ -1347,15 +1468,15 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t->depth);
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE)
-        rt_log("GPU: render target %03x (%dx%d) incomplete: %x", fbp, t->w, t->h, st);
-    glViewport(0, 0, t->w, t->h);
+        rt_log("GPU: render target %03x (%dx%d) incomplete: %x", fbp, t->pw, t->ph, st);
+    glViewport(0, 0, t->pw, t->ph);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glClearColor(0, 0, 0, 0);
     glClearDepthf(0.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    rt_log("GPU: render target %03x, %dx%d", fbp, t->w, t->h);
+    rt_log("GPU: render target %03x, %dx%d (%dx%d drawn)", fbp, t->w, t->h, t->pw, t->ph);
     return t;
 }
 
@@ -1583,8 +1704,29 @@ static void draw_list(List *L) {
             gc_reset();   /* (a new target sets state of its own) */
             cur_fmt = -1;
             gc_tex(t->tex);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
-                            GL_UNSIGNED_BYTE, o->pixels);
+            if (s_rsx == 1.0f && s_rsy == 1.0f) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
+                                GL_UNSIGNED_BYTE, o->pixels);
+            } else {   /* (the pixels at the target's scale, each repeated: nearest) */
+                int x0 = rsx((int)o->x), y0 = rsy((int)o->y), x1 = rsx((int)(o->x + o->w)), y1 = rsy((int)(o->y + o->h));
+                if (x1 > t->pw) x1 = t->pw;
+                if (y1 > t->ph) y1 = t->ph;
+                int sw = x1 - x0, sh = y1 - y0;
+                uint32_t *px = sw > 0 && sh > 0 ? malloc((size_t)sw * sh * 4) : NULL;
+                if (px) {
+                    for (int yy = 0; yy < sh; yy++) {
+                        int sy = (int)((float)(yy + y0) / s_rsy) - (int)o->y;
+                        sy = sy < 0 ? 0 : sy >= (int)o->h ? (int)o->h - 1 : sy;
+                        for (int xx = 0; xx < sw; xx++) {
+                            int sx = (int)((float)(xx + x0) / s_rsx) - (int)o->x;
+                            sx = sx < 0 ? 0 : sx >= (int)o->w ? (int)o->w - 1 : sx;
+                            px[yy * sw + xx] = o->pixels[sy * (int)o->w + sx];
+                        }
+                    }
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    free(px);
+                }
+            }
             cur_state = ~0u;
             g_rt_opx_us += rt_now_us() - tx0;
             continue;
@@ -1593,6 +1735,7 @@ static void draw_list(List *L) {
         if (o->state != cur_state) {
             cur_state = o->state;
             RTgt *t = rtarget(d->fbp, d->fbw, 1);
+            target_region(t, d->sy1);
             if (t != cur) {
                 if (!cur || t->fbo != cur->fbo) {
                     gc_reset();   /* (a new target may have been made: rtarget sets state of its own) */
@@ -1601,7 +1744,7 @@ static void draw_list(List *L) {
                 cur = t;
                 g_rt_switches++;
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-                glViewport(0, 0, t->w, t->h);
+                glViewport(0, 0, t->pw, t->ph);
             }
             /* the fragment program for this state (the alpha test as worked out below: on unless it always passes,
                or never passes with AFAIL writing) */
@@ -1619,7 +1762,8 @@ static void draw_list(List *L) {
             gc_u2(U_XY, 2.0f / (float)target_width(d->fbw), 2.0f / (float)TGT_H);
             gc_cap(GL_SCISSOR_TEST, &G.scissor_on, 1);
             {
-                GLint sc[4] = {d->sx0, d->sy0, d->sx1 >= d->sx0 ? d->sx1 - d->sx0 + 1 : 0, d->sy1 >= d->sy0 ? d->sy1 - d->sy0 + 1 : 0};
+                GLint sx0 = rsx(d->sx0), sy0 = rsy(d->sy0);
+                GLint sc[4] = {sx0, sy0, d->sx1 >= d->sx0 ? rsx(d->sx1 + 1) - sx0 : 0, d->sy1 >= d->sy0 ? rsy(d->sy1 + 1) - sy0 : 0};
                 if (memcmp(sc, G.sc, sizeof sc)) { memcpy(G.sc, sc, sizeof sc); glScissor(sc[0], sc[1], sc[2], sc[3]); }
             }
             gc_blend(d);
@@ -1764,7 +1908,8 @@ static void draw_list(List *L) {
    not: the display is swapped after every list (vitaGL frees a frame's buffers at the swap). */
 static GLuint s_shown_tex, s_shown_fbo;
 static int s_shown_ok;
-static uint32_t s_shown_h = 448;
+static int s_shown_tw, s_shown_th;          /* its texture's size (GL pixels) */
+static float s_shown_u = 1.0f, s_shown_v = 448.0f / 512.0f;   /* the part of it the picture takes */
 
 static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1) {
     float q[] = {x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1};
@@ -1791,9 +1936,12 @@ static void present(List *L) {
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     if (!s_shown_tex) {
+        res_init();
+        s_shown_tw = rsx(640);
+        s_shown_th = rsy(512);
         glGenTextures(1, &s_shown_tex);
         glBindTexture(GL_TEXTURE_2D, s_shown_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 640, 512, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s_shown_tw, s_shown_th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glGenFramebuffers(1, &s_shown_fbo);
@@ -1802,16 +1950,20 @@ static void present(List *L) {
     }
     RTgt *t = L->has_display && L->present ? rtarget(L->disp_fbp, 0, 0) : NULL;
     if (t) {
-        /* the new picture into s_shown, the same way up as the target */
+        /* the new picture into s_shown, the same way up as the target, pixel for pixel (its size at the targets'
+           scale: nothing filtered until it goes on the screen) */
         glBindFramebuffer(GL_FRAMEBUFFER, s_shown_fbo);
-        glViewport(0, 0, 640, 512);
+        glViewport(0, 0, s_shown_tw, s_shown_th);
         float u0 = (float)L->disp_dbx / (float)t->w, u1 = (float)(L->disp_dbx + L->disp_w) / (float)t->w;
         float v0 = (float)L->disp_dby / (float)t->h, v1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
-        float h = (float)L->disp_h / 512.0f * 2.0f - 1.0f;
-        blit(t->tex, -1, 1, -1, h, u0, u1, v0, v1);
+        int pw = rsx((int)L->disp_w), ph = rsy((int)L->disp_h);
+        if (pw > s_shown_tw) pw = s_shown_tw;
+        if (ph > s_shown_th) ph = s_shown_th;
+        s_shown_u = (float)pw / (float)s_shown_tw;
+        s_shown_v = (float)ph / (float)s_shown_th;
+        blit(t->tex, -1, s_shown_u * 2.0f - 1.0f, -1, s_shown_v * 2.0f - 1.0f, u0, u1, v0, v1);
         t->param = 0;   /* (blit set its filtering: draw_list sets its own again) */
         s_shown_ok = 1;
-        s_shown_h = L->disp_h;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, s_screen_w, s_screen_h);
@@ -1821,7 +1973,7 @@ static void present(List *L) {
         /* 16:9 (wide.c): the whole width (the full-screen movies too: movie_keep), or 4:3 in the middle */
         int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
-        blit(s_shown_tex, -dw, dw, 1, -1, 0, 1, 0, (float)s_shown_h / 512.0f);
+        blit(s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
     }
     plat_gl_present(s_screen_w, s_screen_h);
 }
