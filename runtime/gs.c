@@ -346,6 +346,15 @@ static void gs_thread(void *arg) {
     for (;;) {
         uint32_t t = s_gq_tail;
         if (__atomic_load_n(&s_gq_head, __ATOMIC_ACQUIRE) == t) {
+#ifdef PLATFORM_VITA
+            /* a core of its own: the next packet is usually microseconds away, so look again for a while before
+               sleeping (each sleep and wake is two system calls) */
+            int spin;
+            for (spin = 0; spin < 3000 && __atomic_load_n(&s_gq_head, __ATOMIC_ACQUIRE) == t; spin++)
+                __asm__ volatile("yield");
+            if (spin < 3000)
+                continue;
+#endif
             plat_mutex_lock(s_gqm);
             __atomic_store_n(&s_gq_sleeping, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&s_gq_head, __ATOMIC_SEQ_CST) == t)

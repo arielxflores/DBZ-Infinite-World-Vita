@@ -596,6 +596,109 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
         qi[k] = vertex_index(L, &dc, &qg[k]);
     }
     static uint32_t next_id = 0x80000000u;   /* (ids of their own: never the same as vertex()'s) */
+    uint64_t lay = regs & (nreg >= 16 ? ~0ull : ((1ull << (4 * nreg)) - 1));
+    if ((nreg == 3 && lay == 0x412) || (nreg == 2 && lay == 0x41)) {
+        /* the programs' two layouts (ST, RGBAQ, XYZF2 and RGBAQ, XYZF2: nine in ten of the vertices): straight
+           through, no register dispatch, the vertices written directly */
+        int has_st = nreg == 3;
+        const uint64_t *qp[3] = {NULL, NULL, NULL};
+        GROW(L->v, L->nv + loops, L->cap_v, V);
+        while (L->cap_v < L->nv + loops) { L->cap_v *= 2; L->v = realloc(L->v, sizeof(V) * L->cap_v); }
+        while (L->cap_ix < L->nix + 3 * loops + 3) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
+        V *vv = &L->v[L->nv];
+        uint32_t *ix = &L->ix[L->nix], base = L->nv, nidx = 0;
+        float xo16 = xo / 16.0f, yo16 = yo / 16.0f, zs = dc.zscale;
+        /* texture coordinates when they do not come from ST: UV (fst), or the ST / Q registers as they are */
+        float cs = 0, ct = 0, cq = 1;
+        if (dc.fst) {
+            cs = (float)(uv & 0x3FFF) / 16.0f / dc.tw;
+            ct = (float)((uv >> 16) & 0x3FFF) / 16.0f / dc.th;
+        } else if (!has_st) {
+            memcpy(&cs, &st, 4);
+            { uint32_t tt = (uint32_t)(st >> 32); memcpy(&ct, &tt, 4); }
+            cq = qv != 0.0f ? qv : 1.0f;
+        }
+        const uint64_t *p = q;
+        for (uint32_t l = 0; l < loops; l++) {
+            const uint64_t *vp = p;
+            V *v = vv++;
+            if (has_st) {
+                uint32_t s32 = (uint32_t)p[0], t32 = (uint32_t)(p[0] >> 32), q32 = (uint32_t)p[1];
+                if (dc.fst) {
+                    v->s = cs; v->t = ct; v->q = 1.0f;
+                } else {
+                    float fq;
+                    memcpy(&v->s, &s32, 4);
+                    memcpy(&v->t, &t32, 4);
+                    memcpy(&fq, &q32, 4);
+                    v->q = fq != 0.0f ? fq : 1.0f;
+                }
+                p += 2;
+            } else {
+                v->s = cs; v->t = ct; v->q = cq;
+            }
+            uint64_t clo = p[0], chi = p[1], xlo = p[2], xhi = p[3];
+            p += 4;
+            v->r = (uint8_t)clo; v->g = (uint8_t)(clo >> 32); v->b = (uint8_t)chi; v->a = (uint8_t)(chi >> 32);
+            v->x = (float)(int)(xlo & 0xFFFF) * (1.0f / 16.0f) - xo16;
+            v->y = (float)(int)((xlo >> 32) & 0xFFFF) * (1.0f / 16.0f) - yo16;
+            v->z = (float)(uint32_t)((xhi >> 4) & 0xFFFFFF) * zs;
+            v->f = (uint8_t)(xhi >> 36);
+            uint32_t idx = base + l;
+            if (n < 3) { qi[n] = idx; qp[n] = vp; n++; }
+            else { qi[0] = qi[1]; qi[1] = qi[2]; qi[2] = idx; qp[0] = qp[1]; qp[1] = qp[2]; qp[2] = vp; qg[0] = qg[1]; qg[1] = qg[2]; }
+            if (n == 3) {
+                if (!((xhi >> 47) & 1)) {
+                    ix[nidx] = qi[0]; ix[nidx + 1] = qi[1]; ix[nidx + 2] = qi[2];
+                    nidx += 3;
+                }
+                if (type == 3) n = 0;
+                else if (type == 5) { qi[1] = qi[2]; qp[1] = qp[2]; qg[1] = qg[2]; n = 2; }
+            }
+        }
+        L->nv += loops;
+        L->nix += nidx;
+        dc.o->count += loops;
+        dc.o->icount += nidx;
+        /* the registers as the last vertex left them, and the queue as GsVertex (vertex()'s form) */
+        const uint64_t *lp = q + 2 * nreg * (loops - 1);
+        if (has_st) {
+            st = lp[0];
+            uint32_t q32 = (uint32_t)lp[1];
+            memcpy(&qv, &q32, 4);
+            lp += 2;
+        }
+        { uint32_t qq; memcpy(&qq, &qv, 4);
+          rgbaq = (lp[0] & 0xFF) | ((lp[0] >> 32) & 0xFF) << 8 | (lp[1] & 0xFF) << 16 | ((lp[1] >> 32) & 0xFF) << 24 | (uint64_t)qq << 32; }
+        for (int k = 0; k < n; k++) {
+            if (!qp[k])
+                continue;   /* (one from before the tag: qg has it) */
+            const uint64_t *d = qp[k];
+            GsVertex *g = &qg[k];
+            memset(g, 0, sizeof *g);
+            float fq = qv;
+            uint64_t sst = st;
+            if (has_st) {
+                sst = d[0];
+                uint32_t q32 = (uint32_t)d[1];
+                memcpy(&fq, &q32, 4);
+                d += 2;
+            }
+            g->r = d[0] & 0xFF; g->g = (d[0] >> 32) & 0xFF; g->b = d[1] & 0xFF; g->a = (d[1] >> 32) & 0xFF;
+            g->x = ((float)(int)(d[2] & 0xFFFF) - xo) / 16.0f;
+            g->y = ((float)(int)((d[2] >> 32) & 0xFFFF) - yo) / 16.0f;
+            g->z = (uint32_t)((d[3] >> 4) & 0xFFFFFF);
+            g->f = (uint8_t)(d[3] >> 36);
+            memcpy(&g->s, &sst, 4);
+            { uint32_t tt = (uint32_t)(sst >> 32); memcpy(&g->t, &tt, 4); }
+            g->q = fq;
+            g->u = (int)(uv & 0x3FFF);
+            g->v = (int)((uv >> 16) & 0x3FFF);
+            g->id = ++next_id;
+        }
+        q += 2 * nreg * loops;
+        goto back;
+    }
     for (uint32_t l = 0; l < loops; l++) {
         for (uint32_t r = 0; r < nreg; r++, q += 2) {
             uint32_t id = (uint32_t)(regs >> (4 * r)) & 15;
@@ -646,6 +749,7 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
             }
         }
     }
+back:
     /* back to the GS: its registers and its queue (the vertices' ids known to the indexed draw) */
     gGs.rgbaq = rgbaq; gGs.st = st; gGs.uv = uv; gGs.fog = fog; gGs.q = qv;
     for (int k = 0; k < n; k++) {

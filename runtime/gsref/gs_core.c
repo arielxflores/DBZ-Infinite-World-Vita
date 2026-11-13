@@ -1466,6 +1466,17 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
             if (loops != 0 && ((tag_lo >> 46) & 1) && ((tag_lo >> 58) & 3) == 0) {
                 reg_write(0, (tag_lo >> 47) & 0x7FF);
             }
+            if (loops != 0 && ((tag_lo >> 58) & 3) == 0) {
+                /* only NOPs (the programs pad their packets with such tags: half of all tags): nothing to do */
+                uint32_t nr = (uint32_t)(tag_lo >> 60) & 15;
+                uint64_t m = nr ? ((1ull << (4 * nr)) - 1) : ~0ull;
+                if ((tag_hi & m) == m && (uint64_t)loops * (nr ? nr : 16) <= qwc) {
+                    q += 2 * loops * (nr ? nr : 16);
+                    qwc -= loops * (nr ? nr : 16);
+                    loops = 0;
+                    continue;
+                }
+            }
             if (loops != 0 && ((tag_lo >> 58) & 3) == 0 && sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE) {
                 /* the vertices of the VU programs' packets: straight to the GPU back end, all of them at once */
                 uint32_t nr = (uint32_t)(tag_lo >> 60) & 15;
