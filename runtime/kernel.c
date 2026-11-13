@@ -1126,6 +1126,7 @@ uint64_t kernel_dec_nominal_us(void) {
         return 0;
     return s_dec_t0 + (uint64_t)((double)(s_dec_steps - 1) * period);
 }
+static int s_dec_why;   /* (dec_flip_due's: 0 the step late, 1 early for a step to be drawn, 2 the game ahead) */
 static int dec_flip_due(uint64_t now) {   /* the step just done is late: its blank now */
     const double period = IW_NTSC ? 16683.0 : 20000.0;
     if (!s_dec_was || !g_dec_active)
@@ -1144,13 +1145,14 @@ static int dec_flip_due(uint64_t now) {   /* the step just done is late: its bla
         extern volatile uint32_t g_ab_mask;
         int ah = (g_ab_mask & (1u << 27)) ? 0 : ahead;
         if (ah > 0 && now + (uint64_t)((double)ah * period) >= due)
-            g_dec_ahead++;
+            s_dec_why = 2;
         else if (!early || (g_ab_mask & 16384u) || now + (uint64_t)period < due ||
             !dec_draw_ready())   /* (IW_AB=dearly: not every other period) */
             return 0;
         else
-            g_dec_early++;
-    }
+            s_dec_why = 1;
+    } else
+        s_dec_why = 0;
     /* (and the game's main thread waiting for the flip: 0x142710 sets gp-0x75e8, the handler flips only then) */
     uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);
     return g && g_ram[g - 0x75e8] != 0;
@@ -1170,6 +1172,8 @@ static void timer_thread(void *arg) {
             s_evb_missed = 0;
             s_last_vb = now;
             g_dec_catchups++;
+            if (s_dec_why == 1) g_dec_early++;
+            else if (s_dec_why == 2) g_dec_ahead++;
             kernel_vblank(1);
             next = now + 400;
             phase = 1;
