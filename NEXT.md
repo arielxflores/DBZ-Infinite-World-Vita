@@ -13,7 +13,14 @@ IW_AB=mdec); r166d / r166e 166c's fight with psp2prof on core 1 (the draw thread
 misbehaves where 166 does not, the clang build is the suspect (never run on the Vita before).
 Then look at the per-function profile of the draw thread: per batch (~15.8 us in r152a: loops 5, VIF commands 3.2,
 unpacks 2.4, uploads 1.4) the next step depends on where the VIF commands' and loops' time goes.
-Older queue (superseded by queue162 unless a 159 result is wanted): queue159/: r159a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
+What the host says about the next step (callgrind, builds 163-166): the native loops are not where a batch's time
+goes on the Vita (vh_5108cf4a_78's NEON loop ~24 instructions a vertex: a GPU transform would save little); the rest
+of a batch (VIF decode, unpack copy, the call path, staging, program uploads) is ~2x the loop, now ~14% less than in
+163, still diffuse; a bigger step needs the Vita's profile first (r166d), or the game's model drawing done natively.
+On the game thread the port's own DMA path (dma_kick, mix_open, the queue entries, the event scans) is ~13% of its
+instructions on the host, guest code most of the rest, flat (memset first, now native): the PGO build is the lever
+there.
+Older queue (superseded by queue166 unless a 159 result is wanted): queue159/: r159a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
 step by turns); r159b the same with psp2prof on core 1 (the draw thread, "prof 85 20 0x2"); r159c on core 3 (the GS
 thread, 0x8). Never cores 0xF. Then a fight round (Plains, 360 s) against r146e-r152a's 19-21 drawn a second (the draw
 state key: the GS thread's "draw states" were 24-26% of it there), IW_AB=vifnext. Look at: character select's steps a
