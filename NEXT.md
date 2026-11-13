@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29, build 115.
+Updated 2026-10-29, build 119.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,28 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Build 119: the game beyond the title demo (host, 2026-10-29)
+
+- A Duel fight's intro (Plains) hung the host at 100%: 0x128b90 sends a packet ending in a FINISH write and loops
+  on CSR till it comes; in an undrawn step the decimation dropped the transfer (hw.c g_dec_drop), so FINISH never
+  came. Build 119 scans dropped transfers (GIF channel, VIF1 DIRECT) for SIGNAL / FINISH A+D writes and raises them
+  ("gs csr: ... (n/s from transfers dropped)": 10-14/s in a fight's first seconds). The title demo never did this.
+- IW_PAD_SEQ: a test script that waits for the game's own states instead of timing (screens load at different
+  speeds; even two host runs differed). The task list (tasks.c) names each screen and its function changes with the
+  screen's state: "# TITLE #" 2da2e0 waits for START (2da1f0 is leaving it for the attract loop), 2da070 the New /
+  Load menu (ready once "# HELP UPDATE #" 2c3ff0 is there); "# MC MAIN #" 2b4140 / 2b3a60 / 2b3d50 the memory card's
+  three questions; "# FADE #" 27d630 no fade; "#MAIN MENU UPDA" 2c58a0; "# VS MODE #" 2de300 the Duel menu; "VS
+  CHARASEL" 2dc8d0 with "CHARASEL" 2b9fd0 (choosing) / 2b9c60 (chosen) and "# CHARASEL #" 2c0ef0 (options);
+  "STAGE SELECT" 2d9420; "[FIX]PAUSE" 24f890 the after-fight menu (Battle Again first); "#MISSION SELTOP" 3660c0;
+  "#MISSION SEL#" 2fe060 the story map (Goku walks; a mission is picked when *(gp-0x7064)+0x330 is non-zero: its
+  first, Kame House at (920, 700), Goku starts at (942, 742) in *(gp-0x7064)+0x1d0); 2fbb30 the mission's settings;
+  "[MSNF] MAIN" 2f39d0 the field. Scratchpad seq.sh K (Duel on stage K: 0 World Tournament, 1 Time Chamber (the
+  demo's), 2 Archipelago, 3 Mountains, 4 Plains) and seqsm.sh (the story's first mission, flying in a loop).
+- IW_MC=mct: a memory card folder of the run's own (empty: New Game asks the same questions as on the PC).
+- The story map's mission needs Goku walked onto it (cross does nothing elsewhere): not a bug.
+- Without converted movies the host plays OPENING2 on the emulated IPU with the right half garbage (the Vita has
+  the mp4s; not seen there).
 
 ## The Wi-Fi profiler freezes the game (r115h, r117a)
 
