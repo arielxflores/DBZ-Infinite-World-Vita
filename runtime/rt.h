@@ -25,6 +25,9 @@ int rt_log_once(const char *key, const char *fmt, ...) __attribute__((format(pri
 static inline uint32_t gpr(CPU *c, int n) { return c->r[n].w[0]; }
 static inline void set_ret(CPU *c, uint32_t v) { c->r[2].w[0] = v; c->r[2].w[1] = (uint32_t)((int32_t)v >> 31); }
 static inline void set_ret64(CPU *c, uint64_t v) { c->r[2].d[0] = v; }
+void spr_materialize(void);                    /* (hw.c) the scratchpad's lazy image made real before anything looks at it */
+extern volatile int g_spr_lazy_src;            /* (hw.c) its RAM image's offset, or -1 */
+static inline void spr_touch(void) { if (__builtin_expect(g_spr_lazy_src >= 0, 0)) spr_materialize(); }
 uint8_t *gptr(uint32_t addr);                 /* host pointer for a guest address in RAM or scratchpad, or NULL */
 const char *gstr(uint32_t addr);              /* guest C string (NULL if not readable) */
 uint32_t g_r32(uint32_t a);

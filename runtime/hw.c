@@ -75,16 +75,61 @@ static void timer_write(int n, uint32_t reg, uint32_t v) {
 static const uint32_t s_dma_base[10] = {0x10008000, 0x10009000, 0x1000A000, 0x1000B000, 0x1000B400,
                                         0x1000C000, 0x1000C400, 0x1000C800, 0x1000D000, 0x1000D400};
 
+/* ---- the scratchpad's lazy image (IW_SPR_LAZY=0: off). A fight's step swaps the whole scratchpad twice through two
+   16 KB save areas (0x18b7d0 / 0x18b860: ch8 out to one, ch9 in from the other, and back at the step's end) while
+   nothing else touches it (host: no CPU access to it in a fight): four 16 KB copies a step, ~130 us each on the
+   Vita, at the step's start and end. A whole-scratchpad load from RAM only notes where its image is; a whole save
+   to that same place is then nothing to do (to another, a RAM to RAM copy); anything else that looks at the
+   scratchpad (the CPU's slow path, a DMA from or into it, gptr, the IPU) makes the image real first. (It differs
+   only if the game wrote the save area in RAM in between, which the host's IW_SPR_CHECK=1 looks for) ---- */
+volatile int g_spr_lazy_src = -1;
+static int s_spr_lazy = -1;
+volatile uint32_t g_spr_skips, g_spr_mats;   /* (the perf report) */
+#ifndef PLATFORM_VITA
+static int s_spr_check = -1;
+static uint8_t s_spr_shadow[0x4000];   /* (IW_SPR_CHECK: what the scratchpad would hold with the copies made) */
+static uint32_t s_spr_bad;
+static void spr_check(const uint8_t *p, const char *what) {
+    if (s_spr_check && memcmp(p, s_spr_shadow, 0x4000) && s_spr_bad++ < 30)
+        rt_log("scratchpad lazy image: %s differs from what the copies would have made (%u so far)", what, s_spr_bad);
+}
+#endif
+void spr_materialize(void) {
+    int x = g_spr_lazy_src;
+    if (x < 0)
+        return;
+    g_spr_lazy_src = -1;
+#ifndef PLATFORM_VITA
+    spr_check(g_ram + x, "the image made real");
+#endif
+    memcpy(g_spr, g_ram + x, 0x4000);
+    g_spr_mats++;
+}
+static int spr_lazy_on(void) {
+    if (s_spr_lazy < 0) {
+        s_spr_lazy = !(getenv("IW_SPR_LAZY") && atoi(getenv("IW_SPR_LAZY")) == 0);
+#ifndef PLATFORM_VITA
+        s_spr_check = getenv("IW_SPR_CHECK") && atoi(getenv("IW_SPR_CHECK"));
+#endif
+        rt_log("scratchpad: whole loads and saves %s", s_spr_lazy ? "kept as where the image is (IW_SPR_LAZY=0: copied)" : "copied (IW_SPR_LAZY=0)");
+    }
+    return s_spr_lazy;
+}
+
 static uint8_t *dma_ptr(uint32_t addr, uint32_t qwc) {
-    if (addr & 0x80000000u)
+    if (addr & 0x80000000u) {
+        spr_touch();
         return g_spr + (addr & 0x3FF0);
+    }
     addr &= 0x01FFFFF0u;
     if (addr + qwc * 16u > IW_RAM_SIZE)
         return NULL;
     return g_ram + addr;
 }
 
+extern volatile uint64_t g_dma_bytes[10];
 static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
+    if (ch >= 0 && ch < 10) g_dma_bytes[ch] += qwc * 16u;
     switch (ch) {
     case 0:
         vif0_transfer((const uint32_t *)p, qwc);
@@ -95,11 +140,24 @@ static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
     case 2:
         gs_gif_packet(p, qwc, 3);
         break;
-    case 9: { /* to scratchpad */
-        uint32_t sadr = REG(s_dma_base[9] + D_SADR) & 0x3FF0;
-        for (uint32_t i = 0; i < qwc; i++) {
-            memcpy(g_spr + sadr, p + i * 16, 16);
-            sadr = (sadr + 16) & 0x3FF0;
+    case 9: { /* to scratchpad (in at most a few pieces: the scratchpad's 16 KB wrap) */
+        uint32_t sadr = REG(s_dma_base[9] + D_SADR) & 0x3FF0, left = qwc * 16u;
+        if (sadr == 0 && qwc == 0x400 && p >= g_ram && p + 0x4000 <= g_ram + IW_RAM_SIZE && spr_lazy_on()) {
+            g_spr_lazy_src = (int)(p - g_ram);   /* (the whole of it: where its image is) */
+#ifndef PLATFORM_VITA
+            if (s_spr_check) memcpy(s_spr_shadow, p, 0x4000);
+#endif
+            g_spr_skips++;
+            break;
+        }
+        spr_touch();
+        while (left) {
+            uint32_t n = 0x4000u - sadr;
+            if (n > left) n = left;
+            memcpy(g_spr + sadr, p, n);
+            p += n;
+            left -= n;
+            sadr = (sadr + n) & 0x3FF0;
         }
         REG(s_dma_base[9] + D_SADR) = sadr;
         break;
@@ -115,11 +173,12 @@ static int s_dma_depth;
 static void dma_kick_body(int ch);
 volatile uint64_t g_dma_kick_us[10];   /* (the perf report: the game's thread's time in its DMA kicks, by channel) */
 volatile uint32_t g_dma_kicks[10];
+volatile uint64_t g_dma_bytes[10];   /* (the perf report: data moved, by channel) */
 void dma_kick(int ch) {
     EEW_PUSH(EEW_DMA);
     /* (one kick in 8 timed: the clock is a system call, 0.7 us, and a fight kicks ~2500 a second) */
-    static unsigned n;
-    int timed = (n++ & 7) == 0;
+    static unsigned n[10];   /* (by channel: one counter for all timed the same few kicks of a step's pattern) */
+    int timed = ch >= 0 && ch < 10 ? (n[ch]++ & 7) == 0 : 0;
     uint64_t t0 = timed ? rt_now_us() : 0;
 #ifndef PLATFORM_VITA
     {   /* (tests) the transfers of the decimation's undrawn steps (there should be none of the GS's) */
@@ -448,10 +507,27 @@ static void dma_kick_body(int ch) {
         uint32_t madr = REG(base + D_MADR);
         uint32_t sadr = REG(base + D_SADR) & 0x3FF0;
         uint8_t *dst = dma_ptr(madr, qwc);
-        for (uint32_t i = 0; dst && i < qwc; i++) {
-            memcpy(dst + i * 16, g_spr + sadr, 16);
-            sadr = (sadr + 16) & 0x3FF0;
+        int lazy = g_spr_lazy_src;
+        if (dst && lazy >= 0 && sadr == 0 && qwc == 0x400 && dst >= g_ram && dst + 0x4000 <= g_ram + IW_RAM_SIZE) {
+            /* (the whole of it, its image in RAM: there already, or a RAM to RAM copy) */
+#ifndef PLATFORM_VITA
+            spr_check(g_ram + lazy, "a save's image");
+#endif
+            if (dst != g_ram + lazy)
+                memmove(dst, g_ram + lazy, 0x4000);
+            g_spr_skips++;
+            dst = NULL;
+        } else
+            spr_touch();
+        for (uint32_t left = dst ? qwc * 16u : 0; left;) {   /* (in pieces at the scratchpad's wrap) */
+            uint32_t n = 0x4000u - sadr;
+            if (n > left) n = left;
+            memcpy(dst, g_spr + sadr, n);
+            dst += n;
+            left -= n;
+            sadr = (sadr + n) & 0x3FF0;
         }
+        g_dma_bytes[8] += qwc * 16u;
         REG(base + D_MADR) = madr + qwc * 16;
         REG(base + D_SADR) = sadr;
         REG(base + D_QWC) = 0;
@@ -471,7 +547,7 @@ static void dma_kick_body(int ch) {
             rt_log_once("dmafrom", "DMA from channel %d (normal) not handled", ch);
         } else if (p && mix) {
             if (live) live_scan(ch, p, qwc * 16);
-            gs_vif1_mix_tag(NULL, p, qwc * 16);
+            { g_dma_bytes[1] += qwc * 16u; gs_vif1_mix_tag(NULL, p, qwc * 16); }
         } else if (p && !drop) {
             if (live) live_scan(ch, p, qwc * 16);
             dma_to(ch, p, qwc);
@@ -497,7 +573,7 @@ static void dma_kick_body(int ch) {
             if (p && live)
                 live_scan(ch, p, qwc * 16);
             if (p && mix)
-                gs_vif1_mix_tag(NULL, p, qwc * 16);
+                { g_dma_bytes[1] += qwc * 16u; gs_vif1_mix_tag(NULL, p, qwc * 16); }
             else if (p)
                 dma_to(ch, p, qwc);
         }
@@ -584,6 +660,7 @@ static void dma_kick_body(int ch) {
                 if (p && live)
                     live_scan(ch, p, tqwc * 16);
                 if (p && mix) {
+                    g_dma_bytes[1] += tqwc * 16u;
                     gs_vif1_mix_tag(has_mtte ? mtte : NULL, p, tqwc * 16);
                     has_mtte = 0;
                 } else if (p)
@@ -806,6 +883,12 @@ void hw_init(void) {
 /* main memory through its uncached mirrors (0x20000000 / 0x30000000: the game writes its DMA packets at
    0x30000000, millions of times a second in a fight): checked first, in two instructions */
 #define UCAB(a) (((a) & 0xEFFFFFFFu) ^ 0x20000000u)
+/* (the perf report: the slow memory path's accesses by region: 0 uncached RAM, 1 scratchpad, 2 hardware, 3 other) */
+volatile uint32_t g_io_n[4];
+static inline void io_count(uint32_t a) {
+    unsigned r = UCAB(a) < IW_RAM_SIZE ? 0 : (a & 0xFFFFC000u) == 0x70000000u ? 1 : (a >> 24) == 0x10 || (a >> 24) == 0x12 ? 2 : 3;
+    g_io_n[r]++;
+}
 
 static uint8_t *mirror(uint32_t a) {
     uint32_t seg = a >> 28;
@@ -814,8 +897,10 @@ static uint8_t *mirror(uint32_t a) {
         if (o < IW_RAM_SIZE)
             return g_ram + o;
     }
-    if ((a & 0xFFFFC000u) == 0x70000000u)
+    if ((a & 0xFFFFC000u) == 0x70000000u) {
+        spr_touch();
         return g_spr + (a & 0x3FFF);
+    }
     if ((a & 0xFFFF0000u) == 0x11000000u) {
         uint32_t o = a & 0xFFFF;
         if (o < 0x1000) return g_vu0code + o;
@@ -834,6 +919,7 @@ static void bad(const char *what, uint32_t a) {
 }
 
 uint32_t io_r8(uint32_t a) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) return g_ram[UCAB(a)];
     uint8_t *p = mirror(a);
     if (p) return *p;
@@ -843,6 +929,7 @@ uint32_t io_r8(uint32_t a) {
 }
 
 uint32_t io_r16(uint32_t a) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint16_t v; memcpy(&v, g_ram + UCAB(a), 2); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -852,6 +939,7 @@ uint32_t io_r16(uint32_t a) {
 }
 
 uint32_t io_r32(uint32_t a) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint32_t v; memcpy(&v, g_ram + UCAB(a), 4); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -863,6 +951,7 @@ uint32_t io_r32(uint32_t a) {
 }
 
 uint64_t io_r64(uint32_t a) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint64_t v; memcpy(&v, g_ram + UCAB(a), 8); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -873,6 +962,7 @@ uint64_t io_r64(uint32_t a) {
 }
 
 void io_r128(uint32_t a, Q *out) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(out, g_ram + UCAB(a), 16); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(out, p, 16); return; }
@@ -882,6 +972,7 @@ void io_r128(uint32_t a, Q *out) {
 }
 
 void io_w8(uint32_t a, uint32_t v) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { g_ram[UCAB(a)] = (uint8_t)v; return; }
     uint8_t *p = mirror(a);
     if (p) { *p = (uint8_t)v; return; }
@@ -894,6 +985,7 @@ void io_w8(uint32_t a, uint32_t v) {
 }
 
 void io_w16(uint32_t a, uint32_t v) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint16_t h = (uint16_t)v; memcpy(g_ram + UCAB(a), &h, 2); return; }
     uint8_t *p = mirror(a);
     if (p) { uint16_t h = (uint16_t)v; memcpy(p, &h, 2); return; }
@@ -906,6 +998,7 @@ void io_w16(uint32_t a, uint32_t v) {
 }
 
 void io_w32(uint32_t a, uint32_t v) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), &v, 4); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, &v, 4); return; }
@@ -923,6 +1016,7 @@ void io_w32(uint32_t a, uint32_t v) {
 }
 
 void io_w64(uint32_t a, uint64_t v) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), &v, 8); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, &v, 8); return; }
@@ -932,6 +1026,7 @@ void io_w64(uint32_t a, uint64_t v) {
 }
 
 void io_w128(uint32_t a, const Q *v) {
+    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), v, 16); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, v, 16); return; }

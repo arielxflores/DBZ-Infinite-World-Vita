@@ -83,8 +83,10 @@ uint8_t *gptr(uint32_t a) {
         if (o < IW_RAM_SIZE)
             return g_ram + o;
     }
-    if ((a & 0xFFFFC000u) == 0x70000000u)
+    if ((a & 0xFFFFC000u) == 0x70000000u) {
+        spr_touch();
         return g_spr + (a & 0x3FFF);
+    }
     return NULL;
 }
 

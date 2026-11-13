@@ -193,6 +193,7 @@ static void idle_account(uint64_t dt) {
     }
     s_idle_other_us += dt;
 }
+static uint32_t s_nswitch;   /* (threads switched: iw_irq's timed sample) */
 static void reschedule(int self) {
     if (s_in_irq && self)
         return;                  /* inside an interrupt handler: after it */
@@ -222,6 +223,7 @@ static void reschedule(int self) {
         s_current = next;
         s_threads[next].status = TS_RUN;
         s_runs[next]++;
+        s_nswitch++;
         tr_ev('W', (uint8_t)next, 0);
         plat_cond_signal(s_threads[next].cond);
     } else {
@@ -262,6 +264,11 @@ static int block_current(void) {
 
 /* ------------------------------------------------------------------------------------------------ interrupts */
 
+/* (the perf report: one safe point in 32 timed (the clock is a system call on the Vita, 0.7 us a read): the wait for
+   the kernel's lock, the delivery, the guest handlers in it, the reschedule; those that switched threads apart) */
+static int s_irq_timed;
+volatile uint64_t g_irq_t[4];
+volatile uint32_t g_irq_tn, g_irq_th, g_irq_tsw;
 static void run_handlers_locked(int kind, int cause) {
     for (int i = 0; i < MAX_HANDLERS; i++) {
         Handler *h = &s_handlers[i];
@@ -274,7 +281,9 @@ static void run_handlers_locked(int kind, int cause) {
         s_irq_cpu.r[29].w[1] = 0;
         plat_mutex_unlock(K);
         EEW_PUSH(EEW_GUEST);
+        uint64_t tg = s_irq_timed ? rt_now_us() : 0;
         guest_call(&s_irq_cpu, h->func, 3, args);
+        if (s_irq_timed) { g_irq_t[3] += rt_now_us() - tg; g_irq_th++; }
         EEW_POP();
         plat_mutex_lock(K);
     }
@@ -492,9 +501,24 @@ void iw_irq(CPU *c, uint8_t *m) {
         return;
     s_n_safe++;
     EEW_PUSH(EEW_IRQ);
+    static unsigned tn;
+    int timed = (tn++ & 31) == 0;
+    uint64_t t0 = timed ? rt_now_us() : 0, t1 = 0, t2 = 0;
     plat_mutex_lock(K);
+    if (timed) { t1 = rt_now_us(); s_irq_timed = 1; }
     deliver_locked();
+    s_irq_timed = 0;
+    if (timed) t2 = rt_now_us();
+    uint32_t sw = s_nswitch;
     reschedule(cur_id());
+    if (timed) {
+        uint64_t t3 = rt_now_us();
+        g_irq_t[0] += t1 - t0;
+        g_irq_t[1] += t2 - t1;
+        if (sw == s_nswitch) g_irq_t[2] += t3 - t2;
+        else g_irq_tsw++;
+        g_irq_tn++;
+    }
     plat_mutex_unlock(K);
     EEW_POP();
 }
@@ -814,14 +838,15 @@ static void perf_report_fn(void) {
     {   /* the game's thread: its DMA kicks (time, count by channel) and system calls (the most frequent) */
         extern volatile uint64_t g_dma_kick_us[10];
         extern volatile uint32_t g_dma_kicks[10], g_syscalls[128];
-        static uint64_t ku0[10];
+        extern volatile uint64_t g_dma_bytes[10];
+        static uint64_t ku0[10], kb0[10];
         static uint32_t kn0[10], sc0[128];
-        char b[400];
+        char b[700];
         int o = 0;
         for (int ch = 0; ch < 10; ch++)
             if (g_dma_kicks[ch] - kn0[ch])
-                o += snprintf(b + o, sizeof b - o, " ch%d %.0f/s %.1f ms/s", ch, (g_dma_kicks[ch] - kn0[ch]) / s,
-                              (g_dma_kick_us[ch] - ku0[ch]) / 1000.0 / s);
+                o += snprintf(b + o, sizeof b - o, " ch%d %.0f/s %.1f ms/s %.0f KB/s", ch, (g_dma_kicks[ch] - kn0[ch]) / s,
+                              (g_dma_kick_us[ch] - ku0[ch]) / 1000.0 / s, (g_dma_bytes[ch] - kb0[ch]) / 1024.0 / s);
         o += snprintf(b + o, sizeof b - o, " | system calls:");
         uint32_t d[128];
         for (int i = 0; i < 128; i++) { d[i] = g_syscalls[i] - sc0[i]; sc0[i] = g_syscalls[i]; }
@@ -832,8 +857,32 @@ static void perf_report_fn(void) {
             o += snprintf(b + o, sizeof b - o, " %02x %.0f/s", best, d[best] / s);
             d[best] = 0;
         }
+        {   /* the safe points' timed sample (per call, us) */
+            static uint64_t it0[4];
+            static uint32_t itn0, ith0, itsw0;
+            uint32_t tn = g_irq_tn - itn0, th = g_irq_th - ith0, tsw = g_irq_tsw - itsw0;
+            if (tn) {
+                uint32_t nsw = tn - tsw;
+                o += snprintf(b + o, sizeof b - o, " | safe points (1 in 32 timed, us): lock %.2f, delivery %.2f (guest %.2f in %.2f handlers), reschedule %.2f, %.1f%% switched",
+                              (g_irq_t[0] - it0[0]) / (double)tn, (g_irq_t[1] - it0[1]) / (double)tn, (g_irq_t[3] - it0[3]) / (double)tn,
+                              th / (double)tn, nsw ? (g_irq_t[2] - it0[2]) / (double)nsw : 0.0, tsw * 100.0 / tn);
+            }
+            for (int i = 0; i < 4; i++) it0[i] = g_irq_t[i];
+            itn0 = g_irq_tn; ith0 = g_irq_th; itsw0 = g_irq_tsw;
+        }
+        {
+            extern volatile uint32_t g_io_n[4];
+            static uint32_t io0[4];
+            o += snprintf(b + o, sizeof b - o, " | slow memory path: uncached RAM %.0f/s, scratchpad %.0f/s, hardware %.0f/s, other %.0f/s",
+                          (g_io_n[0] - io0[0]) / s, (g_io_n[1] - io0[1]) / s, (g_io_n[2] - io0[2]) / s, (g_io_n[3] - io0[3]) / s);
+            for (int i = 0; i < 4; i++) io0[i] = g_io_n[i];
+            extern volatile uint32_t g_spr_skips, g_spr_mats;
+            static uint32_t sk0, sm0;
+            o += snprintf(b + o, sizeof b - o, " | scratchpad copies not made %.0f/s, its image made real %.0f/s", (g_spr_skips - sk0) / s, (g_spr_mats - sm0) / s);
+            sk0 = g_spr_skips; sm0 = g_spr_mats;
+        }
         rt_log("ee: DMA kicks%s", b);
-        for (int ch = 0; ch < 10; ch++) { ku0[ch] = g_dma_kick_us[ch]; kn0[ch] = g_dma_kicks[ch]; }
+        for (int ch = 0; ch < 10; ch++) { ku0[ch] = g_dma_kick_us[ch]; kn0[ch] = g_dma_kicks[ch]; kb0[ch] = g_dma_bytes[ch]; }
     }
     {   /* the FRAME register (where the GS draws): set through PATH2/PATH3 packets (the draw thread sees those) */
         extern volatile uint32_t g_frame_sets_p23, g_frame_sets_all, g_pic_drawn, g_pic_skipped;

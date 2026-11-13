@@ -196,8 +196,10 @@ static void tables_init(void) {
 /* ------------------------------------------------------------------------------------------------ DMA */
 
 static uint8_t *ram_qw(uint32_t addr) {
-    if (addr & 0x80000000u)
+    if (addr & 0x80000000u) {
+        spr_touch();
         return g_spr + (addr & 0x3FF0);
+    }
     addr &= 0x01FFFFF0u;
     return g_ram + addr;
 }
