@@ -2742,11 +2742,17 @@ volatile uint32_t g_rt_mips;
    cache (r152a's samples: the GPU busy 36-52 ms a fight picture). IW_MIP=0: none; 1: trilinear (two reads a
    pixel); 2: the nearest level (the default). IW_AB=mip: not read from them by turns. */
 static float mip_bias(void);
-/* (a homogeneous draw of this state reads its texture's mipmaps: the upload op's want & 64, below) */
+/* (a homogeneous draw of this state reads its texture's mipmaps: the draw's texture filter, want & 64, below. Not a
+   blended one (IW_MIP_BLEND=1: as well): the effects (beams, auras, flashes: additive sprites of a 64x64 or 128x64
+   picture over up to 13 screens in one draw, the GPU's 50-60 ms lists) are mostly magnified, where the mipmaps
+   change nothing, and as the PS2 drew them (it has none) where they are not; without them their read is one the GPU
+   starts itself (PV_BOX3, hv_qw1_on), not the LOD-biased one the program computes) */
 static int hv_mip_sampled(const DState *d) {
     extern volatile uint32_t g_ab_mask2;
+    static int blend = -1;
+    if (blend < 0) blend = getenv("IW_MIP_BLEND") && atoi(getenv("IW_MIP_BLEND")) != 0;
     int ate_eff = d->ate && d->atst != 1 && !(d->afail != 0 && d->atst == 0);
-    return d->tex >= 0 && d->linear && s_slot_mip[d->tex] && !ate_eff && !(g_ab_mask2 & (1u << 19));
+    return d->tex >= 0 && d->linear && s_slot_mip[d->tex] && !ate_eff && (blend || !d->abe) && !(g_ab_mask2 & (1u << 19));
 }
 volatile uint32_t g_rt_qw1;   /* (homogeneous draws read without the division: the render line) */
 static int hv_qw1_on(void) {
@@ -4194,7 +4200,7 @@ static void draw_list(List *L) {
                     tex = (GLuint)s_slot_tex[d->tex];
                     param = &s_slot_param[d->tex];
                     want = 1u << 31 | (d->linear | sharp) | (uint32_t)d->wrap_s << 1 | (uint32_t)d->wrap_t << 3;
-                    if (o->hv && d->linear && !ate_eff && s_slot_mip[d->tex] && !(g_ab_mask2 & (1u << 19)))
+                    if (o->hv && hv_mip_sampled(d))
                         want |= 1u << 6;   /* (mip_3d: read from its mipmaps; IW_AB=mip: by turns not) */
                     if (sharp)
                         gc_u2(U_TSZ, (float)s_slot_wh[d->tex][0], (float)s_slot_wh[d->tex][1]);

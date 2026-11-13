@@ -108,6 +108,16 @@ r171d IW_VU_WORKER=2, r171e character / stage select, r171f / r171g psp2prof 0x2
   Host: ~560 of ~710 draws a fight list. IW_TWICE=n,qw1: fight lists 0-6 pixels different by 1 (character select's
   ~913 differ the same with IW_TWICE=n,scull: lists that do not clear what they draw are no test). IW_HV_QW1=0 /
   IW_AB=qw1 (bit 24). The variant 2c9 made at start-up too.
+- Blended homogeneous draws read no mipmaps (hv_mip_sampled: IW_MIP_BLEND=1 as before): the effects that make the
+  GPU's heaviest lists (an additive sprite batch of a 128x64 picture over ~13 screens) are mostly magnified, where
+  mipmaps change nothing, and the PS2 drew them without any; so their read is the one the GPU starts itself (PV_BOX3)
+  instead of the LOD-biased division. Host captures of the spirit bomb, auras and a Kamehameha as before.
+- Soak (host, 20 min, the draw thread 25 ms slower a picture, the fight loop seven times, IW_GS_SIG_CHECK): no
+  hang, 5.6M states kept, none different.
+- The game thread is the other limit: r167a's fights, a drawn step 30 ms (27.9 of it tasks: Battle_DrawAllCharacters
+  ~7.3 ms, the shadow pass Battle_DrawCharactersFadePass_ ~3.3, Stage_DrawHookD ~2, Aura_DrawAll ~1.5), an undrawn
+  one 9.3 ms: at 60 steps a second that is ~21 drawn a second even with an infinitely fast draw thread. More
+  pictures need both threads lighter; r171g (psp2prof on core 2) says where the game thread's time goes.
 - PC tools: IW_FILL_LOG=n (with IW_ARENA=0: the pixels a list's triangles cover, by blended / not and target, the
   largest draws: a typical fight list 10.7 screens of 512x448, 4.4 of them blended into the frame; the heaviest ~35,
   one additive draw of 580 triangles ~13 screens: the effects that make the GPU's 50-60 ms lists), IW_TRI_HASH=1
