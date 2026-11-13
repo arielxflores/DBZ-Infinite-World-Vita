@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 159.
+Updated 2026-11-04, build 160.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 
@@ -162,6 +162,19 @@ select decimated, three rounds of the fight loop, no hang.
   77-92 instructions, read from the game's packets each time): host fight, of 4693 uploads a second 4511 from the
   pool and 180 known from the game's image (before: ~700 a second from the packets). IW_VU_UPCACHE_CHECK=1: 100000
   hits, none wrong.
+- Build 160 (after Grarak's MH3 port's docs/optimizations, now cloned in the scratchpad): the mirror's stretch read
+  with relaxed loads and a fence only inside it (two barriers an entry less; the A9 waits at each dmb: ring_next,
+  ref_process and ring_done had the most in the ELF); the draw thread looks on 2 ms before it sleeps (IW_DQ_SPIN_US:
+  core 1 is its own; MH3's draw thread spins up to 20 ms, a parked thread's wake 0.1-1.9 ms there; character select
+  woke it ~400 times a second). And a clang + PGO + ThinLTO build of the same code beside the gcc one (iw-vita-160c:
+  make vita VITA_DIR=build/vita-pgo VITA_EXTRA=-DIW_NO_FNPROF VITA_TC=clang VITA_PGO=pgo/iw.profdata VITA_LD=lld
+  VITA_LTO=1; MH3: +13% from PGO on the Vita). The profile (pgo/iw.profdata): host clang-18 -fprofile-instr-generate
+  -O2 -DIW_NO_FNPROF (build/host-pgogen), one run: the menus, character select with the cursor going round, stage
+  select, 10 min of fights, the draw thread slowed as the Vita's (IW_TEST_DRAW_MS=25 SPREAD ALL: the decimation's
+  undrawn steps as common as there); LLVM_PROFILE_FILE, written every 20 s by kernel.c; llvm-profdata-18 merge. The
+  generated game and VU loops match it whole; runtime functions with PLATFORM_VITA blocks inside them do not (gs_vu1.c
+  10 of 54, gs_gles.c 10 of 123, gs_core.c 5 of 102: -Wprofile-instr-out-of-date) and keep the plain -O2. Never run
+  on the Vita before as far as the notes go: an A/B against 160 first.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host
