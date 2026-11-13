@@ -32,6 +32,10 @@ uint32_t gs_dq_mark(void);
 int gs_dq_reached(uint32_t mark);
 void gs_dq_wait(uint32_t mark);
 static uint32_t s_dec_mark;               /* the draw queue's end after the last drawn step's picture */
+static uint32_t s_gap_hist[8], s_why_busy, s_why_behind, s_lat_n;   /* (the report's) */
+static uint64_t s_lat_us, s_dec_t_drawn;
+static int s_dec_reached_seen = 1;
+static volatile int s_dec_async_now;
 static int s_dec_prev_draw;
 extern volatile uint32_t g_ab_mask;
 int kernel_dec_step_start(int active);   /* kernel.c: steps the game is behind its clock as this one starts */
@@ -193,6 +197,13 @@ static void shadow_pass(CPU *c, uint8_t *m) {
 }
 #endif
 
+/* (kernel.c's timer thread) the step under way is undrawn and the draw thread is done with the last picture: the
+   next step may begin at once to be drawn (its blank given up to a step early: no idle draw thread till the next
+   due blank) */
+int dec_draw_ready(void) {
+    return g_dec_active && s_dec_async_now && !s_step_draw && gs_dq_reached(s_dec_mark);
+}
+
 /* a draw-band task that an undrawn step leaves out (not one named MAIN) */
 static int task_skippable(const uint8_t *m, uint32_t fn, uint32_t node) {
     TaskStat *t = ts_get(fn);
@@ -256,10 +267,22 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
             g_dec_active = active;
             gs_dec_hybrid(async);
-            int draw;
+            s_dec_async_now = async;
+            int draw, reached = !async || gs_dq_reached(s_dec_mark);
             if (!active || s_dec_run >= s_dec_max) draw = 1;
-            else if (async) draw = behind <= 1 && gs_dq_reached(s_dec_mark);   /* (the draw thread done with the last picture) */
+            else if (async) draw = behind <= 1 && reached;   /* (the draw thread done with the last picture) */
             else draw = behind <= 0;
+            if (active) {   /* (the report: the steps between drawn ones, and what held a step back) */
+                if (draw) s_gap_hist[s_dec_run < 7 ? s_dec_run : 7]++;
+                else if (!reached) s_why_busy++;
+                else s_why_behind++;
+                if (reached && !s_dec_reached_seen) {
+                    s_dec_reached_seen = 1;
+                    s_lat_us += rt_now_us() - s_dec_t_drawn;
+                    s_lat_n++;
+                }
+                if (draw) { s_dec_t_drawn = rt_now_us(); s_dec_reached_seen = 0; }
+            }
             s_dec_run = draw ? 0 : s_dec_run + 1;
             s_dec_prev_draw = active && draw;
             s_step_draw = draw;
@@ -347,6 +370,15 @@ void tasks_report(double secs) {
                      (g_task_steps - steps0) / secs, (g_dec_drawn - dd0) / secs, (g_dec_undrawn - du0) / secs, all * 8 / secs / 1000.0);
     dd0 = g_dec_drawn;
     du0 = g_dec_undrawn;
+    if (s_lat_n || s_why_busy || s_why_behind) {
+        rt_log("decimation: undrawn steps before each drawn one 0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7+:%u; undrawn because the draw thread "
+               "was busy %u, behind the clock %u; the draw thread done with a picture %.1f ms after its step began",
+               s_gap_hist[0], s_gap_hist[1], s_gap_hist[2], s_gap_hist[3], s_gap_hist[4], s_gap_hist[5], s_gap_hist[6], s_gap_hist[7],
+               s_why_busy, s_why_behind, s_lat_n ? s_lat_us / 1000.0 / s_lat_n : 0.0);
+        memset(s_gap_hist, 0, sizeof s_gap_hist);
+        s_why_busy = s_why_behind = s_lat_n = 0;
+        s_lat_us = 0;
+    }
     for (int i = 0; i < n && o < (int)sizeof buf - 40; i++)
         o += snprintf(buf + o, sizeof buf - o, " %x(%x) %.1f", top[i].fn, top[i].prio, top[i].us * 8 / secs / 1000.0);
     rt_log("%s", buf);

@@ -75,6 +75,10 @@ static int role_mask(const char *name) {
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
+    if (!strcmp(name, "l2pf") && getenv("IW_L2PF_CORE")) {   /* (tests: the L2 prefetcher's core, 0-3; the game's by default) */
+        int c = atoi(getenv("IW_L2PF_CORE"));
+        return c == 0 ? SCE_KERNEL_CPU_MASK_USER_0 : c == 1 ? SCE_KERNEL_CPU_MASK_USER_1 : c == 3 && core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_2;
+    }
     if (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs") || !strcmp(name, "prof"))
         return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
