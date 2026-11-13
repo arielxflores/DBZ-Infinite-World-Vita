@@ -1566,6 +1566,28 @@ static void l2pf_touch(const uint8_t *p, uint32_t n) {
     s_l2pf_sink += s;
 }
 #define L2PF_N 2048
+/* (the references read ahead lately, by where and how long, with the queue position they were read for: one the draw
+   thread has not reached yet is still in the L2, and is not read again. A fight's picture refers to the same
+   vertices once a pass (the model, its outline, its shadow): r108a's l2pf read 23-237 MB/s, 866 in the fight's
+   heavy end, against the ~70 MB/s the pictures' references hold, the memory the threads share. IW_L2PF_DEDUP=0 or
+   IW_AB=l2dd: not) */
+static uint32_t s_l2d_key[1024], s_l2d_pos[1024];
+static int s_l2d_on = -1;
+volatile uint64_t g_l2pf_dedup_bytes;
+static inline int l2pf_seen(uint32_t off, uint32_t bytes, uint32_t pos, uint32_t tail) {
+    if (s_l2d_on < 0)
+        s_l2d_on = !(getenv("IW_L2PF_DEDUP") && atoi(getenv("IW_L2PF_DEDUP")) == 0);
+    if (!s_l2d_on || (g_ab_mask & 2097152u))
+        return 0;
+    uint32_t key = off ^ (bytes << 25) ^ (bytes >> 7), idx = (key * 2654435761u) >> 22;
+    if (s_l2d_key[idx] == key && (int32_t)(s_l2d_pos[idx] - tail) > 0 && (int32_t)(pos + 1 - s_l2d_pos[idx]) >= 0) {
+        g_l2pf_dedup_bytes += bytes;
+        return 1;
+    }
+    s_l2d_key[idx] = key;
+    s_l2d_pos[idx] = pos + 1;   /* (the entry's: the draw thread is past it once its tail is) */
+    return 0;
+}
 static void l2pf_thread(void *arg) {
     (void)arg;
     static uint32_t epos[L2PF_N], ebytes[L2PF_N];
@@ -1632,8 +1654,10 @@ static void l2pf_thread(void *arg) {
             DmaRef r;
             memcpy(&r, h + 1, sizeof r);
             if (r.bytes <= (1u << 20) && r.off < IW_RAM_SIZE && r.off + r.bytes <= IW_RAM_SIZE) {
-                l2pf_touch(g_ram + r.off, r.bytes);
-                g_l2pf_bytes += r.bytes;
+                if (!l2pf_seen(r.off, r.bytes, pos, tail)) {
+                    l2pf_touch(g_ram + r.off, r.bytes);
+                    g_l2pf_bytes += r.bytes;
+                }
                 if (r.bytes >= 2048) {   /* (the stream goes on if it is within a megabyte of it; else a new one) */
                     uint32_t end = (r.off + r.bytes + 31) & ~31u;
                     if (str_end && r.off + (1u << 20) > str_end && r.off < str_end + (1u << 20)) {
@@ -1660,8 +1684,10 @@ static void l2pf_thread(void *arg) {
                 }
                 m += sizeof(MixSeg);
                 if (sg->bytes <= (1u << 20) && sg->off < IW_RAM_SIZE && sg->off + sg->bytes <= IW_RAM_SIZE) {
-                    l2pf_touch(g_ram + sg->off, sg->bytes);
-                    sum += sg->bytes;
+                    if (!l2pf_seen(sg->off, sg->bytes, pos, tail)) {
+                        l2pf_touch(g_ram + sg->off, sg->bytes);
+                        sum += sg->bytes;
+                    }
                 }
             }
             if (sum) {

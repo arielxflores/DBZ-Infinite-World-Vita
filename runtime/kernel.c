@@ -841,14 +841,15 @@ static void perf_report_fn(void) {
             pb0 = g_cq_pool_bytes; pw0 = g_cq_pool_wait_us;
         }
         {   /* the L2 prefetcher (gs.c, IW_L2PF) */
-            extern volatile uint64_t g_l2pf_bytes, g_l2pf_seq_bytes;
+            extern volatile uint64_t g_l2pf_bytes, g_l2pf_seq_bytes, g_l2pf_dedup_bytes;
             extern volatile uint32_t g_l2pf_behind;
-            static uint64_t lb0, ls0;
+            static uint64_t lb0, ls0, ld0;
             static uint32_t lh0;
             if (g_l2pf_bytes != lb0 || g_l2pf_behind != lh0)
-                rt_log("l2pf: %.0f KB/s read ahead of the draw thread (and %.0f KB/s after the last reference), overtaken by it %.0f/s",
-                       (double)(g_l2pf_bytes - lb0) / 1024.0 / s, (double)(g_l2pf_seq_bytes - ls0) / 1024.0 / s, (g_l2pf_behind - lh0) / s);
-            lb0 = g_l2pf_bytes; lh0 = g_l2pf_behind; ls0 = g_l2pf_seq_bytes;
+                rt_log("l2pf: %.0f KB/s read ahead of the draw thread (and %.0f KB/s after the last reference; %.0f KB/s not read again, read lately), overtaken by it %.0f/s",
+                       (double)(g_l2pf_bytes - lb0) / 1024.0 / s, (double)(g_l2pf_seq_bytes - ls0) / 1024.0 / s,
+                       (double)(g_l2pf_dedup_bytes - ld0) / 1024.0 / s, (g_l2pf_behind - lh0) / s);
+            lb0 = g_l2pf_bytes; lh0 = g_l2pf_behind; ls0 = g_l2pf_seq_bytes; ld0 = g_l2pf_dedup_bytes;
         }
         {   /* VIF1 transfers ended early, their tails copied (gs.c, IW_DMA_TAIL_KB) */
             extern volatile uint32_t g_dtail_early, g_dtail_plain;
