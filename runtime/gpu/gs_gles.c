@@ -859,7 +859,10 @@ static void put_box(V *v, int n, const DrawCtx *dc) {
     }
 }
 
+extern int gsSkipFrame;   /* (gs.c's picture skip: this picture's primitives not drawn) */
 void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
+    if (gsSkipFrame)
+        return;
     if (!s_ready)
         return;
     List *L = &s_lists[s_fill];
@@ -1004,6 +1007,8 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
 }
 
 int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
+    if (gsSkipFrame)
+        return 1;   /* (taken, not drawn) */
     uint8_t cull = (uint8_t)(flags & HV_CULL), stu = (uint8_t)((flags & HV_STU) != 0);
     if (!s_ready || n == 0 || n > 96)
         return 0;
@@ -1121,8 +1126,8 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
 }
 
 int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc) {
-    if (!s_ready || (uint64_t)loops * nreg > qwc || loops == 0)
-        return 0;
+    if (!s_ready || (uint64_t)loops * nreg > qwc || loops == 0 || gsSkipFrame)
+        return 0;   /* (skipping: through the registers, the kicks not drawn) */
     uint32_t type = (uint32_t)(gGs.prim & 7);
     if (type < 3 || type > 5 || !((gGs.prim >> 3) & 1))
         return 0;

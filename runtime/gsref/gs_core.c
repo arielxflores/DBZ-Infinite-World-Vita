@@ -1781,7 +1781,12 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x42: case 0x43: SETR(gs.alpha[addr - 0x42], d); break;
     case 0x47: case 0x48: SETR(gs.test[addr - 0x47], d); break;
     case 0x4A: case 0x4B: SETR(gs.fba[addr - 0x4A], d & 1); break;
-    case 0x4C: case 0x4D: SETR(gs.frame[addr - 0x4C], d); break;
+    case 0x4C: case 0x4D: {
+        extern volatile uint32_t g_frame_sets_all;
+        g_frame_sets_all++;
+        SETR(gs.frame[addr - 0x4C], d);
+        break;
+    }
     case 0x4E: case 0x4F: SETR(gs.zbuf[addr - 0x4E], d); break;
     case 0x50: gs.bitbltbuf = d; break;
     case 0x51: gs.trxpos = d; break;
@@ -2051,6 +2056,7 @@ static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, u
     for (p = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)31); p < e; p += 32)
         __builtin_prefetch(p);
 }
+extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture skip) */
 static void vif(const uint32_t *w, uint32_t count) {
     static uint32_t direct;                    /* quadwords of GIF data still to come */
     static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
@@ -2077,13 +2083,13 @@ static void vif(const uint32_t *w, uint32_t count) {
                first was a fifth of all the copying of a frame; the vertex data is copied again by the unpack.) */
             const uint32_t *b = &w[i];
             uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
-            if (s_vif_pf && need > 8)
+            if (s_vif_pf && need > 8 && !g_vu_skip_unpack)
                 vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
             else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, need); g_draw_where = DRW_VIF; }
-            else { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_VIF; }
+            else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_VIF; }
             i += need;
             need = 0;
             continue;
@@ -2102,7 +2108,7 @@ static void vif(const uint32_t *w, uint32_t count) {
                     else if (c == 0x30) { GsVu1_SetRow(buf); }
                     else if (c == 0x31) { GsVu1_SetCol(buf); }
                     else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, buf, need); g_draw_where = DRW_VIF; }
-                    else { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); g_draw_where = DRW_VIF; }
+                    else if (!g_vu_skip_unpack) { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); g_draw_where = DRW_VIF; }
                 }
                 need = have = 0;
             }
@@ -2124,10 +2130,10 @@ static void vif(const uint32_t *w, uint32_t count) {
         case 0x04: GsVu1_SetItop(imm); break;
         case 0x05: GsVu1_SetMode(imm); break;
         case 0x14: case 0x15:
-            if (s_vif_pf) vif_prefetch(w, i, count, 1024);   /* (the next batch's data, while this one's program runs) */
+            if (s_vif_pf && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);   /* (the next batch's data, while this one's program runs) */
             g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_VIF; break;
         case 0x17:
-            if (s_vif_pf) vif_prefetch(w, i, count, 1024);
+            if (s_vif_pf && !gVuSkipFrame) vif_prefetch(w, i, count, 1024);
             g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_VIF; break;
         case 0x20: need = 1; break;
         case 0x30: case 0x31: need = 4; break;

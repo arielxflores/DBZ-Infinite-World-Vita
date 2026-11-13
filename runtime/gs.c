@@ -680,8 +680,76 @@ void gs_stage_commit_bytes(uint32_t bytes) {
         gq_flush();
 }
 
+/* ---- the game's pictures, as the draw thread sees them: the FRAME register (where the GS draws) set through
+   PATH2/PATH3 packets (A+D). A picture ends when the game draws into the displayed buffer (its last pass copies
+   its picture there) and the next begins when it draws elsewhere again. ---- */
+volatile uint32_t g_frame_sets_p23, g_frame_sets_all;   /* (FRAME writes seen here, and at the GS) */
+static void pic_start(void);
+static uint32_t disp_fbp_draw(void) {   /* (the draw thread: the displayed buffer, from the display registers queued) */
+    uint64_t pmode = s_disp[0];
+    uint64_t dispfb = s_disp[((pmode & 2) ? 0x90 : 0x70) >> 3];
+    return (uint32_t)(dispfb & 0x1FF);
+}
+static int s_pic_end;                                    /* the displayed buffer drawn into: the picture's last pass */
+static struct { uint32_t left, nreg, flg, reg; uint64_t regs; } s_gscan;   /* the GIF tag being walked */
+static uint32_t s_draw_fbp = ~0u;                        /* where the game draws now (FRAME_1's FBP) */
+static void gif_scan(const uint8_t *p, uint32_t qwc) {
+    for (uint32_t q = 0; q < qwc; q++, p += 16) {
+        if (!s_gscan.left) {   /* a tag */
+            uint64_t lo, hi;
+            memcpy(&lo, p, 8);
+            memcpy(&hi, p + 8, 8);
+            uint32_t nloop = (uint32_t)(lo & 0x7FFF), flg = (uint32_t)((lo >> 58) & 3), nreg = (uint32_t)((lo >> 60) & 15);
+            if (!nreg) nreg = 16;
+            s_gscan.flg = flg;
+            s_gscan.nreg = nreg;
+            s_gscan.regs = hi;
+            s_gscan.reg = 0;
+            s_gscan.left = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            continue;
+        }
+        if (s_gscan.flg == 0) {
+            uint32_t r = (uint32_t)((s_gscan.regs >> (4 * s_gscan.reg)) & 15);
+            if (r == 0xE) {
+                uint32_t addr = p[8];
+                if (addr == 0x4C || addr == 0x4D) {
+                    uint32_t fbp;
+                    memcpy(&fbp, p, 4);
+                    fbp &= 0x1FF;
+                    g_frame_sets_p23++;
+                    if (addr == 0x4C) {
+                        s_draw_fbp = fbp;
+                        if (fbp == disp_fbp_draw())
+                            s_pic_end = 1;
+                        else if (s_pic_end) {   /* (drawing elsewhere after the copy: the next picture) */
+                            s_pic_end = 0;
+                            pic_start();
+                        }
+                    }
+#ifndef PLATFORM_VITA
+                    {   /* IW_FRAME_SEQ=f: from frame f on, the FRAME settings between vertical blanks (a few) */
+                        static int from = -2;
+                        if (from == -2) from = getenv("IW_FRAME_SEQ") ? atoi(getenv("IW_FRAME_SEQ")) : -1;
+                        if (from >= 0 && g_frame_count >= (uint32_t)from && g_frame_count < (uint32_t)from + 40) {
+                            uint32_t fbw = 0, psm = 0, w0, w1;
+                            memcpy(&w0, p, 4); memcpy(&w1, p + 4, 4);
+                            fbw = (w0 >> 16) & 0x3F; psm = (w0 >> 24) & 0x3F;
+                            rt_log("frameseq: vb %u FRAME_%d fbp %03x fbw %u psm %u mask %08x", g_frame_count, addr - 0x4B, fbp, fbw, psm, w1);
+                        }
+                    }
+#endif
+                }
+            }
+            if (++s_gscan.reg >= s_gscan.nreg)
+                s_gscan.reg = 0;
+        }
+        s_gscan.left--;
+    }
+}
+
 /* GIF packets for the GS: to the GS thread, or straight to the GS */
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
+    gif_scan(p, qwc);
     if (!g_gs_split) {
         Gs_Gif(p, qwc);
         return;
@@ -928,6 +996,8 @@ static void frame_skip_decide(void) {
     behind_run = waited - waited0 > (uint64_t)wait_limit ? behind_run + 1 : 0;
     int behind = behind_run >= 2;
     waited0 = waited;
+    if (max <= 0)
+        return;   /* (off: the picture skip, below, may be at work) */
     int skip = max > 0 && g_gs_threaded && behind && run < max;
     run = skip ? run + 1 : 0;
     if (skip != gVuSkipFrame)
@@ -935,6 +1005,65 @@ static void frame_skip_decide(void) {
     gVuSkipFrame = skip;
     if (skip)
         g_perf_skipped++;
+}
+
+/* ---- picture skip: the game's logic runs a step per picture it draws (its demo fight lasts as many pictures on
+   the Vita at 12 a second as on the PC at 32), so a picture the port is slow to draw slows the game itself. When the
+   game had to wait for the draw / GS / render threads while drawing a picture, the next ones (as many as that wait
+   was worth in 60ths of a second, at most IW_PICSKIP_MAX) are not drawn: their vertex programs are not run, their
+   primitives not drawn, their vertex data not unpacked (IW_PICSKIP_UNPACK=0: unpacked all the same); uploads,
+   registers and programs are kept up. The screen keeps the last picture drawn until the next one is. A picture is
+   from the game's first draw after its copy into the displayed buffer to the next such draw (gif_scan): only a
+   whole picture is skipped. IW_PICSKIP=0: off; IW_PICSKIP_FORCE=n (tests): n skipped after each drawn. ---- */
+volatile uint64_t g_ee_wait_pipe_us;   /* kernel.c: the EE idle while transfers of its were still with the draw thread */
+volatile uint32_t g_pic_drawn, g_pic_skipped;
+int g_vu_skip_unpack;                   /* (gs_core.c's vif: a skipped picture's unpacks left out) */
+static int s_pic_on = -1, s_pic_max, s_pic_force, s_pic_unpack, s_pic_left, s_pic_skipping;
+static uint64_t s_pic_w0;
+int gs_pipe_busy(void) {   /* (kernel.c, the EE going idle: is it waiting for the draw thread?) */
+    return __atomic_load_n(&s_dma_outstanding[1], __ATOMIC_RELAXED) || __atomic_load_n(&s_dma_outstanding[2], __ATOMIC_RELAXED);
+}
+static void pic_start(void) {
+    if (s_pic_on < 0) {
+        const char *e = getenv("IW_PICSKIP");
+        s_pic_on = e ? atoi(e) != 0 : 1;
+        e = getenv("IW_PICSKIP_MAX");
+        s_pic_max = e ? atoi(e) : 3;
+        e = getenv("IW_PICSKIP_FORCE");
+        s_pic_force = e ? atoi(e) : -1;
+        e = getenv("IW_PICSKIP_UNPACK");
+        s_pic_unpack = e ? atoi(e) != 0 : 1;
+        rt_log("GS: picture skip %s (at most %d in a row%s%s)", s_pic_on ? "on" : "off (IW_PICSKIP=0)", s_pic_max,
+               s_pic_unpack ? ", their unpacks left out" : "", s_pic_force >= 0 ? ", forced (IW_PICSKIP_FORCE)" : "");
+    }
+    if (!s_pic_on || !g_gs_threaded)
+        return;
+    uint64_t w = __atomic_load_n(&g_ee_wait_pipe_us, __ATOMIC_RELAXED) + __atomic_load_n(&g_gs_wait_us, __ATOMIC_RELAXED);
+    uint64_t waited = w - s_pic_w0;
+    s_pic_w0 = w;
+    int skip;
+    if (s_pic_skipping) {   /* (in a run: as many as decided after the last picture drawn) */
+        skip = s_pic_left > 0;
+        if (skip) s_pic_left--;
+    } else {
+        /* a picture drawn just ended: what its wait was worth */
+        int n = s_pic_force >= 0 ? s_pic_force : (int)((waited + 8333) / 16667);
+        if (n > s_pic_max) n = s_pic_max;
+        s_pic_left = n;
+        skip = s_pic_left > 0;
+        if (skip) s_pic_left--;
+    }
+    if (skip != s_pic_skipping) {
+        gs_stage_skip(skip);
+        gVuSkipFrame = skip;
+        g_vu_skip_unpack = skip && s_pic_unpack;
+        s_pic_skipping = skip;
+    }
+    if (skip) {
+        g_pic_skipped++;
+        g_perf_skipped++;
+    } else
+        g_pic_drawn++;
 }
 #else
 void gs_dma_begin(int ch) { (void)ch; }

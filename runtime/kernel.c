@@ -138,6 +138,10 @@ static void make_ready(int id) {
 
 /* With K held, on the host thread of `self` (or of the timer when self == 0): give the EE to the most urgent
    ready thread and, if that is not self, wait until self is chosen again. */
+extern volatile uint64_t g_ee_wait_pipe_us;   /* (gs.c's picture skip) */
+extern int gs_pipe_busy(void);
+static uint64_t s_idle_t0;
+static int s_idle_pipe;
 static void reschedule(int self) {
     if (s_in_irq && self)
         return;                  /* inside an interrupt handler: after it */
@@ -151,11 +155,21 @@ static void reschedule(int self) {
         s_threads[self].ready_seq = 0;   /* ... but first among its priority */
     }
     if (next) {
+        if (s_current == 0 && s_idle_t0) {   /* (the EE's idle time, and the part of it spent waiting for the draw thread) */
+            uint64_t dt = rt_now_us() - s_idle_t0;
+            if (s_idle_pipe)
+                g_ee_wait_pipe_us += dt;
+            s_idle_t0 = 0;
+        }
         s_current = next;
         s_threads[next].status = TS_RUN;
         s_runs[next]++;
         plat_cond_signal(s_threads[next].cond);
     } else {
+        if (s_current != 0 || !s_idle_t0) {
+            s_idle_t0 = rt_now_us();
+            s_idle_pipe = gs_pipe_busy();
+        }
         s_current = 0;
         plat_cond_broadcast(s_idle_cond);
     }
@@ -523,6 +537,36 @@ static void perf_sample(void) {
         sv0 = g_skin_verts;
         sg0 = g_skin_groups;
         pv0 = g_perf_verts;
+    }
+#ifndef PLATFORM_VITA
+    {   /* IW_PEEK=addr,addr,... (hex): guest words, now and then (PC) */
+        const char *e = getenv("IW_PEEK");
+        if (e) {
+            char b[512];
+            int o = 0;
+            while (*e && o < 480) {
+                uint32_t a = (uint32_t)strtoul(e, (char **)&e, 16);
+                uint32_t v = a + 4 <= (32u << 20) ? *(uint32_t *)(g_ram + a) : 0;
+                o += snprintf(b + o, sizeof b - o, " %08x=%08x", a, v);
+                if (*e == ',') e++; else break;
+            }
+            rt_log("peek:%s", b);
+        }
+    }
+#endif
+    {   /* the FRAME register (where the GS draws): set through PATH2/PATH3 packets (the draw thread sees those) */
+        extern volatile uint32_t g_frame_sets_p23, g_frame_sets_all, g_pic_drawn, g_pic_skipped;
+        extern volatile uint64_t g_ee_wait_pipe_us;
+        static uint32_t f0, a0, pd0, ps0;
+        static uint64_t pw0;
+        rt_log("frame: the game's pictures %.1f/s, %.1f/s of them drawn, %.1f/s skipped; the EE waited for the draw thread %.0f ms/s; FRAME set %.0f/s through EE packets, %.0f/s in all",
+               (g_pic_drawn + g_pic_skipped - pd0 - ps0) / s, (g_pic_drawn - pd0) / s, (g_pic_skipped - ps0) / s,
+               (g_ee_wait_pipe_us - pw0) / 1000.0 / s, (g_frame_sets_p23 - f0) / s, (g_frame_sets_all - a0) / s);
+        f0 = g_frame_sets_p23;
+        a0 = g_frame_sets_all;
+        pd0 = g_pic_drawn;
+        ps0 = g_pic_skipped;
+        pw0 = g_ee_wait_pipe_us;
     }
     {   /* the GS thread's uploads: how many shared bytes already in the pool, how much was copied, time in them */
         extern unsigned gGsUploadsShared;
