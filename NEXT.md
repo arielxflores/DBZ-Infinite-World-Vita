@@ -1,12 +1,12 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 158.
+Updated 2026-11-04, build 159.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 
-Builds 155-158 are in iw-results (iw-vita-155..158.vpk), not tested on the Vita. Queue files ready in the scratchpad
-(queue158/): r158a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
-step by turns); r158b the same with psp2prof on core 1 (the draw thread, "prof 85 20 0x2"); r158c on core 3 (the GS
+Builds 155-159 are in iw-results (iw-vita-155..159.vpk), not tested on the Vita. Queue files ready in the scratchpad
+(queue159/): r159a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
+step by turns); r159b the same with psp2prof on core 1 (the draw thread, "prof 85 20 0x2"); r159c on core 3 (the GS
 thread, 0x8). Never cores 0xF. Then a fight round (Plains, 360 s) against r146e-r152a's 19-21 drawn a second (the draw
 state key: the GS thread's "draw states" were 24-26% of it there), IW_AB=vifnext. Look at: character select's steps a
 second (60?), drawn, "for an even pace", the draw thread's ms a picture, the mirror's copies; stage select; the fights'
@@ -147,6 +147,12 @@ music underruns (cri line); the pause; stage select's stars; the eyes; the boot 
   generation moves and the table's misses every 120 lists; IW_SCACHE_LOG=n: n missed keys.
   In a fight (host, the same run with IW_SCACHE_FULLKEY=1 against without): 1220-2567 states worked out a second
   -> 106-180 (fogcol's junk most of it): the fight's "draw states" were 27% of the GS thread on the Vita (r146e).
+- Build 159: the next VIF command's line asked for as a command with data (or DIRECT) begins (gs_core.c; IW_AB=vifnext;
+  host perf: 57% of vif's own time on the instructions after each command's load); VU1 program pieces of an odd
+  number of instruction pairs kept in the upload pool too (a character's programs come in three pieces, the last of
+  77-92 instructions, read from the game's packets each time): host fight, of 4693 uploads a second 4511 from the
+  pool and 180 known from the game's image (before: ~700 a second from the packets). IW_VU_UPCACHE_CHECK=1: 100000
+  hits, none wrong.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host
