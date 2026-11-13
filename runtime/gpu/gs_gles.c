@@ -838,8 +838,10 @@ static void to_clip(List *L) {
     }
 }
 
+void plat_thread_pin(const char *role);
 static void *render_thread(void *arg) {
     (void)arg;
+    plat_thread_pin("render");
     if (plat_gl_init() != 0) {
         rt_log("GPU: no GL context");
         return NULL;

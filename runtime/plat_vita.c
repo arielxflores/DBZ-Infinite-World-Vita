@@ -30,11 +30,44 @@ static int thread_entry(SceSize len, void *argp) {
     return 0;
 }
 
+/* Cores: the game's (EE) threads on core 0 (one of them runs at a time), the GPU submission thread on core 1, the
+   timer on core 2, sound and the movie decoder on core 3 when a plugin (CapUnlocker) gives apps the fourth core,
+   else on core 2 too. */
+#define CPU_MASK_USER_3 0x00080000
+static int s_core3 = -1;   /* the fourth core can be used: probed once */
+
+static int probe_entry(SceSize len, void *argp) { (void)len; (void)argp; return 0; }
+static int core3_ok(void) {
+    if (s_core3 < 0) {
+        SceUID id = sceKernelCreateThread("probe", probe_entry, 160, 4096, 0, CPU_MASK_USER_3, NULL);
+        s_core3 = id >= 0;
+        if (id >= 0) {
+            sceKernelStartThread(id, 0, NULL);
+            sceKernelWaitThreadEnd(id, NULL, NULL);
+            sceKernelDeleteThread(id);
+        }
+        rt_log("Vita: fourth CPU core %s", s_core3 ? "available (sound and movies run there)" : "not available");
+    }
+    return s_core3;
+}
+
+static int role_mask(const char *name) {
+    if (!strcmp(name, "audio") || !strcmp(name, "ipu"))
+        return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_2;
+    if (!strcmp(name, "timer"))
+        return SCE_KERNEL_CPU_MASK_USER_2;
+    if (!strcmp(name, "render"))
+        return SCE_KERNEL_CPU_MASK_USER_1;
+    if (!strcmp(name, "screen"))
+        return SCE_KERNEL_CPU_MASK_USER_ALL;
+    return SCE_KERNEL_CPU_MASK_USER_0;   /* the game's threads */
+}
+
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core) {
     PlatThread *t = calloc(1, sizeof *t);
     t->fn = fn;
     t->arg = arg;
-    int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : SCE_KERNEL_CPU_MASK_USER_ALL;
+    int affinity = core > 0 ? (SCE_KERNEL_CPU_MASK_USER_0 << (core - 1)) : role_mask(name);
     /* the timer must get the CPU even while guest code spins in a polling loop: it runs at a higher priority
        (a smaller number) than the guest threads (160, as the main thread) */
     int prio = !strcmp(name, "audio") ? 64 : !strcmp(name, "timer") ? 96 : !strcmp(name, "screen") ? 180 : 160;
@@ -43,6 +76,11 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
         rt_fatal("cannot create thread %s (%08x)", name, t->id);
     sceKernelStartThread(t->id, sizeof t, &t);
     return t;
+}
+
+/* the calling thread (one not made by plat_thread_create: the main thread, the GPU thread) onto its role's core */
+void plat_thread_pin(const char *role) {
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), role_mask(role));
 }
 
 PlatMutex *plat_mutex_create(void) {
@@ -185,6 +223,7 @@ void plat_init(void) {
     psvDebugScreenInit();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
+    plat_thread_pin("main");   /* the main thread runs the game's first thread: core 0 */
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
 }

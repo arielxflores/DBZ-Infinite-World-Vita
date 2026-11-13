@@ -53,7 +53,8 @@ static unsigned sMissingTex;
 static unsigned sPix[5]; /* per frame: outside scissor, failed alpha test, failed depth test, colour written, depth written */
 static int sDrawFrom;       /* BT3_GS_FROM=<frame>: draw only from this frame on (the reference is slow) */
 static int sProbeX = -1, sProbeY = -1;
-static int sDumpFrame = -1; /* BT3_GS_DUMP=<frame>: list that frame's primitives */
+static int sDumpFrame = -1, sDumpEnd = -1; /* BT3_GS_DUMP=<frame>: list that frame's primitives */
+#define DUMPING ((int)sFrame >= sDumpFrame && (int)sFrame < sDumpEnd)
 static unsigned sStat[8]; /* per frame: DMA tags, VIF codes, DIRECT quadwords, GIF tags, register writes, vertices, image quadwords, unknown VIF */
 
 /* ---- GS local memory: 4 MB. A buffer pointer counts 256-byte blocks, a buffer width counts 64 pixels. Where a
@@ -390,7 +391,7 @@ static void pixel(Target *sf, int ctx, int x, int y, uint32_t z, uint32_t src) {
     int i, write_rgb = 1, write_z = !((zb >> 32) & 1);
 
     /* BT3_GS_PROBE=x,y: in the BT3_GS_DUMP frame, report every primitive that reaches this pixel */
-    if (sDumpFrame == (int)sFrame && x == sProbeX && y == sProbeY) {
+    if (DUMPING && x == sProbeX && y == sProbeY) {
         uint64_t t0 = gs.tex0[ctx];
         fprintf(stderr, "  probe: prim %llx z %08x src %08x | tex %04x psm %02x %ux%u tcc %u tfx %u cbp %04x | alpha %llx test %llx frame %llx zbuf %llx clamp %llx | depth there %08x\n",
                 (unsigned long long)gs.prim, z, src, (unsigned)(t0 & 0x3FFF), (unsigned)((t0 >> 20) & 0x3F), 1u << ((t0 >> 26) & 15),
@@ -633,7 +634,7 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick) {
     if ((int)sFrame < sDrawFrom) {
         kick = 0; /* BT3_GS_FROM: uploads and state are processed, nothing is drawn yet */
     }
-    if (sDumpFrame == (int)sFrame && kick && gs.vcount >= (type == 6 || type == 1 || type == 2 ? 2 : type == 0 ? 1 : 3)) {
+    if (DUMPING && kick && gs.vcount >= (type == 6 || type == 1 || type == 2 ? 2 : type == 0 ? 1 : 3)) {
         const Vertex *p0 = &gs.vtx[0], *p1 = &gs.vtx[gs.vcount - 1];
         fprintf(stderr, "  prim %d ctx %d fbp %03x abe %d tme %d fst %d | (%.1f,%.1f)-(%.1f,%.1f) z %08x uv (%d,%d)-(%d,%d) st (%.3f,%.3f) q %.3f "
                         "rgba %02x%02x%02x%02x | tbp %04x psm %02x tw %d th %d cbp %04x | xyoff %d,%d scis %d..%d,%d..%d alpha %llx test %llx frame %llx zbuf %llx\n",
@@ -745,7 +746,7 @@ static void transfer_begin(void) {
                         sRead.w, sRead.h, sRead.sbp);
         }
     }
-    if (sDumpFrame == (int)sFrame && (gs.trxdir & 3) != 0) {
+    if (DUMPING && (gs.trxdir & 3) != 0) {
         fprintf(stderr, "  transfer dir %u: sbp %04x sbw %u spsm %02x -> dbp %04x dbw %u dpsm %02x, from %u,%u to %u,%u size %ux%u\n",
                 (unsigned)(gs.trxdir & 3), (unsigned)(gs.bitbltbuf & 0x3FFF), (unsigned)((gs.bitbltbuf >> 16) & 0x3F),
                 (unsigned)((gs.bitbltbuf >> 24) & 0x3F), (unsigned)((gs.bitbltbuf >> 32) & 0x3FFF), (unsigned)((gs.bitbltbuf >> 48) & 0x3F),
@@ -759,7 +760,7 @@ static void transfer_begin(void) {
     gs.tw = gs.trxreg & 0xFFF;
     gs.th = (gs.trxreg >> 32) & 0xFFF;
     gs.tpos = 0;
-    if (sDumpFrame == (int)sFrame) {
+    if (DUMPING) {
         fprintf(stderr, "  upload dbp %04x dbw %u psm %02x at %u,%u size %ux%u\n", (unsigned)((gs.bitbltbuf >> 32) & 0x3FFF),
                 (unsigned)((gs.bitbltbuf >> 48) & 0x3F), (unsigned)((gs.bitbltbuf >> 56) & 0x3F), gs.tx, gs.ty, gs.tw, gs.th);
     }
@@ -862,7 +863,7 @@ static void prim_update(void) {
 
 static void reg_write(uint32_t addr, uint64_t d) {
     sStat[4]++;
-    if (sDumpFrame == (int)sFrame && (addr == 0x4C || addr == 0x4D || addr == 0x18 || addr == 0x19 || addr == 0x40 || addr == 0x41 ||
+    if (DUMPING && (addr == 0x4C || addr == 0x4D || addr == 0x18 || addr == 0x19 || addr == 0x40 || addr == 0x41 ||
                                        addr == 0x4E || addr == 0x4F || addr == 0x1A || addr == 0x1B)) {
         fprintf(stderr, "  reg %02x = %llx\n", addr, (unsigned long long)d);
     }
@@ -1051,7 +1052,7 @@ static void vif(const uint32_t *w, uint32_t count) {
         imm = code & 0xFFFF;
         sStat[1]++;
         pend = code;
-        if (sDumpFrame == (int)sFrame && cmd != 0 && cmd != 0x50) {
+        if (DUMPING && cmd != 0 && cmd != 0x50) {
             fprintf(stderr, "  vif %02x num %3u imm %04x\n", cmd, num, imm);
         }
         switch (cmd) {
@@ -1139,6 +1140,16 @@ static void screenshot(void) {
     if (!gPortResim) { /* (a frame that is only being re-run is not a frame of the picture; a skipped one is counted) */
         sFrame++;
     }
+    if (DUMPING)
+        fprintf(stderr, "== list %u\n", sFrame);
+#ifndef PLATFORM_VITA
+    /* host tests: a file "dump.req" in the working folder lists the next frame's primitives (as BT3_GS_DUMP) */
+    if ((sFrame & 7) == 0 && remove("dump.req") == 0) {
+        sDumpFrame = (int)sFrame + 1;
+        sDumpEnd = sDumpFrame + 6;
+        fprintf(stderr, "dump of frames %u..%u follows\n", sFrame + 1, sFrame + 6);
+    }
+#endif
 }
 
 /* ---- The render thread (GPU back end only).
@@ -1315,6 +1326,7 @@ static int gs_on(void) {
         gs.prmodecont = 1; /* the GS starts with the attributes in PRIM */
         sDrawFrom = getenv("BT3_GS_FROM") != NULL ? atoi(getenv("BT3_GS_FROM")) : 0;
         sDumpFrame = getenv("BT3_GS_DUMP") != NULL ? atoi(getenv("BT3_GS_DUMP")) : -1;
+        sDumpEnd = sDumpFrame + 1;
         if (getenv("BT3_GS_PROBE") != NULL) {
             sscanf(getenv("BT3_GS_PROBE"), "%d,%d", &sProbeX, &sProbeY);
         }
@@ -1474,7 +1486,7 @@ static void run_chain(uint32_t tadr, int tte) {
         case 6: data = tag + 4; if (sp > 0) { tadr = stack[--sp]; } else { end = 1; } break;          /* RET */
         default: data = tag + 4; end = 1; break;                                          /* END */
         }
-        if (sDumpFrame == (int)sFrame) {
+        if (DUMPING) {
             fprintf(stderr, "  dma tag at %08x: id %u qwc %u addr %08x | %08x %08x (depth %u)\n", (unsigned)Port_Addr(tag), id, qwc, addr, tag[2], tag[3], sp);
         }
         sStat[0]++;
@@ -1491,7 +1503,7 @@ static void run_chain(uint32_t tadr, int tte) {
                         "%u image qwords, %d targets\n", sFrame, sStat[0], sStat[1], sStat[2], sStat[3], sStat[4], sStat[5],
                 sStat[6], sTargetCount);
     }
-    if (sDumpFrame == (int)sFrame) {
+    if (DUMPING) {
         static const int pt[5][2] = {{360, 330}, {362, 331}, {100, 100}, {400, 250}, {364, 300}};
         int k;
         for (k = 0; k < 5; k++) {
@@ -1499,7 +1511,7 @@ static void run_chain(uint32_t tadr, int tte) {
                     vram_rw(0, 8, 0, (uint32_t)pt[k][0], (uint32_t)pt[k][1], 0, 0), vram_rw(0x1C00, 8, 0x30, (uint32_t)pt[k][0], (uint32_t)pt[k][1], 0, 0));
         }
     }
-    if (sDumpFrame == (int)sFrame) {
+    if (DUMPING) {
         fprintf(stderr, "  pixels: %u outside scissor, %u failed alpha test, %u failed depth test, %u written\n", sPix[0], sPix[1], sPix[2], sPix[3]);
     }
     memset(sPix, 0, sizeof(sPix));

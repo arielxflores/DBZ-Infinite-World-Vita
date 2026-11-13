@@ -105,6 +105,7 @@ typedef struct PlatThread PlatThread;
 typedef struct PlatMutex PlatMutex;
 typedef struct PlatCond PlatCond;
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core);
+void plat_thread_pin(const char *role);   /* the calling thread onto the core for its role (Vita) */
 PlatMutex *plat_mutex_create(void);
 void plat_mutex_lock(PlatMutex *m);
 void plat_mutex_unlock(PlatMutex *m);

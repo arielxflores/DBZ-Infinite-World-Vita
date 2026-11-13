@@ -63,6 +63,7 @@ uint64_t plat_time_us(void) {
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 void plat_sleep_us(uint32_t us) { usleep(us); }
+void plat_thread_pin(const char *role) { (void)role; }
 
 static char s_data[512] = ".";
 const char *plat_data_dir(void) { return s_data; }
