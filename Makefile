@@ -9,7 +9,7 @@ HOST_DIR := build/host
 HOST_CC := gcc
 HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w -MMD -MP
 HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_host.c $(RT)/selftest.c \
-             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c))
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c) $(wildcard $(GEN)/vu1_words.c))
 
 host: $(HOST_DIR)/iw
 $(HOST_DIR)/iw: $(HOST_OBJS)
@@ -27,7 +27,7 @@ VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
                -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections -MMD -MP
 VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_vita.c $(RT)/vita/debugScreen.c \
-             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c))
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c) $(wildcard $(GEN)/vu1_words.c))
 # vitaGL built from source (same revision and flags as the SDK package, plus HAVE_SHARK_LOG=1 so shader compile
 # errors reach glGetShaderInfoLog): tools/vitagl/build.sh puts it in build/vitagl; without it the SDK's copy is used
 VITAGL_DIR := build/vitagl

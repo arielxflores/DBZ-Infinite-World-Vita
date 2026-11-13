@@ -85,24 +85,59 @@ static void nat_match(void) {
                 sNatAt[gVu1Native[i].entry & 0x7FF] = (int16_t)i;
     }
 }
+/* the programs' words (gen-usa/vu1_words.c, tools/vu/vuwords.py; weak: without them, hashes) */
+typedef struct VuRecWords { uint32_t start, count; uint64_t hash; const uint32_t *words; } VuRecWords;
+extern const VuRecWords gVu1RecWords[] __attribute__((weak));
+extern const int gVu1RecWordsCount __attribute__((weak));
+static const uint32_t *sRecWords[256];       /* by gVu1Rec index */
+static uint8_t sRecIs[256];                 /* in micro memory as of the last match */
+static uint32_t sDirtyLo = 0, sDirtyHi = 0x4000;   /* micro memory uploaded since the last match (bytes) */
 static void rec_match(void) {
+    static int init;
+    if (!init) {
+        init = 1;
+        if (&gVu1RecWordsCount != NULL && gVu1RecWords != NULL)
+            for (int i = 0; i < gVu1RecCount && i < 256; i++)
+                for (int j = 0; j < gVu1RecWordsCount; j++)
+                    if (gVu1RecWords[j].start == gVu1Rec[i].start && gVu1RecWords[j].hash == gVu1Rec[i].hash &&
+                        gVu1RecWords[j].count * 4 == gVu1Rec[i].end - gVu1Rec[i].start)
+                        sRecWords[i] = gVu1RecWords[j].words;
+    }
+    /* only the programs overlapping what was uploaded can have changed; those with their words are compared word
+       for word (most differ in the first few), the others hashed */
     int i = 0;
-    sRecNValid = 0;
     while (i < gVu1RecCount) {
         uint32_t start = gVu1Rec[i].start, pos = start;
         uint64_t h = 1469598103934665603ull;
         for (; i < gVu1RecCount && gVu1Rec[i].start == start; i++) {
-            for (; pos < gVu1Rec[i].end && pos < sizeof(vu.micro); pos += 4) {
+            uint32_t end = gVu1Rec[i].end;
+            if (i >= 256)
+                continue;
+            if (end <= sDirtyLo || start >= sDirtyHi)
+                continue;   /* (as it was) */
+            if (end > sizeof(vu.micro)) {
+                sRecIs[i] = 0;
+                continue;
+            }
+            if (sRecWords[i]) {
+                sRecIs[i] = memcmp(&vu.micro[start], sRecWords[i], end - start) == 0;
+                continue;
+            }
+            for (; pos < end; pos += 4) {
                 uint32_t w;
                 memcpy(&w, &vu.micro[pos], 4);
                 h = (h ^ w) * 1099511628211ull;
             }
-            if (h == gVu1Rec[i].hash && sRecNValid < 64) {
-                sRecValid[sRecNValid++] = i;
-            }
+            sRecIs[i] = h == gVu1Rec[i].hash;
         }
     }
+    sRecNValid = 0;
+    for (i = 0; i < gVu1RecCount && i < 256; i++)
+        if (sRecIs[i] && sRecNValid < 64)
+            sRecValid[sRecNValid++] = i;
     sRecDirty = 0;
+    sDirtyLo = 0x4000;
+    sDirtyHi = 0;
     nat_match();
 }
 
@@ -295,10 +330,13 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     /* (the same words as micro memory has already, as the game sends its programs again and again: nothing to
        look up again) */
     sUploads++;
-    if ((addr * 8) + count * 4 <= sizeof(vu.micro) && memcmp(&vu.micro[addr * 8], words, count * 4) == 0)
+    if ((addr * 8) + count * 4 <= sizeof(vu.micro) && memcmp(&vu.micro[addr * 8], words, count * 4) == 0) {
         sUploadsSame++;
-    else
+    } else {
         sRecDirty = 1;
+        if (addr * 8 < sDirtyLo) sDirtyLo = addr * 8;
+        if (addr * 8 + count * 4 > sDirtyHi) sDirtyHi = addr * 8 + count * 4;
+    }
     if (addr * 8 == sUpEnd) {
         sUpEnd += count * 4;
     } else {
