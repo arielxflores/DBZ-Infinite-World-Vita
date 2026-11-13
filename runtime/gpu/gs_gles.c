@@ -2742,6 +2742,19 @@ volatile uint32_t g_rt_mips;
    cache (r152a's samples: the GPU busy 36-52 ms a fight picture). IW_MIP=0: none; 1: trilinear (two reads a
    pixel); 2: the nearest level (the default). IW_AB=mip: not read from them by turns. */
 static float mip_bias(void);
+/* (a homogeneous draw of this state reads its texture's mipmaps: the upload op's want & 64, below) */
+static int hv_mip_sampled(const DState *d) {
+    extern volatile uint32_t g_ab_mask2;
+    int ate_eff = d->ate && d->atst != 1 && !(d->afail != 0 && d->atst == 0);
+    return d->tex >= 0 && d->linear && s_slot_mip[d->tex] && !ate_eff && !(g_ab_mask2 & (1u << 19));
+}
+volatile uint32_t g_rt_qw1;   /* (homogeneous draws read without the division: the render line) */
+static int hv_qw1_on(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("IW_HV_QW1") && atoi(getenv("IW_HV_QW1")) == 0);
+    extern volatile uint32_t g_ab_mask2;
+    return on && !(g_ab_mask2 & (1u << 24));   /* (IW_AB=qw1) */
+}
 static int mip_3d(void) {
     static int m = -1;
     if (m < 0) {
@@ -3522,7 +3535,7 @@ static int twice_check(List *L) {
         char w[32] = "";
         every = 0;
         if (getenv("IW_TWICE")) sscanf(getenv("IW_TWICE"), "%d,%31s", &every, w);
-        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : !strcmp(w, "scull") ? 5 : 0;
+        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : !strcmp(w, "scull") ? 5 : !strcmp(w, "qw1") ? 6 : 0;
         if (!what) every = 0;
         dir = getenv("IW_TWICE_DIR");
     }
@@ -3536,7 +3549,7 @@ static int twice_check(List *L) {
     uint32_t fbps[2] = {0x070, L->disp_fbp};
     static uint8_t *px[2][2];
     int w = rsx(512), h = rsy(448);
-    uint32_t ab0 = g_ab_mask2, bit = what == 1 ? 1u << 21 : what == 2 ? 1u << 20 : what == 3 ? 1u << 19 : what == 5 ? 1u << 22 : 0;
+    uint32_t ab0 = g_ab_mask2, bit = what == 1 ? 1u << 21 : what == 2 ? 1u << 20 : what == 3 ? 1u << 19 : what == 5 ? 1u << 22 : what == 6 ? 1u << 24 : 0;
     for (int pass = 0; pass < 2; pass++) {
         s_twice_off = pass == 0 ? what : 0;
         g_ab_mask2 = pass == 0 ? ab0 | bit : ab0;
@@ -3566,7 +3579,7 @@ static int twice_check(List *L) {
         }
         if (npx && k == 0) { differ++; seg_log(L); }
         rt_log("twice: list %u, target %03x: %u pixels differ (%u values, largest %u) with %s; %u checked, %u differing", s_rframe, fbps[k], npx, nd,
-               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : what == 5 ? "scull" : "sharp", checked, differ);
+               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : what == 5 ? "scull" : what == 6 ? "qw1" : "sharp", checked, differ);
         static int from = -1, maxpx;
         if (from < 0) {
             from = getenv("IW_TWICE_FROM") ? atoi(getenv("IW_TWICE_FROM")) : 0;
@@ -3682,6 +3695,71 @@ static void draw_list(List *L) {
         if (every < 0) every = getenv("IW_SEG_LOG") ? atoi(getenv("IW_SEG_LOG")) : 0;
         if (every > 0 && s_rframe % (unsigned)every == 0)
             seg_log(L);
+    }
+    {   /* IW_FILL_LOG=n (PC, with IW_ARENA=0): every n-th list, the pixels its triangles cover (GS pixels, in screens of
+           512 x 448: blended and not, into the frame 070 and elsewhere), and the largest few draws; the lists over
+           IW_FILL_MIN screens (6) only */
+        static int every = -1;
+        static float fmin;
+        if (every < 0) {
+            every = getenv("IW_FILL_LOG") ? atoi(getenv("IW_FILL_LOG")) : 0;
+            fmin = getenv("IW_FILL_MIN") ? (float)atof(getenv("IW_FILL_MIN")) : 6.0f;
+        }
+        if (every > 0 && s_rframe % (unsigned)every == 0) {
+            double tot[4] = {0};   /* 070 blended, 070 not, others blended, others not */
+            struct { double a; uint32_t i; } top[6] = {{0, 0}};
+            for (uint32_t i = 0; i < L->nop; i++) {
+                const Op *o = &L->op[i];
+                if (o->kind != OP_DRAW || !o->indexed && o->prim != (uint8_t)GL_TRIANGLES)
+                    continue;
+                const DState *d = &L->st[o->state];
+                double a = 0;
+                uint32_t nt = o->indexed ? o->icount / 3 : o->count / 3;
+                for (uint32_t t = 0; t < nt; t++) {
+                    float px[3], py[3];
+                    int bad = 0;
+                    for (int k = 0; k < 3; k++) {
+                        uint32_t vi = o->indexed ? L->ix[o->ifirst + 3 * t + k] : o->first + 3 * t + k;
+                        if (o->hv) {
+                            if (o->hv == 1 && s_arena) { bad = 1; break; }
+                            const HV *v = &L->hv[vi];
+                            if (v->w <= 0.0f) { bad = 1; break; }
+                            px[k] = v->x / v->w - o->xo;
+                            py[k] = v->y / v->w - o->yo;
+                        } else {
+                            px[k] = L->v[vi].x;
+                            py[k] = L->v[vi].y;
+                        }
+                        px[k] = px[k] < d->sx0 ? d->sx0 : px[k] > d->sx1 + 1 ? d->sx1 + 1 : px[k];
+                        py[k] = py[k] < d->sy0 ? d->sy0 : py[k] > d->sy1 + 1 ? d->sy1 + 1 : py[k];
+                    }
+                    if (!bad)
+                        a += fabs((double)(px[1] - px[0]) * (py[2] - py[0]) - (double)(px[2] - px[0]) * (py[1] - py[0])) * 0.5;
+                }
+                a /= 512.0 * 448.0;
+                tot[(d->fbp == 0x070 ? 0 : 2) + (d->abe ? 0 : 1)] += a;
+                for (int k = 0; k < 6; k++)
+                    if (a > top[k].a) {
+                        memmove(&top[k + 1], &top[k], (size_t)(5 - k) * sizeof top[0]);
+                        top[k].a = a;
+                        top[k].i = i;
+                        break;
+                    }
+            }
+            if (tot[0] + tot[1] + tot[2] + tot[3] >= fmin) {
+                char b[1500];
+                int bo = snprintf(b, sizeof b, "fill: list %u step %u: 070 blended %.1f, not %.1f; others %.1f, %.1f screens; largest:", s_rframe, g_task_steps,
+                                  tot[0], tot[1], tot[2], tot[3]);
+                for (int k = 0; k < 6 && top[k].a > 0; k++) {
+                    const Op *o = &L->op[top[k].i];
+                    const DState *d = &L->st[o->state];
+                    int tw = d->tex >= 0 ? s_slot_wh[d->tex][0] : 0, th = d->tex >= 0 ? s_slot_wh[d->tex][1] : 0;
+                    bo += snprintf(b + bo, sizeof b - bo, " [op %u %.2f: fbp %03x tex %d %dx%d hv %u tris %u abe %u (%u%u%u%u) ate %u z %u/%u]", top[k].i, top[k].a, d->fbp, d->tex,
+                                   tw, th, o->hv, o->indexed ? o->icount / 3 : o->count / 3, d->abe, d->ba, d->bb, d->bc, d->bd, d->ate, d->ztst, d->zmsk);
+                }
+                rt_log("%s", b);
+            }
+        }
     }
     {   /* IW_SPLIT_LOG=n (PC): every n-th list, why its draws are separate: each pair of draws one after the other,
            by what differs between them (the state's fields, the uniforms, the vertices not following on) */
@@ -3966,6 +4044,24 @@ static void draw_list(List *L) {
         }
         {   /* the draw's vertices with and without their box (the fragment program variant, below) */
             int bm = PV_BOX2;
+            if (o->hv && d->tex != -1 && hv_qw1_on() && !hv_mip_sampled(d)) {
+                /* A homogeneous draw whose q times w is 1 at every vertex (the VU programs' ST * Q with Q = 1 / W: most
+                   of them): its interpolated q is 1 everywhere, so the coordinates need no division, and the fragment
+                   program reads the texture with them as they come (PV_BOX3: a read the GPU starts before the program
+                   runs, not one it computes, as the 2D draws' since build 6x). Not with the mipmaps' LOD bias (that read
+                   is the shader's own). IW_HV_QW1=0: not. */
+                const HV *hv0 = o->hv == 1 && s_arena ? s_arena : L->hv;
+                uint32_t k = 0;
+                if (hv0)
+                    for (; k < o->count; k++) {
+                        const HV *v = &hv0[o->first + k];
+                        float z = o->stu ? v->q : v->q * v->w;
+                        if (!(z > 0.99998f && z < 1.00002f))
+                            break;
+                    }
+                if (hv0 && k == o->count)
+                    bm = PV_BOX3, g_rt_qw1++;
+            }
             if (!o->hv && d->tex != -1) {
                 uint32_t n = o->indexed ? o->icount : o->count, with = 0, q1 = 0;
                 for (uint32_t k = 0; k < n; k++) {
@@ -4556,7 +4652,7 @@ static void render_thread(void *arg) {
     /* and the others a game's run was seen to use (host and Vita logs, build 167: fights, menus, the stage intros),
        made now as well: on the Vita each one missing from the memory card took the compiler half a second or more at
        its first draw, a stall in the middle of a fight (r167c: 0cb, 591 ms) */
-    static const uint16_t seen[] = {0x009, 0x010, 0x019, 0x0cb, 0x100, 0x249, 0x259, 0x289};
+    static const uint16_t seen[] = {0x009, 0x010, 0x019, 0x0cb, 0x100, 0x249, 0x259, 0x289, 0x2c9};
     for (unsigned i = 0; i < sizeof seen / sizeof seen[0]; i++)
         prog_for(seen[i]);
     }
