@@ -123,6 +123,7 @@ static void poison_scan_k(const uint8_t *p, uint32_t len);   /* (IW_VU_POISON, b
 #endif
 static uint32_t sUpMemoN;   /* (GsVu1_Program's memo of the uploads, below) */
 
+static void sigs_unknown(void);   /* (micro memory's blocks: below) */
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
 void GsVu1_StateKeep(int restore) {
     static unsigned char *kept;
@@ -135,6 +136,7 @@ void GsVu1_StateKeep(int restore) {
     } else if (kept != NULL) {
         memcpy(&vu, kept, sizeof(vu));
         sUpMemoN = 0;   /* (micro memory as it was: what was remembered of it may not hold) */
+        sigs_unknown();   /* (nor its blocks' keys) */
     }
 }
 
@@ -208,6 +210,111 @@ extern const int gVu1RecWordsCount __attribute__((weak));
 static const uint32_t *sRecWords[256];       /* by gVu1Rec index */
 static uint8_t sRecIs[256];                 /* in micro memory as of the last match */
 static uint32_t sDirtyLo = 0, sDirtyHi = 0x4000;   /* micro memory uploaded since the last match (bytes) */
+/* Micro memory's state by what wrote it (build 122): each 64-byte block's key, from the upload that wrote it (where
+   its words came from in main memory, how many, where they went, a few of them: the same key, the same words), so a
+   state of micro memory has a signature, and the match's result (which compiled programs are in it) is remembered by
+   it: the game sends its programs A B A B at the same places, some 300 uploads a picture, the match (comparing words
+   against the programs' known ones) a twelfth of the draw thread (r117a: GsVu1_Program 4.1%, rec_match 2.5%,
+   bytes_equal 2.4%). A block written from elsewhere than main memory has key 0: no signature then. IW_VU_SIG=0: off;
+   IW_VU_SIG_CHECK=1 (PC): the match worked out as well, and compared. */
+static uint64_t sBlkKey[256];      /* (key 1: as at the start, zeros) */
+static uint32_t sBlkUnknown;       /* blocks with key 0 */
+static uint64_t sMicroSig;         /* XOR of each block's mix of its index and key */
+static int sSigOn = -1;
+#define SIGM_N 128
+static struct { uint64_t sig; uint64_t is[4]; } sSigMemo[SIGM_N];
+static unsigned sSigHits, sSigMiss, sSigNone, sUpcHits, sUpcMiss;
+static inline uint64_t blk_mix(uint32_t b, uint64_t k) {
+    uint64_t x = k ^ (0x9E3779B97F4A7C15ull * (b + 1));
+    x ^= x >> 31;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 29;
+    return x;
+}
+static void blk_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    for (uint32_t b = 0; b < 256; b++) {
+        sBlkKey[b] = 1;
+        sMicroSig ^= blk_mix(b, 1);
+    }
+}
+static inline void blk_set(uint32_t b, uint64_t k) {
+    uint64_t o = sBlkKey[b];
+    if (o == k) return;
+    if (!o) sBlkUnknown--;
+    if (!k) sBlkUnknown++;
+    sMicroSig ^= blk_mix(b, o) ^ blk_mix(b, k);
+    sBlkKey[b] = k;
+}
+/* an upload of [lo, hi) with key k (0: unknown). A block it covers whole takes the key (k, where in the upload);
+   one it covers in part keeps each of its eight 8-byte units' own (k, where), and its key is made from those: so a
+   block's key follows from which uploads' words it holds, not from the order they came in (the A B A B pieces that
+   end in the middle of a block came back to the same words, but a key chained from the old one never repeated) */
+static uint64_t sBlkUnit[256][8];  /* (a block's units' keys, when sBlkMixed) */
+static uint8_t sBlkMixed[256];
+static uint64_t sBlkK[256];        /* (a block written whole: its upload's key and where in it) */
+static uint32_t sBlkBase[256];
+static inline uint64_t unit_key(uint64_t k, uint32_t at) { return k ? blk_mix(at, k) | 1 : 0; }
+static void blk_upload(uint32_t lo, uint32_t hi, uint64_t k) {
+    blk_init();
+    if (hi > 0x4000) hi = 0x4000;
+    lo &= ~7u;
+    hi = (hi + 7) & ~7u;
+    for (uint32_t b = lo >> 6; b <= ((hi - 1) >> 6) && lo < hi; b++) {
+        uint32_t b0 = b << 6, b1 = b0 + 64;
+        if (lo <= b0 && hi >= b1) {   /* whole */
+            sBlkMixed[b] = 0;
+            sBlkK[b] = k;
+            sBlkBase[b] = b0 - lo;
+            blk_set(b, k ? (blk_mix(b0 - lo, k) ^ 0x5bd1e995ull) | 2 : 0);
+            continue;
+        }
+        if (!sBlkMixed[b]) {   /* (its units, from the upload that wrote it whole) */
+            for (int u = 0; u < 8; u++)
+                sBlkUnit[b][u] = sBlkKey[b] == 1 ? 1 : unit_key(sBlkK[b], sBlkBase[b] + 8u * u);
+            sBlkMixed[b] = 1;
+        }
+        for (uint32_t a = (lo > b0 ? lo : b0); a < (hi < b1 ? hi : b1); a += 8)
+            sBlkUnit[b][(a - b0) >> 3] = unit_key(k, a - lo);
+        uint64_t bk = 0x9E3779B97F4A7C15ull;
+        int unknown = 0;
+        for (int u = 0; u < 8; u++) {
+            unknown |= !sBlkUnit[b][u];
+            bk = (bk ^ sBlkUnit[b][u]) * 0x100000001B3ull;
+        }
+        blk_set(b, unknown ? 0 : bk | 2);
+    }
+}
+/* does micro memory hold [lo, hi) as an upload with key k would leave it (the same words already there)? */
+static int blk_holds(uint32_t lo, uint32_t hi, uint64_t k) {
+    blk_init();
+    if (!k || hi > 0x4000) return 0;
+    lo &= ~7u;
+    hi = (hi + 7) & ~7u;
+    for (uint32_t b = lo >> 6; b <= ((hi - 1) >> 6) && lo < hi; b++) {
+        uint32_t b0 = b << 6, b1 = b0 + 64;
+        if (lo <= b0 && hi >= b1) {
+            if (sBlkKey[b] != ((blk_mix(b0 - lo, k) ^ 0x5bd1e995ull) | 2)) return 0;
+            continue;
+        }
+        for (uint32_t a = (lo > b0 ? lo : b0); a < (hi < b1 ? hi : b1); a += 8) {
+            uint32_t u = (a - b0) >> 3;
+            uint64_t have = sBlkMixed[b] ? sBlkUnit[b][u] : sBlkKey[b] == 1 ? 1 : unit_key(sBlkK[b], sBlkBase[b] + 8u * u);
+            if (have != unit_key(k, a - lo)) return 0;
+        }
+    }
+    return 1;
+}
+static void sigs_unknown(void) {   /* (micro memory changed under the keys: none known, all of it matched again) */
+    blk_init();
+    for (uint32_t b = 0; b < 256; b++)
+        blk_set(b, 0);
+    sRecDirty = 1;
+    sDirtyLo = 0;
+    sDirtyHi = 0x4000;
+}
 static uint16_t sRecS[256], sRecE[256];   /* (gVu1Rec[].start / .end, 0xFFFF past micro memory: the match's loop
                                               reads these 1 KB, not the 24-byte entries, cache misses each, r108a) */
 static void rec_match(void) {
@@ -255,6 +362,25 @@ static void rec_match(void) {
             sRecIs[i] = h == gVu1Rec[i].hash;
         }
     }
+    if (sig_slot >= 0) {   /* (this state's result, for the next time micro memory is in it) */
+#ifndef PLATFORM_VITA
+        if (sSigMemo[sig_slot].sig == sMicroSig) {   /* (IW_VU_SIG_CHECK: what the memo would have said, compared) */
+            static unsigned nchk, nbad;
+            int bad = 0;
+            for (int k = 0; k < gVu1RecCount && k < 256; k++)
+                bad |= sRecIs[k] != (uint8_t)((sSigMemo[sig_slot].is[k >> 6] >> (k & 63)) & 1);
+            nchk++;
+            if (bad) { nbad++; rt_log("VU1 signature check: the memo was wrong (%u of %u)", nbad, nchk); }
+            else if (nchk % 20000 == 0) rt_log("VU1 signature check: %u right, %u wrong", nchk - nbad, nbad);
+        }
+#endif
+        sSigMemo[sig_slot].sig = sMicroSig;
+        memset(sSigMemo[sig_slot].is, 0, sizeof sSigMemo[sig_slot].is);
+        for (int k = 0; k < gVu1RecCount && k < 256; k++)
+            if (sRecIs[k])
+                sSigMemo[sig_slot].is[k >> 6] |= 1ull << (k & 63);
+    }
+matched:
     sRecNValid = 0;
     for (i = 0; i < gVu1RecCount && i < 256; i++)
         if (sRecIs[i] && sRecNValid < 64)
@@ -262,6 +388,7 @@ static void rec_match(void) {
     sRecDirty = 0;
     sDirtyLo = 0x4000;
     sDirtyHi = 0;
+    sUpSig = 0;
     nat_match();
 }
 
@@ -448,7 +575,7 @@ static int rec_call(uint32_t pc) {
     return 0;
 }
 
-static unsigned sUploads, sUploadsSame, sUploadsMemo, sUploadsCopy;
+static unsigned sUploads, sUploadsSame, sUploadsMemo, sUploadsCopy, sUploadsHeld;
 /* the uploads whose words come from the game's own image (its programs where the ELF put them, which nothing writes:
    below the heap, 0x5d9700) and are in micro memory as they were sent: the same place, the same length, sent again
    needs neither the compare nor the copy (a fight sends some 300 a picture, 1.5 KB each, from memory the caches do
@@ -507,9 +634,36 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t upkey = in_ram ? (off ^ (count << 22) ^ 1u) : 0u, *upl = &sUpLast[(lo >> 3) & 0x7FF];
     int differs = upkey && *upl != upkey;
     *upl = upkey;
+    uint64_t bkey = 0;   /* (micro memory's blocks: what wrote them; see blk_upload) */
+    if (in_ram && count) {
+        bkey = ((uint64_t)off << 24) ^ ((uint64_t)addr << 12) ^ count;
+        if (count >= 4)
+            bkey ^= ((uint64_t)words[1] << 32 | words[count / 2]) ^ ((uint64_t)words[count - 1] << 17) ^ ((uint64_t)words[count / 3] << 41) ^
+                    ((uint64_t)words[0] << 7);
+        else
+            for (uint32_t k = 0; k < count; k++)
+                bkey = (bkey ^ words[k]) * 0x100000001B3ull;
+        bkey |= 2;
+    }
+    extern volatile uint32_t g_ab_mask;
+    if (sSigOn < 0)
+        sSigOn = !(getenv("IW_VU_SIG") && atoi(getenv("IW_VU_SIG")) == 0);
+    int holds = !known && sSigOn > 0 && !(g_ab_mask & (1u << 22)) && blk_holds(lo, hi, bkey);   /* (the same upload's words there already) */
     if (known) {
         sUploadsSame++;
         sUploadsMemo++;
+    } else if (holds) {
+        sUploadsSame++;
+        sUploadsHeld++;
+#ifndef PLATFORM_VITA
+        static int chk = -1;
+        if (chk < 0) chk = getenv("IW_VU_SIG_CHECK") != NULL;
+        if (chk && hi <= sizeof(vu.micro)) {   /* (PC: the words there against the upload's) */
+            static unsigned nb;
+            if (memcmp(&vu.micro[lo], words, count * 4)) { nb++; rt_log("VU1 held upload check: wrong (%u so far, %u words at %u from %08x)", nb, count, lo, off); }
+            else if (sUploadsHeld % 50000 == 0) rt_log("VU1 held upload check: %u right, %u wrong", sUploadsHeld - nb, nb);
+        }
+#endif
     } else if (!differs && (sCmpBytes[0] += count * 4, (addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4))) {
         sUploadsSame++;
     } else {
@@ -533,7 +687,9 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         for (uint32_t q = lo / 8; q < hi / 8 && q < 0x800; q++)
             sMicroFrame[q] = sPoisonFrame;
 #endif
-    if (known)
+    if (!holds)
+        blk_upload(lo, hi, bkey);
+    if (known || holds)
         return;   /* (micro memory has these words from there already) */
     if (sUpMemoOn)
         upmemo_forget(lo, hi);
@@ -541,7 +697,70 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         /* (with the words read ahead: they come from the game's packets, out of the caches, ~0.5 MB a picture in a
            fight; the library's copy waited for each line) */
         uint32_t nq = count / 4;
-        qcopy_pf(&vu.micro[addr * 8], (const uint8_t *)words, nq, upld() ? upld() : 256);
+        const uint8_t *src = (const uint8_t *)words;
+        uint32_t pf = upld() ? upld() : 256;
+        /* (build 122: the pieces the game sends again and again copied from a pool of their own the caches keep, not
+           from its packets: ~300 a picture, from some twenty places; IW_VU_UPCACHE=0: not) */
+        static int upc_on = -1;
+        static uint8_t *pool;
+        static uint32_t pool_next;
+        enum { UPC_N = 128, UPC_POOL = 128u << 10 };
+        static struct { uint64_t key; uint32_t pos, len; } upc[UPC_N];
+        if (upc_on < 0) {
+            upc_on = !(getenv("IW_VU_UPCACHE") && atoi(getenv("IW_VU_UPCACHE")) == 0);
+            if (upc_on) pool = malloc(UPC_POOL + 64), pool = pool ? (uint8_t *)(((uintptr_t)pool + 63) & ~(uintptr_t)63) : NULL;
+            if (!pool) upc_on = 0;
+        }
+        uint32_t len = count * 4;
+        extern volatile uint32_t g_ab_mask;
+        if (upc_on && !(g_ab_mask & (1u << 23)) && in_ram && count >= 4 && len <= 0x4000 && !(len & 15)) {   /* (IW_AB=upc) */
+            uint64_t ck = (((uint64_t)off << 20) ^ count ^ ((uint64_t)words[1] << 32 | words[count / 2]) ^ ((uint64_t)words[count - 1] << 17) ^
+                           ((uint64_t)words[count / 3] << 41) ^ ((uint64_t)words[0] << 7)) | 1;
+            uint32_t h = (uint32_t)(blk_mix(0, ck) >> 57);   /* (7 bits; two ways: h and h ^ 1) */
+            if (!(upc[h].key == ck && upc[h].len == len) && upc[h ^ 1].key == ck && upc[h ^ 1].len == len)
+                h ^= 1;
+            if (upc[h].key == ck && upc[h].len == len) {
+                src = pool + upc[h].pos;
+                pf = 0;
+                sUpcHits++;
+#ifndef PLATFORM_VITA
+                static int chk = -1;
+                if (chk < 0) chk = getenv("IW_VU_UPCACHE_CHECK") != NULL;
+                if (chk) {   /* (PC: the pool's words against the game's) */
+                    static unsigned nb;
+                    if (memcmp(src, words, len)) { nb++; rt_log("VU1 upload cache check: wrong (%u so far, at %08x, %u words)", nb, off, count); }
+                    else if (sUpcHits % 50000 == 0) rt_log("VU1 upload cache check: %u hits, %u wrong", sUpcHits, nb);
+                }
+#endif
+            } else {
+                sUpcMiss++;
+#ifndef PLATFORM_VITA
+                static int dbg = -1;
+                if (dbg < 0) dbg = getenv("IW_VU_UPCACHE_DEBUG") ? atoi(getenv("IW_VU_UPCACHE_DEBUG")) : 0;
+                if (dbg > 0 && (sUpcMiss % 97) == 0 && dbg--)
+                    rt_log("VU1 upload cache miss: off %08x count %u lo %u key %016llx (slot %u had %016llx len %u)", off, count, lo,
+                           (unsigned long long)ck, h, (unsigned long long)upc[h].key, upc[h].len);
+#endif
+                if (upc[h].key && !upc[h ^ 1].key) h ^= 1;   /* (an empty way first) */
+                else if (upc[h].key && upc[h ^ 1].key && (sUpcMiss & 1)) h ^= 1;
+                if (pool_next + len > UPC_POOL) pool_next = 0;
+                uint32_t p0 = pool_next, p1 = pool_next + len;
+                for (int k = 0; k < UPC_N; k++)   /* (the entries this write goes over) */
+                    if (upc[k].key && upc[k].pos < p1 && p0 < upc[k].pos + upc[k].len)
+                        upc[k].key = 0;
+                qcopy_pf(pool + p0, src, nq, pf);
+                upc[h].key = ck;
+                upc[h].pos = p0;
+                upc[h].len = len;
+                pool_next = (p1 + 63) & ~63u;
+                src = pool + p0;
+                pf = 0;
+            }
+        }
+        if (pf)
+            qcopy_pf(&vu.micro[addr * 8], src, nq, pf);
+        else
+            qcopy(&vu.micro[addr * 8], src, nq);
         if (count & 3)
             memcpy(&vu.micro[addr * 8 + nq * 16], (const uint8_t *)words + nq * 16, (count & 3) * 4);
     } else
