@@ -1166,7 +1166,21 @@ static void timer_thread(void *arg) {
     int phase = 0;
     for (;;) {
         uint64_t now = rt_now_us();
-        if (phase == 0 && g_dec_active && now - s_last_vb >= 1200 && next > now + 600 && dec_flip_due(now) &&
+        /* (and no DMA end interrupt raised and not yet delivered: deliver_locked runs the INTC handlers before the
+           DMAC ones, so the blank's handler saw the scratchpad transfers' ends (ch8 / ch9) not handled yet, did not
+           flip, and the game slept a whole refresh: r130a's traces, one undrawn step in ~14, 13-16 ms idle each) */
+        if (g_tr_on && phase == 0 && g_dec_active && s_main_gp && g_ram[(s_main_gp & (IW_RAM_SIZE - 1u)) - 0x75e8] != 0) {
+            /* (the timeline: what holds the catch-up blank back while the game waits for its flip, when that changes:
+               C mask, 1 the last blank too near, 2 the next one too near, 4 a DMA end not delivered, 8 not due,
+               16 no picture to flip, 32 the game's DMA not done) */
+            static uint8_t last = 0xFF;
+            uint8_t mk = (uint8_t)((now - s_last_vb < 1200 ? 1 : 0) | (next <= now + 600 ? 2 : 0) | (s_dmac_bits ? 4 : 0) |
+                                   (!dec_flip_due(now) ? 8 : 0) | (!evb_want_flip() ? 16 : 0) | (!evb_dma_idle() ? 32 : 0));
+            if (mk != last) { tr_ev('C', mk, 0); last = mk; }
+        }
+        extern volatile uint32_t g_ab_mask;
+        int dmac_wait = s_dmac_bits && !(g_ab_mask & (1u << 29));   /* (IW_AB=vbdmac: not every other period) */
+        if (phase == 0 && g_dec_active && now - s_last_vb >= 1200 && next > now + 600 && !dmac_wait && dec_flip_due(now) &&
             evb_want_flip() && evb_dma_idle()) {
             /* (decimation: a late step's blank as soon as the game is ready; its end soon after) */
             s_evb_missed = 0;
@@ -1177,7 +1191,7 @@ static void timer_thread(void *arg) {
             kernel_vblank(1);
             next = now + 400;
             phase = 1;
-        } else if (phase == 0 && s_evb_missed && now - s_last_vb >= 2000 && next > now + 1500 && evb_on() &&
+        } else if (phase == 0 && s_evb_missed && now - s_last_vb >= 2000 && next > now + 1500 && !s_dmac_bits && evb_on() &&
             evb_want_flip() && evb_dma_idle()) {
             /* (the missed blank again, now; the next one a whole period on) */
             s_evb_missed = 0;

@@ -267,11 +267,16 @@ typedef struct {
     uint32_t partn;
 } LiveScan;
 static LiveScan s_lvif, s_lgif;
+static uint64_t s_bitbltbuf, s_trxpos, s_trxreg;   /* (the registers as the transfers set them) */
 static inline void trx_note(uint32_t a, uint64_t d) {
-    if (a == 0x50) g_rb_trx.bitbltbuf = d;
-    else if (a == 0x51) g_rb_trx.trxpos = d;
-    else if (a == 0x52) g_rb_trx.trxreg = d;
-    else if ((d & 3) == 1) {   /* TRXDIR: local -> host */
+    if (a == 0x50) s_bitbltbuf = d;
+    else if (a == 0x51) s_trxpos = d;
+    else if (a == 0x52) s_trxreg = d;
+    else if ((d & 3) == 1) {   /* TRXDIR: local -> host (the read's setting taken now, as the GS does; another
+                                  direction leaves a read begun as it is, as there) */
+        g_rb_trx.bitbltbuf = s_bitbltbuf;
+        g_rb_trx.trxpos = s_trxpos;
+        g_rb_trx.trxreg = s_trxreg;
         uint32_t w = (uint32_t)g_rb_trx.trxreg & 0xFFF, h = (uint32_t)(g_rb_trx.trxreg >> 32) & 0xFFF;
         uint32_t psm = (uint32_t)(g_rb_trx.bitbltbuf >> 24) & 0x3F, bits;
         switch ((psm & 0x30) == 0x30 ? psm & 0x0F : psm) {
@@ -284,8 +289,7 @@ static inline void trx_note(uint32_t a, uint64_t d) {
         g_rb_trx.left = (uint32_t)(((uint64_t)w * h * bits + 7) / 8);
         g_rb_trx.active = 1;
         g_rb_trx.seq++;
-    } else
-        g_rb_trx.active = 0;
+    }
 }
 /* one GIF quadword */
 static inline uint32_t live_gif_qw(LiveScan *g, const uint8_t *q) {
@@ -380,7 +384,22 @@ static uint32_t live_vif(LiveScan *s, const uint8_t *p, uint32_t bytes) {
     }
     return ev;
 }
+/* (only a transfer's first IW_RB_SCAN bytes, 1024: the reads back's FINISH and setting packets are a few quadwords
+   of their own; scanning every transfer whole was ~25 ms/s of the game's thread, r130b. A transfer longer than that
+   leaves the setting unknown: its reads wait for the GS, as before) */
+static uint32_t s_live_left, s_live_budget = 1024;
+void hw_rb_scan_budget(uint32_t bytes) { s_live_budget = bytes; }
 static inline void live_scan(int ch, const uint8_t *p, uint32_t bytes) {
+    if (ch == 1 && bytes > s_live_left) {   /* (the GIF channel's whole: its IMAGE data is skipped at no cost) */
+        if (s_live_left) {
+            s_live_left = 0;
+            g_rb_trx.active = 0;
+            g_rb_trx.seq = 0;
+        }
+        return;
+    }
+    if (ch == 1)
+        s_live_left -= bytes;
     uint32_t ev = ch == 2 ? live_gif(&s_lgif, p, bytes) : live_vif(&s_lvif, p, bytes);
     if (ev & 2) {
         __atomic_fetch_add(&g_finish_early, 1, __ATOMIC_ACQ_REL);
@@ -418,6 +437,7 @@ static void dma_kick_body(int ch) {
     if (live) {
         LiveScan *ls = ch == 2 ? &s_lgif : &s_lvif;
         ls->left = ls->gleft = ls->partn = 0;
+        s_live_left = s_live_budget;
     }
     if (ch == 8) {   /* from scratchpad: normal mode */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;

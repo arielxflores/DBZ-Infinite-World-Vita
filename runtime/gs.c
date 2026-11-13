@@ -2504,6 +2504,8 @@ void gs_init(void) {
         int GsRef_GpuMode(void);
         const char *e = getenv("IW_RB_FAST");
         g_rb_fast = e ? atoi(e) : (s_ref && GsRef_GpuMode());
+        extern void hw_rb_scan_budget(uint32_t bytes);
+        if (getenv("IW_RB_SCAN")) hw_rb_scan_budget((uint32_t)atoi(getenv("IW_RB_SCAN")));
         rt_log("GS: reads back of pages the GPU's drawing alone holds %s", g_rb_fast > 0 ?
                "answered at once (zeros), FINISH signalled at the transfer's kick (IW_RB_FAST=0: not)" : "wait for the GS");
     }
