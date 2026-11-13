@@ -80,7 +80,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 01.69
+APP_VER ?= 01.70
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
@@ -97,10 +97,11 @@ VPK_ASSETS := -a $(VITA_ICON)=sce_sys/icon0.png \
 $(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*) vita/sce_sys/pic0.png vita/boot.z $(wildcard vita/shaders/*.bin)
 	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -s APP_VER=$(APP_VER) -d ATTRIBUTE2=12 "DBZ Infinite World" $(VITA_DIR)/param.sfo
 	$(VITASDK)/bin/vita-pack-vpk -s $(VITA_DIR)/param.sfo -b $(VITA_DIR)/eboot.bin $(VPK_ASSETS) $@
-$(VITA_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h
+# (the profile a prerequisite: objects of two profiles do not link, ThinLTO's ProfileSummary)
+$(VITA_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h $(VITA_PGO)
 	@mkdir -p $(dir $@)
 	$(VITA_CC_C) $(VITA_CFLAGS) -c $< -o $@
-$(VITA_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h
+$(VITA_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h $(VITA_PGO)
 	@mkdir -p $(dir $@)
 	$(VITA_CC_C) $(VITA_CFLAGS) -c $< -o $@
 

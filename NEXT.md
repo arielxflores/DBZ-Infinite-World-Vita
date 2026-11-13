@@ -79,6 +79,49 @@ Updated 2026-11-10, build 169.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Build 170 (2026-11-10 evening): fewer draws, a lighter GS thread, the intro's dissolves cheap
+
+The Vita still not free; host measurements only. r167's fight figures behind it: ~2700 fast-path batches a picture
+(60k/s at 22 drawn), the draw thread 86-100% busy (waiting for the GS thread 12-15% of it), the GS thread 81-90%
+(GIF 26%, homogeneous blocks 34%, draw states 17-18%), the render thread ~55% with ~2900 draws a list, the GPU's
+list median 24.6 ms, p90 39.8, the heaviest fight pictures 50-62 ms (effects: the dips).
+
+- One draw for a run of fast-path blocks (gs_gles.c GsGpu_HV, hv_merge_on): draw_begin started a new op after any
+  homogeneous one, so every block was its own glDrawElements. Host IW_SPLIT_LOG=n (every n-th list, why each pair
+  of draws one after the other is apart): of ~2900 draws a fight list ~2730 pairs differed in nothing (same state,
+  offsets, depth scale, culling, vertices and indices following on). Now such a block goes on with the op before:
+  ~700 draws a list (~390 in some). Not merged: states with the alpha test's AFAIL second pass or the destination
+  alpha test (their passes are per op; merging would order one block's second pass after the next block's first).
+  IW_HV_MERGE=0 / IW_AB=hvmerge (g_ab_mask2 bit 23). The gs line: "drawn with the one before". For the render
+  thread (vitaGL's per-draw work) and the GPU (per-draw set-up): r170a says how much.
+- The draw state kept while the registers' signature stands (draw_begin, cached_still): every fast-path batch's tail
+  packet (a PACKED NOP tag with PRE, PRIM 0x1b or 0x0b, EOP) writes PRIM, the next batch's tag writes it back, so
+  the state serial moved at nearly every block (host: prim_update 6.6M serial bumps against 3.8M looks; at 78% of
+  the looks no register differed) and each block searched the signature cache, noted the target, marked pages and
+  compared. Now the state stands when gGsRegSig, the upload and slot sequences, the targets' generation and the
+  movie's picture are as when it was worked out. Host IW_GS_SIG_CHECK=1: 7.2M kept states, none different from
+  one worked out. IW_GS_KEEP=0: not. Host callgrind: the GS thread ~6% fewer instructions a block in a fight.
+- Uploads into render targets (gs_core.c transfer_write, GsGpu_Transfer): the stage intro's dissolves write 512 x
+  448 of FB_MARKER back into 070 every step (seven 512x64 strips), and GsGpu_Transfer read each pixel back through
+  GS memory's swizzle (Gs_VramRead + Gs_Expand, ~30 instructions a pixel) to find it all one colour: with the
+  swizzled write ~10M instructions a step on the GS thread, through the whole intro (host callgrind of a window with
+  such uploads: transfer_* and GsGpu_Transfer ~46% of the GS thread). Now one colour over whole CT32 pages is
+  filled as the pages lie (every word of a page the same, whatever the swizzle), and the GPU's copy is taken from
+  the upload's own bytes when it came in one piece. Host IW_XFER_CHECK=1: each such copy read back through GS memory
+  as well, 500 uploads, none different. Also the pause screen's frozen picture.
+- Shader programs: r167a (a new build's first run) compiled 31 programs at ~0.5 s each (vertex ~300 ms, fragment
+  ~170 ms), several in the fight itself; r167c (the next run) loaded them from ux0:data/iw/shaders and compiled 1.
+  The variants every host and Vita log made (000-0f9 with the box bits, 100, 249, 259, 289, the sharp 4xx) are all
+  in the start-up list (169's seen[] covers the ones beyond common[]): the first start of a build with new shader
+  sources is slower, play is not. A new install still compiles them at its first start: the bank (vita/shaders from
+  a Vita's ux0:data/iw/shaders) is still to be made.
+
+iw-vita-170c.vpk (md5 acb84874), iw-vita-170p.vpk (IW_PLAY, md5 61e72b37); PGO profile still 169's (the functions
+changed here go without it). Rounds (tools/vita/queue, iw-results/queue-ready): r170a fight IW_AB=hvmerge +
+IW_GPU_PROF=120, r170b fight IW_VU_WORKER=2 (the VU worker by turns: with the render thread lighter, core 0 may now
+have room for it; r115j / r84a found it worse when the render thread was heavier), r170c character / stage select
+(the flicker in the captures), r170d / r170e psp2prof 0x2 / 0x4. They supersede r169a-d.
+
 ## Build 169 (2026-11-10): what the user saw playing 168p
 
 The user played 168p by hand: a flash of the loading picture before the first logo; the Options' controller picture
@@ -116,8 +159,10 @@ fight. What 169 does about each (host checks only; the Vita was not free):
 - The fight's own pictures a second (20-23 on the Vita, the draw thread 87-100% busy) are unchanged: r169c / r169d
   (psp2prof on the draw / game thread) say where to go next.
 
-Builds: 169c (clang PGO ThinLTO, the profile retaken on 169's sources), 169p (169c with -DIW_PLAY, for playing by
-hand). Rounds for when the Vita is free (tools/vita/queue/r169*.req, iw-results/queue-ready): r169a Plains fight
+Builds: 169c (clang PGO ThinLTO, the profile retaken on 169's sources, md5 d645ba31), 169p (169c with -DIW_PLAY, for
+playing by hand, md5 1d25c1bb), both in iw-results. The Makefile now makes the Vita objects depend on VITA_PGO: with
+a new profile only the changed files had been rebuilt and ThinLTO refused the mix ("linking module flags
+'ProfileSummary': IDs have conflicting values"). Rounds for when the Vita is free (tools/vita/queue/r169*.req, iw-results/queue-ready): r169a Plains fight
 IW_GPU_PROF=120 (pictures a second, the intro's captures, the copies / fills line), r169b character select then stage
 select lingering (the flicker in the captures), r169c / r169d psp2prof 0x2 / 0x4.
 
