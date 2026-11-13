@@ -79,6 +79,12 @@ static int role_mask(const char *name) {
         int c = atoi(getenv("IW_L2PF_CORE"));
         return c == 0 ? SCE_KERNEL_CPU_MASK_USER_0 : c == 1 ? SCE_KERNEL_CPU_MASK_USER_1 : c == 3 && core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_2;
     }
+    /* (IW_GS_ALONE=1: the GS thread alone on the fourth core, the sound, movie, timer and screen threads beside the
+       render thread on core 0 (r99a, a fight: core 0 35% busy, core 3 76% with the GS thread 62%, which the draw
+       thread waited for 11% of its time)) */
+    if (strcmp(name, "gs") && getenv("IW_GS_ALONE") && atoi(getenv("IW_GS_ALONE")) &&
+        (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "prof")))
+        return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs") || !strcmp(name, "prof"))
         return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
@@ -694,8 +700,14 @@ void plat_init(void) {
                 uint8_t *dst = (k & 1) ? a : b;
                 for (int o = 0; o < (4 << 20); o += 64) {
                     __builtin_prefetch(src + o + 512);
-                    uint8x16x4_t v = vld1q_u8_x4(src + o);
-                    vst1q_u8_x4(dst + o, v);
+                    /* (four single loads: clang 18 gives vld1q_u8_x4 a 32-byte alignment hint, which faults on
+                       malloc's 8-byte aligned memory: the clang build died here at its start) */
+                    uint8x16_t v0 = vld1q_u8(src + o), v1 = vld1q_u8(src + o + 16);
+                    uint8x16_t v2 = vld1q_u8(src + o + 32), v3 = vld1q_u8(src + o + 48);
+                    vst1q_u8(dst + o, v0);
+                    vst1q_u8(dst + o + 16, v1);
+                    vst1q_u8(dst + o + 32, v2);
+                    vst1q_u8(dst + o + 48, v3);
                 }
             }
             uint64_t t4 = sceKernelGetProcessTimeWide();
@@ -939,7 +951,14 @@ static int ms_on(void) {
 /* (small ones here: the library's copy is reached through a veneer and an import stub and sorts by size first, some
    tens of cycles before a byte moves, and the game's queue entries, the GS's draws and the VU1 kicks make a hundred
    thousand copies a second of 64 bytes or fewer) */
-__attribute__((optimize("no-tree-loop-distribute-patterns")))
+/* (their byte loops must stay loops: made into memcpy / memset calls, which the linker sends back here, they called
+   themselves for ever: the clang build hung at its start) */
+#ifdef __clang__
+#define IW_NO_IDIOM __attribute__((no_builtin("memcpy", "memset", "memmove")))
+#else
+#define IW_NO_IDIOM __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
+IW_NO_IDIOM
 void *__wrap_memcpy(void *d, const void *s, size_t n) {
     if (__builtin_expect(s_ms_on > 0, 0)) ms_count((uintptr_t)__builtin_return_address(0), 0, n);
     if (n <= 64) {
@@ -959,7 +978,7 @@ void *__wrap_memcpy(void *d, const void *s, size_t n) {
     }
     return __real_memcpy(d, s, n);
 }
-__attribute__((optimize("no-tree-loop-distribute-patterns")))
+IW_NO_IDIOM
 void *__wrap_memset(void *d, int c, size_t n) {
     if (__builtin_expect(s_ms_on > 0, 0)) ms_count((uintptr_t)__builtin_return_address(0), 1, n);
     if (n <= 64) {

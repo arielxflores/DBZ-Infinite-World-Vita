@@ -140,6 +140,7 @@ typedef struct List {
     int has_display;
     int present;             /* show the display buffer after this list (it was drawn into) */
     unsigned frame;          /* the game frame it holds */
+    uint64_t nominal_us;     /* a decimated fight's drawn step: when its step was due on the game's clock (0: not one) */
 } List;
 
 #define NLISTS 3                 /* lists: one being filled, up to two handed to the render thread */
@@ -177,12 +178,10 @@ static int s_ready;
    lists that used it: the render thread queues each list's end with the fence of its last scene (vitaGL's
    query_fence: scenes ended / done by the GPU), the GS thread waits for that before writing over it.
    IW_ARENA=0: the old way. ---- */
-#ifdef PLATFORM_VITA
-#define ARENA_RECS (1u << 19)            /* 512 K vertices, 18 MB (a fight: 56 K a picture) */
-#else
+/* 512 K vertices, 18 MB (a fight: 56 K a picture); IW_ARENA_KREC (thousands, a power of two): another size (the
+   cached arena's test: 18 MB of its own left no memory for the draw thread's stack) */
 static uint32_t s_arena_recs = 1u << 19;
 #define ARENA_RECS s_arena_recs
-#endif
 static HV *s_arena;                      /* (allocated by the render thread at its start; NULL: the old way) */
 static uint32_t s_arena_head;            /* GS thread: records handed out (counting on) */
 static uint32_t s_arena_list0;           /* GS thread: s_arena_head when the list being filled began */
@@ -2749,8 +2748,92 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
 }
 
 volatile uint32_t g_present_frame;   /* the list frame of the picture being shown (plat_gl_present's screen log) */
+/* ---- the pace of a decimated fight's pictures (IW_PACE=1, or IW_AB=pace every other period). The decimation draws
+   one step in two to five (20 a second), whenever the draw thread is ready: each picture went up at the first
+   refresh after the render thread had it, 33 to 83 ms after the last, while the steps between them were 1 to 6
+   apart, so the fight's motion went in jerks. Each picture carries its step's time on the game's clock
+   (tasks.c, in the frame's display registers 0xF8); its swap waits until that time plus a delay kept just above
+   how late the pictures come (learnt as they come), at the refresh before which it is due: the pictures go up as
+   far apart as their steps. ---- */
+uint64_t g_pace_d_us;                       /* the delay (the perf report) */
+volatile uint32_t g_pace_n, g_pace_late, g_pace_waited_us, g_pace_judder_n, g_pace_judder_sum;
+volatile uint64_t g_pace_r_sum;             /* (how late the pictures were ready, after their steps' times: the report) */
+volatile uint32_t g_pace_r_max, g_pace_r_min = ~0u;
+static uint64_t s_pace_prev_nom, s_pace_prev_swap;
+static void pace_before_swap(uint64_t nominal) {
+    static int on = -1, dmax, decay;
+    if (on < 0) {
+        on = getenv("IW_PACE") ? atoi(getenv("IW_PACE")) != 0 : 0;
+        /* IW_PACE_MAX_MS (90): the delay at most (a picture later than that goes up at once, out of step);
+           IW_PACE_DECAY_US (300): the delay lessened by this at each picture on time */
+        dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 90) * 1000;
+        decay = getenv("IW_PACE_DECAY_US") ? atoi(getenv("IW_PACE_DECAY_US")) : 300;
+    }
+    extern volatile uint32_t g_ab_mask;
+    int pace = on ^ ((g_ab_mask & 524288u) != 0);   /* (IW_AB=pace) */
+    uint64_t now = rt_now_us();
+    const uint64_t P = 16683;
+    if (!nominal || now < nominal || now - nominal > 500000) {
+        s_pace_prev_nom = 0;
+        return;
+    }
+    uint32_t r = (uint32_t)(now - nominal);   /* (how late it is ready) */
+    g_pace_r_sum += r;
+    if (r > g_pace_r_max) g_pace_r_max = r;
+    if (r < g_pace_r_min) g_pace_r_min = r;
+    uint64_t swap_at = now;
+    if (pace) {
+        /* the delay: the most any recent picture needed (a late one raises it to its own), lessened a little at each
+           picture on time; at most dmax */
+        if (!s_pace_prev_nom || !g_pace_d_us || g_pace_d_us > 500000)
+            g_pace_d_us = r;
+        if (r > g_pace_d_us) {
+            g_pace_late++;
+            g_pace_d_us = r < (uint32_t)dmax ? r : (uint64_t)dmax;
+        } else {
+            uint64_t target = nominal + g_pace_d_us;
+#ifdef PLATFORM_VITA
+            /* (the swap a few ms before the refresh it is due at, so that the GPU's last scene is done by then: the
+               display takes the picture at the refresh after its rendering ends) */
+            extern volatile uint64_t g_plat_vblank_us;
+            uint64_t vb = g_plat_vblank_us, release = target;
+            if (vb && vb <= target && target - vb < 1000000) {
+                uint64_t k = (target - vb + P / 2) / P;   /* (the nearest refresh) */
+                release = vb + k * P;
+                release = release > 3000 ? release - 3000 : release;
+            }
+#else
+            uint64_t release = target;
+#endif
+            if (now + 300 < release) {
+                uint64_t w0 = now;
+                while (now + 300 < release) {
+                    uint64_t left = release - now;
+                    plat_sleep_us(left > 2000 ? (uint32_t)(left - 1000) : 200);
+                    now = rt_now_us();
+                }
+                g_pace_waited_us += (uint32_t)(now - w0);
+            }
+            if (g_pace_d_us > (uint64_t)decay + 8000)
+                g_pace_d_us -= (uint64_t)decay;
+        }
+        swap_at = now;
+    }
+    /* (how far apart the swaps go against how far apart their steps are, in refreshes: 0 for an even pace) */
+    if (s_pace_prev_nom && nominal > s_pace_prev_nom) {
+        int64_t ds = (int64_t)((nominal - s_pace_prev_nom + P / 2) / P), dw = (int64_t)((swap_at - s_pace_prev_swap + P / 2) / P);
+        int64_t j = dw > ds ? dw - ds : ds - dw;
+        g_pace_judder_sum += (uint32_t)j;
+        g_pace_judder_n++;
+    }
+    s_pace_prev_nom = nominal;
+    s_pace_prev_swap = swap_at;
+    g_pace_n++;
+}
+static uint64_t s_present_nominal;
 static void present(List *L) {
     g_present_frame = L->frame;
+    s_present_nominal = L->present && L->has_display ? L->nominal_us : 0;
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -2797,6 +2880,7 @@ static void present(List *L) {
             blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, t->tex, -dw, dw, 1, -1, lu0, lu1, lv0, lv1);
             t->param = 0;
         }
+        pace_before_swap(s_present_nominal);
         plat_gl_present(s_screen_w, s_screen_h);
         return;
     }
@@ -2826,6 +2910,7 @@ static void present(List *L) {
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
         blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
     }
+    pace_before_swap(s_present_nominal);
     plat_gl_present(s_screen_w, s_screen_h);
 }
 
@@ -2920,8 +3005,17 @@ static void render_thread(void *arg) {
                uncached RAM, where the GS thread writes a fight's 1.9 MB of vertices a picture at ~130 MB/s. No write-back
                is done (the user side has none): right only if the GPU's reads see the CPU's caches, as vitaGL's own
                cached mode (vglUseCachedMem) assumes. */
+            {
+                /* (cached by default (r102b: the GS thread 6 points less busy, a fight's pictures ~10% more often, no
+                   glitch in its captures); 256 K records then, room for the draw thread's stack) */
+                const char *ek = getenv("IW_ARENA_KREC"), *ec0 = getenv("IW_ARENA_CACHED");
+                uint32_t k = ek ? (uint32_t)atoi(ek) : (!ec0 || atoi(ec0) != 0) ? 256u : 0u;
+                while (k & (k - 1)) k &= k - 1;
+                if (k >= 64 && k <= 1024)
+                    s_arena_recs = k << 10;
+            }
             const char *ec = getenv("IW_ARENA_CACHED");
-            if (ec && atoi(ec) != 0) {
+            if (!ec || atoi(ec) != 0) {   /* (IW_ARENA_CACHED=0: vitaGL's uncached memory, as before build 108) */
                 uint32_t sz = (ARENA_RECS * (uint32_t)sizeof(HV) + 0xFFFFFu) & ~0xFFFFFu;
                 SceUID blk = sceKernelAllocMemBlock("iw_arena", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, sz, NULL);
                 void *base = NULL;
@@ -3082,6 +3176,10 @@ static void render_thread(void *arg) {
             unswapped = 0;
             prof_presented();
         }
+#ifndef PLATFORM_VITA
+        else if (no_shaders && shown.present && shown.has_display)
+            pace_before_swap(shown.nominal_us);   /* (host tests without GL: the pace alone) */
+#endif
         tr_ev('l', 0, 0);
         tr_ev('l', 0, 0);
         g_perf_render_us += rt_now_us() - t0;
@@ -3186,6 +3284,8 @@ void GsGpu_FrameEnd(void) {
         }
     }
     L->frame = s_frame;
+    /* (the step's time on the game's clock, as tasks.c stamped it into the frame's display registers: present's pace) */
+    L->nominal_us = (uint64_t)gs_disp_read32(0x120000F8) | (uint64_t)gs_disp_read32(0x120000FC) << 32;
     L->arena_end = direct_on() ? s_arena_seen : s_arena_head;
     s_arena_list0 = s_arena_head;
     extern volatile int g_perf_where;

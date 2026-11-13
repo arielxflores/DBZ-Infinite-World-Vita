@@ -84,6 +84,10 @@ void gs_priv_write64(uint32_t a, uint64_t v) {
     s_priv[a >> 3] = v;
 }
 
+/* (tasks.c) a drawn step's time on the game's clock, in a display register no GS has (0xF8): it goes with the frame
+   to the render thread (gs_gles.c's pace); 0: none */
+void gs_frame_stamp(uint64_t us) { s_priv[0xF8 >> 3] = us; }
+
 /* SIGNAL / FINISH register writes: the CSR event bits, and the GS interrupt when IMR lets it through */
 uint32_t kernel_gs_imr(void);
 void gs_csr_event(uint32_t bits) {
@@ -415,6 +419,13 @@ static volatile uint32_t s_sh_lo, s_sh_hi; /* the draw queue's stretch whose ref
 static uint32_t s_cur_pos;                 /* (the draw thread) the position of the entry being worked */
 volatile uint64_t g_sh_bytes;
 volatile uint32_t g_sh_count;
+/* (gs_vu1.c's program-upload memos) where p lies in main memory, read there or from the mirror: 1 and its offset */
+int gs_ram_offset(const void *p, uint32_t n, uint32_t *off) {
+    uintptr_t a = (uintptr_t)p, r = (uintptr_t)g_ram, m = (uintptr_t)s_shadow;
+    if (a >= r && a + n <= r + IW_RAM_SIZE) { *off = (uint32_t)(a - r); return 1; }
+    if (m && a >= m && a + n <= m + IW_RAM_SIZE) { *off = (uint32_t)(a - m); return 1; }
+    return 0;
+}
 static inline const uint8_t *ref_base(void) {
     if (__builtin_expect(s_shadow != NULL, 0)) {
         uint32_t lo = __atomic_load_n(&s_sh_lo, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE);
@@ -476,7 +487,10 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
         const MixSeg *sg = (const MixSeg *)q;
         if (sg->type == MIX_DATA) {
             q += MIXSEG_DATA_HDR;
-            GsRef_Vif1((const uint32_t *)q, sg->bytes / 4);
+            if (sg->flags & 2)   /* (a tag's two VIF codes in the first quadword's upper half, its data after) */
+                GsRef_Vif1((const uint32_t *)(q + 8), (sg->bytes - 8) / 4);
+            else
+                GsRef_Vif1((const uint32_t *)q, sg->bytes / 4);
             q += (sg->bytes + 15) & ~15u;
         } else {
             q += sizeof(MixSeg);
@@ -540,7 +554,7 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
 static void gq_flush(void);
 extern volatile uint8_t g_gs_where, g_draw_where;
 enum { GSW_IDLE_, GSW_GIF_ };          /* (gs_internal.h's GSW_IDLE, GSW_GIF) */
-enum { DRW_IDLE_, DRW_VIF_, DRW_UNPACK_, DRW_VU_, DRW_PROG_, DRW_STAGE_, DRW_WAIT_, DRW_HFP_, DRW_VUFN_, DRW_MATCH_, DRW_KICK_, DRW_PARSE_, DRW_DTAIL_, DRW_GQF_ };   /* (and its DRW_*) */
+enum { DRW_IDLE_, DRW_VIF_, DRW_UNPACK_, DRW_VU_, DRW_PROG_, DRW_STAGE_, DRW_WAIT_, DRW_HFP_, DRW_VUFN_, DRW_MATCH_, DRW_KICK_, DRW_PARSE_, DRW_DTAIL_, DRW_GQF_, DRW_HFPSET_, DRW_HFPPOST_ };   /* (and its DRW_*) */
 /* ---- a VIF1 transfer's end signalled before its last bytes are worked (IW_DMA_TAIL_KB, 16; 0: off; IW_AB=dtail:
    off every other perf period). The game's DMA queue runs its transfers one after another from its DMA handler, so at
    each transfer's end the draw thread waited for the game's side: the end reaching the handler, the handler kicking
@@ -746,6 +760,12 @@ static void draw_thread(void *arg) {
 /* VIF1 data runs are gathered into one entry (up to 64 KB) until something else is queued or the game's DMA
    transfer ends: one entry per transfer instead of one per DMA tag (thousands a frame, each costing both sides
    their atomics) */
+#if defined(__arm__)
+#define PREFETCH_W(p) __asm__ volatile("pldw [%0]" ::"r"(p))
+#else
+#define PREFETCH_W(p) __builtin_prefetch((p), 1)
+#endif
+extern volatile uint32_t g_ab_mask;
 static QHead *s_open;          /* the entry being filled (not yet published) */
 #define OPEN_MAX (64u << 10)
 /* ---- IW_DMA_COPY=6: the game's thread queues VIF1 data by reference, as with 2, but to a copier thread (core 0,
@@ -757,6 +777,22 @@ static Ring s_cq;
 static int s_cq_on;
 volatile int g_cq_want = 1, g_cq_was;   /* (IW_DMA_COPY=7: the copier wanted this period / was on the last one) */
 #define WQ (s_cq_on ? &s_cq : &s_dq)   /* (the ring the game's thread writes) */
+/* (the game's thread writes the mixed entries' records and copies a line at a time into the draw queue, in the L2
+   but not the L1: each new line a read for ownership first (host fight: the stores 60% of gs_vif1_mix_tag's
+   time). The lines ahead asked for, for writing, IW_DQ_PF bytes on (512; 0: not); IW_AB=dqpf: not every other
+   period) */
+static uint32_t s_dq_pf, s_dq_pfb = ~0u;
+static inline void dq_prefetch(Ring *r, uint32_t at) {   /* at: the writer's position (bytes, counting on) */
+    if (s_dq_pfb == ~0u)
+        s_dq_pfb = getenv("IW_DQ_PF") ? (uint32_t)atoi(getenv("IW_DQ_PF")) & ~31u : 512u;
+    if (!s_dq_pfb || (g_ab_mask & 131072u))
+        return;
+    uint32_t want = at + s_dq_pfb;
+    if ((int32_t)(s_dq_pf - at) < 0 || (int32_t)(s_dq_pf - want) > 4096)
+        s_dq_pf = at & ~31u;
+    for (; (int32_t)(want - s_dq_pf) > 0; s_dq_pf += 32)
+        PREFETCH_W(r->buf + RPOS(r, s_dq_pf));
+}
 #define CQ_REF_MAX (32u << 10)
 static uint32_t s_cq_fwd[3];         /* the copier: refs passed on by reference in the transfer being copied, by channel */
 volatile uint64_t g_cq_bytes;        /* (copied by the copier) */
@@ -924,11 +960,20 @@ static void dq_size_frame(void) {
 #endif
         while (kb & (kb - 1)) kb &= kb - 1;   /* (a power of two) */
         s_dq_small = kb >= 256 && (kb << 10) < s_dq_full ? kb << 10 : 0;
+        {   /* IW_DQ_KB2: the other size by turns with IW_DQ_AB=1 (16 MB, the whole queue, by default) */
+            const char *e2 = getenv("IW_DQ_KB2");
+            uint32_t k2 = e2 ? (uint32_t)atoi(e2) : 0;
+            while (k2 & (k2 - 1)) k2 &= k2 - 1;
+            if (k2 >= 256 && (k2 << 10) < s_dq_full)
+                s_dq_full = k2 << 10;
+        }
         if (!s_dq_small)
             s_dq_ab = 0;
         g_dq_small_turn = s_dq_small != 0;
-        rt_log("draw queue: %u KB%s", (s_dq_small ? s_dq_small : s_dq_full) >> 10,
-               s_dq_ab ? ", and 16 MB by turns (IW_DQ_AB=1)" : "");
+        if (s_dq_ab)
+            rt_log("draw queue: %u KB, and %u KB by turns (IW_DQ_AB=1, IW_DQ_KB2)", s_dq_small >> 10, s_dq_full >> 10);
+        else
+            rt_log("draw queue: %u KB", (s_dq_small ? s_dq_small : s_dq_full) >> 10);
     }
     dq_resize(g_dq_small_turn && s_dq_small ? s_dq_small : s_dq_full);
 }
@@ -1091,6 +1136,14 @@ int gs_dq_reached(uint32_t mark) {
 /* (tasks.c, a drawn step's first draw task, the draw thread not past the last picture's mark yet) what it has
    still to read up to the mark copied into the mirror, those references read there: 1; 0 (no mirror: wait) */
 void gs_dq_wait(uint32_t mark);
+/* (PC, IW_SH_HIST=1: the mirror's copies by megabyte of main memory, logged every 600 copies: what it protects) */
+#ifndef PLATFORM_VITA
+static uint64_t s_sh_hist[32];
+static int s_sh_hist_on = -1;
+#define SH_HIST(off, n) do { if (s_sh_hist_on > 0) s_sh_hist[((off) >> 20) & 31] += (n); } while (0)
+#else
+#define SH_HIST(off, n) ((void)0)
+#endif
 int gs_dq_shadow(uint32_t mark) {
     if (!s_ref || !g_gs_threaded || gs_dq_reached(mark))
         return 1;
@@ -1128,6 +1181,7 @@ int gs_dq_shadow(uint32_t mark) {
             if (r.off < IW_RAM_SIZE && r.bytes <= IW_RAM_SIZE - r.off) {
                 qcopy_ahead(s_shadow + r.off, g_ram + r.off, r.bytes);
                 copied += r.bytes;
+                SH_HIST(r.off, r.bytes);
             }
         } else if (h->kind == Q_VIF1MIX) {
             const uint8_t *m = (const uint8_t *)(h + 1), *e = m + h->bytes;
@@ -1140,6 +1194,7 @@ int gs_dq_shadow(uint32_t mark) {
                 if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
                     qcopy_ahead(s_shadow + sg->off, g_ram + sg->off, sg->bytes);
                     copied += sg->bytes;
+                    SH_HIST(sg->off, sg->bytes);
                 }
                 m += sizeof(MixSeg);
             }
@@ -1166,6 +1221,17 @@ int gs_dq_shadow(uint32_t mark) {
     g_perf_where = was;
     g_sh_bytes += copied;
     g_sh_count++;
+#ifndef PLATFORM_VITA
+    if (s_sh_hist_on < 0) s_sh_hist_on = getenv("IW_SH_HIST") != NULL;
+    if (s_sh_hist_on > 0 && g_sh_count % 600 == 0) {
+        char b[700];
+        int o = snprintf(b, sizeof b, "mirror copies by MB (KB a copy):");
+        for (int i = 0; i < 32; i++)
+            if (s_sh_hist[i]) o += snprintf(b + o, sizeof b - o, " %02x:%.0f", i, s_sh_hist[i] / 1024.0 / 600);
+        rt_log("%s", b);
+        memset(s_sh_hist, 0, sizeof s_sh_hist);
+    }
+#endif
     return 1;
 }
 /* how far the draw thread is from start to mark, in thousandths */
@@ -1274,6 +1340,7 @@ static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for 
             g_perf_where = PERF_GPUWAIT;
             ring_wait_tail(wq, wq->pos + 16 + have + need + 16);
             g_perf_where = was;
+            dq_prefetch(wq, wq->pos + 16 + have + need);
             return s_open;
         }
     }
@@ -1289,6 +1356,7 @@ static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for 
     h->frame = g_frame_count;
     s_open = h;
     g_mix_entries++;
+    dq_prefetch(wq, wq->pos + 16 + need);
     return h;
 }
 void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
@@ -1320,18 +1388,19 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     int copy = !in_ram || bytes < 64 || (off < s_mix_pk_hi && off + bytes > s_mix_pk_lo);
     g_mix_segs++;
     if (copy) {
-        uint32_t pad = (bytes + 15) & ~15u;
-        if (tte) {   /* (the codes as their own piece first) */
-            gs_vif1_mix_tag(tte, NULL, 0);
-            tte = NULL;
-        }
-        QHead *h = mix_open(MIXSEG_DATA_HDR + pad);
+        uint32_t pad = (bytes + 15) & ~15u, lead = tte ? 16u : 0u;
+        /* (a tag's codes in the same piece, in a quadword before its data as the DMA has them: flags 2) */
+        QHead *h = mix_open(MIXSEG_DATA_HDR + lead + pad);
         uint8_t *q = (uint8_t *)(h + 1) + h->bytes;
-        MixSeg sg = {MIX_DATA, bytes, 0, 0, {0, 0}, 0, 0};
+        MixSeg sg = {MIX_DATA, lead + bytes, 0, tte ? 2u : 0u, {0, 0}, 0, 0};
         memcpy(q, &sg, MIXSEG_DATA_HDR);
-        plat_copy(q + MIXSEG_DATA_HDR, p, bytes);
-        if (pad > bytes) memset(q + MIXSEG_DATA_HDR + bytes, 0, pad - bytes);
-        h->bytes += MIXSEG_DATA_HDR + pad;
+        if (tte) {
+            memset(q + MIXSEG_DATA_HDR, 0, 8);
+            memcpy(q + MIXSEG_DATA_HDR + 8, tte, 8);
+        }
+        plat_copy(q + MIXSEG_DATA_HDR + lead, p, bytes);
+        if (pad > bytes) memset(q + MIXSEG_DATA_HDR + lead + bytes, 0, pad - bytes);
+        h->bytes += MIXSEG_DATA_HDR + lead + pad;
         g_perf_queued_bytes += bytes;
     } else {
         QHead *h = mix_open(sizeof(MixSeg));
@@ -1614,11 +1683,6 @@ static void gq_flush(void) {
 /* The GS queue's memory is written a cache line at a time by the VU1 programs' vertices and packets: each line
    the cores do not have is read from memory first (they do not prefetch), so the lines ahead of the writer are
    asked for (for writing) a kilobyte ahead. IW_GQ_PREFETCH=0: not. */
-#if defined(__arm__)
-#define PREFETCH_W(p) __asm__ volatile("pldw [%0]" ::"r"(p))
-#else
-#define PREFETCH_W(p) __builtin_prefetch((p), 1)
-#endif
 static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines are asked for up to */
 volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this period) */
 static int s_gq_pfon = -1;

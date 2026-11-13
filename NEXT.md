@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-28, build 90.
+Updated 2026-10-29, build 102.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -25,6 +25,22 @@ undrawn steps; IW_DMA_CHECK with the decimation: no referenced data changed befo
 IW_TEST_DRAW_MS=40 (a drawn picture costs the draw thread 40 ms more): 60 steps/s, 19.5 drawn/s.
 IW_DECIMATE=0 off; IW_DECIMATE_ASYNC=0 (or IW_AB=dasync) waits for each drawn picture; IW_DECIMATE_MAX (5) undrawn
 in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The "tasks:" line: steps/s and drawn.
+
+## Where a decimated fight's time goes (r99a, build 99: 60 steps/s, 19-21 drawn/s)
+
+- cpu: game 68% (core 2) + l2pf 18% (core 2, below the game) = core 2 93%; draw 83% (core 1); gs 62% + audio 8% +
+  timer 4% (core 3, 76%); render 35% (core 0: 65% of a core free).
+- The game's thread: a drawn step 31-33 ms (26-27 of it its tasks: [PLY] DRAW 7 ms, SHDW DRAW 4, BG DRAW 3.5,
+  BG POST DRAW 1.8, the logic ~4), an undrawn one 9-10 ms (3.9 of it tasks). Build 102's report splits the rest:
+  the drawn step's wait / mirror copy, the EE idle, the game's other threads (host: the undrawn steps' idle is the
+  early blank waiting for the draw thread to be ready, i.e. the draw thread).
+- The draw thread (sampled): unpacks 19%, VU1 fast-path loops 27%, VU1 calls (the rest) 11%, waiting for the GS
+  thread 11%, programs recognised 5%, program uploads 4%, GIF kicks 3%, compiled programs 3%, waiting 2-4%.
+- The GS thread (sampled): homogeneous blocks 33%, draw states 21%, GIF 15%, textures 5%, waiting 20%.
+- ~3400 draw calls a list (only ~170 states): the render thread 17 ms a list.
+- With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
+  ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
+- Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
 
 ## How a fight's picture goes (r73a's timeline, IW_TRACE_AT; tools/prof/timeline.py)
 
@@ -58,6 +74,14 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - The skinning prefetching its inputs and outputs (chain(): 21% of the game thread in r68a, 14% in r75a).
 
 ## What did not
+
+- The two players' animation update (0x2383a0, "[PLY] POST EXEC" calls it for each, ~1 ms each) on two threads, as
+  Grarak's MH3 port runs guest code on a worker: host IW_PLY_CHECK=97 (both orders from one snapshot, compared):
+  the two calls share scratch (a matrix block at 0x4ac0c0-0x4ac140, 0x49bf0c-0x49bf28, 0x49c298 the current
+  player) and order-dependent counters (0x423c30, 0x424940..., 0x427138: an allocator), 100-125 words differ by
+  order in most checks. Not separable without privatising those; at most ~1 ms a step to gain. Left.
+- The L2 prefetcher on core 0 (r104a, IW_L2PF_CORE=0, IW_AB=l2pf): drawn 24.3 / 20.1 / 12.1 on
+  against 18.1 / 21.3 off, noise; it takes a third of core 0. Off.
 
 - The VU worker with copies (build 84, IW_VU_WORKER=2: r84a): each job carries its own copy of the batch's
   quadwords (a host run poisoned what vl_ stores into VU memory after each batch: nothing read it later; the copy

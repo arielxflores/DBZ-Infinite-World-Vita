@@ -33,6 +33,11 @@ void vu_wk_conflict(uint32_t lo, uint32_t len);
 int vu_wk_active(void);
 
 VuState gVu1;
+extern int g_vu_poison;
+#ifndef PLATFORM_VITA
+static uint32_t sMicroFrame[0x800], sPoisonFrame = 1;   /* (IW_VU_POISON=3, GsVu1_FrameEnd) */
+static uint64_t sStaleProg, sFreshProg;
+#endif
 #define vu gVu1
 
 /* n bytes the same (the programs' words against micro memory: some 300 uploads a picture compared whole; newlib's
@@ -438,7 +443,7 @@ static int rec_call(uint32_t pc) {
     return 0;
 }
 
-static unsigned sUploads, sUploadsSame, sUploadsMemo;
+static unsigned sUploads, sUploadsSame, sUploadsMemo, sUploadsCopy;
 /* the uploads whose words come from the game's own image (its programs where the ELF put them, which nothing writes:
    below the heap, 0x5d9700) and are in micro memory as they were sent: the same place, the same length, sent again
    needs neither the compare nor the copy (a fight sends some 300 a picture, 1.5 KB each, from memory the caches do
@@ -459,12 +464,16 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
        look up again) */
     sUploads++;
     extern uint8_t *g_ram;
-    uint32_t off = (uint32_t)((uintptr_t)words - (uintptr_t)g_ram), lo = addr * 8, hi = addr * 8 + count * 4;
+    /* (the words' place in main memory, also when read from the decimation's mirror of it: the same data) */
+    int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
+    uint32_t off = 0, lo = addr * 8, hi = addr * 8 + count * 4;
+    int in_ram = gs_ram_offset(words, count * 4, &off);
+    if (!in_ram) sUploadsCopy++;
     if (sUpMemoOn < 0) {
         sUpMemoOn = !(getenv("IW_UPMEMO") && atoi(getenv("IW_UPMEMO")) == 0);
         rt_log("VU1: program uploads from the game's image remembered %s", sUpMemoOn ? "(IW_UPMEMO=0: not)" : "off (IW_UPMEMO=0)");
     }
-    int fixed = sUpMemoOn && (uintptr_t)words >= (uintptr_t)g_ram && off + count * 4 <= 0x5d9700u && hi <= sizeof(vu.micro);
+    int fixed = sUpMemoOn && in_ram && off + count * 4 <= 0x5d9700u && hi <= sizeof(vu.micro);
     int known = 0;
     if (fixed)
         for (uint32_t k = 0; k < sUpMemoN; k++)
@@ -507,6 +516,11 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     }
     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
+#ifndef PLATFORM_VITA
+    if (g_vu_poison == 3)
+        for (uint32_t q = lo / 8; q < hi / 8 && q < 0x800; q++)
+            sMicroFrame[q] = sPoisonFrame;
+#endif
     if (known)
         return;   /* (micro memory has these words from there already) */
     if (sUpMemoOn)
@@ -1488,6 +1502,7 @@ static uint32_t poison_run(const VuNativeProg *np, uint8_t *out) {
 }
 #endif
 static int hfp_call(const VuNativeProg *np) {
+    g_draw_where = DRW_HFPSET;
     uint32_t top = vu.top & 0x3FF, n;
     memcpy(&n, &vu.mem[top * 16 + 4], 4);
     n &= 0xFFFF;
@@ -1575,9 +1590,11 @@ static int hfp_call(const VuNativeProg *np) {
 #endif
             r = np->hfn(d + 48);
         }
-        g_draw_where = DRW_VU;
-        if (!r)
+        g_draw_where = DRW_HFPPOST;
+        if (!r) {
+            g_draw_where = DRW_VU;
             return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
+        }
         flags = hv_flags(r);
         data = hv_bytes(n, flags);
 #ifndef PLATFORM_VITA
@@ -1626,6 +1643,7 @@ static int hfp_call(const VuNativeProg *np) {
     }
 #endif
     vu.pc = r & 0x7FF;
+    g_draw_where = DRW_VU;
     return 1;
 }
 
@@ -1788,6 +1806,10 @@ static int hfp_post(const VuNativeProg *np) {
 
 /* a batch continuation (MSCNT) through its native loop: 1 done, 0 not (the compiled program runs it) */
 static unsigned sNatCalls, sNatFall, sNatChecks, sNatBad;
+/* (the perf report: the native loops by program, sampled with the calls GsVu1_Call times; calls and vertices all) */
+static int sNatLast = -1;
+static uint64_t sNatPUs[256];
+static uint32_t sNatPCalls[256], sNatPVerts[256];
 static int nat_call(uint32_t pc) {
     if (sNatOn < 0) {
         sNatOn = !(getenv("IW_VU_NATIVE") && atoi(getenv("IW_VU_NATIVE")) == 0);
@@ -1803,6 +1825,20 @@ static int nat_call(uint32_t pc) {
     if (i < 0)
         return 0;
     const VuNativeProg *np = &gVu1Native[i];
+#ifndef PLATFORM_VITA
+    if (g_vu_poison == 3) {
+        if (sMicroFrame[(np->start / 8) & 0x7FF] != sPoisonFrame || sMicroFrame[np->entry & 0x7FF] != sPoisonFrame) {
+            sStaleProg++;
+            char key[64];
+            snprintf(key, sizeof key, "stale_%016llx_%u", (unsigned long long)np->hash, np->entry);
+            rt_log_once(key, "VU1 frame check: %016llx entry %u ran from a program uploaded in an earlier picture", (unsigned long long)np->hash, np->entry);
+        } else
+            sFreshProg++;
+    }
+#endif
+    sNatLast = i & 255;
+    sNatPCalls[i & 255]++;
+    sNatPVerts[i & 255] += vu.mem[(vu.top & 0x3FF) * 16 + 4] | (uint32_t)vu.mem[(vu.top & 0x3FF) * 16 + 5] << 8;
 #ifndef PLATFORM_VITA
     static int check = -1;
     if (check < 0) check = getenv("IW_VU_NATIVE_CHECK") != NULL;
@@ -2069,6 +2105,7 @@ void GsVu1_Call(int addr) {
                 uint64_t dt = (rt_now_us() - t0) * 64;
                 g_perf_vu1_us += dt;
                 sVsUs[VSTAT_N - 3] += dt;
+                if (sNatLast >= 0) sNatPUs[sNatLast] += dt;
             }
             if (!g_gs_threaded)
                 g_perf_where = was;
@@ -2182,11 +2219,50 @@ int GsVu1_Report(char *buf, int n, double secs) {
                         dc[best] ? (double)dq[best] / dc[best] : 0.0, "");
         du[best] = 0;
     }
+    {   /* the native loops by program: time (sampled), calls, vertices a call */
+        static uint64_t pu0[256];
+        static uint32_t pc0[256], pv0[256];
+        uint64_t pu[256];
+        for (int i = 0; i < 256; i++) pu[i] = sNatPUs[i] - pu0[i];
+        char nb[900];
+        int nl = snprintf(nb, sizeof nb, "vu1 native loops by program (time sampled):");
+        for (int shown = 0; shown < 8 && nl < (int)sizeof nb - 100; shown++) {
+            int best = -1;
+            for (int i = 0; i < 256 && i < gVu1NativeCount; i++)
+                if (pu[i] && (best < 0 || pu[i] > pu[best]))
+                    best = i;
+            if (best < 0)
+                break;
+            uint32_t c = sNatPCalls[best] - pc0[best], v = sNatPVerts[best] - pv0[best];
+            nl += snprintf(nb + nl, sizeof nb - (size_t)nl, " %08x_%u %.1f ms/s (%.0f calls/s, %.1f vertices, %.2f us a vertex)",
+                           (unsigned)(gVu1Native[best].hash >> 32), gVu1Native[best].entry, (double)pu[best] / 1000.0 / secs, c / secs,
+                           c ? (double)v / c : 0.0, v ? (double)pu[best] / v : 0.0);
+            pu[best] = 0;
+        }
+        for (int i = 0; i < 256; i++) { pu0[i] = sNatPUs[i]; pc0[i] = sNatPCalls[i]; pv0[i] = sNatPVerts[i]; }
+        if (nl > 50)
+            rt_log("%s", nb);
+    }
     return len;
 }
 
+/* IW_VU_POISON=3 (PC): at each picture's end the VU's memory and registers poisoned (the poison counted where it
+   reaches the GS, the report's poison words), and the programs run in a picture that were uploaded in an earlier
+   one counted: whether a picture's VIF stream sets up all the VU state it uses (two pictures drawn at once, by two
+   draw threads, would need it) */
 void GsVu1_FrameEnd(void) {
     int k, i;
+#ifndef PLATFORM_VITA
+    if (g_vu_poison == 3) {
+        static const uint32_t pat[4] = {0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu};
+        for (uint32_t q = 0; q < 1024; q++)
+            memcpy(&vu.mem[q * 16], pat, 16);
+        for (int r = 1; r < 32; r++)
+            memcpy(&vu.vf[r], pat, 16);
+        memcpy(&vu.acc, pat, 16);
+        sPoisonFrame++;
+    }
+#endif
 
     if (getenv("BT3_GS_VERBOSE") != NULL && (gGsFrame < 4 || gGsFrame % 60 == 0)) {
         fprintf(stderr, "vu1: frame %u: %u interpreted runs, %u instructions, %u kicks; %u calls served by shaders\n", gGsFrame, sStatRuns, sStatInstr, sStatKicks, sHle);

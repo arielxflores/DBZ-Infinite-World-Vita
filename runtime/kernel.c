@@ -164,6 +164,9 @@ static void make_ready(int id) {
 extern volatile uint64_t g_ee_wait_pipe_us;   /* (gs.c's picture skip) */
 extern int gs_pipe_busy(void);
 static uint64_t s_idle_t0;
+static uint64_t s_other_t0;   /* (a thread other than the main one began running then: 0 none) */
+volatile uint64_t g_ee_idle_total_us, g_ee_other_us;   /* (tasks.c's step report) */
+extern int g_dec_active;
 static int s_idle_pipe;
 /* the EE's idle time by what it waited for (the perf report's "ee idle:" line): the thread that blocked last before
    it (its wait, and the recompiled function it called the system from) and what ended the idle (the interrupt line, DMA
@@ -202,11 +205,17 @@ static void reschedule(int self) {
     }
     if (next) {
         if (s_current == 0 && s_idle_t0) {   /* (the EE's idle time, and the part of it spent waiting for the draw thread) */
-            uint64_t dt = rt_now_us() - s_idle_t0;
+            uint64_t now = rt_now_us(), dt = now - s_idle_t0;
             if (s_idle_pipe)
                 g_ee_wait_pipe_us += dt;
             idle_account(dt);
+            g_ee_idle_total_us += dt;
             s_idle_t0 = 0;
+            s_other_t0 = next != 1 ? now : 0;
+        } else if (g_dec_active) {   /* (tasks.c's step report: the time the game's other threads ran) */
+            uint64_t now = rt_now_us();
+            if (s_other_t0) g_ee_other_us += now - s_other_t0;
+            s_other_t0 = next != 1 ? now : 0;
         }
         s_current = next;
         s_threads[next].status = TS_RUN;
@@ -217,6 +226,7 @@ static void reschedule(int self) {
         if (s_current != 0 || !s_idle_t0) {
             tr_ev('I', 0, 0);
             s_idle_t0 = rt_now_us();
+            if (s_other_t0) { g_ee_other_us += s_idle_t0 - s_other_t0; s_other_t0 = 0; }
             s_idle_pipe = gs_pipe_busy();
             s_idle_key = s_block_key;
             s_wake = 0;
@@ -686,6 +696,16 @@ static void perf_report_fn(void) {
         extern void tasks_report(double secs);
         tasks_report(s);
     }
+#ifndef PLATFORM_VITA
+    {   /* (make host-pgogen: the clang profile written every 20 s, a run that is killed keeps it; LLVM_PROFILE_FILE) */
+        extern int __llvm_profile_write_file(void) __attribute__((weak));
+        static uint64_t pw;
+        if (__llvm_profile_write_file && now - pw >= 20000000) {
+            pw = now;
+            __llvm_profile_write_file();
+        }
+    }
+#endif
     uint32_t tot = 0;
     for (int i = 0; i <= PERF_N; i++)
         tot += n[i];
@@ -1038,6 +1058,7 @@ extern int g_dec_active;
 static uint64_t s_dec_t0;
 static uint32_t s_dec_steps;
 static int s_dec_was, s_dec_cap = -1;
+static uint32_t s_dec_poll_us = 2000;   /* (IW_DEC_POLL_US: the timer's look again while the game waits for its flip) */
 volatile uint32_t g_dec_catchups, g_dec_early;
 int kernel_dec_step_start(int active) {
     if (!active) {
@@ -1049,6 +1070,9 @@ int kernel_dec_step_start(int active) {
     if (s_dec_cap < 0) {
         const char *e = getenv("IW_DECIMATE_CAP");
         s_dec_cap = e ? atoi(e) : 8;
+        e = getenv("IW_DEC_POLL_US");
+        s_dec_poll_us = e ? (uint32_t)atoi(e) : 200;
+        if (s_dec_poll_us < 50) s_dec_poll_us = 50;
     }
     if (!s_dec_was) {
         s_dec_t0 = now;
@@ -1062,6 +1086,13 @@ int kernel_dec_step_start(int active) {
     }
     s_dec_steps++;
     return behind;
+}
+/* the step just begun: when it was due on the decimation's clock (gs_gles.c's pace), 0 outside it */
+uint64_t kernel_dec_nominal_us(void) {
+    const double period = IW_NTSC ? 16683.0 : 20000.0;
+    if (!s_dec_was || !s_dec_steps)
+        return 0;
+    return s_dec_t0 + (uint64_t)((double)(s_dec_steps - 1) * period);
 }
 static int dec_flip_due(uint64_t now) {   /* the step just done is late: its blank now */
     const double period = IW_NTSC ? 16683.0 : 20000.0;
@@ -1112,10 +1143,20 @@ static void timer_thread(void *arg) {
         } else if (now < next) {
             /* until the next blank, or until an interrupt comes while the EE is idle (kernel_raise_*: the DMA
                ends the draw thread signals must reach a waiting game at once, not at the next tick) */
-            uint64_t d = next - now;
+            uint64_t d = next - now, cap = 2000;
+            extern volatile uint32_t g_ab_mask;
+            if (phase == 0 && g_dec_active && s_dec_was && s_main_gp && !(g_ab_mask & 262144u) &&   /* (IW_AB=dpoll) */
+                g_ram[(s_main_gp & (IW_RAM_SIZE - 1u)) - 0x75e8] != 0) {
+                /* (decimation, the game waiting for its flip: looked at again soon, not at the next tick 2 ms on: the
+                   catch-up blank's conditions (its DMA done, the 1.2 ms since the last blank) come true without an
+                   interrupt to wake this thread; host r99: 2.1 ms of each undrawn step was this wait) */
+                uint64_t gap = s_last_vb + 1200;
+                cap = gap > now ? gap - now + 10 : s_dec_poll_us;
+                if (cap > 2000) cap = 2000;
+            }
             plat_mutex_lock(K);
             if (s_current || !iw_pending)
-                plat_cond_timedwait_us(s_idle_cond, K, (uint32_t)(d > 2000 ? 2000 : d));
+                plat_cond_timedwait_us(s_idle_cond, K, (uint32_t)(d > cap ? cap : d));
             plat_mutex_unlock(K);
         } else {
             if (phase == 0) {
@@ -1916,11 +1957,11 @@ static void where_report(void) {
     static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 calls (the rest)", "program uploads", "GIF copies",
                                "waiting for the GS thread", "VU1 fast-path loops", "VU1 programs (compiled)",
                                "programs recognised", "GIF kicks", "VIF commands", "transfer tails copied",
-                               "GS queue handed on"};
+                               "GS queue handed on", "fast path set up", "fast path handed on"};
     char buf[600];
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;
-        int n = t ? 11 : 10;
+        int n = t ? 16 : 10;   /* (the draw thread's DRW_N, all of them) */
         for (int i = 0; i < 16; i++) sum += c[i];
         if (!sum) continue;
         int o = snprintf(buf, sizeof buf, "%s thread, sampled:", t ? "draw" : "gs");

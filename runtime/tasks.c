@@ -39,10 +39,12 @@ static int s_dec_frac = -1;
 static uint32_t s_dec_mark;               /* the draw queue's end after the last drawn step's picture */
 static uint32_t s_dec_mark0;              /* and after the one before it (two pictures in flight: IW_DEC_SHADOW) */
 static int s_dec_shadow = -1;
-static uint32_t s_gap_hist[8], s_why_busy, s_why_behind, s_lat_n;   /* (the report's) */
+static uint32_t s_gap_hist[8], s_why_busy, s_why_behind, s_why_gap, s_lat_n;   /* (the report's) */
 static uint64_t s_lat_us, s_dec_t_drawn;
 static int s_dec_reached_seen = 1;
 static uint64_t s_st_t0, s_st_tend, s_st_len[2], s_st_work[2];   /* (step timing: undrawn [0], drawn [1]) */
+static uint64_t s_st_idle[2], s_st_other[2], s_st_dqw[2], s_st_idle0, s_st_other0, s_st_dqw_cur;
+extern volatile uint64_t g_ee_idle_total_us, g_ee_other_us;   /* (kernel.c) the EE idle, the game's other threads */
 static uint32_t s_st_n[2];
 static volatile int s_dec_async_now;
 static int s_dec_prev_draw;
@@ -264,14 +266,21 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
 #endif
         {   /* (the decimation's report: each step's length and its tasks' part, drawn and undrawn apart) */
             uint64_t now = rt_now_us();
+            uint64_t idle = g_ee_idle_total_us, other = g_ee_other_us;
             if (s_st_t0 && g_dec_active) {
                 int k = s_step_draw ? 1 : 0;
                 s_st_len[k] += now - s_st_t0;
                 s_st_work[k] += s_st_tend - s_st_t0;
+                s_st_idle[k] += idle - s_st_idle0;
+                s_st_other[k] += other - s_st_other0;
+                s_st_dqw[k] += s_st_dqw_cur;
                 s_st_n[k]++;
             }
             s_st_t0 = now;
             s_st_tend = now;
+            s_st_idle0 = idle;
+            s_st_other0 = other;
+            s_st_dqw_cur = 0;
         }
         g_task_steps++;
         s_timing = s_on && !(g_task_steps & 7);
@@ -304,6 +313,20 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             if (!active || s_dec_run >= s_dec_max) draw = 1;
             else if (async) draw = behind <= 1 && reached;   /* (the draw thread done with the last picture) */
             else draw = behind <= 0;
+            {   /* IW_DEC_MIN_GAP=n (or IW_AB=dgap every other period, n 2 by default): at least n undrawn steps between
+                   drawn ones, so that the pictures come at an even pace instead of two at once now and then */
+                static int gap = -1, gap_on;
+                if (gap < 0) {
+                    const char *e = getenv("IW_DEC_MIN_GAP");
+                    gap_on = e && atoi(e) > 0;
+                    gap = e && atoi(e) > 0 ? atoi(e) : 2;
+                }
+                int g_on = gap_on ^ ((g_ab_mask & 1048576u) != 0);
+                if (draw && active && async && g_on && s_dec_run < gap && s_dec_run < s_dec_max) {
+                    draw = 0;
+                    s_why_gap++;
+                }
+            }
             if (active) {   /* (the report: the steps between drawn ones, and what held a step back) */
                 if (draw) s_gap_hist[s_dec_run < 7 ? s_dec_run : 7]++;
                 else if (!reached) s_why_busy++;
@@ -320,6 +343,12 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             tr_ev('T', (uint8_t)(active ? 1 + draw : 0), g_task_steps);   /* (the timeline: a step begun, 2 drawn, 1 not) */
             if (active && draw)
                 s_dec_start_next = gs_dq_mark();   /* (this step's picture begins here) */
+            {   /* (the picture's step time for the render thread's pace: in the frame gs_dec_frame_end queues) */
+                void gs_frame_stamp(uint64_t us);
+                uint64_t kernel_dec_nominal_us(void);
+                if (!active) gs_frame_stamp(0);
+                else if (draw) gs_frame_stamp(kernel_dec_nominal_us());
+            }
             s_step_draw = draw;
             g_dec_step_draw = draw;
             g_dec_drop = active && !draw;
@@ -333,8 +362,10 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             return;
         if (!s_dec_waited) {   /* (async: the draw thread done with what the last drawn step gave it, or that copied) */
             s_dec_waited = 1;
+            uint64_t w0 = rt_now_us();
             if (!(s_dec_shadow && !(g_ab_mask & 32768u) && gs_dq_shadow(s_dec_mark)))
                 gs_dq_wait(s_dec_mark);
+            s_st_dqw_cur += rt_now_us() - w0;
         }
     }
 #ifndef PLATFORM_VITA
@@ -417,18 +448,36 @@ void tasks_report(double secs) {
         extern volatile uint32_t g_sh_count;
         static uint64_t shb0;
         static uint32_t shc0;
+        extern uint64_t g_pace_d_us;
+        extern volatile uint32_t g_pace_n, g_pace_late, g_pace_waited_us, g_pace_judder_n, g_pace_judder_sum, g_pace_r_max, g_pace_r_min;
+        extern volatile uint64_t g_pace_r_sum;
+        static uint32_t pn0, pl0, pw0, pjn0, pjs0;
+        static uint64_t prs0;
         rt_log("decimation: undrawn steps before each drawn one 0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7+:%u; undrawn because the draw thread "
-               "was busy %u, behind the clock %u; the draw thread done with a picture %.1f ms after its step began; the mirror's copies %.1f/s, %.0f KB each",
+               "was busy %u, behind the clock %u, too soon after the last %u; the draw thread done with a picture %.1f ms after its step began; the mirror's copies %.1f/s, %.0f KB each; "
+               "pace [%s]: %u pictures, %u late, swaps held %.1f ms/s, the delay %.1f ms, uneven by %.2f refreshes a picture, ready %.1f-%.1f ms after their steps' times (%.1f on average)",
                s_gap_hist[0], s_gap_hist[1], s_gap_hist[2], s_gap_hist[3], s_gap_hist[4], s_gap_hist[5], s_gap_hist[6], s_gap_hist[7],
-               s_why_busy, s_why_behind, s_lat_n ? s_lat_us / 1000.0 / s_lat_n : 0.0, (g_sh_count - shc0) / secs,
-               g_sh_count - shc0 ? (g_sh_bytes - shb0) / 1024.0 / (g_sh_count - shc0) : 0.0);
+               s_why_busy, s_why_behind, s_why_gap, s_lat_n ? s_lat_us / 1000.0 / s_lat_n : 0.0, (g_sh_count - shc0) / secs,
+               g_sh_count - shc0 ? (g_sh_bytes - shb0) / 1024.0 / (g_sh_count - shc0) : 0.0,
+               (g_ab_mask & 524288u) ? "pace flipped" : "pace as set", g_pace_n - pn0, g_pace_late - pl0, (g_pace_waited_us - pw0) / 1000.0 / secs,
+               g_pace_d_us / 1000.0, g_pace_judder_n - pjn0 ? (double)(g_pace_judder_sum - pjs0) / (g_pace_judder_n - pjn0) : 0.0,
+               g_pace_r_min == ~0u ? 0.0 : g_pace_r_min / 1000.0, g_pace_r_max / 1000.0, g_pace_n - pn0 ? (g_pace_r_sum - prs0) / 1000.0 / (g_pace_n - pn0) : 0.0);
+        pn0 = g_pace_n; pl0 = g_pace_late; pw0 = g_pace_waited_us; pjn0 = g_pace_judder_n; pjs0 = g_pace_judder_sum;
+        prs0 = g_pace_r_sum; g_pace_r_max = 0; g_pace_r_min = ~0u;
+        s_why_gap = 0;
         shb0 = g_sh_bytes;
         shc0 = g_sh_count;
-        rt_log("decimation: steps drawn %.1f ms long, %.1f of it the tasks; undrawn %.1f ms, %.1f the tasks",
-               s_st_n[1] ? s_st_len[1] / 1000.0 / s_st_n[1] : 0.0, s_st_n[1] ? s_st_work[1] / 1000.0 / s_st_n[1] : 0.0,
-               s_st_n[0] ? s_st_len[0] / 1000.0 / s_st_n[0] : 0.0, s_st_n[0] ? s_st_work[0] / 1000.0 / s_st_n[0] : 0.0);
+#define PER(a, k) (s_st_n[k] ? (a)[k] / 1000.0 / s_st_n[k] : 0.0)
+        rt_log("decimation: steps drawn %.1f ms long, %.1f of it the tasks (%.1f waiting for the draw thread or copying for "
+               "the mirror), %.1f the EE idle, %.1f the game's other threads; undrawn %.1f ms, %.1f the tasks, %.1f idle, %.1f other threads",
+               PER(s_st_len, 1), PER(s_st_work, 1), PER(s_st_dqw, 1), PER(s_st_idle, 1), PER(s_st_other, 1),
+               PER(s_st_len, 0), PER(s_st_work, 0), PER(s_st_idle, 0), PER(s_st_other, 0));
+#undef PER
         memset(s_st_len, 0, sizeof s_st_len);
         memset(s_st_work, 0, sizeof s_st_work);
+        memset(s_st_idle, 0, sizeof s_st_idle);
+        memset(s_st_other, 0, sizeof s_st_other);
+        memset(s_st_dqw, 0, sizeof s_st_dqw);
         memset(s_st_n, 0, sizeof s_st_n);
         memset(s_gap_hist, 0, sizeof s_gap_hist);
         s_why_busy = s_why_behind = s_lat_n = 0;
