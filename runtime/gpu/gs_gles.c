@@ -764,6 +764,7 @@ static void draw_list(List *L) {
     glActiveTexture(GL_TEXTURE0);
     RTgt *cur = NULL;
     uint32_t cur_state = ~0u;
+    int ate_eff = 0, atst_eff = 0, two_pass = 0;
     for (uint32_t i = 0; i < L->nop; i++) {
         Op *o = &L->op[i];
         if (o->kind == OP_UPLOAD) {
@@ -808,8 +809,27 @@ static void draw_list(List *L) {
                 glEnable(GL_DEPTH_TEST);
                 glDepthFunc(d->ztst == 1 ? GL_ALWAYS : d->ztst == 2 ? GL_GEQUAL : GL_GREATER);
             }
-            glDepthMask(d->zmsk ? GL_FALSE : GL_TRUE);
-            glColorMask(!d->mask_r, !d->mask_g, !d->mask_b, !d->mask_a);
+            /* the alpha test with TEST.AFAIL: what a failing pixel still writes (frame buffer only, depth only, RGB
+               only). "Never" with AFAIL is a plain draw with fewer writes (the HUD draws that way); a real test with
+               AFAIL takes a second pass with the opposite test and the failing pixels' writes. */
+            ate_eff = d->ate && d->atst != 1;
+            atst_eff = d->atst;
+            two_pass = 0;
+            {
+                GLboolean r = !d->mask_r, g = !d->mask_g, b = !d->mask_b, a = !d->mask_a, z = !d->zmsk;
+                if (ate_eff && d->afail != 0) {
+                    if (d->atst == 0) {
+                        ate_eff = 0;
+                        if (d->afail == 1) z = GL_FALSE;
+                        else if (d->afail == 2) r = g = b = a = GL_FALSE;
+                        else { a = GL_FALSE; z = GL_FALSE; }
+                    } else {
+                        two_pass = d->afail;
+                    }
+                }
+                glDepthMask(z);
+                glColorMask(r, g, b, a);
+            }
             if (d->tex == -1) {
                 glUniform1f(u_textured, 0.0f);
                 glBindTexture(GL_TEXTURE_2D, s_white);
@@ -835,14 +855,25 @@ static void draw_list(List *L) {
             }
             glUniform1f(u_tfx, (float)d->tfx);
             glUniform1f(u_tcc, (float)d->tcc);
-            glUniform1f(u_ate, (float)d->ate);
-            glUniform1f(u_atst, (float)d->atst);
+            glUniform1f(u_ate, (float)ate_eff);
+            glUniform1f(u_atst, (float)atst_eff);
             glUniform1f(u_aref, (float)d->aref);
             glUniform1f(u_fix, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
             glUniform4f(u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
         }
-        glDrawArrays(o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS,
-                     (GLint)o->first, (GLsizei)o->count);
+        GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
+        glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count);
+        if (two_pass) {
+            /* the pixels that failed: the opposite test, the writes AFAIL allows */
+            static const uint8_t inv[8] = {1, 0, 5, 6, 7, 2, 3, 4};
+            const DState *d = &L->st[o->state];
+            glUniform1f(u_atst, (float)inv[d->atst & 7]);
+            if (two_pass == 1) { glDepthMask(GL_FALSE); }
+            else if (two_pass == 2) { glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE); }
+            else { glDepthMask(GL_FALSE); glColorMask(!d->mask_r, !d->mask_g, !d->mask_b, GL_FALSE); }
+            glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count);
+            cur_state = ~0u;   /* the next draw sets its state again */
+        }
     }
 }
 
