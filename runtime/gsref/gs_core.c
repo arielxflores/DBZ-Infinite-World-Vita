@@ -68,7 +68,7 @@ static unsigned sPix[5]; /* per frame: outside scissor, failed alpha test, faile
 static int sDrawFrom;       /* BT3_GS_FROM=<frame>: draw only from this frame on (the reference is slow) */
 static int sProbeX = -1, sProbeY = -1;
 static int sDumpFrame = -1, sDumpEnd = -1; /* BT3_GS_DUMP=<frame>: list that frame's primitives */
-#define DUMPING ((int)sFrame >= sDumpFrame && (int)sFrame < sDumpEnd)
+#define DUMPING (sDumpFrame >= 0 && (int)sFrame >= sDumpFrame && (int)sFrame < sDumpEnd)   /* (one load when off: it is looked at every VIF command) */
 static unsigned sStat[8]; /* per frame: DMA tags, VIF codes, DIRECT quadwords, GIF tags, register writes, vertices, image quadwords, unknown VIF */
 
 /* ---- GS local memory: 4 MB. A buffer pointer counts 256-byte blocks, a buffer width counts 64 pixels. Where a
@@ -2284,6 +2284,12 @@ static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, u
         p = s_vif_pf_hi;   /* (the part not asked for yet) */
     else
         s_vif_pf_lo = p;
+    for (; p + 96 < e; p += 128) {   /* (four lines a turn: the loop itself was 3% of the draw thread's instructions) */
+        __builtin_prefetch(p);
+        __builtin_prefetch(p + 32);
+        __builtin_prefetch(p + 64);
+        __builtin_prefetch(p + 96);
+    }
     for (; p < e; p += 32)
         __builtin_prefetch(p);
     if (e > s_vif_pf_hi || s_vif_pf_lo == (const uint8_t *)((uintptr_t)&w[i] & ~(uintptr_t)31))

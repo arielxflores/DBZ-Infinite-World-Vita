@@ -999,11 +999,6 @@ static void perf_report_fn(void) {
             itn0 = g_irq_tn; ith0 = g_irq_th; itsw0 = g_irq_tsw;
         }
         {
-            extern volatile uint32_t g_io_n[4];
-            static uint32_t io0[4];
-            o += snprintf(b + o, sizeof b - o, " | slow memory path: uncached RAM %.0f/s, scratchpad %.0f/s, hardware %.0f/s, other %.0f/s",
-                          (g_io_n[0] - io0[0]) / s, (g_io_n[1] - io0[1]) / s, (g_io_n[2] - io0[2]) / s, (g_io_n[3] - io0[3]) / s);
-            for (int i = 0; i < 4; i++) io0[i] = g_io_n[i];
             extern volatile uint32_t g_spr_skips, g_spr_mats;
             static uint32_t sk0, sm0;
             o += snprintf(b + o, sizeof b - o, " | scratchpad copies not made %.0f/s, its image made real %.0f/s", (g_spr_skips - sk0) / s, (g_spr_mats - sm0) / s);

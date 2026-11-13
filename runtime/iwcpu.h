@@ -146,8 +146,15 @@ IW_INLINE void LQ(uint8_t *m, uint32_t a, Q *out) {
     if (RAMOK(a)) memcpy(out, m + a, 16); else io_r128(a, out);
 }
 #endif
+/* sb / sh: the uncached mirror mapped here too (the packet builders' 16-bit fields, 0x131ae0 / 0x133a30 / 0x142c90:
+   ~1.7 M calls to io_w16 in a host fight's 10 minutes of instructions) */
+#ifndef IW_NO_UNC_INLINE
+IW_INLINE void SB(uint8_t *m, uint32_t a, uint32_t v) { IW_MAPW(u, a, io_w8(a, v)); m[u] = (uint8_t)v; }
+IW_INLINE void SH(uint8_t *m, uint32_t a, uint32_t v) { IW_MAPW(u, a, io_w16(a, v)); *(uint16_t *)(m + u) = (uint16_t)v; }
+#else
 IW_INLINE void SB(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) m[a] = (uint8_t)v; else io_w8(a, v); }
 IW_INLINE void SH(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint16_t *)(m + a) = (uint16_t)v; else io_w16(a, v); }
+#endif
 /* sw / sd: the packet builders (0x132c18, 0x1327f0, 0x141c90: the GS registers of each draw) write their packets word by
    word through the uncached mirror too, each store a call to io_w32 (host fight: ~5% of the game thread with the
    calls' cost to their callers) */

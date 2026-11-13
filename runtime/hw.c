@@ -450,7 +450,10 @@ static uint32_t live_vif(LiveScan *s, const uint8_t *p, uint32_t bytes) {
    leaves the setting unknown: its reads wait for the GS, as before) */
 static uint32_t s_live_left, s_live_budget = 1024;
 void hw_rb_scan_budget(uint32_t bytes) { s_live_budget = bytes; }
-static inline void live_scan(int ch, const uint8_t *p, uint32_t bytes) {
+static void live_scan_body(int ch, const uint8_t *p, uint32_t bytes);
+/* (the budget's check inline: a fight's VIF1 chains are past their 1 KB after a few tags, and the call for each of the
+   rest cost ~50 instructions: 2% of the game's thread on the host) */
+static inline __attribute__((always_inline)) void live_scan(int ch, const uint8_t *p, uint32_t bytes) {
     if (ch == 1 && bytes > s_live_left) {   /* (the GIF channel's whole: its IMAGE data is skipped at no cost) */
         if (s_live_left) {
             s_live_left = 0;
@@ -459,6 +462,9 @@ static inline void live_scan(int ch, const uint8_t *p, uint32_t bytes) {
         }
         return;
     }
+    live_scan_body(ch, p, bytes);
+}
+static void live_scan_body(int ch, const uint8_t *p, uint32_t bytes) {
     if (ch == 1)
         s_live_left -= bytes;
     EEW_PUSH(EEW_SCAN);
@@ -578,6 +584,7 @@ static void dma_kick_body(int ch) {
                 dma_to(ch, p, qwc);
         }
         int guard = 0;
+        uint32_t ref_b = 0, inl_b = 0;
         for (;;) {
             if (++guard > 100000) {
                 rt_log("DMA %d: chain does not end (tadr %08x)", ch, tadr);
@@ -646,13 +653,10 @@ static void dma_kick_body(int ch) {
                 drop_scan(ch, dma_ptr(data_addr, tqwc), tqwc);
             if (tqwc && !drop) {
                 const uint8_t *p = dma_ptr(data_addr, tqwc);
-                {
-                    extern volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
-                    if (ch == 1 || ch == 2) {
-                        if (id == 0 || id == 3 || id == 4) g_dma_ref_bytes += tqwc * 16;
-                        else g_dma_inline_bytes += tqwc * 16;
-                    }
-                }
+                if (id == 0 || id == 3 || id == 4)   /* (counted here, added to the report's counters once a chain) */
+                    ref_b += tqwc * 16u;
+                else
+                    inl_b += tqwc * 16u;
                 {
                     extern int g_dma_tag_id;
                     g_dma_tag_id = (int)id;
@@ -660,7 +664,6 @@ static void dma_kick_body(int ch) {
                 if (p && live)
                     live_scan(ch, p, tqwc * 16);
                 if (p && mix) {
-                    g_dma_bytes[1] += tqwc * 16u;
                     gs_vif1_mix_tag(has_mtte ? mtte : NULL, p, tqwc * 16);
                     has_mtte = 0;
                 } else if (p)
@@ -674,6 +677,13 @@ static void dma_kick_body(int ch) {
             if (end || (irq && (chcr & 0x80)))
                 break;
         }
+        if (ch == 1 || ch == 2) {
+            extern volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
+            g_dma_ref_bytes += ref_b;
+            g_dma_inline_bytes += inl_b;
+        }
+        if (mix)
+            g_dma_bytes[1] += ref_b + inl_b;
         REG(base + D_TADR) = tadr;
         REG(base + D_QWC) = 0;
         REG(base + D_ASR0) = asr[0];
@@ -883,12 +893,7 @@ void hw_init(void) {
 /* main memory through its uncached mirrors (0x20000000 / 0x30000000: the game writes its DMA packets at
    0x30000000, millions of times a second in a fight): checked first, in two instructions */
 #define UCAB(a) (((a) & 0xEFFFFFFFu) ^ 0x20000000u)
-/* (the perf report: the slow memory path's accesses by region: 0 uncached RAM, 1 scratchpad, 2 hardware, 3 other) */
-volatile uint32_t g_io_n[4];
-static inline void io_count(uint32_t a) {
-    unsigned r = UCAB(a) < IW_RAM_SIZE ? 0 : (a & 0xFFFFC000u) == 0x70000000u ? 1 : (a >> 24) == 0x10 || (a >> 24) == 0x12 ? 2 : 3;
-    g_io_n[r]++;
-}
+
 
 static uint8_t *mirror(uint32_t a) {
     uint32_t seg = a >> 28;
@@ -919,7 +924,6 @@ static void bad(const char *what, uint32_t a) {
 }
 
 uint32_t io_r8(uint32_t a) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) return g_ram[UCAB(a)];
     uint8_t *p = mirror(a);
     if (p) return *p;
@@ -929,7 +933,6 @@ uint32_t io_r8(uint32_t a) {
 }
 
 uint32_t io_r16(uint32_t a) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint16_t v; memcpy(&v, g_ram + UCAB(a), 2); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -939,7 +942,6 @@ uint32_t io_r16(uint32_t a) {
 }
 
 uint32_t io_r32(uint32_t a) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint32_t v; memcpy(&v, g_ram + UCAB(a), 4); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -951,7 +953,6 @@ uint32_t io_r32(uint32_t a) {
 }
 
 uint64_t io_r64(uint32_t a) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint64_t v; memcpy(&v, g_ram + UCAB(a), 8); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -962,7 +963,6 @@ uint64_t io_r64(uint32_t a) {
 }
 
 void io_r128(uint32_t a, Q *out) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(out, g_ram + UCAB(a), 16); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(out, p, 16); return; }
@@ -972,7 +972,6 @@ void io_r128(uint32_t a, Q *out) {
 }
 
 void io_w8(uint32_t a, uint32_t v) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { g_ram[UCAB(a)] = (uint8_t)v; return; }
     uint8_t *p = mirror(a);
     if (p) { *p = (uint8_t)v; return; }
@@ -985,7 +984,6 @@ void io_w8(uint32_t a, uint32_t v) {
 }
 
 void io_w16(uint32_t a, uint32_t v) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { uint16_t h = (uint16_t)v; memcpy(g_ram + UCAB(a), &h, 2); return; }
     uint8_t *p = mirror(a);
     if (p) { uint16_t h = (uint16_t)v; memcpy(p, &h, 2); return; }
@@ -998,7 +996,6 @@ void io_w16(uint32_t a, uint32_t v) {
 }
 
 void io_w32(uint32_t a, uint32_t v) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), &v, 4); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, &v, 4); return; }
@@ -1016,7 +1013,6 @@ void io_w32(uint32_t a, uint32_t v) {
 }
 
 void io_w64(uint32_t a, uint64_t v) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), &v, 8); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, &v, 8); return; }
@@ -1026,7 +1022,6 @@ void io_w64(uint32_t a, uint64_t v) {
 }
 
 void io_w128(uint32_t a, const Q *v) {
-    io_count(a);
     if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), v, 16); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, v, 16); return; }
