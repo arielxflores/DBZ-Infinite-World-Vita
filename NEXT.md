@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-11, build 177.
+Updated 2026-11-12, build 183.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,23 @@ Updated 2026-11-11, build 177.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 183 (2026-11-12): build 182 rebuilt from the recovered source
+
+iw-vita-183c.vpk (md5 32913de0), iw-vita-183p.vpk (IW_PLAY, md5 d84aa0ae), APP_VER 01.83. Rounds r183a-h = r182a-h
+on 183c.
+
+- The container was replaced on 2026-11-12 (~17:45 CT): /root/iwport (no remote, no backup), the disc and the SDK lost.
+  The source was rebuilt by replaying every edit of this chat in order (read_conversation, /root/rec: ops.json,
+  replay2.py with repair hooks: an edit whose anchor drifted gets its anchor placed when both its ends are found,
+  else that one replacement is skipped; edits the original made twice after a Read run once). 19 assistant turns
+  read back empty (the continuations after a context compaction: 12 21 29 54 75 90 104 126 146 164 169 195 200 209
+  224 233 241 245 271): what they did was rebuilt from build 182 itself: its text (all 1463 of its text strings are
+  in the rebuild), its data (the paint table read out of 182's ELF; vitapad's and messages.py's tables are 182's
+  byte for byte), the later edits' anchors and these notes: rec_match's signature memo head, the IW_AB names, the
+  VU1 and CRI report sections. vitaGL patches regenerated from clean trees (build/vitagl is 2bdbe89 + vitagl-iw.patch
+  as 182's: "#2bdbe89" in its ELF). PGO profile retaken (the fight loop ~9 min, character select 7 min).
+- Backups from now on: a git bundle in iw-results\src-backup (the PC) and /mnt/user-data/outputs after every build.
 
 ## Build 182 (2026-11-12): the Vita's START and SELECT, no PS2 hardware in the words, Dragon Mission's pause again
 

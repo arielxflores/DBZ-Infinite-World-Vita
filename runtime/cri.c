@@ -38,6 +38,8 @@ typedef struct {
     Chunk q[MAXQ];
     int head, count;
     uint8_t *buf[COPIES];     /* the copies' room (made when first wanted) */
+    uint64_t st_bytes, st_last;   /* (the log: PCM bytes in since the last report, when the last chunk came) */
+    uint32_t st_cmin, st_cmax, st_wait;   /* (its chunks' sizes, the longest gap between two, us) */
     unsigned busy;            /* which of it holds a chunk not played yet */
 } IopSj;
 typedef struct { int used; uint32_t ee_sj, ee_sjx; int sj, lane; } Sjx;
@@ -291,6 +293,15 @@ void cri_sif_dma(uint32_t dst, uint32_t size) {
                     q->count++;
                     sj_pump(q);
                     s_chunks_in++;
+                    {   /* (the log's stream line) */
+                        uint64_t now = rt_now_us();
+                        if (q->st_last && now - q->st_last > q->st_wait)
+                            q->st_wait = (uint32_t)(now - q->st_last);
+                        q->st_last = now;
+                        q->st_bytes += len;
+                        if (!q->st_cmin || len < q->st_cmin) q->st_cmin = len;
+                        if (len > q->st_cmax) q->st_cmax = len;
+                    }
                 } else if (s_nret < (int)(sizeof s_ret / sizeof s_ret[0])) {
                     s_ret[s_nret++] = (Ret){s_sjx[s].ee_sjx, addr, len};   /* no room: back unplayed */
                 }
@@ -514,7 +525,10 @@ void cri_set_out_rate(uint32_t rate) { s_out_rate = rate; }
 int cri_report(char *buf, int n) {
     if (!s_lock)
         return 0;
-    static uint64_t chunks0;
+    static uint64_t chunks0, t0;
+    uint64_t now = rt_now_us();
+    double secs = t0 && now > t0 ? (double)(now - t0) / 1e6 : 0.0;
+    t0 = now;
     plat_mutex_lock(s_lock);
     int k = snprintf(buf, n, "cri:");
     for (int i = 0; i < 16 && k < n - 96; i++) {
@@ -525,8 +539,16 @@ int cri_report(char *buf, int n) {
                       r->active, r->sfreq);
         for (int c = 0; c < r->nch; c++)
             k += snprintf(buf + k, n - k, " SJ%d %d", r->sj[c], r->sj[c] >= 0 ? s_sj[r->sj[c]].count : -1);
-        k += snprintf(buf + k, n - k, " underruns %u |", r->underruns);
+        k += snprintf(buf + k, n - k, " underruns %u", r->underruns);
         r->underruns = 0;
+        if (r->sj[0] >= 0 && secs > 0.0 && k < n - 80) {   /* (its first channel's stream: samples in, chunk sizes, gaps) */
+            IopSj *q = &s_sj[r->sj[0]];
+            k += snprintf(buf + k, n - k, " (%.0f samples/s in, chunks %u-%u bytes, longest wait %.0f ms)", (double)q->st_bytes / 2.0 / secs,
+                          q->st_cmin, q->st_cmax, (double)q->st_wait / 1000.0);
+            q->st_bytes = 0;
+            q->st_cmin = q->st_cmax = q->st_wait = 0;
+        }
+        k += snprintf(buf + k, n - k, " |");
     }
     k += snprintf(buf + k, n - k, " %llu chunks in (+%llu), %d waiting to go back", (unsigned long long)s_chunks_in,
                   (unsigned long long)(s_chunks_in - chunks0), s_nret);

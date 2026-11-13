@@ -3101,11 +3101,52 @@ int GsVu1_Report(char *buf, int n, double secs) {
     }
     if (!total)
         return 0;
-    static unsigned up0, us0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; draw queue %d KB; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
+    static unsigned up0, us0, mh0, mm0;
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; draw queue %d KB; programs uploaded %.0f/s, %.0f/s the same again, matches %.0f/s from memory, %.0f/s worked out):", (double)total / 1000.0 / secs,
                        unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs, hpc / secs, wk_was ? "" : " (off this period)",
-                       dma_was == 3 ? "by reference, copied by the copier thread" : dma_was == 2 ? "by reference where the chain points (REF), copied otherwise" : dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
-    up0 = sUploads; us0 = sUploadsSame;
+                       dma_was == 3 ? "by reference, copied by the copier thread" : dma_was == 2 ? "by reference where the chain points (REF), copied otherwise" : dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs,
+                       (sMemoHits - mh0) / secs, (sMemoMiss - mm0) / secs);
+    up0 = sUploads; us0 = sUploadsSame; mh0 = sMemoHits; mm0 = sMemoMiss;
+    {   /* the match's and the uploads' memos, the compares, the pool, the strips, the batches read where they lie */
+        static uint64_t cb0[4];
+        if (len < n - 120)
+            len += snprintf(buf + len, (size_t)(n - len), " [compared KB/s: uploads %.0f, match inside %.0f, partly %.0f, hashed %.0f]",
+                            (double)(sCmpBytes[0] - cb0[0]) / 1024.0 / secs, (double)(sCmpBytes[1] - cb0[1]) / 1024.0 / secs,
+                            (double)(sCmpBytes[2] - cb0[2]) / 1024.0 / secs, (double)(sCmpBytes[3] - cb0[3]) / 1024.0 / secs);
+        memcpy(cb0, sCmpBytes, sizeof cb0);
+        static unsigned um0, uc0;
+        if (len < n - 90)
+            len += snprintf(buf + len, (size_t)(n - len), " [uploads known from the game's image %.0f/s, %.0f/s from copies]",
+                            (sUploadsMemo - um0) / secs, (sUploadsCopy - uc0) / secs);
+        um0 = sUploadsMemo; uc0 = sUploadsCopy;
+        static unsigned sh0, sm0, sn0, uh0, ph0, pm0;
+        if (len < n - 200)
+            len += snprintf(buf + len, (size_t)(n - len), " [matches by micro memory's state %.0f/s, worked out %.0f/s, no state %.0f/s; uploads there already %.0f/s, from the pool %.0f/s, put in it %.0f/s]",
+                            (sSigHits - sh0) / secs, (sSigMiss - sm0) / secs, (sSigNone - sn0) / secs, (sUploadsHeld - uh0) / secs,
+                            (sUpcHits - ph0) / secs, (sUpcMiss - pm0) / secs);
+        sh0 = sSigHits; sm0 = sSigMiss; sn0 = sSigNone; uh0 = sUploadsHeld; ph0 = sUpcHits; pm0 = sUpcMiss;
+        static unsigned lp0, ls0, lq0, ki0;
+        if (len < n - 140)
+            len += snprintf(buf + len, (size_t)(n - len), " [pieces left in the pool %.0f/s, copied in %.0f/s (%.0f times all); kicks put after their vertices %.0f/s]",
+                            (sLzPut - lp0) / secs, (sLzSyncPieces - lq0) / secs, (sLzSync - ls0) / secs, (sKickInline - ki0) / secs);
+        lp0 = sLzPut; ls0 = sLzSync; lq0 = sLzSyncPieces; ki0 = sKickInline;
+        static unsigned co0, ck0;
+        if (len < n - 80)
+            len += snprintf(buf + len, (size_t)(n - len), " [strips run together: %.0f batches/s in %.0f blocks/s]", (sCoBatches - co0) / secs,
+                            (sCoBlocks - ck0) / secs);
+        co0 = sCoBatches; ck0 = sCoBlocks;
+        static uint64_t db0, dr0;
+        if (len < n - 90)
+            len += snprintf(buf + len, (size_t)(n - len), " [batches read where their unpack has them: %.0f/s, %.0f/s refused]",
+                            (double)(sDsrcBatches - db0) / secs, (double)(sDsrcRefused - dr0) / secs);
+        db0 = sDsrcBatches; dr0 = sDsrcRefused;
+        static uint64_t wc0, ww0, wn0, wv0;
+        if (sWarmN != wn0 && len < n - 120)
+            len += snprintf(buf + len, (size_t)(n - len), " [IW_VU_WARM: %.2f us a batch as it came, %.2f us again at once (%llu batches, %.1f vertices each)]",
+                            (double)(sWarmCold - wc0) / (double)(sWarmN - wn0), (double)(sWarmWarm - ww0) / (double)(sWarmN - wn0),
+                            (unsigned long long)(sWarmN - wn0), (double)(sWarmVerts - wv0) / (double)(sWarmN - wn0));
+        wc0 = sWarmCold; ww0 = sWarmWarm; wn0 = sWarmN; wv0 = sWarmVerts;
+    }
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;
         for (int i = 0; i < VSTAT_N; i++)
