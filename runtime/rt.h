@@ -19,7 +19,7 @@ void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noretur
 extern int g_log_level;   /* 0 errors, 1 normal, 2 verbose, 3 everything */
 #define LOGV(...) do { if (g_log_level >= 2) rt_log(__VA_ARGS__); } while (0)
 #define LOGVV(...) do { if (g_log_level >= 3) rt_log(__VA_ARGS__); } while (0)
-void rt_log_once(const char *key, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+int rt_log_once(const char *key, const char *fmt, ...) __attribute__((format(printf, 2, 3)));   /* 1: logged now */
 
 /* ------------------------------------------------------------------ guest helpers */
 static inline uint32_t gpr(CPU *c, int n) { return c->r[n].w[0]; }
@@ -128,6 +128,8 @@ uint32_t plat_pad_buttons(void);              /* PS2 pad bits, active high (see 
 void plat_pad_sticks(uint8_t out[4]);
 void *plat_alloc_ram(size_t size);
 void *plat_file_open(const char *path);                       /* read-only, large files */
+/* each entry of a folder (name, size, is a folder): cb returns non-zero to stop; -1 if the folder cannot be read */
+int plat_list_dir(const char *dir, int (*cb)(const char *name, uint64_t size, int is_dir, void *u), void *u);
 long plat_file_pread(void *f, void *buf, size_t n, uint64_t off);
 void plat_file_close(void *f);
 int plat_audio_open(int rate, int grain);                      /* 0 = ok; stereo 16-bit */

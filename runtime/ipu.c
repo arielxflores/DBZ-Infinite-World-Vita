@@ -2,8 +2,8 @@
  * IPU: the EE's MPEG-2 macroblock decoder, behind the game's movies (Sony's libmpeg under CRI Sofdec).
  *
  * The decoder runs on a host thread of its own, as the real unit runs beside the EE: a command written to
- * IPU_CMD is executed there, reading the bit stream from the input FIFO (fed by DMA channel 3, "to IPU", or by
- * writes to the FIFO register) and writing its output to the output FIFO (drained by DMA channel 4, "from
+ * IPU_CMD is executed there, reading the bit stream from the input FIFO (fed by DMA channel 4, "to IPU", or by
+ * writes to the FIFO register) and writing its output to the output FIFO (drained by DMA channel 3, "from
  * IPU"). When the stream runs dry the command waits, BUSY stays set and IPU_BP shows the FIFO empty, which is
  * how libmpeg knows to start the next DMA; that is the real unit's behaviour, so the game's own decoding loop
  * (motion compensation, picture handling) runs unchanged on the recompiled EE code.
@@ -11,6 +11,7 @@
  * Commands: BCLR IDEC BDEC VDEC FDEC SETIQ SETVQ CSC PACK SETTH. VLC tables: ISO/IEC 13818-2 Annex B.
  */
 #include <setjmp.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "rt.h"
@@ -38,9 +39,25 @@ static jmp_buf s_abort;
 static uint32_t s_complete;                /* DMA channels to signal once M is released */
 /* for the log: commands run (by kind), qwords in and out, waits for input, guest polls that waited */
 static uint32_t s_n_cmd[16], s_n_in, s_n_out, s_n_starve, s_n_poll, s_n_dma3, s_n_dma4;
+static int s_inline_ok = 1;   /* IW_IPU_THREAD=1: every command on the decoder thread (as before) */
+static uint32_t s_n_inline;
 
 static struct { int active, chain, end; uint32_t chcr, madr, qwc, tadr; } d3;
 static struct { int active; uint32_t chcr, madr, qwc; } d4;
+
+/* A command runs at once on the guest's thread when it can (the real unit takes microseconds; a hand-over to
+   the decoder thread and back costs more than the work: a movie issues thousands of commands a picture). If it
+   would have to wait - for input, or for room in the output FIFO - it is undone and given to the decoder
+   thread instead, which waits as the unit does. */
+static int s_inline;
+static jmp_buf s_inline_jb;
+typedef struct {
+    uint8_t in[INQ][16], out[OUTQ][16];
+    int in_head, in_n, out_head, out_n, dcpred[3];
+    uint32_t bp, data, ecd, scd, cbp, complete;
+    typeof(d3) d3s;
+    typeof(d4) d4s;
+} Snap;
 
 static const uint8_t s_zigzag[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48,
     41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
@@ -178,7 +195,7 @@ static uint8_t *ram_qw(uint32_t addr) {
     return g_ram + addr;
 }
 
-/* channel 3: the next qwords into the input queue (M held) */
+/* channel 4 (to the IPU; "d3" here is the input side): the next qwords into the input queue (M held) */
 static void d3_fill(void) {
     while (s_in_n < INQ && d3.active) {
         if (d3.qwc == 0) {
@@ -216,7 +233,7 @@ static void d3_fill(void) {
     }
 }
 
-/* channel 4: the output queue into memory (M held) */
+/* channel 3 (from the IPU; "d4" here is the output side): the output queue into memory (M held) */
 static void d4_drain(void) {
     while (s_out_n && d4.active && d4.qwc) {
         memcpy(ram_qw(d4.madr), s_out[s_out_head], 16);
@@ -237,9 +254,9 @@ static void flush_complete(void) {
     uint32_t c = s_complete;
     s_complete = 0;
     if (c & 8)
-        dma_done(3);
+        dma_done(4);   /* the input side done: channel 4, to the IPU */
     if (c & 16)
-        dma_done(4);
+        dma_done(3);   /* the output side done: channel 3, from the IPU */
 }
 
 static void unlock_flush(void) {
@@ -249,7 +266,24 @@ static void unlock_flush(void) {
 
 /* ------------------------------------------------------------------------------------------------ bits (decoder thread, M held) */
 
+static void snap_take(Snap *n) {
+    memcpy(n->in, s_in, sizeof s_in); memcpy(n->out, s_out, sizeof s_out);
+    n->in_head = s_in_head; n->in_n = s_in_n; n->out_head = s_out_head; n->out_n = s_out_n;
+    memcpy(n->dcpred, s_dcpred, sizeof s_dcpred);
+    n->bp = s_bp; n->data = s_data; n->ecd = s_ecd; n->scd = s_scd; n->cbp = s_cbp; n->complete = s_complete;
+    n->d3s = d3; n->d4s = d4;
+}
+static void snap_restore(const Snap *n) {
+    memcpy(s_in, n->in, sizeof s_in); memcpy(s_out, n->out, sizeof s_out);
+    s_in_head = n->in_head; s_in_n = n->in_n; s_out_head = n->out_head; s_out_n = n->out_n;
+    memcpy(s_dcpred, n->dcpred, sizeof s_dcpred);
+    s_bp = n->bp; s_data = n->data; s_ecd = n->ecd; s_scd = n->scd; s_cbp = n->cbp; s_complete = n->complete;
+    d3 = n->d3s; d4 = n->d4s;
+}
+
 static void wait_dec(void) {
+    if (s_inline)
+        longjmp(s_inline_jb, 1);   /* on the guest's thread: undo, the decoder thread takes it */
     uint32_t gen = s_gen;
     plat_cond_wait(C_dec, M);
     if (s_gen != gen)
@@ -263,6 +297,8 @@ static void need(int n) {
         return;
     d3_fill();
     while (avail() < n) {
+        if (s_inline)
+            longjmp(s_inline_jb, 1);
         s_starved = 1;
         s_n_starve++;
         if (s_complete) {
@@ -355,7 +391,62 @@ static void out_push(const void *data, int nqw) {
 #define MP1 ((s_ctrl >> 23) & 1)
 #define PCT ((s_ctrl >> 24) & 7)
 
-static void error(void) { s_ecd = 1; }
+static uint32_t s_cur_cmd;
+static int s_trace;   /* IW_IPU_TRACE: the IPU's own side too */
+/* IW_IPU_DUMP: the input queue at the start of each of the last commands, dumped at the first decode error */
+static struct { uint32_t cmd, bp, n; uint8_t q[INQ][16]; } s_hist[64];
+static int s_hist_i;
+static void hist_record(uint32_t c) {
+    static int on = -1;
+    if (on < 0) on = getenv("IW_IPU_DUMP") != NULL;
+    if (!on) return;
+    int k = s_hist_i++ & 63;
+    s_hist[k].cmd = c; s_hist[k].bp = s_bp; s_hist[k].n = (uint32_t)s_in_n;
+    for (int i = 0; i < s_in_n; i++) memcpy(s_hist[k].q[i], s_in[(s_in_head + i) % INQ], 16);
+}
+/* (for a debugger: the command history and the input queue now, to a file) */
+void ipu_debug_dump(const char *path) {
+    FILE *f = fopen(path, "wb");
+    for (int j = 0; f && j < 64; j++) {
+        int k = (s_hist_i + j) & 63;
+        fprintf(f, "cmd %08x bp %u n %u :", s_hist[k].cmd, s_hist[k].bp, s_hist[k].n);
+        for (uint32_t i = 0; i < s_hist[k].n; i++)
+            for (int b = 0; b < 16; b++) fprintf(f, "%02x", s_hist[k].q[i][b]);
+        fprintf(f, "\n");
+    }
+    if (f) {
+        fprintf(f, "now bp %u n %u :", s_bp, s_in_n);
+        for (int i = 0; i < s_in_n; i++)
+            for (int b = 0; b < 16; b++) fprintf(f, "%02x", s_in[(s_in_head + i) % INQ][b]);
+        fprintf(f, "\n");
+        fclose(f);
+    }
+}
+
+static void error_at(int line) {
+    s_ecd = 1;
+    static int n;
+    if (n++ < 20)
+        rt_log("IPU: decode error (ipu.c:%d) in command %08x, ctrl %08x", line, s_cur_cmd, s_ctrl);
+    if (n == 1 && getenv("IW_IPU_DUMP")) {
+        FILE *f = fopen(getenv("IW_IPU_DUMP"), "wb");
+        for (int j = 0; f && j < 64; j++) {
+            int k = (s_hist_i + j) & 63;
+            fprintf(f, "cmd %08x bp %u n %u :", s_hist[k].cmd, s_hist[k].bp, s_hist[k].n);
+            for (uint32_t i = 0; i < s_hist[k].n; i++)
+                for (int b = 0; b < 16; b++) fprintf(f, "%02x", s_hist[k].q[i][b]);
+            fprintf(f, "\n");
+        }
+        if (f) {
+            fprintf(f, "now bp %u n %u :", s_bp, s_in_n);
+            for (int i = 0; i < s_in_n; i++)
+                for (int b = 0; b < 16; b++) fprintf(f, "%02x", s_in[(s_in_head + i) % INQ][b]);
+            fprintf(f, "\n");
+            fclose(f);
+        }
+    }
+}
+#define error() error_at(__LINE__)
 
 /* the coefficients of one block, dequantised, in raster order; 0 = ok */
 static int block(int16_t out[64], int intra, int cc, int qscale) {
@@ -711,8 +802,9 @@ int ipu_report(char *buf, int n) {
     for (int i = 0; i < 10; i++)
         if (s_n_cmd[i])
             k += snprintf(buf + k, n - k, " %s %u", nm[i], s_n_cmd[i]);
-    k += snprintf(buf + k, n - k, " | in %u qw, out %u qw, DMA starts %u/%u, starved %u, guest waits %u, busy %u",
-                  s_n_in, s_n_out, s_n_dma3, s_n_dma4, s_n_starve, s_n_poll, s_busy);
+    k += snprintf(buf + k, n - k, " | %u at once | in %u qw, out %u qw, DMA starts %u/%u, starved %u, guest waits %u, busy %u",
+                  s_n_inline, s_n_in, s_n_out, s_n_dma3, s_n_dma4, s_n_starve, s_n_poll, s_busy);
+    s_n_inline = 0;
     memset(s_n_cmd, 0, sizeof s_n_cmd);
     s_n_in = s_n_out = s_n_starve = s_n_poll = s_n_dma3 = s_n_dma4 = 0;
     return k;
@@ -720,8 +812,12 @@ int ipu_report(char *buf, int n) {
 
 static void run_command(uint32_t c) {
     s_n_cmd[c >> 28]++;
+    s_cur_cmd = c;
+    hist_record(c);
     switch (c >> 28) {
     case 0: /* BCLR */
+        if (s_trace) rt_log("ipu: BCLR %u (queue had %d, input DMA %s madr %08x qwc %u)", c & 0x7F, s_in_n,
+                            d3.active ? "on" : "off", d3.madr, d3.qwc);
         s_in_n = 0;
         s_bp = c & 0x7F;
         d3_fill();
@@ -768,6 +864,8 @@ static void ipu_thread(void *arg) {
 /* ------------------------------------------------------------------------------------------------ the EE's side */
 
 void ipu_init(void) {
+    s_trace = getenv("IW_IPU_TRACE") != NULL;
+    s_inline_ok = getenv("IW_IPU_THREAD") == NULL;
     M = plat_mutex_create();
     C_dec = plat_cond_create();
     C_guest = plat_cond_create();
@@ -833,17 +931,37 @@ uint64_t ipu_read64(uint32_t a) {
 void ipu_write32(uint32_t a, uint32_t v) {
     plat_mutex_lock(M);
     switch (a & 0x30) {
-    case 0x00: /* IPU_CMD */
-        if (s_busy)
+    case 0x00: { /* IPU_CMD */
+        int was_busy = s_busy || s_cmd_valid;
+        if (was_busy)
             rt_log_once("ipubusy", "IPU: command %08x written while busy", v);
         s_cmd = v;
-        s_cmd_valid = 1;
         s_busy = 1;
         s_ecd = s_scd = 0;
         if ((v >> 28) == 3 || (v >> 28) == 4)
             s_data = 0;
+        if (!was_busy && s_inline_ok) {
+            Snap sn;
+            snap_take(&sn);
+            s_inline = 1;
+            if (!setjmp(s_inline_jb)) {
+                run_command(v);
+                s_inline = 0;
+                s_busy = 0;
+                s_starved = 0;
+                s_n_inline++;
+                plat_cond_broadcast(C_guest);
+                unlock_flush();
+                kernel_raise_intc(8);   /* IPU */
+                return;
+            }
+            s_inline = 0;
+            snap_restore(&sn);
+        }
+        s_cmd_valid = 1;
         plat_cond_broadcast(C_dec);
         break;
+    }
     case 0x10: /* IPU_CTRL */
         if (v & 0x40000000)
             reset_locked();
@@ -881,24 +999,28 @@ void ipu_fifo_read(Q *q) {
     unlock_flush();
 }
 
-/* DMA channels 3 (to the IPU) and 4 (from it): started by a CHCR write with STR (hw.c) */
+/* DMA channels 4 (to the IPU: the input side, "d3" here) and 3 (from it: the output side, "d4"): started by a
+   CHCR write with STR (hw.c). (PS2: D3 at 0x1000B000 is IPU_FROM, D4 at 0x1000B400 is IPU_TO.) */
 void ipu_dma_start(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr) {
     plat_mutex_lock(M);
-    if (ch == 3) {
+    if (ch == 4) {
+        if (s_trace) rt_log("ipu: input DMA start madr %08x qwc %u tadr %08x chcr %08x (queue %d, bp %u, command %s)", madr,
+                            qwc & 0xFFFF, tadr, chcr, s_in_n, s_bp, s_cmd_valid ? "pending" : s_busy ? "running" : "none");
         s_n_dma3++;
+        /* MADR / QWC / TADR as the channel has them now: written by the guest (ipu_dma_write) or where a stopped
+           transfer got to (a CHCR write with STR alone resumes it, as libipu does) */
+        (void)madr; (void)qwc; (void)tadr;
         d3.chcr = chcr;
-        d3.madr = madr;
-        d3.qwc = qwc & 0xFFFF;
-        d3.tadr = tadr;
         d3.chain = ((chcr >> 2) & 3) == 1;
-        d3.end = 0;
+        /* chain mode resumed with qwords left: after them, the next tag at TADR, unless CHCR's TAG has IRQ with
+           TIE set (as PCSX2 resumes it; libmpeg restarts with TAG 0 and expects the chain to go on) */
+        d3.end = d3.chain && d3.qwc > 0 && (chcr >> 31) && (chcr & 0x80);
         d3.active = 1;
         d3_fill();
     } else {
         s_n_dma4++;
+        (void)madr; (void)qwc;
         d4.chcr = chcr;
-        d4.madr = madr;
-        d4.qwc = qwc & 0xFFFF;
         d4.active = d4.qwc != 0;
         if (!d4.active)
             s_complete |= 1u << 4;
@@ -912,7 +1034,7 @@ void ipu_dma_start(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t 
 int ipu_dma_reg(int ch, uint32_t reg, uint32_t *v) {
     plat_mutex_lock(M);
     int ok = 1;
-    if (ch == 3) {
+    if (ch == 4) {
         switch (reg) {
         case 0x00: *v = d3.active ? (d3.chcr | 0x100) : (d3.chcr & ~0x100u); break;
         case 0x10: *v = d3.madr; break;
@@ -932,10 +1054,33 @@ int ipu_dma_reg(int ch, uint32_t reg, uint32_t *v) {
     return ok;
 }
 
+/* any write to the channels' registers: kept, so that reading them back gives what was written (libipu's
+   sceIpuStopDMA reads CHCR / MADR / QWC / TADR of a channel set up but not started, and sceIpuRestartDMA writes
+   them back with STR) */
+void ipu_dma_write(int ch, uint32_t reg, uint32_t v) {
+    plat_mutex_lock(M);
+    if (ch == 4) {
+        switch (reg) {
+        case 0x00: d3.chcr = v; break;
+        case 0x10: if (!d3.active) d3.madr = v; break;
+        case 0x20: if (!d3.active) d3.qwc = v & 0xFFFF; break;
+        case 0x30: if (!d3.active) d3.tadr = v; break;
+        }
+    } else {
+        switch (reg) {
+        case 0x00: d4.chcr = v; break;
+        case 0x10: if (!d4.active) d4.madr = v; break;
+        case 0x20: if (!d4.active) d4.qwc = v & 0xFFFF; break;
+        }
+    }
+    plat_mutex_unlock(M);
+}
+
 /* a CHCR write without STR while a transfer runs: stop it */
 void ipu_dma_stop(int ch) {
     plat_mutex_lock(M);
-    if (ch == 3)
+    if (s_trace && ch == 4) rt_log("ipu: input DMA stop at madr %08x qwc %u (queue %d, bp %u)", d3.madr, d3.qwc, s_in_n, s_bp);
+    if (ch == 4)
         d3.active = 0;
     else
         d4.active = 0;

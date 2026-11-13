@@ -1146,8 +1146,14 @@ class Emitter:
             insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn)
             start, end = fn.start, fn.end
             saved, writes = set(), set()
+            # a function with a frame of its own (sp lowered): its stores of saved registers to the stack are the
+            # prologue's saves. A piece without one (the rest of a function, reached by a jump from where the frame
+            # was made) stores them as data - Mpeg_ParseUntilPicture builds its callback record from $s6 and $s2
+            # that way - so there they are reads like any other.
+            has_frame = any(i.op in ('addiu', 'daddiu') and i.rt == 29 and i.rs == 29 and i.imm < 0
+                            for i in insns.values())
             for a, i in insns.items():
-                if i.kind == 'store' and i.rs == 29 and i.rt in CS:
+                if has_frame and i.kind == 'store' and i.rs == 29 and i.rt in CS:
                     saved.add(i.rt)
                 writes |= regs_of(i)[1] & CS
             writes.discard(31)
@@ -1178,7 +1184,7 @@ class Emitter:
 
             def reads(i):
                 r = regs_of(i)[0] & CS
-                if i.kind == 'store' and i.rs == 29:
+                if has_frame and i.kind == 'store' and i.rs == 29:
                     r.discard(i.rt)
                 if i.kind == 'jr' and i.rs == 31:
                     r.discard(31)

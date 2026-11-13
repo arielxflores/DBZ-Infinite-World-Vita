@@ -376,7 +376,7 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
     int bits = Gs_PsmBits(psm);
     {   /* deferred uploads under the texture and its palette into GS memory first */
         uint32_t rowbytes = (tbw ? tbw : 1) * 64 * (uint32_t)bits / 8, n = (h * rowbytes + 8191) / 8192 + 1;
-        pend_need_pages(tbp / 32, n > 64 ? 64 : n);
+        pend_need_pages(tbp / 32, n > 512 ? 512 : n);   /* (all of it: a 512x512 movie frame is 128 pages) */
         if (bits <= 8)
             pend_need_pages(cbp / 32, 2);
     }
@@ -908,7 +908,7 @@ static void transfer_begin(void) {
         sRead.h = (gs.trxreg >> 32) & 0xFFF;
         sRead.pos = 0;
         if (sGpu) {
-            extern void rt_log_once(const char *key, const char *fmt, ...);
+            extern int rt_log_once(const char *key, const char *fmt, ...);
             rt_log_once("gsread", "GS: picture read back from GS memory (%ux%u at page %04x): the GPU's copy is not read",
                         sRead.w, sRead.h, sRead.sbp);
         }
@@ -1313,6 +1313,13 @@ uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
 static void transfer_finish(void) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
     uint32_t bits = (uint32_t)Gs_PsmBits(dpsm);
+    if (getenv("IW_UPLOAD_LOG")) {   /* (debugging: each kind of upload once) */
+        char key[64];
+        snprintf(key, sizeof key, "up%x/%x/%x/%ux%u+%u+%u", dbp, dbw, dpsm, gs.tw, gs.th, gs.tx, gs.ty);
+        extern int rt_log_once(const char *key, const char *fmt, ...);
+        rt_log_once(key, "upload: dbp %03x dbw %u psm %02x %ux%u at %u,%u (%u of %u bytes)%s", dbp, dbw, dpsm, gs.tw, gs.th,
+                    gs.tx, gs.ty, sStageLen, sStageTotal, GsGpu_TargetAt(dbp) ? " into a target" : "");
+    }
     sStaging = 0;
     gGsUploadBytes += sStageLen;
     if (sStageLen < sStageTotal || !sGpu || (GsGpu_TargetAt(dbp) && bits >= 16) || (dbp == 0 && dbw == 8)) {

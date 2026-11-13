@@ -26,7 +26,7 @@
 #endif
 
 void rt_log(const char *fmt, ...);
-void rt_log_once(const char *key, const char *fmt, ...);
+int rt_log_once(const char *key, const char *fmt, ...);
 uint64_t rt_now_us(void);
 extern volatile uint32_t g_perf_pictures, g_perf_lists;
 extern volatile uint64_t g_perf_render_us;
@@ -134,7 +134,7 @@ static uint32_t tex_pages(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, 
     uint32_t rowbytes = (tbw ? tbw : 1) * 64 * (uint32_t)bits / 8;
     uint32_t n = (h * rowbytes + 8191) / 8192 + 1;
     *first = tbp / 32;
-    return n > 64 ? 64 : n;
+    return n > 512 ? 512 : n;
 }
 
 static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t h, uint32_t cbp) {
@@ -253,6 +253,8 @@ typedef struct Tgt {
     GLuint tex, fbo, depth;      /* render thread only */
     int w, h;
     uint32_t last_frame;
+    uint32_t drawn_h;            /* rows draws into it reach (scissor): below them, GS memory there is not a picture
+                                    the GPU drew (a movie's frame uploaded under a 1024-row target, say) */
 } Tgt;
 static Tgt s_tgt[TARGETS];       /* game-side view: which fbp are targets (the GL objects are created by the render thread) */
 
@@ -286,6 +288,7 @@ static int target_note(uint32_t fbp, uint32_t fbw) {
     s_tgt[i].fbp = fbp;
     s_tgt[i].fbw = fbw ? fbw : 10;
     s_tgt[i].last_frame = s_frame;
+    s_tgt[i].drawn_h = 0;
     gGsStateSerial++;   /* textures at this address now come from the target */
     return i;
 }
@@ -333,7 +336,7 @@ static void state_for(int ctx, DState *d) {
                 continue;
             uint32_t base = s_tgt[i].fbp * 32, rowblocks = 32 * (s_tgt[i].fbw ? s_tgt[i].fbw : 10);
             if (tbp >= base && tbp < base + rowblocks * (TGT_H / 32) && (tbp - base) % rowblocks == 0 &&
-                Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) >= 16) {
+                (tbp - base) / rowblocks * 32 < s_tgt[i].drawn_h && Gs_PsmBits((uint32_t)(tex0 >> 20) & 0x3F) >= 16) {
                 t = i;
                 uint32_t tw = 1u << ((tex0 >> 26) & 15), th = 1u << ((tex0 >> 30) & 15);
                 d->tex = -2 - (int)s_tgt[i].fbp;
@@ -441,7 +444,15 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
         s_c_th[cx] = (float)(1u << ((tex0 >> 30) & 15));
         s_c_fst[cx] = (int)((gGs.prim >> 8) & 1);
         s_c_zscale[cx] = zpsm == 0 ? 1.0f / 4294967296.0f : zpsm == 1 ? 1.0f / 16777216.0f : 1.0f / 65536.0f;
-        if (target_note(d.fbp, d.fbw) < 0 || before != gGsStateSerial) {
+        int ti = target_note(d.fbp, d.fbw);
+        if (ti >= 0) {
+            uint32_t dh = (uint32_t)d.sy1 + 1 > TGT_H ? TGT_H : (uint32_t)d.sy1 + 1;
+            if (dh > s_tgt[ti].drawn_h) {
+                s_tgt[ti].drawn_h = dh;
+                gGsStateSerial++;   /* textures below the old extent may now come from the target */
+            }
+        }
+        if (ti < 0 || before != gGsStateSerial) {
             s_cached_serial[cx] = 0;
         } else {
             s_cached[cx] = d;
@@ -814,7 +825,8 @@ static const char *k_vs =
     "  v_fog = a_fog;\n"
     "}\n";
 
-/* colours in the GS's 0..255 range, 0x80 = 1.0 */
+/* colours in the GS's 0..255 range, 0x80 = 1.0. (On the Vita vitaGL turns this into Cg: avoid Cg's reserved words
+   such as pass/texture/sampler/half/fixed, and the names s, t, st that its header #defines; tools/cg/cgcheck.py checks.) */
 static const char *k_fs =
     "precision mediump float;\n"
     "varying vec3 v_tc;\n"
@@ -834,26 +846,26 @@ static const char *k_fs =
     "  vec4 vc = v_col * 255.0;\n"
     "  vec4 c = vc;\n"
     "  if (u_textured > 0.5) {\n"
-    "    vec2 st = v_tc.xy / v_tc.z;\n"
-    "    vec4 t = texture2D(u_tex, vec2(st.x * u_tscale.x, st.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
-    "    if (u_tfx < 0.5) { c.rgb = t.rgb * vc.rgb / 128.0; c.a = u_tcc > 0.5 ? t.a * vc.a / 128.0 : vc.a; }\n"
-    "    else if (u_tfx < 1.5) { c.rgb = t.rgb; c.a = u_tcc > 0.5 ? t.a : vc.a; }\n"
-    "    else if (u_tfx < 2.5) { c.rgb = t.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? t.a + vc.a : vc.a; }\n"
-    "    else { c.rgb = t.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? t.a : vc.a; }\n"
+    "    vec2 uv = v_tc.xy / v_tc.z;\n"
+    "    vec4 tx = texture2D(u_tex, vec2(uv.x * u_tscale.x, uv.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
+    "    if (u_tfx < 0.5) { c.rgb = tx.rgb * vc.rgb / 128.0; c.a = u_tcc > 0.5 ? tx.a * vc.a / 128.0 : vc.a; }\n"
+    "    else if (u_tfx < 1.5) { c.rgb = tx.rgb; c.a = u_tcc > 0.5 ? tx.a : vc.a; }\n"
+    "    else if (u_tfx < 2.5) { c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? tx.a + vc.a : vc.a; }\n"
+    "    else { c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? tx.a : vc.a; }\n"
     "  }\n"
     "  if (u_fog.w > 0.5) c.rgb = mix(u_fog.rgb, c.rgb, v_fog);\n"
     "  if (u_ate > 0.5) {\n"
     "    float a = floor(c.a + 0.5);\n"
-    "    bool pass = true;\n"
-    "    if (u_atst < 0.5) pass = false;\n"
-    "    else if (u_atst < 1.5) pass = true;\n"
-    "    else if (u_atst < 2.5) pass = a < u_aref;\n"
-    "    else if (u_atst < 3.5) pass = a <= u_aref;\n"
-    "    else if (u_atst < 4.5) pass = a == u_aref;\n"
-    "    else if (u_atst < 5.5) pass = a >= u_aref;\n"
-    "    else if (u_atst < 6.5) pass = a > u_aref;\n"
-    "    else pass = a != u_aref;\n"
-    "    if (!pass) discard;\n"
+    "    bool keep = true;\n"
+    "    if (u_atst < 0.5) keep = false;\n"
+    "    else if (u_atst < 1.5) keep = true;\n"
+    "    else if (u_atst < 2.5) keep = a < u_aref;\n"
+    "    else if (u_atst < 3.5) keep = a <= u_aref;\n"
+    "    else if (u_atst < 4.5) keep = a == u_aref;\n"
+    "    else if (u_atst < 5.5) keep = a >= u_aref;\n"
+    "    else if (u_atst < 6.5) keep = a > u_aref;\n"
+    "    else keep = a != u_aref;\n"
+    "    if (!keep) discard;\n"
     "  }\n"
     "  float oa = u_fix >= 0.0 ? u_fix : c.a;\n"
     "  gl_FragColor = vec4(clamp(c.rgb / 255.0, 0.0, 1.0), clamp(oa / 128.0, 0.0, 1.0));\n"
@@ -870,24 +882,48 @@ static const char *k_blit_fs =
     "uniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
 
+static volatile const char *s_init_stage = "starting";   /* (where the render thread's set-up is, for the log) */
 static GLuint compile(GLenum kind, const char *src) {
+    uint64_t t0 = rt_now_us();
+    s_init_stage = kind == GL_VERTEX_SHADER ? "compiling a vertex shader" : "compiling a fragment shader";
     GLuint s = glCreateShader(kind);
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
+    GLenum err = glGetError();
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
+    rt_log("GPU: %s shader compiled (%d, GL error %x) in %u ms", kind == GL_VERTEX_SHADER ? "vertex" : "fragment", ok,
+           (unsigned)err, (unsigned)((rt_now_us() - t0) / 1000));
+    if (err == GL_INVALID_OPERATION)
+        rt_log("GPU: (on the Vita: the shader compiler did not start; it needs ur0:data/libshacccg.suprx)");
+    if (!ok || err) {
         char log[1024] = "";
         glGetShaderInfoLog(s, sizeof log, NULL, log);
         rt_log("GPU: shader does not compile: %s", log);
+        static char text[16384];
+        text[0] = 0;
+        glGetShaderSource(s, sizeof text, NULL, text);
+        int ln = 1;
+        for (char *p = text; *p; ln++) {
+            char *e = strchr(p, '\n');
+            if (e) *e = 0;
+            if (*p) rt_log("  %3d| %s", ln, p);
+            if (!e) break;
+            p = e + 1;
+        }
+        glDeleteShader(s);
+        return 0;
     }
     return s;
 }
 
 static GLuint program(const char *vs, const char *fs, int blit) {
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f)
+        return 0;   /* (vitaGL would crash linking a shader that did not compile) */
     GLuint p = glCreateProgram();
-    glAttachShader(p, compile(GL_VERTEX_SHADER, vs));
-    glAttachShader(p, compile(GL_FRAGMENT_SHADER, fs));
+    glAttachShader(p, v);
+    glAttachShader(p, f);
     if (blit) {
         glBindAttribLocation(p, 0, "a_pos");
         glBindAttribLocation(p, 1, "a_uv");
@@ -897,13 +933,16 @@ static GLuint program(const char *vs, const char *fs, int blit) {
         glBindAttribLocation(p, 2, "a_col");
         glBindAttribLocation(p, 3, "a_fog");
     }
+    s_init_stage = "linking a program";
     glLinkProgram(p);
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    rt_log("GPU: program linked (%d)", ok);
     if (!ok) {
         char log[1024] = "";
         glGetProgramInfoLog(p, sizeof log, NULL, log);
         rt_log("GPU: program does not link: %s", log);
+        return 0;
     }
     return p;
 }
@@ -1301,6 +1340,7 @@ static void present(List *L) {
 /* vertex positions to clip space, per draw, with the size of its target (on the render thread) */
 static void render_thread(void *arg) {
     (void)arg;
+    s_init_stage = "starting the GL";
     if (plat_gl_init() != 0) {
         rt_log("GPU: no GL context");
         return;
@@ -1309,6 +1349,10 @@ static void render_thread(void *arg) {
     rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
     s_prog = program(k_vs, k_fs, 0);
     s_blit_prog = program(k_blit_vs, k_blit_fs, 1);
+    int no_shaders = !s_prog || !s_blit_prog;
+    if (no_shaders)
+        rt_log("GPU: no shaders: the game runs on without a picture (the log still measures it)");
+    if (!no_shaders) {   /* (vitaGL crashes looking up uniforms in program 0) */
     u_tex = glGetUniformLocation(s_prog, "u_tex");
     u_tfx = glGetUniformLocation(s_prog, "u_tfx");
     u_tcc = glGetUniformLocation(s_prog, "u_tcc");
@@ -1322,12 +1366,15 @@ static void render_thread(void *arg) {
     u_xy = glGetUniformLocation(s_prog, "u_xy");
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
+    }
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);
     uint32_t white = 0xFFFFFFFFu;
     glGenTextures(1, &s_white);
     glBindTexture(GL_TEXTURE_2D, s_white);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    s_init_stage = "ready";
+    rt_log("GPU: render thread ready");
     plat_mutex_lock(s_mx);
     s_ready = 1;
     plat_cond_broadcast(s_cv);
@@ -1341,7 +1388,7 @@ static void render_thread(void *arg) {
         uint64_t t0 = rt_now_us();
         static int null_gpu = -1;
         if (null_gpu < 0)
-            null_gpu = getenv("IW_GPU_NULL") != NULL;   /* host tests: the CPU side alone (nothing is drawn) */
+            null_gpu = getenv("IW_GPU_NULL") != NULL || no_shaders;   /* host tests: the CPU side alone (nothing is drawn) */
         if (!null_gpu)
             draw_list(L);
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
@@ -1358,7 +1405,7 @@ static void render_thread(void *arg) {
             rt_log("GPU debug: frame %u: %u draws, %u vertices, %u uploads, %u states; display fbp %03x (%ux%u at %u,%u) %s; pixel(256,256) %08x; glError %x",
                    s_rframe, draws, verts, ups, L->nst, L->disp_fbp, L->disp_w, L->disp_h, L->disp_dbx, L->disp_dby,
                    t ? "found" : "missing", px[0], glGetError());
-            for (uint32_t i = 0; i < L->nst && i < 6; i++) {
+            for (uint32_t i = 0; i < L->nst && i < (getenv("IW_GPU_DEBUG_N") ? (uint32_t)atoi(getenv("IW_GPU_DEBUG_N")) : 6u); i++) {
                 DState *d = &L->st[i];
                 rt_log("  state %u: fbp %03x fbw %u tex %d tfx %u tcc %u ate %u/%u/%u abe %u (%u%u%u%u fix %u) z %u/%u/%u scissor %u-%u,%u-%u mask %u%u%u%u",
                        i, d->fbp, d->fbw, d->tex, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->abe, d->ba, d->bb, d->bc, d->bd, d->fix,
@@ -1368,7 +1415,8 @@ static void render_thread(void *arg) {
                 rt_log("  v%u: %.3f %.3f z %.5f st %.3f %.3f %.3f rgba %u %u %u %u", i, L->v[i].x, L->v[i].y, L->v[i].z,
                        L->v[i].s, L->v[i].t, L->v[i].q, L->v[i].r, L->v[i].g, L->v[i].b, L->v[i].a);
         }
-        present(L);
+        if (!no_shaders)
+            present(L);
         g_perf_render_us += rt_now_us() - t0;
         g_perf_lists++;
         {
@@ -1395,10 +1443,13 @@ static void render_thread(void *arg) {
 int GsGpu_Init(void) {
     s_mx = plat_mutex_create();
     s_cv = plat_cond_create();
-    plat_thread_create("render", render_thread, NULL, 512, 0);
+    plat_thread_create("render", render_thread, NULL, 2048, 0);   /* (the shader compiler wants a deep stack) */
     plat_mutex_lock(s_mx);
-    while (!s_ready)
+    for (int n = 1; !s_ready; n++) {
         plat_cond_timedwait_us(s_cv, s_mx, 100000);
+        if (n % 50 == 0)
+            rt_log("GPU: still waiting for the render thread (%d s): %s", n / 10, (const char *)s_init_stage);
+    }
     plat_mutex_unlock(s_mx);
     return 1;
 }

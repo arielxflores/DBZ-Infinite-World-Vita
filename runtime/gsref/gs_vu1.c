@@ -18,7 +18,7 @@
 #include <string.h>
 #include "gs_internal.h"
 void rt_log(const char *fmt, ...);
-void rt_log_once(const char *key, const char *fmt, ...);
+int rt_log_once(const char *key, const char *fmt, ...);
 
 #include "vu1_state.h"
 

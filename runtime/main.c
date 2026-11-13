@@ -1,6 +1,7 @@
 /* Start-up: memory, the game's executable, logging, the function table, and the first guest thread. */
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "rt.h"
 #include "target.h"   /* generated: which executable the code was recompiled from */
 
@@ -51,19 +52,20 @@ void rt_fatal(const char *fmt, ...) {
 static uint32_t s_once_hash[ONCE_MAX];
 static int s_once_n;
 
-void rt_log_once(const char *key, const char *fmt, ...) {
+int rt_log_once(const char *key, const char *fmt, ...) {
     uint32_t h = 2166136261u;
     for (const char *p = key; *p; p++)
         h = (h ^ (uint8_t)*p) * 16777619u;
     for (int i = 0; i < s_once_n; i++)
         if (s_once_hash[i] == h)
-            return;
+            return 0;
     if (s_once_n < ONCE_MAX)
         s_once_hash[s_once_n++] = h;
     va_list ap;
     va_start(ap, fmt);
     rt_logv(fmt, ap);
     va_end(ap);
+    return 1;
 }
 
 /* ------------------------------------------------------------------------------------------------ guest memory helpers */
@@ -178,8 +180,10 @@ void iw_call(CPU *c, uint8_t *m, uint32_t target, uint32_t from) {
     }
     char key[32];
     snprintf(key, sizeof key, "call%08x", target);
-    rt_log_once(key, "indirect call/jump to %08x (from %08x in %s): no recompiled code there", target, from,
-                guest_fn_name(from));
+    if (rt_log_once(key, "indirect call/jump to %08x (from %08x in %s): no recompiled code there", target, from,
+                    guest_fn_name(from)))
+        rt_log("  registers: a0 %08x a1 %08x a2 %08x a3 %08x v0 %08x v1 %08x ra %08x sp %08x", c->r[4].w[0], c->r[5].w[0],
+               c->r[6].w[0], c->r[7].w[0], c->r[2].w[0], c->r[3].w[0], c->r[31].w[0], c->r[29].w[0]);
     set_ret(c, 0);
 }
 
@@ -249,6 +253,34 @@ static uint8_t *read_file(const char *path, size_t *size) {
 
 #define BOOT_ELF IW_BOOT_ELF
 
+/* a folder's entries into the log; the first .iso in it that is an ISO 9660 image becomes the disc */
+typedef struct { const char *dir; char found[64][160]; int n; } DiscSearch;
+static int disc_entry(const char *name, uint64_t size, int is_dir, void *u) {
+    DiscSearch *s = u;
+    rt_log("  %s/%s%s (%llu bytes)", s->dir, name, is_dir ? "/" : "", (unsigned long long)size);
+    size_t l = strlen(name);
+    if (!is_dir && l > 4 && s->n < 64 && (!strcasecmp(name + l - 4, ".iso") || !strcasecmp(name + l - 4, ".bin")))
+        snprintf(s->found[s->n++], sizeof s->found[0], "%s", name);
+    return 0;
+}
+static int disc_search(const char *dir) {
+    static DiscSearch s;
+    s.dir = dir;
+    s.n = 0;
+    if (plat_list_dir(dir, disc_entry, &s) < 0) {
+        rt_log("  (%s cannot be read)", dir);
+        return 0;
+    }
+    for (int i = 0; i < s.n; i++) {
+        char p[256];
+        snprintf(p, sizeof p, "%s%s%s", dir, dir[strlen(dir) - 1] == ':' ? "" : "/", s.found[i]);
+        if (cd_open_image(p) == 0)
+            return 1;
+        rt_log("  %s: not usable", p);
+    }
+    return 0;
+}
+
 int iw_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -269,8 +301,20 @@ int iw_main(int argc, char **argv) {
     /* the disc image: <data>/disc.iso */
     snprintf(path, sizeof path, "%s/disc.iso", plat_data_dir());
     int have_disc = cd_open_image(path) == 0;
-    if (!have_disc)
-        rt_log("no disc image at %s: the game will stop at its first disc read", path);
+    if (!have_disc) {
+        /* not there under that name: what the folders hold, and any .iso in them */
+        static const char *dirs[] = {NULL,
+#ifdef PLATFORM_VITA
+                                     "ux0:data", "ux0:", "ux0:iso",
+#endif
+        };
+        dirs[0] = plat_data_dir();
+        rt_log("no disc image at %s", path);
+        for (size_t i = 0; i < sizeof dirs / sizeof dirs[0] && !have_disc; i++)
+            have_disc = disc_search(dirs[i]);
+        if (!have_disc)
+            rt_log("no disc image found: the game will stop at its first disc read");
+    }
 
     uint8_t *elf = NULL;
     size_t elf_size = 0;

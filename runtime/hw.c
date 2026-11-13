@@ -3,8 +3,19 @@
  * the scratchpad, VU memory, the EE's hardware registers (timers, DMA controller, interrupt controller,
  * VIF / GIF / IPU) and the GS's privileged registers. DMA transfers run to completion when started.
  */
+#include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+
+/* IW_IPU_TRACE=n: the first n accesses to the IPU and its DMA channels, logged (movie debugging) */
+static int ipu_trace(void) {
+    static int left = -1;
+    if (left < 0)
+        left = getenv("IW_IPU_TRACE") ? atoi(getenv("IW_IPU_TRACE")) : 0;
+    return left > 0 ? left-- : 0;
+}
+#define IPU_TRACED(a) ((((a) & 0xFFFFFFC0u) == 0x10002000u) || ((a) & 0xFFFFF800u) == 0x1000B000u)
+
 #include "target.h"
 
 uint32_t g_intc_stat, g_intc_mask;
@@ -283,12 +294,19 @@ uint32_t hw_read32(uint32_t a) {
             return timer_count(n);
         return REG(a);
     }
-    if ((a & 0xFFFFFFC0u) == 0x10002000u)   /* IPU registers */
-        return (a & 4) ? (uint32_t)(ipu_read64(a & ~7u) >> 32) : (uint32_t)ipu_read64(a);
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) {   /* IPU registers */
+        uint32_t v = (a & 4) ? (uint32_t)(ipu_read64(a & ~7u) >> 32) : (uint32_t)ipu_read64(a);
+        if (ipu_trace())
+            rt_log("ipu trace: read32 %08x -> %08x", a, v);
+        return v;
+    }
     if ((a & 0xFFFFF800u) == 0x1000B000u) {   /* DMA channels 3 and 4: the IPU keeps them */
         uint32_t v;
-        if (ipu_dma_reg((a & 0x400) ? 4 : 3, a & 0xF0, &v))
+        if (ipu_dma_reg((a & 0x400) ? 4 : 3, a & 0xF0, &v)) {
+            if (ipu_trace())
+                rt_log("ipu trace: read32 %08x -> %08x", a, v);
             return v;
+        }
     }
     switch (a) {
     case 0x1000F000: return g_intc_stat;
@@ -312,6 +330,8 @@ uint32_t hw_read32(uint32_t a) {
 void hw_write32(uint32_t a, uint32_t v) {
     a &= 0x1000FFFF;
     a |= 0x10000000;
+    if (IPU_TRACED(a) && ipu_trace())
+        rt_log("ipu trace: write %08x = %08x", a, v);
     if (a < 0x10002000) {
         timer_write((a >> 11) & 3, a & 0x7F0, v);
         return;
@@ -337,6 +357,10 @@ void hw_write32(uint32_t a, uint32_t v) {
     }
     if (a >= 0x10008000 && a < 0x1000E000) {
         REG(a) = v;
+        if ((a & 0xFFFFF800u) == 0x1000B000u) {   /* the IPU's channels: it keeps their registers */
+            void ipu_dma_write(int ch, uint32_t reg, uint32_t v);
+            ipu_dma_write((a & 0x400) ? 4 : 3, a & 0xF0, v);
+        }
         if ((a & 0xFF) == 0) {   /* CHCR */
             for (int ch = 0; ch < 10; ch++)
                 if (s_dma_base[ch] == a) {
@@ -358,8 +382,12 @@ void hw_write32(uint32_t a, uint32_t v) {
 }
 
 uint64_t hw_read64(uint32_t a) {
-    if (((a & 0x1000FFFF) | 0x10000000) >> 6 == 0x10002000u >> 6)
-        return ipu_read64((a & 0xFFFF) | 0x10000000);
+    if (((a & 0x1000FFFF) | 0x10000000) >> 6 == 0x10002000u >> 6) {
+        uint64_t v = ipu_read64((a & 0xFFFF) | 0x10000000);
+        if (ipu_trace())
+            rt_log("ipu trace: read64 %08x -> %016llx", a, (unsigned long long)v);
+        return v;
+    }
     return hw_read32(a) | ((uint64_t)hw_read32(a + 4) << 32);
 }
 
@@ -384,6 +412,8 @@ void hw_write128(uint32_t a, const Q *v) {
         return;
     }
     if (a == 0x10007010) {
+        if (ipu_trace())
+            rt_log("ipu trace: FIFO write %016llx %016llx", (unsigned long long)v->d[0], (unsigned long long)v->d[1]);
         ipu_fifo_write(v);
         return;
     }
