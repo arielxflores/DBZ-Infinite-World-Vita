@@ -72,6 +72,63 @@ HLE(hle_sceSifBindRpc) {
 static int cdvd_server(uint32_t server, uint32_t fno, uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize);
 static int sound_server(uint32_t server, uint32_t fno, uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize);
 
+/* ---- the disc's asynchronous reads: a queue, a thread ---- */
+#define CDQ_N 64
+static struct { uint32_t lsn, count, end_func, end_param; uint8_t *dst; } s_cdq[CDQ_N];
+static volatile uint32_t s_cdq_head, s_cdq_tail;
+static PlatMutex *s_cdq_mx;
+static PlatCond *s_cdq_cv;
+static int s_cd_async = -1;
+volatile uint32_t g_cd_async_reads;
+static void cd_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_mutex_lock(s_cdq_mx);
+        while (s_cdq_tail == s_cdq_head)
+            plat_cond_timedwait_us(s_cdq_cv, s_cdq_mx, 100000);
+        uint32_t t = s_cdq_tail;
+        plat_mutex_unlock(s_cdq_mx);
+        uint32_t lsn = s_cdq[t % CDQ_N].lsn, count = s_cdq[t % CDQ_N].count;
+        uint32_t ef = s_cdq[t % CDQ_N].end_func, ep = s_cdq[t % CDQ_N].end_param;
+        uint8_t *dst = s_cdq[t % CDQ_N].dst;
+        cd_read_sectors(lsn, count, dst);
+        LOGV("CD: read lsn %u count %u (async)", lsn, count);
+        plat_mutex_lock(s_cdq_mx);
+        s_cdq_tail = t + 1;
+        plat_cond_broadcast(s_cdq_cv);
+        plat_mutex_unlock(s_cdq_mx);
+        g_cd_async_reads++;
+        kernel_queue_cb(ef, ep, 0, 0);   /* (the end function, on the EE as an interrupt's) */
+    }
+}
+static int cd_async_on(void) {
+    if (s_cd_async < 0) {
+        s_cd_async = !(getenv("IW_CD_ASYNC") && atoi(getenv("IW_CD_ASYNC")) == 0);
+        if (s_cd_async) {
+            s_cdq_mx = plat_mutex_create();
+            s_cdq_cv = plat_cond_create();
+            plat_thread_create("cdio", cd_thread, NULL, 64, 0);
+        }
+        rt_log("CD: reads with an end function %s", s_cd_async ? "by a thread of their own (IW_CD_ASYNC=0: in the game's thread)" : "in the game's thread (IW_CD_ASYNC=0)");
+    }
+    return s_cd_async;
+}
+static int cd_async_read(uint32_t lsn, uint32_t count, uint8_t *dst, uint32_t end_func, uint32_t end_param) {
+    plat_mutex_lock(s_cdq_mx);
+    while (s_cdq_head - s_cdq_tail >= CDQ_N)   /* (full: wait for room) */
+        plat_cond_timedwait_us(s_cdq_cv, s_cdq_mx, 10000);
+    uint32_t h = s_cdq_head;
+    s_cdq[h % CDQ_N].lsn = lsn;
+    s_cdq[h % CDQ_N].count = count;
+    s_cdq[h % CDQ_N].dst = dst;
+    s_cdq[h % CDQ_N].end_func = end_func;
+    s_cdq[h % CDQ_N].end_param = end_param;
+    s_cdq_head = h + 1;
+    plat_cond_broadcast(s_cdq_cv);
+    plat_mutex_unlock(s_cdq_mx);
+    return 1;
+}
+
 /* int sceSifCallRpc(bd, fno, mode, send, ssize, receive, rsize, end_func, end_param) */
 HLE(hle_sceSifCallRpc) {
     uint32_t bd = A0, fno = A1, mode = A2, send = A3, ssize = T0, recv = T1, rsize = T2, end_func = T3;
@@ -82,8 +139,25 @@ HLE(hle_sceSifCallRpc) {
     if (rp && rsize)
         memset(rp, 0, rsize);
     int handled = 0;
-    if ((server & 0xFFFFFFF0u) == 0x80000590u)
+    if ((server & 0xFFFFFFF0u) == 0x80000590u) {
+        /* the disc's reads with a callback (libcdvd's sceCdRead: no wait, its end function sets what sceCdSync looks
+           at): read by a thread of their own, the end function queued when the data is there. Done here in the
+           game's thread, a read the memory card was slow with held everything (r115h: one of 44 KB took 1.5 s, the
+           title screen stood still). IW_CD_ASYNC=0: as before */
+        if ((server & 0xF) == 5 && fno == 0x01 && (mode & 1) && end_func && sp && ssize >= 12 && cd_async_on()) {
+            uint32_t a[3];
+            memcpy(a, sp, 12);
+            uint32_t dst = a[2] & 0x1FFFFFFF;
+            uint8_t *p = gptr(dst);
+            if (p && dst + a[1] * 2048u <= IW_RAM_SIZE && cd_async_read(a[0], a[1], p, end_func, end_param)) {
+                if (rp && rsize)
+                    memset(rp, 0, rsize);   /* (the reply: 0, as the read's) */
+                set_ret(c, 0);
+                return;
+            }
+        }
         handled = cdvd_server(server, fno, sp, ssize, rp, rsize);
+    }
     else
         handled = sound_server(server, fno, sp, ssize, rp, rsize);
     if (!handled) {

@@ -2826,6 +2826,7 @@ volatile uint32_t g_pace_n, g_pace_late, g_pace_waited_us, g_pace_judder_n, g_pa
 volatile uint64_t g_pace_r_sum;             /* (how late the pictures were ready, after their steps' times: the report) */
 volatile uint32_t g_pace_r_max, g_pace_r_min = ~0u;
 static uint64_t s_pace_prev_nom, s_pace_prev_swap;
+volatile uint64_t g_pace_nominal_next;   /* (the Vita: the picture being swapped's step time, for plat_gl_present) */
 static void pace_before_swap(uint64_t nominal) {
     static int on = -1, dmax, decay;
     if (on < 0) {
@@ -2835,6 +2836,13 @@ static void pace_before_swap(uint64_t nominal) {
         dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 120) * 1000;
         decay = getenv("IW_PACE_DECAY_US") ? atoi(getenv("IW_PACE_DECAY_US")) : 300;
     }
+#ifdef PLATFORM_VITA
+    /* (the Vita: the swap is not held; the display's own thread holds the picture, plat_vita.c's pace_display_cb, so
+       the render thread goes on with the next list: holding the swap held the GS thread too, which waits for the
+       render thread to take its list, r115h) */
+    g_pace_nominal_next = nominal;
+    return;
+#endif
     extern volatile uint32_t g_ab_mask;
     int pace = on ^ ((g_ab_mask & 524288u) != 0);   /* (IW_AB=pace) */
     uint64_t now = rt_now_us();
@@ -2851,8 +2859,8 @@ static void pace_before_swap(uint64_t nominal) {
     if (pace) {
         /* the delay: the most any recent picture needed (a late one raises it to its own), lessened a little at each
            picture on time; at most dmax */
-        if (!s_pace_prev_nom || !g_pace_d_us || g_pace_d_us > 500000)
-            g_pace_d_us = r;
+        if (!s_pace_prev_nom || !g_pace_d_us || g_pace_d_us > (uint64_t)dmax)
+            g_pace_d_us = r < (uint32_t)dmax ? r : (uint64_t)dmax;
         if (r > g_pace_d_us) {
             g_pace_late++;
             g_pace_d_us = r < (uint32_t)dmax ? r : (uint64_t)dmax;

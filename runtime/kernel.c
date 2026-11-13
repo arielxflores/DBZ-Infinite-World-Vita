@@ -924,9 +924,12 @@ static void perf_report_fn(void) {
         static uint64_t cu0;
         if (g_cd_reads != cr0) {
             uint32_t nr = g_cd_reads - cr0;
-            rt_log("disc reads: %u in the period (%.1f KB each, %.0f KB/s), %.1f ms/s in them, the longest %.1f ms",
-                   nr, (g_cd_sectors - cs0) * 2.0 / nr, (g_cd_sectors - cs0) * 2.0 / s, (double)(g_cd_us - cu0) / 1000.0 / s,
+            extern volatile uint32_t g_cd_async_reads;
+            static uint32_t ca0;
+            rt_log("disc reads: %u in the period (%.1f KB each, %.0f KB/s, %u of them by the disc thread), %.1f ms/s in them, the longest %.1f ms",
+                   nr, (g_cd_sectors - cs0) * 2.0 / nr, (g_cd_sectors - cs0) * 2.0 / s, g_cd_async_reads - ca0, (double)(g_cd_us - cu0) / 1000.0 / s,
                    (double)g_cd_max_us / 1000.0);
+            ca0 = g_cd_async_reads;
         }
         cr0 = g_cd_reads; cs0 = g_cd_sectors; cu0 = g_cd_us; g_cd_max_us = 0;
     }
@@ -2042,7 +2045,10 @@ static void fnprof_thread(void *arg) {
         s_vuw[g_vu_where & 1]++;
         int cur = s_current;
 #ifdef IW_FNPROF
-        if (cur && g_perf_where == PERF_GAME) {
+        static int ftask = -1;
+        if (ftask < 0) ftask = getenv("IW_FNPROF_TASK") ? (int)strtoul(getenv("IW_FNPROF_TASK"), NULL, 16) : 0;
+        extern uint32_t g_cur_task;
+        if (cur && g_perf_where == PERF_GAME && (!ftask || (cur == 1 && g_cur_task == (uint32_t)ftask))) {
 #else
         if (0) {
 #endif

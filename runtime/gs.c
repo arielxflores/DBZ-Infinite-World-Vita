@@ -1704,7 +1704,9 @@ static void l2pf_thread(void *arg) {
 static void l2pf_start(void) {
     const char *e = getenv("IW_L2PF");
 #ifdef PLATFORM_VITA
-    s_l2pf = e ? atoi(e) != 0 : 1;   /* (r75ab: a fight's pictures drawn 11% more often with it) */
+    s_l2pf = e ? atoi(e) != 0 : 0;   /* (r75ab: a fight's pictures drawn 11% more often with it, then; r104a (on core 0)
+                                        and r115k (on the game's core, by turns): no difference, while it read 220-660 MB/s
+                                        (r115i) and took 13-20% of the game's core: off) */
 #else
     s_l2pf = e ? atoi(e) != 0 : 0;
 #endif
@@ -1750,7 +1752,10 @@ volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this p
 static int s_gq_pfon = -1;
 static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */
     if (s_gq_pfon < 0)
-        s_gq_pfon = !(getenv("IW_GQ_PREFETCH") && atoi(getenv("IW_GQ_PREFETCH")) == 0);
+        s_gq_pfon = getenv("IW_GQ_PREFETCH") && atoi(getenv("IW_GQ_PREFETCH")) != 0;   /* (off: r115i, the GS queue's PLDW
+                                                                                      stalled the draw thread (r108a's samples sat after it); drawn 20.1
+                                                                                      a period without against 19.4 with, the draw thread's waits for
+                                                                                      the GS thread lower) */
     if (!s_gq_pfon || (g_ab_mask & 1))
         return;
     uint32_t want = at + 1024;

@@ -71,7 +71,7 @@ static int role_mask(const char *name) {
     /* (IW_GS_CORE0=1, for profiles: psp2prof samples cores 0-2 only, so the GS thread moved to the render thread's) */
     if (!strcmp(name, "gs") && getenv("IW_GS_CORE0"))
         return SCE_KERNEL_CPU_MASK_USER_0;
-    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier") || !strcmp(name, "perf") || !strcmp(name, "log"))
+    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier") || !strcmp(name, "perf") || !strcmp(name, "log") || !strcmp(name, "cdio"))
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
@@ -429,9 +429,104 @@ extern void *gxm_color_surfaces_addr[];
 extern unsigned int gxm_back_buffer_index;
 extern int DISPLAY_STRIDE;
 extern volatile uint32_t g_present_frame;
+/* ---- the pace of a decimated fight's pictures (gs_gles.c has the why): each display buffer's picture carries its
+   step's time on the game's clock; vitaGL's display thread calls pace_display_cb when the picture's rendering is
+   done, just before it sets the buffer for the next refresh: held there until its time (the step's plus a delay
+   that follows how late the pictures come, at most IW_PACE_MAX_MS), at the refresh before which it is due. The
+   render thread is not held (at most two pictures wait in the display queue). ---- */
+static volatile uint64_t s_pace_nom[8];
+extern volatile uint64_t g_pace_nominal_next;
+extern uint64_t g_pace_d_us;
+extern volatile uint32_t g_pace_n, g_pace_late, g_pace_waited_us, g_pace_judder_n, g_pace_judder_sum, g_pace_r_max, g_pace_r_min;
+extern volatile uint64_t g_pace_r_sum;
+extern volatile uint32_t g_ab_mask;
+extern void *gxm_color_surfaces_addr[];
+extern uint8_t gxm_display_buffer_count;
+static void pace_display_cb(void *framebuf) {
+    static int on = -1, dmax, decay;
+    static uint64_t prev_nom, prev_show;
+    if (on < 0) {
+        on = getenv("IW_PACE") ? atoi(getenv("IW_PACE")) != 0 : 0;
+        dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 120) * 1000;
+        decay = getenv("IW_PACE_DECAY_US") ? atoi(getenv("IW_PACE_DECAY_US")) : 300;
+    }
+    uint64_t nom = 0;
+    for (int i = 0; i < gxm_display_buffer_count && i < 8; i++)
+        if (gxm_color_surfaces_addr[i] == framebuf)
+            nom = s_pace_nom[i];
+    uint64_t now = rt_now_us(), toff = plat_time_us() - now;   /* (the step times are rt_now_us's) */
+    const uint64_t P = 16683;
+    if (!nom || now < nom || now - nom > 1000000) {
+        prev_nom = 0;
+        return;
+    }
+    uint32_t r = (uint32_t)(now - nom);
+    g_pace_r_sum += r;
+    if (r > g_pace_r_max) g_pace_r_max = r;
+    if (r < g_pace_r_min) g_pace_r_min = r;
+    int pace = on ^ ((g_ab_mask & 524288u) != 0);   /* (IW_AB=pace) */
+    uint64_t show = now;
+    /* (the delay: the fourth latest of the last 32 pictures' readiness (the slowest one in eight goes up when ready,
+       out of step), 2 ms over it, at most dmax) */
+    static uint32_t rs[32], rn;
+    rs[rn++ & 31] = r;
+    {
+        uint32_t top[4] = {0, 0, 0, 0}, n = rn < 32 ? rn : 32;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t v = rs[i];
+            for (int j = 0; j < 4; j++)
+                if (v > top[j]) { uint32_t t = top[j]; top[j] = v; v = t; }
+        }
+        uint32_t d = (n >= 8 ? top[3] : top[0]) + 2000;
+        g_pace_d_us = d < (uint32_t)dmax ? d : (uint32_t)dmax;
+    }
+    (void)decay;
+    if (pace) {
+        if (r > g_pace_d_us) {
+            g_pace_late++;
+        } else {
+            uint64_t target = nom + g_pace_d_us;
+            /* (the refresh nearest the target; set the buffer a little before it: it goes up at the next one) */
+            uint64_t vb = g_plat_vblank_us > toff ? g_plat_vblank_us - toff : 0, release = target;
+            if (vb && vb <= target && target - vb < 1000000) {
+                uint64_t k = (target - vb + P / 2) / P;
+                release = vb + k * P;
+                release = release > 2000 ? release - 2000 : release;
+            }
+            if (now + 300 < release) {
+                uint64_t w0 = now, cap = now + 4 * P;   /* (never more than four refreshes in one) */
+                if (release > cap) release = cap;
+                while (now + 300 < release) {
+                    uint64_t left = release - now;
+                    sceKernelDelayThread(left > 2000 ? (SceUInt)(left - 1000) : 200);
+                    now = rt_now_us();
+                }
+                g_pace_waited_us += (uint32_t)(now - w0);
+            }
+        }
+        show = now;
+    }
+    if (prev_nom && nom > prev_nom) {   /* (how far apart they go up against how far apart their steps are, in refreshes) */
+        int64_t ds = (int64_t)((nom - prev_nom + P / 2) / P), dw = (int64_t)((show - prev_show + P / 2) / P);
+        g_pace_judder_sum += (uint32_t)(dw > ds ? dw - ds : ds - dw);
+        g_pace_judder_n++;
+    }
+    prev_nom = nom;
+    prev_show = show;
+    g_pace_n++;
+}
 void plat_gl_present(int w, int h) {
     (void)w;
     (void)h;
+    {   /* (this picture's step time, for the display thread's pace) */
+        static int cb_set;
+        if (!cb_set) {
+            cb_set = 1;
+            vglSetDisplayCallback(pace_display_cb);
+        }
+        s_pace_nom[gxm_back_buffer_index & 7] = g_pace_nominal_next;
+        g_pace_nominal_next = 0;
+    }
     static int left = -1;
     if (left < 0)
         left = getenv("IW_SCREEN_LOG") ? atoi(getenv("IW_SCREEN_LOG")) : 5000;
