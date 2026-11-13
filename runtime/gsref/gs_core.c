@@ -1060,10 +1060,15 @@ static const uint32_t kHashK[8] = {0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du, 0x27D4
                                    0x165667B1u, 0xD3A2646Du, 0xFD7046C5u, 0xB55A4F09u};
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
+/* (with the cache lines asked for well ahead: the Vita's cores do not prefetch, and waiting for each line from
+   memory in turn hashed at 50 MB/s, the title screen's 33 MB/s of repeated textures taking most of the GS thread) */
 static void hash_blocks(uint32_t l[8], const uint8_t *p, uint32_t nblk) {
     uint32x4_t a = vld1q_u32(l), b = vld1q_u32(l + 4);
     const uint32x4_t ka = vld1q_u32(kHashK), kb = vld1q_u32(kHashK + 4);
+    for (uint32_t k = 0; k < 24 && k < nblk; k++)
+        __builtin_prefetch(p + k * 32);
     for (uint32_t i = 0; i < nblk; i++, p += 32) {
+        __builtin_prefetch(p + 768);
         a = vmulq_u32(veorq_u32(a, vreinterpretq_u32_u8(vld1q_u8(p))), ka);
         b = vmulq_u32(veorq_u32(b, vreinterpretq_u32_u8(vld1q_u8(p + 16))), kb);
     }
@@ -1150,6 +1155,8 @@ static Pend *pend_of(uint32_t seq) {
 
 /* the upload's pixels in the blocks it still owns, into GS memory */
 static void pend_write(Pend *e) {
+    uint8_t where = g_gs_where;
+    g_gs_where = GSW_PEND;
     const uint8_t *p = sPool + (e->off % POOL_BYTES);
     uint8_t *vram8 = (uint8_t *)sVram;
     uint32_t bw = e->dbw ? e->dbw : 1, seq = e->seq;
@@ -1187,6 +1194,7 @@ static void pend_write(Pend *e) {
     e->pending = 0;
     e->owned = 0;
     gGsUploadsMaterialized++;
+    g_gs_where = where;
 }
 
 /* GS memory in these pages is about to be read (or written by something else): the uploads that own blocks there */
@@ -1584,7 +1592,10 @@ static void transfer_data_(const uint8_t *p, uint32_t bytes);
 static void transfer_data(const uint8_t *p, uint32_t bytes) {
     extern uint64_t rt_now_us(void);
     uint64_t t0 = rt_now_us();
+    uint8_t w = g_gs_where;
+    g_gs_where = GSW_UPLOAD;
     transfer_data_(p, bytes);
+    g_gs_where = w;
     gGsXferUs += rt_now_us() - t0;
 }
 static void transfer_data_(const uint8_t *p, uint32_t bytes) {
@@ -1743,6 +1754,7 @@ int GsGpu_Enabled(void) {
 
 int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags);
 int Gs_GpuOn(void) { return sGpu && sDrawFrom == 0; }
+volatile uint8_t g_gs_where, g_draw_where;
 
 /* The homogeneous fast path's block (gs_vu1.c, tools/vu/vuhfp.py): a batch's vertices before the division by w,
    after the GIF tag its packet had (PRE / PRIM written as for that tag). To the GPU as they are; when the GPU's
@@ -1751,8 +1763,13 @@ int Gs_GpuOn(void) { return sGpu && sDrawFrom == 0; }
 static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags) {
     if (((rlo >> 46) & 1) && ((rlo >> 58) & 3) == 0)
         reg_write(0, (rlo >> 47) & 0x7FF);
-    if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE && GsGpu_HV(rlo, rhi, data, n, flags))
-        return;
+    if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE) {
+        g_gs_where = GSW_HV;
+        int ok = GsGpu_HV(rlo, rhi, data, n, flags);
+        g_gs_where = GSW_GIF;
+        if (ok)
+            return;
+    }
     uint32_t type = (uint32_t)(gs.prim & 7);
     uint32_t nreg = (uint32_t)(rlo >> 60) & 15, has_st = 0, xyz2 = 0;
     if (!nreg) nreg = 16;
@@ -1823,6 +1840,10 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
 
         if (loops == 0) {
             sStat[3]++;
+            /* (the queue's bytes asked for ahead of use: written by the draw thread a while ago, they come from
+               memory, and the Vita's cores do not prefetch: each cache line waited for in turn) */
+            __builtin_prefetch((const uint8_t *)q + 512);
+            __builtin_prefetch((const uint8_t *)q + 544);
             tag_lo = q[0];
             tag_hi = q[1];
             q += 2;
@@ -1835,6 +1856,11 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 memcpy(&hq, (const uint8_t *)(q + 2) + 4, 4);
                 memcpy(&hf, (const uint8_t *)(q + 2) + 8, 4);
                 if (2 + hq <= qwc) {
+                    const uint8_t *next = (const uint8_t *)(q + 2 * (2 + hq));   /* (the block after this one) */
+                    __builtin_prefetch(next);
+                    __builtin_prefetch(next + 32);
+                    __builtin_prefetch(next + 64);
+                    __builtin_prefetch(next + 96);
                     hv_block(q[0], q[1], (const uint8_t *)(q + 4), hn, hf);
                     q += 2 * (2 + hq);
                     qwc -= 2 + hq;
@@ -1869,7 +1895,9 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 uint64_t pt0 = timed ? rt_now_us() : 0;
                 extern volatile uint64_t g_gs_packed_calls;
                 g_gs_packed_calls++;
+                g_gs_where = GSW_PACKED;
                 int used = GsGpu_Packed(q, loops, nr ? nr : 16, tag_hi, qwc);
+                g_gs_where = GSW_GIF;
                 if (timed)
                     g_gs_packed_us += (rt_now_us() - pt0) * 16;
                 if (used > 0)
@@ -1972,8 +2000,8 @@ static void vif(const uint32_t *w, uint32_t count) {
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
-            else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, b, need); }
-            else { GsVu1_Unpack(c, pn, pend & 0xFFFF, b); }
+            else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, b, need); g_draw_where = DRW_VIF; }
+            else { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, b); g_draw_where = DRW_VIF; }
             i += need;
             need = 0;
             continue;
@@ -1991,8 +2019,8 @@ static void vif(const uint32_t *w, uint32_t count) {
                     if (c == 0x20) { GsVu1_SetMask(buf[0]); }
                     else if (c == 0x30) { GsVu1_SetRow(buf); }
                     else if (c == 0x31) { GsVu1_SetCol(buf); }
-                    else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, buf, need); }
-                    else { GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); }
+                    else if (c == 0x4A) { g_draw_where = DRW_PROG; GsVu1_Program(pend & 0xFFFF, buf, need); g_draw_where = DRW_VIF; }
+                    else { g_draw_where = DRW_UNPACK; GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); g_draw_where = DRW_VIF; }
                 }
                 need = have = 0;
             }
@@ -2013,8 +2041,8 @@ static void vif(const uint32_t *w, uint32_t count) {
         case 0x03: GsVu1_SetBase(imm); break;
         case 0x04: GsVu1_SetItop(imm); break;
         case 0x05: GsVu1_SetMode(imm); break;
-        case 0x14: case 0x15: GsVu1_Call((int)imm); break;
-        case 0x17: GsVu1_Call(-1); break;
+        case 0x14: case 0x15: g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_VIF; break;
+        case 0x17: g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_VIF; break;
         case 0x20: need = 1; break;
         case 0x30: case 0x31: need = 4; break;
         case 0x4A: need = (num ? num : 256) * 2; break;

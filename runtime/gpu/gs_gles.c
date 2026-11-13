@@ -392,8 +392,11 @@ static void state_for(int ctx, DState *d) {
                 d->tov = (float)((tbp - base) / rowblocks * 32) / (float)TGT_H;
             }
         }
-        if (t < 0)
+        if (t < 0) {
+            g_gs_where = GSW_TEX;
             d->tex = texture_slot(tex0, gGs.texa);
+            g_gs_where = GSW_STATE;
+        }
         d->tfx = (uint8_t)((tex0 >> 35) & 3);
         d->tcc = d->tex == TEX_MOVIE ? 0 : (uint8_t)((tex0 >> 34) & 1);   /* (the picture's alpha: the vertices') */
         d->linear = (uint8_t)(((tex1 >> 5) & 1) | ((tex1 >> 6) & 1));
@@ -461,8 +464,11 @@ static void state_for_cached(int ctx, DState *d) {
     if (off < 0) off = getenv("IW_NO_SCACHE") != NULL;
     if (!off && s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0) {
         *d = s_scache[idx].d;
-        if (d->tex >= 0)
+        if (d->tex >= 0) {
+            g_gs_where = GSW_TEX;
             d->tex = texture_slot(k.tex0, k.texa);
+            g_gs_where = GSW_STATE;
+        }
         g_gs_state_hits++;
         return;
     }
@@ -511,6 +517,8 @@ static int s_c_fst[2];
 static uint32_t s_vc_id[8], s_vc_ix[8], s_vc_op = ~0u, s_vc_list = ~0u, s_vc_n, s_vc_next;
 
 static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
+    uint8_t where = g_gs_where;
+    g_gs_where = GSW_STATE;
     List *L = &s_lists[s_fill];
     DState d;
     int cx = ctx & 1;
@@ -580,6 +588,7 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     dc->fst = s_c_fst[cx];
     dc->flat = !d.iip;
     dc->ti = d.tex;
+    g_gs_where = where;
     return indexed;
 }
 
@@ -677,6 +686,11 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
 #if defined(__ARM_NEON)
     for (; v + 4 <= n; v += 4) {
         const float *g = (const float *)(data + 36u * (v + soff));
+        __builtin_prefetch(g + 144);   /* (four groups ahead) */
+        __builtin_prefetch(g + 152);
+        __builtin_prefetch(g + 160);
+        __builtin_prefetch(g + 168);
+        __builtin_prefetch(g + 176);
         float32x4_t x = vld1q_f32(g), y = vld1q_f32(g + 4), z = vld1q_f32(g + 8), ww = vld1q_f32(g + 12);
         float32x4_t s = vld1q_f32(g + 16), t = vld1q_f32(g + 20), q = vld1q_f32(g + 24), c = vld1q_f32(g + 28);
         float32x4_t f = vld1q_f32(g + 32);
@@ -1976,6 +1990,7 @@ void GsGpu_FrameEnd(void) {
     static int maxq = -1;
     if (maxq < 0) maxq = getenv("IW_LISTS3") ? NLISTS - 1 : 1;   /* (one list ahead of the render thread, as before 35) */
     if (s_qn >= maxq) {   /* (the next list to fill must be drawn already) */
+        g_gs_where = GSW_LIST;
         uint64_t w0 = rt_now_us();
         while (s_qn >= maxq)
             plat_cond_timedwait_us(s_cv, s_mx, 100000);

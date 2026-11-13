@@ -337,10 +337,15 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
 }
 
 static void gq_flush(void);
+extern volatile uint8_t g_gs_where, g_draw_where;
+enum { GSW_IDLE_, GSW_GIF_ };          /* (gs_internal.h's GSW_IDLE, GSW_GIF) */
+enum { DRW_IDLE_, DRW_VIF_, DRW_UNPACK_, DRW_VU_, DRW_PROG_, DRW_STAGE_, DRW_WAIT_ };   /* (and its DRW_*) */
 static void draw_thread(void *arg) {
     (void)arg;
     for (;;) {
+        g_draw_where = DRW_IDLE_;
         const QHead *h = ring_next(&s_dq);
+        g_draw_where = DRW_VIF_;
         static unsigned n;
         int timed = (n++ & 15) == 0;   /* (one entry in 16 timed: thousands a frame, and the clock is a system call) */
         uint64_t t0 = timed ? rt_now_us() : 0;
@@ -522,13 +527,19 @@ uint8_t *gs_stage_reserve(uint32_t bytes) {
     if (s_gopen) {
         uint32_t pos = s_gq.pos % s_gq.size, have = s_gopen->bytes;
         if (have + bytes <= GOPEN_MAX && pos + 16 + have + bytes <= s_gq.size) {
+            uint8_t w = g_draw_where;
+            g_draw_where = DRW_WAIT_;
             ring_wait_tail(&s_gq, s_gq.pos + 16 + have + bytes + 16);
+            g_draw_where = w;
             s_gpend = bytes;
             return (uint8_t *)(s_gopen + 1) + have;
         }
         gq_flush();
     }
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_WAIT_;
     uint8_t *d = ring_reserve(&s_gq, G_GIF, bytes);
+    g_draw_where = w;
     s_gopen = (QHead *)d - 1;
     s_gopen->bytes = 0;
     s_gpend = bytes;
@@ -555,7 +566,11 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         Gs_Gif(p, qwc);
         return;
     }
-    plat_copy(gs_stage_reserve(qwc * 16), p, qwc * 16);
+    uint8_t *d = gs_stage_reserve(qwc * 16);
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_STAGE_;
+    plat_copy(d, p, qwc * 16);
+    g_draw_where = w;
     gs_stage_commit();
 }
 
@@ -568,7 +583,10 @@ static void gs_stage_frame(int skipped) {
         return;
     }
     gq_flush();
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_WAIT_;
     ring_wait_frames(&s_gq, 2);
+    g_draw_where = w;
     s_gq.frames_in++;
     uint8_t *d = ring_reserve(&s_gq, G_FRAME, sizeof s_disp);
     ((QHead *)d - 1)->pad = (uint32_t)skipped;
@@ -599,7 +617,9 @@ void gs_stage_drain(void) {
 static void gs_thread(void *arg) {
     (void)arg;
     for (;;) {
+        g_gs_where = GSW_IDLE_;
         const QHead *h = ring_next(&s_gq);
+        g_gs_where = GSW_GIF_;
         static unsigned n;
         int timed = (n++ & 15) == 0 || h->kind != G_GIF;   /* (packets: one in 16 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;

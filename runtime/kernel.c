@@ -1374,6 +1374,28 @@ static void fnprof_report(uint32_t total, uint32_t other) {
     rt_log("%s", buf);
     (void)other;
 }
+/* where the GS and draw threads were at each sample (gs_internal.h's GSW_* / DRW_*), reported with the game's */
+extern volatile uint8_t g_gs_where, g_draw_where;
+static uint32_t s_gsw[16], s_drw[16];
+static void where_report(void) {
+    static const char *gn[] = {"waiting", "GIF", "homogeneous blocks", "packed vertices", "draw states", "textures",
+                               "uploads", "deferred uploads written", "waiting for the render thread"};
+    static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 programs", "program uploads", "GIF copies",
+                               "waiting for the GS thread"};
+    char buf[600];
+    for (int t = 0; t < 2; t++) {
+        uint32_t *c = t ? s_drw : s_gsw, sum = 0;
+        int n = t ? 7 : 9;
+        for (int i = 0; i < 16; i++) sum += c[i];
+        if (!sum) continue;
+        int o = snprintf(buf, sizeof buf, "%s thread, sampled:", t ? "draw" : "gs");
+        for (int i = 0; i < n && o < (int)sizeof buf - 60; i++)
+            if (c[i]) o += snprintf(buf + o, sizeof buf - o, " %s %.0f%%,", t ? dn[i] : gn[i], c[i] * 100.0 / sum);
+        if (o > 0 && buf[o - 1] == ',') buf[o - 1] = 0;
+        rt_log("%s", buf);
+        memset(c, 0, 16 * sizeof *c);
+    }
+}
 static void fnprof_thread(void *arg) {
     (void)arg;
     uint32_t seed = 12345, total = 0;
@@ -1382,6 +1404,8 @@ static void fnprof_thread(void *arg) {
         seed = seed * 1103515245u + 12345u;
         plat_sleep_us(700 + ((seed >> 16) & 511));
         total++;
+        s_gsw[g_gs_where & 15]++;
+        s_drw[g_draw_where & 15]++;
         int cur = s_current;
         if (cur && g_perf_where == PERF_GAME) {
             uint32_t a = s_threads[cur].cpu.fn;
@@ -1397,6 +1421,7 @@ static void fnprof_thread(void *arg) {
         uint64_t now = rt_now_us();
         if (now - last >= 30000000) {
             fnprof_report(total, 0);
+            where_report();
             total = 0;
             last = now;
         }
