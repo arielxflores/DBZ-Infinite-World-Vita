@@ -11,6 +11,9 @@
 typedef struct { int16_t y0, y1, x0, x1, shift; } RepCut;
 typedef struct { uint64_t hash; uint32_t len; uint16_t w, h; uint8_t bg; uint64_t new_hash; uint8_t ncuts; const RepCut *cuts; } Rep;
 #include "upload_replace_data.h"
+/* pictures with rows painted over (tools/replace/labels.py: our own lettering, in the picture's palette indices) */
+typedef struct { uint64_t hash; uint32_t len; uint64_t new_hash; uint16_t w, y0, rows; const uint8_t *pix; } Paint;
+#include "upload_replace_paint.h"
 
 static inline int px_get(const uint8_t *b, uint32_t i) { return (b[i >> 1] >> ((i & 1) * 4)) & 15; }
 static inline void px_set(uint8_t *b, uint32_t i, int v) {
@@ -28,6 +31,27 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
     }
     if (off)
         return NULL;
+    for (unsigned i = 0; k_paint[i].len; i++) {
+        const Paint *r = &k_paint[i];
+        if (r->hash != h || r->len != len)
+            continue;
+        uint32_t rowb = r->w / 2u, at = r->y0 * rowb, n = r->rows * rowb;
+        if (at + n > len)
+            return NULL;
+        static uint8_t *pbuf;
+        static uint32_t pcap;
+        if (pcap < len) {
+            free(pbuf);
+            pbuf = malloc(len);
+            pcap = pbuf ? len : 0;
+        }
+        if (!pbuf)
+            return NULL;
+        memcpy(pbuf, src, len);
+        memcpy(pbuf + at, r->pix, n);
+        *new_hash = r->new_hash;
+        return pbuf;
+    }
     for (unsigned i = 0; k_rep[i].len; i++) {
         const Rep *r = &k_rep[i];
         if (r->hash != h || r->len != len || r->w > 1024)

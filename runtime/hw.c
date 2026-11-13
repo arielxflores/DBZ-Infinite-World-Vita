@@ -192,6 +192,15 @@ void dma_kick(int ch) {
                    REG(s_dma_base[ch] + D_MADR), REG(s_dma_base[ch] + D_QWC), REG(s_dma_base[ch] + D_TADR),
                    REG(s_dma_base[ch] + D_CHCR), k ? k->pc : 0, k ? k->r[31].w[0] : 0, g_cur_task);
         }
+        /* IW_DMA_LOG=a-b (tests): the GS channels' kicks in those logic steps (the game's packet buffers) */
+        static int lo = -1, hi;
+        if (lo < 0) { lo = 0; hi = 0; if (getenv("IW_DMA_LOG")) sscanf(getenv("IW_DMA_LOG"), "%d-%d", &lo, &hi); }
+        extern volatile uint32_t g_task_steps;
+        if (hi && (ch == 1 || ch == 2) && (int)g_task_steps >= lo && (int)g_task_steps <= hi) {
+            extern uint32_t g_cur_task;
+            rt_log("dma: step %u channel %d MADR %08x QWC %x TADR %08x CHCR %08x task %x", g_task_steps, ch, REG(s_dma_base[ch] + D_MADR),
+                   REG(s_dma_base[ch] + D_QWC), REG(s_dma_base[ch] + D_TADR), REG(s_dma_base[ch] + D_CHCR), g_cur_task);
+        }
     }
 #endif
     static int slow_us = -1;

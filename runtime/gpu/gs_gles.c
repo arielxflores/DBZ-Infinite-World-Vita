@@ -71,6 +71,7 @@ static uint32_t area_clock(void) {   /* (IW_GPU_AREA_VB's clock: IW_CLOCK_STEPS=
     return steps ? g_task_steps : g_frame_count;
 }
 static int s_area_every = -2, s_area_vlo, s_area_vhi;   /* IW_GPU_AREA=n, IW_GPU_AREA_VB=lo-hi: only lists drawn then */
+static int s_area_in;   /* (the list being drawn is in IW_GPU_AREA_VB's range: decided as it begins) */
 static int area_every(void) {
     if (s_area_every == -2) {
         s_area_every = getenv("IW_GPU_AREA") ? atoi(getenv("IW_GPU_AREA")) : 0;
@@ -112,6 +113,7 @@ typedef struct DState {
     uint8_t ate, atst, aref, afail;
     uint8_t abe, ba, bb, bc, bd, fix;
     uint8_t zte, ztst, zmsk, iip;
+    uint8_t date;            /* the destination alpha test: 0 off, 1 pass where the frame's alpha is under 0x80, 2 at or over it */
     uint8_t fge, fog_r, fog_g, fog_b;
     uint8_t mask_r, mask_g, mask_b, mask_a;
     uint16_t sx0, sx1, sy0, sy1;
@@ -696,6 +698,18 @@ static void state_for(int ctx, DState *d) {
         d->wrap_s = (uint8_t)(clamp & 3);
         d->wrap_t = (uint8_t)((clamp >> 2) & 3);
     }
+    if ((test >> 14) & 1)   /* DATE (gc_blend: done by blending where it can be) */
+        d->date = (uint8_t)(((test >> 15) & 1) ? 2 : 1);
+#ifndef PLATFORM_VITA
+    if ((test >> 14) & 1) {   /* (PC: where the game asks for it) */
+        extern volatile uint32_t g_task_steps;
+        char key[48];
+        snprintf(key, sizeof key, "date%llx/%x", (unsigned long long)(test & 0xFFFFF), (unsigned)(frame & 0x1FF));
+        rt_log_once(key, "GS: destination alpha test asked for (TEST %05llx: DATM %u), FRAME %03x psm %02x, tex0 %llx, alpha %llx, step %u",
+                    (unsigned long long)(test & 0xFFFFF), (unsigned)((test >> 15) & 1), (unsigned)(frame & 0x1FF),
+                    (unsigned)((frame >> 24) & 0x3F), (unsigned long long)tex0, (unsigned long long)alpha, g_task_steps);
+    }
+#endif
     if (test & 1) {   /* ATE */
         d->ate = 1;
         d->atst = (uint8_t)((test >> 1) & 7);
@@ -1833,6 +1847,9 @@ static const char *k_fs_var =
     "#if FIX\n"
     "  c.a = CF(u_fix);\n"
     "#endif\n"
+    "#if PREMUL\n"
+    "  c.rgb *= clamp(c.a, CF(0.0), CF(1.0));\n"
+    "#endif\n"
     "  gl_FragColor = vec4(clamp(c, CF(0.0), CF(1.0)));\n"
     "}\n";
 
@@ -2173,7 +2190,7 @@ static GLenum wrap_mode(int m) { return (m == 1 || m == 2) ? GL_CLAMP_TO_EDGE : 
 static struct {
     int scissor_on, blend_on, depth_on, cull_on;
     GLint sc[4];
-    GLenum beq, bsf, bdf, bsa, bda, dfunc;
+    GLenum beq, beqa, bsf, bdf, bsa, bda, dfunc;
     int dmask, cmask;
     GLuint tex;
 } G;
@@ -2188,7 +2205,7 @@ typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
    (divided, not clamped); neither: some have (both, as the general one) */
 /* (both bits, PV_BOX3: q 1 everywhere and no box: the coordinates as they come, a read the GPU starts itself);
    PV_FIX: the alpha a fixed value (ALPHA.C 2) */
-enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, PV_BOX1 = 64, PV_BOX2 = 128, PV_BOX3 = 192, PV_FIX = 256, NPV = 512 };
+enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, PV_BOX1 = 64, PV_BOX2 = 128, PV_BOX3 = 192, PV_FIX = 256, PV_PREMUL = 512, NPV = 1024 };
 static int s_fs_half = -1, s_fs_box = -1;   /* IW_FS_HALF=1: colours in half precision; IW_FS_BOX=0: no box variants */
 static Prog s_uber, s_var[NPV];
 static Prog *s_cur;
@@ -2234,13 +2251,13 @@ static Prog *prog_for(int key) {
         static char src[4096];
         uint64_t t0 = rt_now_us();
         int box = (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
-        snprintf(src, sizeof src, "#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n%s",
+        snprintf(src, sizeof src, "#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n#define PREMUL %d\n%s",
                  key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
-                 s_fs_half > 0, key & PV_FIX ? 1 : 0, k_fs_var);
+                 s_fs_half > 0, key & PV_FIX ? 1 : 0, key & PV_PREMUL ? 1 : 0, k_fs_var);
         prog_setup(P, program(k_vs, src, 0));
         rt_log("GPU: fragment program variant %03x (texture %d, function %d, alpha %d, fog %d, alpha test %d, box %d%s%s) %s in %u ms", key,
                key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
-               key & PV_FIX ? ", fixed alpha" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
+               key & PV_FIX ? ", fixed alpha" : key & PV_PREMUL ? ", colour times alpha" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
                (unsigned)((rt_now_us() - t0) / 1000));
         if (P->st <= 0 && (key & (PV_BOX1 | PV_BOX2)))   /* (a box variant that does not build: the plain one) */
             return prog_for(key & ~(PV_BOX1 | PV_BOX2));
@@ -2295,13 +2312,8 @@ static void gc_masks(GLboolean r, GLboolean g, GLboolean b, GLboolean a, GLboole
     if (G.dmask != (int)z) { G.dmask = z; glDepthMask(z); }
 }
 
-/* the GS blend equation ((A - B) * C >> 7) + D as GL blending, through the cache */
-static void gc_blend(const DState *d) {
-    if (!d->abe) {
-        gc_cap(GL_BLEND, &G.blend_on, 0);
-        return;
-    }
-    gc_cap(GL_BLEND, &G.blend_on, 1);
+/* the GS blend equation ((A - B) * C >> 7) + D as GL blending: the equation and the colour factors */
+static void blend_factors(const DState *d, GLenum *peq, GLenum *psf, GLenum *pdf) {
     GLenum x, omx;
     switch (d->bc) {
     case 0: x = GL_SRC_ALPHA; omx = GL_ONE_MINUS_SRC_ALPHA; break;
@@ -2337,8 +2349,61 @@ static void gc_blend(const DState *d) {
         else if (dd == 0) { eq = GL_FUNC_SUBTRACT; sf = GL_ONE; df = x; }
         else { sf = GL_ZERO; df = GL_ZERO; }
     }
-    GLenum sa = d->bc == 2 ? GL_ZERO : GL_ONE, da = d->bc == 2 ? GL_ONE : GL_ZERO;   /* alpha: the source's, or kept with FIX */
-    if (G.beq != eq) { G.beq = eq; glBlendEquation(eq); }
+    *peq = eq; *psf = sf; *pdf = df;
+}
+
+/* The destination alpha test (TEST.DATE: a pixel drawn only where the frame's alpha is under 0x80, or with DATM at or
+   over it). GL ES has none; it is done by blending where the blend allows: with the frame's alpha 0 or 1.0 (GS 0 or
+   0x80, the shader's alpha out is the GS's over 0x80), "drawn" is a factor P = 1 - Ad (or Ad) on what the draw adds,
+   and (1 - P) of the frame kept: result = P * (sf * Cs) + (df' ) * Cd with df' = 1 (df was 1) or 1 - P (df was 0),
+   sf * Cs worked out by the shader (PV_PREMUL) when sf is the source's alpha. The fights' cel shading needs it: each
+   body part is drawn white-ish (its texture modulated), then again with Cd - Cs * As from a ramp of skin, cloth...
+   colours, DATE / DATM 0: the face's texture has alpha 0x80 only in the eyes, so the eyes stay white. Without it
+   they were skin coloured. Other blends (Cs * As + Cd * (1 - As): the shadows' DATM 1) keep it undone.
+   0: not done, 1: done, 2: done with the colour times alpha in the shader. IW_DATE=0: never. */
+static int date_mode(const DState *d) {
+    if (!d->date)
+        return 0;
+    static int on = -1;
+    if (on < 0) on = !(getenv("IW_DATE") && atoi(getenv("IW_DATE")) == 0);
+    if (!on)
+        return 0;
+    if (!d->abe)
+        return 1;
+    if (d->bc == 1)
+        return 0;
+    GLenum eq, sf, df;
+    blend_factors(d, &eq, &sf, &df);
+    if (!(df == GL_ONE || (df == GL_ZERO && eq == GL_FUNC_ADD)))
+        return 0;
+    if (sf == GL_ONE)
+        return 1;
+    if (sf == GL_SRC_ALPHA)
+        return 2;
+    return 0;
+}
+
+/* the GS blend as GL blending (with the destination alpha test where date_mode does it), through the cache */
+static void gc_blend(const DState *d) {
+    int dm = date_mode(d);
+    if (!d->abe && !dm) {
+        gc_cap(GL_BLEND, &G.blend_on, 0);
+        return;
+    }
+    gc_cap(GL_BLEND, &G.blend_on, 1);
+    GLenum eq = GL_FUNC_ADD, sf = GL_ONE, df = GL_ZERO;
+    if (d->abe)
+        blend_factors(d, &eq, &sf, &df);
+    GLenum sa = d->bc == 2 && d->abe ? GL_ZERO : GL_ONE, da = d->bc == 2 && d->abe ? GL_ONE : GL_ZERO;   /* alpha: the source's, or kept with FIX */
+    GLenum eqa = eq;
+    if (dm) {
+        GLenum P = d->date == 1 ? GL_ONE_MINUS_DST_ALPHA : GL_DST_ALPHA, nP = d->date == 1 ? GL_DST_ALPHA : GL_ONE_MINUS_DST_ALPHA;
+        sf = P;
+        df = df == GL_ONE ? GL_ONE : nP;
+        if (sa == GL_ONE) { sa = P; da = nP; }   /* (the alpha written where drawn, kept where not) */
+        eqa = GL_FUNC_ADD;
+    }
+    if (G.beq != eq || G.beqa != eqa) { G.beq = eq; G.beqa = eqa; glBlendEquationSeparate(eq, eqa); }
     if (G.bsf != sf || G.bdf != df || G.bsa != sa || G.bda != da) {
         G.bsf = sf; G.bdf = df; G.bsa = sa; G.bda = da;
         glBlendFuncSeparate(sf, df, sa, da);
@@ -2544,7 +2609,39 @@ static int noop_draw(const List *L, uint32_t i) {
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
+    s_area_in = area_every() > 0 && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi;   /* (the clock moves on while
+                                                                                                         a long list is drawn) */
 #ifndef PLATFORM_VITA
+    {   /* IW_TGT_DUMP=fbp,step[,dir] (PC): that target's pixels as the lists before left them, once, at the first list
+           from that logic step on (RGBA as a PAM; GL rows bottom up) */
+        static int fbp = -2, at;
+        static char dir[256];
+        if (fbp == -2) {
+            fbp = -1;
+            const char *e = getenv("IW_TGT_DUMP");
+            if (e) { dir[0] = '.'; dir[1] = 0; sscanf(e, "%x,%d,%255s", (unsigned *)&fbp, &at, dir); }
+        }
+        if (fbp >= 0 && (int)g_task_steps >= at) {
+            for (int i = 0; i < TARGETS; i++)
+                if (s_rt[i].used && s_rt[i].fbp == (uint32_t)fbp) {
+                    int w = s_rt[i].pw, h = s_rt[i].ph;
+                    uint8_t *px = malloc((size_t)w * h * 4);
+                    glBindFramebuffer(GL_FRAMEBUFFER, s_rt[i].fbo);
+                    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    char fn[400];
+                    snprintf(fn, sizeof fn, "%s/tgt_%03x_step%u.pam", dir, fbp, g_task_steps);
+                    FILE *f = fopen(fn, "wb");
+                    if (f) {
+                        fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", w, h);
+                        fwrite(px, 4, (size_t)w * h, f);
+                        fclose(f);
+                    }
+                    free(px);
+                    rt_log("GPU: target %03x dumped (%dx%d) to %s", fbp, w, h, fn);
+                }
+            fbp = -1;
+        }
+    }
     {   /* IW_TGT_LOG=1 (PC): the targets each list draws into and the targets it draws from, when that changes */
         static int on = -1;
         static char last[256];
@@ -2629,7 +2726,7 @@ static void draw_list(List *L) {
             gc_tex((GLuint)s_slot_tex[o->slot]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
 #ifndef PLATFORM_VITA
-            if (area_every() > 0 && s_area_vhi && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi) {
+            if (area_every() > 0 && s_area_vhi && s_area_in) {
                 uint32_t a0 = 0, hh = 2166136261u;
                 for (uint32_t k = 0; k < o->w * o->h; k++) { a0 += (o->pixels[k] >> 24) == 0; hh = (hh ^ o->pixels[k]) * 16777619u; }
                 rt_log("area: list %u op %u: upload slot %d %ux%u tbp %04x psm %02x cbp %04x, %u pixels alpha 0, hash %08x",
@@ -2770,6 +2867,8 @@ static void draw_list(List *L) {
                     key |= cur_box;
                 if (d->abe && d->bc == 2)
                     key |= PV_FIX;
+                if (date_mode(d) == 2)
+                    key |= PV_PREMUL;
                 use_prog(prog_for(key));
             }
             /* positions are in target pixels: -1..1 in the vertex shader */
@@ -2895,12 +2994,26 @@ static void draw_list(List *L) {
         {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
             int every = area_every(), vlo = s_area_vlo, vhi = s_area_vhi;
             if (every > 0 && s_rframe % (unsigned)every == 0 && o->hv && vhi &&
-                (int)area_clock() >= vlo && (int)area_clock() <= vhi)
+                s_area_in)
                 rt_log("area: list %u op %u: hv%u fbp %03x tex %d count %u icount %u%s abe %u (%u%u%u%u) z %u/%u ate %u/%u/%u/%u tcc %u tfx %u cull %u zs %.6f",
                        s_rframe, i, o->hv, d->fbp, d->tex, o->count, o->icount, o->indexed ? " indexed" : "", d->abe, d->ba, d->bb, d->bc,
                        d->bd, d->ztst, d->zmsk, d->ate, d->atst, d->aref, d->afail, d->tcc, d->tfx, o->cull, o->zs);
+            if (every > 0 && s_rframe % (unsigned)every == 0 && o->hv && vhi && s_area_in && !s_arena && o->count) {   /* (its vertices on the screen, GS pixels; the alpha) */
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, s0 = 1e9f, s1 = -1e9f, t0 = 1e9f, t1 = -1e9f;
+                unsigned a0 = 255, a1 = 0;
+                for (uint32_t k = 0; k < o->count; k++) {
+                    const HV *v = &L->hv[o->first + k];
+                    float w = v->w != 0.0f ? v->w : 1.0f, x = v->x / w - o->xo, y = v->y / w - o->yo;
+                    float sv = o->stu ? v->s : v->s / (v->q != 0.0f ? v->q : 1.0f), tv = o->stu ? v->t : v->t / (v->q != 0.0f ? v->q : 1.0f);
+                    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                    if (sv < s0) s0 = sv; if (sv > s1) s1 = sv; if (tv < t0) t0 = tv; if (tv > t1) t1 = tv;
+                    if (v->a < a0) a0 = v->a; if (v->a > a1) a1 = v->a;
+                }
+                rt_log("area: list %u op %u: hv x %.1f-%.1f y %.1f-%.1f st %.3f-%.3f %.3f-%.3f alpha %u-%u mask %u%u%u%u fge %u linear %u",
+                       s_rframe, i, x0, x1, y0, y1, s0, s1, t0, t1, a0, a1, d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, d->linear);
+            }
             if (every > 0 && s_rframe % (unsigned)every == 0 && !o->hv &&
-                (!vhi || ((int)area_clock() >= vlo && (int)area_clock() <= vhi))) {
+                (!vhi || s_area_in)) {
                 static unsigned said = ~0u;
                 if (said != s_rframe) {
                     said = s_rframe;

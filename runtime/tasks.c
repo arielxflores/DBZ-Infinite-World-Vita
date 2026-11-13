@@ -26,6 +26,8 @@ extern volatile int g_dec_drop;           /* (hw.c) an undrawn step's transfers 
                                              the displayed buffer, and the clear of the other one in some scenes) */
 uint32_t g_cur_task;                      /* (tests) the task running */
 volatile uint32_t g_dec_drawn, g_dec_undrawn;
+volatile uint32_t g_md_dropped, g_md_drawn;   /* (the perf report) character select's steps dropped / drawn */
+static uint32_t s_md_scene_step;              /* the last step its "# MODEL #" task ran */
 static int s_dec_on = -1, s_dec_max = 5, s_step_draw = 1, s_dec_run, s_dec_async = 1, s_dec_waited;
 void gs_dec_frame_end(void);
 void gs_dec_hybrid(int on);
@@ -363,9 +365,36 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             g_dec_drop = active && !draw;
             s_dec_waited = !async;
             if (active) { if (draw) g_dec_drawn++; else g_dec_undrawn++; }
+            /* Character select (its "# MODEL #" task seen last step): a step that begins with the draw thread not done
+               with the last one's picture has its transfers dropped (ended at once, as an undrawn fight step's: hw.c,
+               their FINISH / SIGNAL still signalled). Its tasks all run (they mix the logic and the drawing), the
+               screen keeps the last picture. The game waits for a step's transfers to end before it writes the next
+               step's packets (one buffer, the same every step) and drops at most one step in two, so nothing it
+               writes is still being read. r150a / r151a: the draw thread 87% busy there, the game at 27-40 steps a
+               second (the wheels and the cursor at half speed); its pictures 1.8 MB of uploads each, repeats.
+               IW_MENU_DROP=0: not; IW_AB=mdrop: not every other period. */
+            {
+                static int md_on = -1, md_prev_drawn = 1;
+                static uint32_t md_mark;
+                if (md_on < 0) md_on = getenv("IW_MENU_DROP") ? atoi(getenv("IW_MENU_DROP")) : 1;   /* (2, tests: every other step) */
+                extern volatile uint32_t g_ab_mask2;
+                int scene = md_on && !active && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 128u);
+                if (scene) {
+                    uint32_t mk = gs_dq_mark();
+                    if (md_prev_drawn) md_mark = mk;   /* (the draw thread is done with the last step's once past here) */
+                    int drop = md_prev_drawn && (md_on == 2 || !gs_dq_reached(md_mark));
+                    g_dec_drop = drop;
+                    md_prev_drawn = !drop;
+                    if (drop) g_md_dropped++;
+                    else g_md_drawn++;
+                } else
+                    md_prev_drawn = 1;
+            }
         }
     }
     g_cur_task = target;
+    if (target == 0x2be530u)   /* (character select's "# MODEL #") */
+        s_md_scene_step = g_task_steps;
     /* The pause's picture: the step after Start (Battle_PauseLeave_ 0x209370 makes the task) the frame copy task
        (Gs_DrawFrameCopyQuadTimed_, priority 0, its countdown at +0x30 run out) draws the last picture, still in the
        draw buffer (070), into the buffer after it (0e0), which the pause menu then shows behind itself

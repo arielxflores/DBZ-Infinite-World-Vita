@@ -2019,6 +2019,15 @@ static struct { uint32_t left, nreg, flg, reg, total; uint64_t regs; } s_gscan; 
 static uint32_t s_draw_fbp = ~0u;                        /* where the game draws now (FRAME_1's FBP) */
 static void gif_scan(const uint8_t *p, uint32_t qwc) {
     for (uint32_t q = 0; q < qwc; q++, p += 16) {
+        if (s_gscan.left && s_gscan.flg != 0) {   /* (REGLIST / IMAGE data: no A+D in it, passed over at once: character
+                                                     select's pictures, 1.8 MB of them a picture, were walked a quadword
+                                                     at a time) */
+            uint32_t n = s_gscan.left < qwc - q ? s_gscan.left : qwc - q;
+            s_gscan.left -= n;
+            q += n - 1;
+            p += (n - 1) * 16;
+            continue;
+        }
         if (!s_gscan.left) {   /* a tag */
             uint64_t lo, hi;
             memcpy(&lo, p, 8);
