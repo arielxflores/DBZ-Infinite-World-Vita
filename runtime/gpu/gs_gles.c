@@ -1725,7 +1725,7 @@ static void draw_list(List *L) {
     }
 }
 
-/* The frame buffer on screen: 4:3 in the middle of the screen, upside down (GS row 0 is at the bottom of the
+/* The frame buffer on screen: across the screen (16:9, wide.c) or 4:3 in the middle of it, upside down (GS row 0 is at the bottom of the
    target). The picture of the last list that completed one is kept (s_shown) and shown again after lists that did
    not: the display is swapped after every list (vitaGL frees a frame's buffers at the swap). */
 static GLuint s_shown_tex, s_shown_fbo;
@@ -1749,6 +1749,7 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
 }
 
 volatile uint32_t g_present_frame;   /* the list frame of the picture being shown (plat_gl_present's screen log) */
+int iw_wide(void);   /* (wide.c) */
 static void present(List *L) {
     g_present_frame = L->frame;
     glDisable(GL_SCISSOR_TEST);
@@ -1784,7 +1785,12 @@ static void present(List *L) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (s_shown_ok) {
-        float dw = (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
+        /* 16:9 (wide.c): the whole width, but the full-screen movies (4:3 pictures) keep their shape */
+        static int movie_stretch = -1;
+        if (movie_stretch < 0)
+            movie_stretch = getenv("IW_MOVIE_STRETCH") ? atoi(getenv("IW_MOVIE_STRETCH")) : 0;
+        int full = iw_wide() && (movie_stretch || !movie_gl_fullscreen());
+        float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
         blit(s_shown_tex, -dw, dw, 1, -1, 0, 1, 0, (float)s_shown_h / 512.0f);
     }
     plat_gl_present(s_screen_w, s_screen_h);

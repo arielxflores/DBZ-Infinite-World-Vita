@@ -371,6 +371,11 @@ unsigned movie_gl_texture(void) { return s_open ? s_tex : 0; }
 #endif
 
 /* ------------------------------------------------------------------------------------------------ requests */
+static int s_full;   /* the movie playing fills the screen (not one of the menus' previews, AFS0_*) */
+int movie_gl_fullscreen(void) {
+    int st = g_movie.state;
+    return s_full && (st == MV_LOADING || st == MV_PLAYING);
+}
 void movie_render_end(unsigned list_frame) {
     if (g_movie.req_seq == s_taken)
         return;
@@ -389,6 +394,13 @@ void movie_render_end(unsigned list_frame) {
     player_close();
     g_movie.have_frame = 0;
     g_movie.time_ms = 0;
+    {
+        const char *base = path;
+        for (const char *q = path; *q; q++)
+            if (*q == '/' || *q == '\\' || *q == ':')
+                base = q + 1;
+        s_full = play && strncmp(base, "AFS0_", 5) != 0;
+    }
     if (play) {
         s_open_us = rt_now_us();
         g_movie.state = MV_LOADING;

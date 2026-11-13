@@ -38,6 +38,7 @@ static inline void movie_unlock(void) { __sync_lock_release(&g_movie.lock); }
 void movie_render_begin(void);
 void movie_render_end(unsigned list_frame);
 unsigned movie_gl_texture(void);  /* the GL texture with the current picture (0: none yet) */
+int movie_gl_fullscreen(void);    /* a full-screen movie (4:3) is playing (render thread) */
 
 /* game thread (gs_gles.c, recording draws): the GS address the movie's picture is drawn from while the player
    stands in (~0 none), and its size */

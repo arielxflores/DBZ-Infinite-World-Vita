@@ -29,6 +29,7 @@ uint8_t *gptr(uint32_t addr);                 /* host pointer for a guest addres
 const char *gstr(uint32_t addr);              /* guest C string (NULL if not readable) */
 uint32_t g_r32(uint32_t a);
 void g_w32(uint32_t a, uint32_t v);
+int iw_wide(void);   /* 16:9 (wide.c) */
 int rt_strncpy_from_guest(char *dst, uint32_t src, int n);
 
 /* calling guest code from the runtime: runs fn with the given arguments on CPU c, returns v0 */

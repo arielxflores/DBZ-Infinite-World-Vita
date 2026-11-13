@@ -329,9 +329,35 @@ void kernel_raise_dmac(int ch) {
     plat_mutex_unlock(K);
 }
 
+const char *guest_fn_name(uint32_t a);
+/* IW_WATCH=addr,addr,... (hex, up to 8): each word logged when it has changed since the last vertical blank, with
+   the function the game's running thread was last in (host builds record it) */
+static void watch_words(void) {
+    static int n = -1;
+    static uint32_t a[8], v[8];
+    if (n < 0) {
+        n = 0;
+        const char *e = getenv("IW_WATCH");
+        while (e && *e && n < 8) {
+            a[n++] = (uint32_t)strtoul(e, (char **)&e, 16) & ~3u;
+            while (*e == ',' || *e == ' ') e++;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t x = g_r32(a[i]);
+        if (x != v[i]) {
+            uint32_t fn = s_current ? s_threads[s_current].cpu.fn : 0;
+            rt_log("watch %08x: %08x -> %08x at frame %u (thread %d, in %08x %s)", a[i], v[i], x, g_frame_count,
+                   s_current, fn, fn ? guest_fn_name(fn) : "");
+            v[i] = x;
+        }
+    }
+}
+
 void kernel_vblank(int start) {
     if (start) {
         g_frame_count++;
+        watch_words();
         gs_vblank();
         if (s_vsync_flag_addr) {
             g_w32(s_vsync_flag_addr, 1);

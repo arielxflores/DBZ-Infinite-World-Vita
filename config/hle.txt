@@ -112,3 +112,5 @@
 00127eb0 hle_qcopy
 00127f20 hle_qcopy64
 00139150 hle_skin_tree asguest
+# widescreen: the screen projection built with the 16:9 factor (runtime/wide.c)
+0012a820 hle_screen_matrix asguest

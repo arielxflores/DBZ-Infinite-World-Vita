@@ -239,13 +239,13 @@ void plat_present_text(void) {
         psvDebugScreenPrintf("%.118s\n", s_lines[i]);
 }
 
-/* the game's picture (RGBA, w x h): scaled to the screen's height, 4:3, centred */
+/* the game's picture (RGBA, w x h): scaled to the screen's height, 4:3 centred (or across the screen: wide.c) */
 void *psvDebugScreenBase(void);
 void plat_present_picture(const uint32_t *rgba, int w, int h) {
     uint32_t *fb = psvDebugScreenBase();
     if (!fb || w <= 0 || h <= 0)
         return;
-    const int dh = 544, dw = 725, x0 = (960 - dw) / 2;
+    const int dh = 544, dw = iw_wide() ? 960 : 725, x0 = (960 - dw) / 2;
     for (int y = 0; y < dh; y++) {
         const uint32_t *src = rgba + (size_t)(y * h / dh) * w;
         uint32_t *dst = fb + (size_t)y * 960 + x0;
