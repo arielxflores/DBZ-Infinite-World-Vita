@@ -131,7 +131,7 @@ def main():
         t1 = when
         core = cpu & 3
         pid = KERNEL_PID if pid == 0xFFFFFFFF else pid
-        ip = (pc & ~1) - (4 if pc & 1 else 8)
+        ip = pc & ~1   # (the instruction the core was to run next: taking 4 or 8 off put a function's first samples in the one before)
         tname = cap['threads'].get(thid, (pid, ''))[1] or f'thread-{thid:x}'
         key = (core, tname)
         per_core[core] += 1

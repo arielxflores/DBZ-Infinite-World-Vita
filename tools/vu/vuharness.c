@@ -70,6 +70,24 @@ static void vs_summary(void) {
            sFacing[0][0], sFacing[0][1], sFacing[1][0], sFacing[1][1], sFacing[2][0], sFacing[2][1], sFacing[3][0], sFacing[3][1]);
 }   /* vs: facing-culled triangles' vertices [culled / drawn / behind the eye / zero area][program's adc] */
 int gs_dma_report_toggle(int toggle) { (void)toggle; return 0; }
+/* (the runtime's since: the VU worker off, no GPU arena, the skinning marks and the A/B switches absent) */
+volatile uint8_t g_draw_where;
+volatile uint32_t g_ab_mask;
+uint8_t *g_ram;
+uint16_t *g_skin_mark;
+volatile uint32_t g_skin_groups;
+int g_vu_wk_mode;
+volatile int g_vu_wk_active;
+int gpu_arena_direct(void) { return 0; }
+void *gpu_arena_take(uint32_t n, uint32_t *base, uint32_t *end) { (void)n; (void)base; (void)end; return NULL; }
+void gpu_hv_from_soa(void *dst, const uint8_t *data, uint32_t n, uint32_t soff) { (void)dst; (void)data; (void)n; (void)soff; }
+int gs_dq_report_toggle(void) { return 0; }
+int gs_gq_report_toggle(void) { return 0; }
+int vu_wk_active(void) { return 0; }
+void vu_wk_conflict(uint32_t lo, uint32_t len) { (void)lo; (void)len; }
+void vu_wk_drain(void) {}
+void vu_wk_publish(void) {}
+VuJob *vu_wk_slot(void) { return NULL; }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -281,7 +299,21 @@ int main(int argc, char **argv) {
                 uint32_t r2 = gVu1Native[k].hfn(out2);
                 memcpy(&s2, &gVu1, sizeof gVu1);
                 g_vu_soa = 1;
-                if (r1 != r2 || memcmp(out, out2, sizeof out) || memcmp(&s1, &s2, offsetof(VuState, micro))) {
+                /* (the vertices compared, not the whole block: the four at a time path fills the last group's
+                   lanes past the batch's end with whatever, the one at a time path leaves them) */
+                int vdiff = 0;
+                if (r1 && r1 == r2) {
+                    uint32_t nn;
+                    memcpy(&nn, &recs1.mem[(recs1.top & 0x3FF) * 16 + 4], 4);
+                    nn &= 0xFFFF;
+                    for (uint32_t v = 0; v < nn && !vdiff; v++) {
+                        uint32_t a[9], b[9];
+                        hv_vertex(out, hv_flags(r1), v, a);
+                        hv_vertex(out2, hv_flags(r2), v, b);
+                        vdiff = memcmp(a, b, sizeof a) != 0;
+                    }
+                }
+                if (r1 != r2 || vdiff || memcmp(&s1, &s2, offsetof(VuState, micro))) {
                     static int shown;
                     if (shown++ < 10) {
                         int at = 0;

@@ -1781,14 +1781,15 @@ int GsVu1_Report(char *buf, int n, double secs) {
     int dq_was = gs_dq_report_toggle();
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     /* IW_AB=name: that feature off every other period (gqpf: the GS queue's prefetch, vifpf: the VIF data's, tokens:
-       upload tokens, bake: sprites' boxes baked), for the comparison in one run */
+       upload tokens, bake: sprites' boxes baked, tail: a fast-path batch's last vertices (fewer than four) through the
+       four at a time loop), for the comparison in one run */
     extern volatile uint32_t g_ab_mask;
     static int ab_bit = -1;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
-        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake"};
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail"};
         ab_bit = 0;
-        for (int k = 0; e && k < 4; k++)
+        for (int k = 0; e && k < 5; k++)
             if (!strcmp(e, names[k])) ab_bit = 1 << k;
     }
     uint32_t ab_was = g_ab_mask;

@@ -15,6 +15,7 @@ Only batches whose XYZ register is FTOI4(position * (1 / position.w)) and whose 
 alone are made this way; the rest keep their native loop.
 """
 import os
+import re
 import vusoa
 
 class HfpUnsup(Exception):
@@ -452,7 +453,13 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             w('    (void)vb;')
         for l in gt.lines:
             w('    ' + l)
-        w('    if (!hv_tag_ok(%s, n, 0x%xu)) return 0;' % (tv, layout))
+        # (the tag a constant's quadword with its NLOOP set: read where it lies, on the integer side, inline; the
+        # call with the vector went through the stack, a NEON store read back by the integer side, each batch)
+        mt = re.match(r'^VSETU\(M(\d+), 0, (.*)\)$', tv)
+        if mt:
+            w('    if (!hv_tag_okm(VUMEM(%s), %s, n, 0x%xu)) return 0;' % (mt.group(1), mt.group(2), layout))
+        else:
+            w('    if (!hv_tag_ok(%s, n, 0x%xu)) return 0;' % (tv, layout))
     def loops(w):
         i = 0
         while i < len(bodies):
@@ -471,6 +478,21 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                     w('    for (; k + %d <= n - %d; k += %d) {' % (4 * P, back, 4 * P))
                     for l in soa[1]: w('        ' + l)
                     w('    }')
+                    # the last vertices, fewer than four, through the same body (VUSOA_TAIL=0: one at a time, below):
+                    # the lanes past them read what lies beyond (within memory: ext) and are stored only into the
+                    # vertex block's last group, which has room for them; the one at a time path was most of a
+                    # batch's time (a lane at a time moved between the NEON and the integer side)
+                    if soal and P == 1 and os.environ.get('VUSOA_TAIL', '1') != '0' and \
+                            not any(x in l for l in soa[1] for x in ('soa_stu(', 'soa_stf(', 'STQ(', 'memcpy(', 'soa_st4(', 'hv_put4(')):
+                        ext = 4 * max(vn.IS, vn.OS)
+                        w('    if (g_vu_soa && !(g_ab_mask & 16u) && top + span + %du <= 1024u && k < n - %d) {' % (ext, back))
+                        w('        const uint32_t rem_ = n - %d - k;' % back)
+                        for l in soa[1]:
+                            if l.startswith('soa_st4s(') and l.endswith(');'):
+                                l = 'soa_st4s_n(' + l[len('soa_st4s('):-2] + ', rem_);'
+                            w('        ' + l)
+                        w('        k = n - %d;' % back)
+                        w('    }')
                     w('    }')
                 w('    for (; k + %d <= n - %d; k += %d) {' % (P, back, P))
                 for b_ in body:
@@ -561,6 +583,28 @@ PRELUDE = r"""
 /* ---- the homogeneous fast path (tools/vu/vuhfp.py): one vertex as the GS thread takes it (36 bytes: x y z w
    before the division, s t q, r g b a, fog) ---- */
 int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout);   /* gs_vu1.c */
+/* the same for a tag that is quadword q with its first word (NLOOP and the rest) lane0: gs_vu1.c's checks */
+static inline int hv_tag_okm(const uint8_t *q, uint32_t lane0, uint32_t n, uint32_t layout) {
+    uint32_t w1, w2, w3;
+    memcpy(&w1, q + 4, 4);
+    memcpy(&w2, q + 8, 4);
+    memcpy(&w3, q + 12, 4);
+    uint64_t lo = (uint64_t)lane0 | (uint64_t)w1 << 32, hi = (uint64_t)w2 | (uint64_t)w3 << 32;
+    if ((lo & 0x7FFF) != n || !((lo >> 46) & 1) || ((lo >> 58) & 3) != 0)
+        return 0;
+    uint32_t prim = (uint32_t)(lo >> 47) & 0x7FF, type = prim & 7;
+    if (type < 3 || type > 5 || !((prim >> 3) & 1))
+        return 0;
+    uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+    if (nreg != (layout & 15))
+        return 0;
+    for (uint32_t i = 0; i < nreg; i++) {
+        uint32_t r = (uint32_t)(hi >> (4 * i)) & 15, want = (layout >> (4 + 4 * i)) & 15;
+        if (r != want && !(want == 4 && r == 5))
+            return 0;
+    }
+    return 1;
+}
 /* x y z of the XYZ register (some of them divided by w already), and w: what the GPU divides by w again */
 static inline v4sf hv_scaled(v4sf x, v4sf p) {
     v4sf w = BC(p, 3);
@@ -617,11 +661,25 @@ static inline void hv_puts(uint8_t *out, uint32_t slot, v4sf pos, v4sf st, v4sf 
     uint8_t *b = out + 144u * (slot >> 2) + 4u * (slot & 3u);
     uint32_t f = ((fogw >> 4) & 0xFFu) | ((fogw >> 15) & 1u) << 8;
     st = SEL(((v4su)(st == SPL(0.0f)) & ((v4su){0u, 0u, ~0u, 0u})), SPL(1.0f), st);
+#if defined(__ARM_NEON)
+    /* (lane stores from the NEON registers, the colour narrowed there: each lane moved to the integer side first
+       waits for the NEON pipeline, and the vertices after a batch's last group of four made eleven such moves each) */
+    uint32x4_t c = vandq_u32(vreinterpretq_u32_f32((float32x4_t)rgba), vdupq_n_u32(0xFFu));
+    uint16x4_t c16 = vmovn_u32(c);
+    uint8x8_t c8 = vmovn_u16(vcombine_u16(c16, c16));
+    uint8_t *p = b;
+    __asm__ volatile("vst1.32 {%e1[0]}, [%0], %4\n\tvst1.32 {%e1[1]}, [%0], %4\n\tvst1.32 {%f1[0]}, [%0], %4\n\t"
+                     "vst1.32 {%f1[1]}, [%0], %4\n\tvst1.32 {%e2[0]}, [%0], %4\n\tvst1.32 {%e2[1]}, [%0], %4\n\t"
+                     "vst1.32 {%f2[0]}, [%0], %4\n\tvst1.32 {%P3[0]}, [%0]"
+                     : "+r"(p) : "w"(pos), "w"(st), "w"(c8), "r"(16) : "memory");
+#else
     v4su c = (v4su)rgba & 0xFFu;
     uint32_t col = c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24;
     memcpy(b, &pos[0], 4); memcpy(b + 16, &pos[1], 4); memcpy(b + 32, &pos[2], 4); memcpy(b + 48, &pos[3], 4);
     memcpy(b + 64, &st[0], 4); memcpy(b + 80, &st[1], 4); memcpy(b + 96, &st[2], 4);
-    memcpy(b + 112, &col, 4); memcpy(b + 128, &f, 4);
+    memcpy(b + 112, &col, 4);
+#endif
+    memcpy(b + 128, &f, 4);
 }
 static inline void hv_put(uint8_t *o, v4sf pos, v4sf st, v4sf rgba, uint32_t fogw) {
     uint32_t f = ((fogw >> 4) & 0xFFu) | ((fogw >> 15) & 1u) << 8;   /* fog; the ADC bit (no triangle drawn by this

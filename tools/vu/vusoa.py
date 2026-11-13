@@ -595,7 +595,8 @@ class Soa:
 PRELUDE = r"""
 /* ---- four vertices at once (tools/vu/vusoa.py): field c of four vertices in one vector ---- */
 #define SPLU(x) ((v4su){(x), (x), (x), (x)})
-extern int g_vu_soa;   /* the four-period loops on (1) or off (0): gs_vu1.c (IW_VU_SOA) */
+extern int g_vu_soa;
+extern volatile uint32_t g_ab_mask;   /* (IW_AB=tail, bit 16: the last vertices one at a time) */   /* the four-period loops on (1) or off (0): gs_vu1.c (IW_VU_SOA) */
 #if defined(__ARM_NEON)
 /* four quadwords to four fields and back: a 4 x 4 transpose (two VTRNs, two VSWPs) */
 #define SOA_T4(a, b, c, d) __asm__("vtrn.32 %q0, %q1\n\tvtrn.32 %q2, %q3\n\tvswp %f0, %e2\n\tvswp %f1, %e3" : "+w"(a), "+w"(b), "+w"(c), "+w"(d))
@@ -622,6 +623,14 @@ static inline __attribute__((always_inline)) void soa_st4s(uint8_t *p, int strid
     __asm__ volatile("vst1.32 {%q1}, [%0], %5\n\tvst1.32 {%q2}, [%0], %5\n\tvst1.32 {%q3}, [%0], %5\n\tvst1.32 {%q4}, [%0]"
                      : "+r"(p) : "w"(x), "w"(y), "w"(z), "w"(w), "r"(stride) : "memory");
 }
+/* the same with only the first n (1-3) of the four stored: a batch's last vertices, fewer than four, through the
+   four at a time loop (the lanes past them computed from whatever lies there, and not stored) */
+static inline __attribute__((always_inline)) void soa_st4s_n(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w, uint32_t n) {
+    SOA_T4(x, y, z, w);
+    STQ(p, x);
+    if (n > 1) STQ(p + stride, y);
+    if (n > 2) STQ(p + 2 * stride, z);
+}
 #else
 static inline __attribute__((always_inline)) void soa_ld4(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
     v4sf a = LDQ(p0), b = LDQ(p1), c = LDQ(p2), d = LDQ(p3);
@@ -645,6 +654,13 @@ static inline __attribute__((always_inline)) void soa_ld4s(const uint8_t *p, int
 }
 static inline __attribute__((always_inline)) void soa_st4s(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w) {
     soa_st4(p, p + stride, p + 2 * stride, p + 3 * stride, x, y, z, w);
+}
+static inline __attribute__((always_inline)) void soa_st4s_n(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w, uint32_t n) {
+    v4sf t0 = __builtin_shuffle(x, y, (v4si){0, 4, 1, 5}), t1 = __builtin_shuffle(x, y, (v4si){2, 6, 3, 7});
+    v4sf t2 = __builtin_shuffle(z, w, (v4si){0, 4, 1, 5}), t3 = __builtin_shuffle(z, w, (v4si){2, 6, 3, 7});
+    STQ(p, __builtin_shuffle(t0, t2, (v4si){0, 1, 4, 5}));
+    if (n > 1) STQ(p + stride, __builtin_shuffle(t0, t2, (v4si){2, 3, 6, 7}));
+    if (n > 2) STQ(p + 2 * stride, __builtin_shuffle(t1, t3, (v4si){0, 1, 4, 5}));
 }
 #endif
 static inline v4su soa_ldu(const uint32_t *p) { v4su v; memcpy(&v, p, 16); return v; }
