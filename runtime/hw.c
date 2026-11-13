@@ -112,7 +112,18 @@ static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
 
 static int s_dma_depth;
 
+static void dma_kick_body(int ch);
+volatile uint64_t g_dma_kick_us[10];   /* (the perf report: the game's thread's time in its DMA kicks, by channel) */
+volatile uint32_t g_dma_kicks[10];
 void dma_kick(int ch) {
+    uint64_t t0 = rt_now_us();
+    dma_kick_body(ch);
+    if (ch >= 0 && ch < 10) {
+        g_dma_kick_us[ch] += rt_now_us() - t0;
+        g_dma_kicks[ch]++;
+    }
+}
+static void dma_kick_body(int ch) {
     uint32_t base = s_dma_base[ch];
     uint32_t chcr = REG(base + D_CHCR);
     uint32_t mode = (chcr >> 2) & 3;

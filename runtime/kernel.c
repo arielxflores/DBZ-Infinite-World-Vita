@@ -336,6 +336,12 @@ void kernel_raise_intc(int line) {
 
 void kernel_raise_dmac(int ch) {
     plat_mutex_lock(K);
+    if (!s_current && s_idle_t0 && s_idle_pipe && !gs_pipe_busy()) {
+        /* (the EE idle, its last transfer with the draw thread done now: only that part was a wait for drawing;
+           the rest of its idle time, a sleep till the vertical blank, is its own pace) */
+        g_ee_wait_pipe_us += rt_now_us() - s_idle_t0;
+        s_idle_pipe = 0;
+    }
     s_dmac_bits |= 1u << ch;
     iw_pending = 1;
     if (!s_current)
@@ -554,6 +560,30 @@ static void perf_sample(void) {
         }
     }
 #endif
+    {   /* the game's thread: its DMA kicks (time, count by channel) and system calls (the most frequent) */
+        extern volatile uint64_t g_dma_kick_us[10];
+        extern volatile uint32_t g_dma_kicks[10], g_syscalls[128];
+        static uint64_t ku0[10];
+        static uint32_t kn0[10], sc0[128];
+        char b[400];
+        int o = 0;
+        for (int ch = 0; ch < 10; ch++)
+            if (g_dma_kicks[ch] - kn0[ch])
+                o += snprintf(b + o, sizeof b - o, " ch%d %.0f/s %.1f ms/s", ch, (g_dma_kicks[ch] - kn0[ch]) / s,
+                              (g_dma_kick_us[ch] - ku0[ch]) / 1000.0 / s);
+        o += snprintf(b + o, sizeof b - o, " | system calls:");
+        uint32_t d[128];
+        for (int i = 0; i < 128; i++) { d[i] = g_syscalls[i] - sc0[i]; sc0[i] = g_syscalls[i]; }
+        for (int k = 0; k < 6; k++) {
+            int best = -1;
+            for (int i = 0; i < 128; i++) if (d[i] && (best < 0 || d[i] > d[best])) best = i;
+            if (best < 0) break;
+            o += snprintf(b + o, sizeof b - o, " %02x %.0f/s", best, d[best] / s);
+            d[best] = 0;
+        }
+        rt_log("ee: DMA kicks%s", b);
+        for (int ch = 0; ch < 10; ch++) { ku0[ch] = g_dma_kick_us[ch]; kn0[ch] = g_dma_kicks[ch]; }
+    }
     {   /* the FRAME register (where the GS draws): set through PATH2/PATH3 packets (the draw thread sees those) */
         extern volatile uint32_t g_frame_sets_p23, g_frame_sets_all, g_pic_drawn, g_pic_skipped;
         extern volatile uint64_t g_ee_wait_pipe_us;
@@ -826,10 +856,12 @@ static void osd_config(uint32_t addr) {
     g_w32(addr, v);
 }
 
+volatile uint32_t g_syscalls[128];   /* (the perf report: the game's system calls by number) */
 void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
     (void)m;
     int32_t n = (int32_t)c->r[3].w[0];
     int num = n < 0 ? -n : n;
+    g_syscalls[num & 127]++;
     uint32_t ret = 0;
     plat_mutex_lock(K);
     switch (num) {
