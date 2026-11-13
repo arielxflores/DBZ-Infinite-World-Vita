@@ -267,6 +267,7 @@ class Emitter:
         self.prog = prog
         self.funcs = funcs                # start -> Func
         self.hle = hle                    # addr -> runtime function name
+        self.hle_abi = {a: n for a, n in hle.items() if a not in HLE_ASGUEST}   # (those the analyses treat as library calls)
         self.entries = entries            # set of all callable addresses (function starts + entries)
         self.missing = collections.Counter()
         self.jtables = 0
@@ -371,7 +372,7 @@ class Emitter:
                 t = i.target if i.kind == 'call' else (i.branch_target if i.kind == 'branch' else None)
                 cr = self.call_regs(t) if t is not None else None
                 sx2 = sx2 - (noncs if cr is None else cr[1])
-                if t is not None and t not in self.hle:
+                if t is not None and t not in self.hle_abi:
                     sx2 = sx2 - self.sout.get(t, frozenset())
                     sx2 = sx2 | (ret_sx.get(t, frozenset()) & {2, 3})
             outs[a] = sx2
@@ -405,9 +406,9 @@ class Emitter:
                 else:
                     ret = set()
             elif k == 'jump' and not (start <= i.target < end):
-                ret &= ret_sx.get(i.target, frozenset()) if i.target not in self.hle else set()
+                ret &= ret_sx.get(i.target, frozenset()) if i.target not in self.hle_abi else set()
             elif k == 'branch' and not (start <= i.branch_target < end) and not i.link:
-                ret &= ret_sx.get(i.branch_target, frozenset()) if i.branch_target not in self.hle else set()
+                ret &= ret_sx.get(i.branch_target, frozenset()) if i.branch_target not in self.hle_abi else set()
             elif k == 'cop0' and i.op == 'eret':
                 ret = set()
         if nodes:
@@ -1251,7 +1252,7 @@ class Emitter:
             for a, (lin, calls, saved, writes) in local.items():
                 ni, no = sin[a], sout[a]
                 for t, d in calls:
-                    if t in self.hle or t not in sin:
+                    if t in self.hle_abi or t not in sin:
                         continue
                     add = sin[t] - d
                     if not add <= ni:
@@ -1328,7 +1329,7 @@ class Emitter:
                     if a in unknown_jr or a not in jtab or any(not (start <= x < end) for x in jtab[a]):
                         unknown = True
                 if t is not None:
-                    if t in self.hle or t not in self.funcs:
+                    if t in self.hle_abi or t not in self.funcs:
                         unknown = True
                     else:
                         calls.append((t, frozenset(dd)))
@@ -1366,7 +1367,7 @@ class Emitter:
     def call_regs(self, t):
         """(caller-saved registers a call to t must store when dirty, those it reads back) or None: all"""
         rw = getattr(self, 'rw', None)
-        if rw is None or t in self.hle or t not in self.entries or t not in rw:
+        if rw is None or t in self.hle_abi or t not in self.entries or t not in rw:
             return None
         return self.rin[t] | rw[t], rw[t]
 
@@ -1499,13 +1500,13 @@ class Emitter:
             """what to store before calling guest function t"""
             cr = self.call_regs(t)
             st = {x for x in regs if x not in CS and (cr is None or not (0 < x < 32) or x in cr[0])}
-            if t not in self.hle and t in self.entries:
+            if t not in self.hle_abi and t in self.entries:
                 st |= set(self.sin.get(t, ())) & gset
             return st
 
         def call_reload(t):
             cr = self.call_regs(t)
-            return reload(self.sout.get(t, frozenset()) if t not in self.hle else frozenset(), None if cr is None else cr[1])
+            return reload(self.sout.get(t, frozenset()) if t not in self.hle_abi else frozenset(), None if cr is None else cr[1])
 
         def call_target(t):
             """C expression calling guest address t"""
@@ -1842,6 +1843,9 @@ def load_functions(path):
     return fns
 
 
+HLE_ASGUEST = set()   # runtime functions standing in for guest code register for register ("asguest" in hle.txt):
+                      # calls to them store and reload what calls to the guest function would
+
 def load_hle(path):
     hle = {}
     if path and os.path.exists(path):
@@ -1849,8 +1853,11 @@ def load_hle(path):
             line = line.split('#')[0].strip()
             if not line:
                 continue
-            a, n = line.split()
+            parts = line.split()
+            a, n = parts[0], parts[1]
             hle[int(a, 16)] = n
+            if 'asguest' in parts[2:]:
+                HLE_ASGUEST.add(int(a, 16))
     return hle
 
 

@@ -111,3 +111,4 @@
 # the game's quadword copy loops (runtime/hle_libc.c)
 00127eb0 hle_qcopy
 00127f20 hle_qcopy64
+00139150 hle_skin_tree asguest
