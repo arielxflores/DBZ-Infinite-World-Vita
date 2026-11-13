@@ -353,6 +353,7 @@ static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t 
 /* the texture slot for TEX0 (decoded now if new or changed); records the upload. The game uploads many textures
    again in every frame, often several into the same place in turn: when GS memory changed under a texture, its
    content hash finds a slot already decoded from the same bytes before anything is decoded again. */
+static unsigned s_slot_seq;   /* (slots given out or freed so far: state_for_cached's memo of a state's slot) */
 static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
@@ -430,6 +431,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     s->key_tex0 = key;
     s->key_texa = ktexa;
     s->chash = ch;
+    s_slot_seq++;
     s->w = tw;
     s->h = th;
     s->last_frame = s_frame;
@@ -500,6 +502,7 @@ static void tex_budget(void) {
         Slot *sl = &s_slots[oldest];
         s_tex_bytes -= (uint64_t)sl->w * sl->h * 4;
         sl->used = 0;
+        s_slot_seq++;
         GROW(L->op, L->nop, L->cap_op, Op);
         Op *o = &L->op[L->nop++];
         memset(o, 0, sizeof *o);
@@ -698,7 +701,7 @@ static void state_for(int ctx, DState *d) {
    their generation. */
 typedef struct SKey { uint64_t prim, frame, zbuf, test, alpha, tex0, tex1, clamp, sc, texa, fogcol; uint32_t ctx, tgen, mtbp, mw, mh, pad; } SKey;
 static struct { SKey k; DState d; int valid; } s_scache[256];
-unsigned g_gs_state_hits;
+unsigned g_gs_state_hits, g_gs_state_mru, g_gs_slot_memo;
 static void state_for_cached(int ctx, DState *d) {
     SKey k;
     memset(&k, 0, sizeof k);
@@ -706,27 +709,90 @@ static void state_for_cached(int ctx, DState *d) {
     k.tex0 = gGs.tex0[ctx]; k.tex1 = gGs.tex1[ctx]; k.clamp = gGs.clamp[ctx]; k.sc = gGs.scissor[ctx];
     k.texa = gGs.texa; k.fogcol = gGs.fogcol; k.ctx = (uint32_t)ctx; k.tgen = s_tgt_gen;
     k.mtbp = (uint32_t)g_movie_tbp; k.mw = (uint32_t)g_movie_w; k.mh = (uint32_t)g_movie_h;
+    static int off = -1;
+    if (off < 0) off = getenv("IW_NO_SCACHE") != NULL;
+    if (off) {
+        state_for(ctx, d);
+        return;
+    }
+    /* (the last few states first, most recent first: the programs go A B A B, an object and its outline, ~2500 changes
+       a picture; the 45 KB table's lines were mostly out of the first-level cache by the time a state came back) */
+    /* (and each one's texture slot, with the uploads and the slots given out as they were then: while neither has
+       changed since, texture_slot would find the same one) */
+    static struct { SKey k; DState d; int slot; unsigned useq, sseq; } mru[4];
+    static int mru_n;
+    int j;
+    for (j = 0; j < mru_n; j++)
+        if (memcmp(&mru[j].k, &k, sizeof k) == 0)
+            break;
+    if (j < mru_n) {
+        if (j) {   /* (to the front) */
+            __typeof__(mru[0]) t = mru[j];
+            memmove(&mru[1], &mru[0], sizeof mru[0] * (size_t)j);
+            mru[0] = t;
+        }
+        *d = mru[0].d;
+        g_gs_state_mru++;
+        if (d->tex >= 0) {
+            if (mru[0].useq == gGsUploadSeq && mru[0].sseq == s_slot_seq && mru[0].slot >= 0) {
+                d->tex = mru[0].slot;
+                s_slots[d->tex].last_frame = s_frame;
+                gGpuTexHits++;
+                g_gs_slot_memo++;
+#ifndef PLATFORM_VITA
+                static int chk = -1;
+                if (chk < 0) chk = getenv("IW_SLOT_MEMO_CHECK") != NULL;
+                if (chk) {   /* (PC: looked up as well, and compared) */
+                    static unsigned n_, bad;
+                    int t = texture_slot(k.tex0, k.texa);
+                    n_++;
+                    if (t != d->tex && bad++ < 10)
+                        rt_log("slot memo check: %d remembered, %d looked up (tex0 %016llx)", d->tex, t, (unsigned long long)k.tex0);
+                    if (n_ % 200000 == 0)
+                        rt_log("slot memo check: %u, %u wrong", n_, bad);
+                }
+#endif
+            } else {
+                g_gs_where = GSW_TEX;
+                d->tex = texture_slot(k.tex0, k.texa);
+                g_gs_where = GSW_STATE;
+                mru[0].slot = d->tex;
+                mru[0].useq = gGsUploadSeq;
+                mru[0].sseq = s_slot_seq;
+            }
+        }
+        g_gs_state_hits++;
+        return;
+    }
     uint64_t h = k.prim * 0x9E3779B97F4A7C15ull;
     const uint64_t *w = (const uint64_t *)&k;
     for (unsigned i = 1; i < sizeof k / 8; i++)
         h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
     unsigned idx = (unsigned)(h >> 56);
-    static int off = -1;
-    if (off < 0) off = getenv("IW_NO_SCACHE") != NULL;
-    if (!off && s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0) {
+    int hit = s_scache[idx].valid && memcmp(&s_scache[idx].k, &k, sizeof k) == 0;
+    if (!hit) {
+        state_for(ctx, d);   /* (its texture slot looked up in there) */
+        s_scache[idx].k = k;
+        s_scache[idx].d = *d;
+        s_scache[idx].valid = 1;
+    } else {
         *d = s_scache[idx].d;
-        if (d->tex >= 0) {
+        if (d->tex >= 0) {   /* (the texture slot looked up again, its pages may have changed) */
             g_gs_where = GSW_TEX;
             d->tex = texture_slot(k.tex0, k.texa);
             g_gs_where = GSW_STATE;
         }
-        g_gs_state_hits++;
-        return;
     }
-    state_for(ctx, d);
-    s_scache[idx].k = k;
-    s_scache[idx].d = *d;
-    s_scache[idx].valid = 1;
+    memmove(&mru[1], &mru[0], sizeof mru[0] * 3);
+    mru[0].k = k;
+    mru[0].d = *d;
+    mru[0].slot = d->tex >= 0 ? d->tex : -1;
+    mru[0].useq = gGsUploadSeq;
+    mru[0].sseq = s_slot_seq;
+    if (mru_n < 4) mru_n++;
+    if (!hit)
+        return;
+    g_gs_state_hits++;
 }
 
 static void put(List *L, const GsVertex *g, const GsVertex *col, float tw, float th, int fst, float zscale, int ti, float x, float y) {

@@ -226,6 +226,7 @@ void Gs_StateBack(void) {
        is how the frame buffers are told from texture memory (the rectangle case of the drawing code: with every
        page moved, a full-screen pass went into GS memory instead of the picture, which came back darker). */
     sMoved += 0x01000000u;
+    gGsUploadSeq++;   /* (the pages changed: gs_gles.c's memo of a state's texture slot) */
     for (i = 0; i < 512; i++) {
         gGsPageGen[i] = sKept.gen[i] != 0 ? sKept.gen[i] + sMoved : 0;
     }

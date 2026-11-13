@@ -42,6 +42,24 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
 
+## r108a (build 108): the profile, the pace, the fight's end
+
+- psp2prof over Wi-Fi caught the fight's last 8 s (prof 180 20: the fight runs ~148-188 s after the launch; use
+  prof 155 20 0xF for its middle and core 3, the GS thread). Draw thread (77% of core 1): unpack_body 13.9%, the
+  native loops ~20%, vif_body 6%, gs_stage_reserve 5.2% (half of it stalled on the GS queue's PLDW read-ahead: the
+  samples sit after the pldw), GsVu1_Call 4.3%, GsVu1_Program 3.3%, bytes_equal 2.4%, rec_match 2.4% (its loop
+  over gVu1Rec's 24-byte entries, cache misses), gs_stage_gif 2.5%, hash_blocks 2.1% (upload tokens), kick_body 2%.
+  Game thread (70% of core 2): gs_dq_shadow 4.9% (the mirror's copy), chain 3.6%, dma_kick 2.9 + dma_to 1.2 +
+  mix_tag 1.0 + mix_open 1.0, then guest code spread thin (none above 1.8%). l2pf 13.7% of core 2.
+- Undrawn because the draw thread was busy ~150-176 a period against 2-40 behind the clock: the draw thread is the
+  limit (and the GS thread behind it: the draw thread waits for it 11-19%).
+- The pace (IW_AB=pace): uneven by 0.03-0.30 refreshes a picture against 0.84-0.96 without; v1's delay crept up to
+  123-154 ms (v2: follows the latest picture, at most IW_PACE_MAX_MS 120).
+- The fight's end: two periods at 40.7 and 28.7 steps/s (the logic slowed), the VU1 time per picture 73-96 ms
+  (natives 20-28 us a vertex: waits for the GS queue inside them), the game waiting for draw-queue room 595 ms/s,
+  and a 2 s stretch (prof 2-4 s) where no thread of the port ran at all. Build 110 traces it (IW_TRACE_AT 186,194,197:
+  Q/q queue waits, M/m the mirror, X/x the GS thread waiting for the render thread, Z resizes, p paced swaps).
+
 ## How a fight's picture goes (r73a's timeline, IW_TRACE_AT; tools/prof/timeline.py)
 
 - The game's main thread (0x1425f0) sleeps till each vertical blank (woken by CRI's vsync thread, 0x157fc8) and goes on
