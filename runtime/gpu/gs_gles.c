@@ -20,6 +20,29 @@
 #include "../gsref/hv_block.h"
 #include "../movie.h"
 
+/* The full-screen movies on the 16:9 screen (wide.c): their 4:3 pictures fill it with the middle of their height,
+   IW_MOVIE_CROP percent of it cut off (top and bottom halves; default 12.5) and the rest stretched to the width:
+   0 stretches the whole picture (a third wider), 25 cuts a quarter and stretches nothing. IW_MOVIE_43=1: shown 4:3
+   in the middle of the screen. (The cut is in the movie's own texture: the subtitles the game draws over it stay.) */
+int iw_wide(void);   /* (wide.c) */
+static int movie_43(void) {
+    static int v = -1;
+    if (v < 0)
+        v = getenv("IW_MOVIE_43") ? atoi(getenv("IW_MOVIE_43")) != 0 : 0;
+    return v;
+}
+static float movie_keep(void) {   /* the part of the movie's height shown (1: all) */
+    static float k = -1.0f;
+    if (k < 0.0f) {
+        const char *e = getenv("IW_MOVIE_CROP");
+        float c = e ? (float)atof(e) : getenv("IW_MOVIE_STRETCH") && atoi(getenv("IW_MOVIE_STRETCH")) ? 0.0f : 12.5f;
+        if (c < 0.0f) c = 0.0f;
+        if (c > 25.0f) c = 25.0f;
+        k = 1.0f - c / 100.0f;
+    }
+    return iw_wide() && !movie_43() && movie_gl_fullscreen() ? k : 1.0f;
+}
+
 #ifdef PLATFORM_VITA
 #include <vitaGL.h>
 #else
@@ -1647,6 +1670,17 @@ static void draw_list(List *L) {
                     want = 0;
                     su = d->tsu;
                     sv = d->tsv;
+                    float k = movie_keep();
+                    if (k < 1.0f) {
+                        /* the middle k of the picture's height across the game's whole sprite */
+#ifdef PLATFORM_VITA
+                        float vh = (float)g_movie_h / (float)movie_pot((uint32_t)g_movie_h);
+#else
+                        float vh = 1.0f;
+#endif
+                        sv *= k;
+                        ov = vh * (1.0f - k) * 0.5f;
+                    }
                 } else {
                     g_rt_tgtsamples++;
                     RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
@@ -1749,7 +1783,6 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
 }
 
 volatile uint32_t g_present_frame;   /* the list frame of the picture being shown (plat_gl_present's screen log) */
-int iw_wide(void);   /* (wide.c) */
 static void present(List *L) {
     g_present_frame = L->frame;
     glDisable(GL_SCISSOR_TEST);
@@ -1785,11 +1818,8 @@ static void present(List *L) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (s_shown_ok) {
-        /* 16:9 (wide.c): the whole width, but the full-screen movies (4:3 pictures) keep their shape */
-        static int movie_stretch = -1;
-        if (movie_stretch < 0)
-            movie_stretch = getenv("IW_MOVIE_STRETCH") ? atoi(getenv("IW_MOVIE_STRETCH")) : 0;
-        int full = iw_wide() && (movie_stretch || !movie_gl_fullscreen());
+        /* 16:9 (wide.c): the whole width (the full-screen movies too: movie_keep), or 4:3 in the middle */
+        int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
         blit(s_shown_tex, -dw, dw, 1, -1, 0, 1, 0, (float)s_shown_h / 512.0f);
     }

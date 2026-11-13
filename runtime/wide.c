@@ -10,7 +10,8 @@
  * 0.64). The 2D parts (menus, the fight's gauges, text) are drawn in screen pixels and stretch with the picture.
  *
  * Shown: gs_gles.c's present takes the whole screen width (iw_wide()); the full-screen movies (the opening, the
- * story scenes: 4:3 pictures) keep their shape in the middle unless IW_MOVIE_STRETCH=1.
+ * story scenes: 4:3 pictures) fill it too, a little of their height cut and the rest stretched a little
+ * (gs_gles.c's movie_keep: IW_MOVIE_CROP, IW_MOVIE_43).
  * IW_WIDE=0 (env.txt on the Vita): the game as it was, 4:3 in the middle of the screen.
  */
 #include <stdlib.h>

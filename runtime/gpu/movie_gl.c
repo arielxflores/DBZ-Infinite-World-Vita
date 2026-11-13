@@ -337,10 +337,21 @@ static int player_open(const char *path, int loop) {
         return -1;
     }
     if (!s_tex) {
+        /* IW_MOVIE_STILL=file: a picture of the movie's size (RGBA, rows top first) shown for every movie */
         uint32_t px[4] = {0xFF603010u, 0xFF402008u, 0xFF402008u, 0xFF603010u};
         glGenTextures(1, &s_tex);
         glBindTexture(GL_TEXTURE_2D, s_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        const char *still = getenv("IW_MOVIE_STILL");
+        size_t n = (size_t)g_movie_w * (size_t)g_movie_h * 4;
+        uint8_t *img = still ? malloc(n) : NULL;
+        FILE *f = img ? fopen(still, "rb") : NULL;
+        if (f && fread(img, 1, n, f) == n)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_movie_w, g_movie_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+        else
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (f)
+            fclose(f);
+        free(img);
     }
     rt_log("movie: (PC stand-in: %u ms, no picture or sound)", s_dur_ms);
     s_open = 1;
