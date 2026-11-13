@@ -70,7 +70,10 @@ typedef struct V {
     float x, y, z;
     float s, t, q;
     uint8_t r, g, b, a;
-    uint8_t f, pad[3];       /* fog coefficient */
+    uint8_t f, pad[3];       /* fog coefficient; pad[0] 255: the texture coordinates are kept inside box */
+    float box[4];            /* drawn bigger than the GS draws it (res_init): the s t a 2D primitive samples kept
+                                within its own texels' centres (s0 t0 s1 t1), so that the texels around it in the
+                                texture (another picture packed next to it) do not bleed in along its edges */
 } V;
 
 /* a vertex of the homogeneous fast path (tools/vu/vuhfp.py): the position before the division by w (the GPU
@@ -296,7 +299,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
             uint64_t hh = 1469598103934665603ull;
             for (uint32_t k = 0; k < tw * th; k++) hh = (hh ^ o->pixels[k]) * 1099511628211ull;
             char fn[512];
-            snprintf(fn, sizeof fn, "%s/%016llx_%ux%u.pam", dir, (unsigned long long)hh, tw, th);
+            snprintf(fn, sizeof fn, "%s/%016llx_%ux%u_slot%d.pam", dir, (unsigned long long)hh, tw, th, free_slot);
             FILE *f = fopen(fn, "rb");
             if (!f && (f = fopen(fn, "wb"))) {
                 fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", tw, th);
@@ -542,6 +545,7 @@ static void put(List *L, const GsVertex *g, const GsVertex *col, float tw, float
     v->b = col->b;
     v->a = col->a;
     v->f = g->f;
+    v->pad[0] = v->pad[1] = v->pad[2] = 0;
     (void)ti;
 }
 
@@ -606,7 +610,10 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     cur_cx = cx;
     cur_serial = gGsStateSerial;
     GLenum prim = type == 0 ? GL_POINTS : type == 1 ? GL_LINES : GL_TRIANGLES;
-    uint8_t indexed = want_indexed && d.iip;   /* gouraud triangles through indices */
+    if (s_rsx <= 0.0f)
+        res_init();
+    /* gouraud triangles through indices; not textured ones drawn bigger: each triangle keeps its own box */
+    uint8_t indexed = want_indexed && d.iip && !(d.tex != -1 && (s_rsx != 1.0f || s_rsy != 1.0f));
     Op *o = L->nop ? &L->op[L->nop - 1] : NULL;
     if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF) || o->indexed != indexed || o->hv) {
         GROW(L->op, L->nop, L->cap_op, Op);
@@ -651,6 +658,46 @@ static inline uint32_t vertex_index(List *L, DrawCtx *dc, const GsVertex *g) {
     return idx;
 }
 
+/* the box of n vertices just put (their s t when q is 1 everywhere: the 2D draws) */
+static void put_box(V *v, int n, const DrawCtx *dc) {
+    if (s_rsx == 1.0f && s_rsy == 1.0f)
+        return;
+    float s0 = v[0].s, s1 = v[0].s, t0 = v[0].t, t1 = v[0].t;
+    float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
+    for (int k = 0; k < n; k++) {
+        if (v[k].q != 1.0f)
+            return;
+        s0 = v[k].s < s0 ? v[k].s : s0; s1 = v[k].s > s1 ? v[k].s : s1;
+        t0 = v[k].t < t0 ? v[k].t : t0; t1 = v[k].t > t1 ? v[k].t : t1;
+        x0 = v[k].x < x0 ? v[k].x : x0; x1 = v[k].x > x1 ? v[k].x : x1;
+        y0 = v[k].y < y0 ? v[k].y : y0; y1 = v[k].y > y1 ? v[k].y : y1;
+    }
+    /* (the coordinates at the outermost pixels' centres at the PS2's resolution, half a pixel in from the edges:
+       what the GS samples there) */
+    if (x1 - x0 >= 1.0f) {
+        float d = 0.5f * (s1 - s0) / (x1 - x0);
+        s0 += d; s1 -= d;
+    }
+    if (y1 - y0 >= 1.0f) {
+        float d = 0.5f * (t1 - t0) / (y1 - y0);
+        t0 += d; t1 -= d;
+    }
+    /* the centres of the texels inside the primitive's coordinates, the outermost ones: no texel whose centre is
+       outside is ever read (the game's coordinates often reach a fraction of a texel past a picture's edge, into
+       the next one packed beside it: at the PS2's resolution a faint line, drawn sharp a bright one). (A render
+       target's texels are the scaled pixels.) */
+    int tgt = dc->ti <= -2 && dc->ti != TEX_MOVIE;
+    float tw = dc->tw * (tgt ? s_rsx : 1.0f), th = dc->th * (tgt ? s_rsy : 1.0f);
+    float b[4] = {(ceilf(s0 * tw - 0.5f) + 0.5f) / tw, (ceilf(t0 * th - 0.5f) + 0.5f) / th,
+                  (floorf(s1 * tw - 0.5f) + 0.5f) / tw, (floorf(t1 * th - 0.5f) + 0.5f) / th};
+    if (b[0] > b[2]) b[0] = b[2] = (s0 + s1) * 0.5f;
+    if (b[1] > b[3]) b[1] = b[3] = (t0 + t1) * 0.5f;
+    for (int k = 0; k < n; k++) {
+        memcpy(v[k].box, b, sizeof b);
+        v[k].pad[0] = 255;
+    }
+}
+
 void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
     if (!s_ready)
         return;
@@ -681,6 +728,8 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         } else {
             for (int k = 0; k < 3; k++)
                 put(L, &gv[k], flat ? &gv[2] : &gv[k], tw, th, fst, zscale, ti, gv[k].x, gv[k].y);
+            if (ti != -1)
+                put_box(&L->v[L->nv - 3], 3, &dc);
             o->count += 3;
         }
         break;
@@ -700,6 +749,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         put(L, &c1, &gv[1], tw, th, fst, zscale, ti, a.x, b.y);
         /* the texture coordinates of the other two corners: u of one, v of the other */
         V *q = &L->v[L->nv - 6];
+        q[0].pad[1] = 6;   /* (made from a sprite: IW_GPU_AREA's log) */
         q[1].s = q[2].s;
         q[1].t = q[0].t;
         q[5].s = q[0].s;
@@ -710,23 +760,11 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
             /* drawn bigger than the GS draws it: the edges on whole GS pixels, the pixels it covers at the PS2's
                resolution (sprites side by side, a picture in tiles, meet without a gap or an overlap between them at
                any scale), the texture coordinates moved with them */
-            /* and the texture's edge texels sampled at their centres by the edge pixels: drawn bigger, the outermost
-               pixels' samples would reach past them, into the next texel or (wrapping) the texture's other side,
-               a line along a tile's edge */
             float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
             if (x1 != x0) {
                 float nx0 = ceilf(x0 - 0.5f), nx1 = ceilf(x1 - 0.5f);
                 float s0 = q[0].s, s1 = q[2].s, k = (s1 - s0) / (x1 - x0);
                 float ns0 = s0 + k * (nx0 - x0), ns1 = s0 + k * (nx1 - x0);
-                if (nx1 != nx0 && q[0].q == 1.0f) {
-                    float tex = (ns1 - ns0) * tw / q[0].q, px = (nx1 - nx0) * s_rsx;   /* texels and pixels across */
-                    float in = 0.5f - 0.5f * fabsf(tex) / fabsf(px);                /* texels to move each end in */
-                    if (in > 0.0f && fabsf(tex) > 2.0f * in) {
-                        float d = copysignf(in / tw, ns1 - ns0);
-                        ns0 += d;
-                        ns1 -= d;
-                    }
-                }
                 for (int j = 0; j < 6; j++) {
                     int at0 = q[j].x == x0;
                     q[j].x = at0 ? nx0 : nx1;
@@ -737,15 +775,6 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
                 float ny0 = ceilf(y0 - 0.5f), ny1 = ceilf(y1 - 0.5f);
                 float t0 = q[0].t, t1 = q[2].t, k = (t1 - t0) / (y1 - y0);
                 float nt0 = t0 + k * (ny0 - y0), nt1 = t0 + k * (ny1 - y0);
-                if (ny1 != ny0 && q[0].q == 1.0f) {
-                    float tex = (nt1 - nt0) * th, px = (ny1 - ny0) * s_rsy;
-                    float in = 0.5f - 0.5f * fabsf(tex) / fabsf(px);
-                    if (in > 0.0f && fabsf(tex) > 2.0f * in) {
-                        float d = copysignf(in / th, nt1 - nt0);
-                        nt0 += d;
-                        nt1 -= d;
-                    }
-                }
                 for (int j = 0; j < 6; j++) {
                     int at0 = q[j].y == y0;
                     q[j].y = at0 ? ny0 : ny1;
@@ -753,6 +782,8 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
                 }
             }
         }
+        if (ti != -1)
+            put_box(q, 6, &dc);   /* (its edge texels sampled at their centres: no line of the next one along an edge) */
         o->count += 6;
         break;
     }
@@ -1148,10 +1179,12 @@ static const char *k_vs =
     "attribute vec4 a_pos;\n"
     "attribute vec3 a_tc;\n"
     "attribute vec4 a_col;\n"
-    "attribute float a_fog;\n"
+    "attribute vec2 a_fog;\n"
+    "attribute vec4 a_box;\n"
     "varying vec3 v_tc;\n"
     "varying vec4 v_col;\n"
     "varying float v_fog;\n"
+    "varying vec4 v_box;\n"
     "uniform vec2 u_xy;\n"
     "uniform vec3 u_ofs;\n"
     "uniform float u_hv;\n"
@@ -1161,7 +1194,8 @@ static const char *k_vs =
     "  gl_PointSize = 1.0;\n"
     "  v_tc = u_hv > 1.5 ? a_tc : a_tc * w;\n"
     "  v_col = a_col;\n"
-    "  v_fog = a_fog;\n"
+    "  v_fog = a_fog.x;\n"
+    "  v_box = a_fog.y > 0.5 ? a_box : vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
     "}\n";
 
 /* colours in the GS's 0..255 range, 0x80 = 1.0. (On the Vita vitaGL turns this into Cg: avoid Cg's reserved words
@@ -1171,6 +1205,7 @@ static const char *k_fs =
     "varying vec3 v_tc;\n"
     "varying vec4 v_col;\n"
     "varying float v_fog;\n"
+    "varying vec4 v_box;\n"
     "uniform sampler2D u_tex;\n"
     "uniform float u_textured;\n"
     "uniform float u_tfx;\n"
@@ -1185,7 +1220,7 @@ static const char *k_fs =
     "  vec4 vc = v_col * 255.0;\n"
     "  vec4 c = vc;\n"
     "  if (u_textured > 0.5) {\n"
-    "    vec2 uv = v_tc.xy / v_tc.z;\n"
+    "    vec2 uv = clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw);\n"
     "    vec4 tx = texture2D(u_tex, vec2(uv.x * u_tscale.x, uv.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
     "    if (u_tfx < 0.5) { c.rgb = tx.rgb * vc.rgb / 128.0; c.a = u_tcc > 0.5 ? tx.a * vc.a / 128.0 : vc.a; }\n"
     "    else if (u_tfx < 1.5) { c.rgb = tx.rgb; c.a = u_tcc > 0.5 ? tx.a : vc.a; }\n"
@@ -1219,6 +1254,7 @@ static const char *k_fs_var =
     "varying vec3 v_tc;\n"
     "varying vec4 v_col;\n"
     "varying float v_fog;\n"
+    "varying vec4 v_box;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec3 u_tscale;\n"
     "uniform float u_atst;\n"
@@ -1229,7 +1265,7 @@ static const char *k_fs_var =
     "  vec4 vc = v_col * 255.0;\n"
     "  vec4 c = vc;\n"
     "#if TEX\n"
-    "  vec2 uv = v_tc.xy / v_tc.z;\n"
+    "  vec2 uv = clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw);\n"
     "  vec4 tx = texture2D(u_tex, vec2(uv.x * u_tscale.x, uv.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
     "#if TFX == 0\n"
     "  c.rgb = tx.rgb * vc.rgb / 128.0;\n"
@@ -1334,6 +1370,7 @@ static GLuint program(const char *vs, const char *fs, int blit) {
         glBindAttribLocation(p, 1, "a_tc");
         glBindAttribLocation(p, 2, "a_col");
         glBindAttribLocation(p, 3, "a_fog");
+        glBindAttribLocation(p, 4, "a_box");
     }
     s_init_stage = "linking a program";
     glLinkProgram(p);
@@ -1647,12 +1684,14 @@ static void vertex_format(int hv) {
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)16);
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(HV), (void *)28);
         glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(HV), (void *)32);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)0);   /* (not read: no box) */
     } else {
         glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)0);
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)12);
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)24);
-        glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)28);
+        glVertexAttribPointer(3, 2, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)28);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(V), (void *)32);
     }
 }
 
@@ -1674,6 +1713,7 @@ static void draw_list(List *L) {
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
+    glEnableVertexAttribArray(4);
     int cur_fmt = -1;   /* the vertex arrays set up for: 0 the general vertices, 1 the homogeneous ones */
 #define VERTEX_FORMAT(f) do { if (cur_fmt != (f)) { cur_fmt = (f); vertex_format(f); } } while (0)
     glActiveTexture(GL_TEXTURE0);
@@ -1732,6 +1772,19 @@ static void draw_list(List *L) {
             continue;
         }
         const DState *d = &L->st[o->state];
+#ifndef PLATFORM_VITA
+        {   /* IW_SKIP_TEX=a,b,... (PC, finding what draws something): draws from those texture slots not drawn */
+            static int skip[16], nskip = -1;
+            if (nskip < 0) {
+                nskip = 0;
+                const char *e = getenv("IW_SKIP_TEX");
+                while (e && *e && nskip < 16) { skip[nskip++] = (int)strtol(e, (char **)&e, 10); while (*e == ',') e++; }
+            }
+            int sk = 0;
+            for (int k = 0; k < nskip; k++) sk |= d->tex == skip[k];
+            if (sk) continue;
+        }
+#endif
         if (o->state != cur_state) {
             cur_state = o->state;
             RTgt *t = rtarget(d->fbp, d->fbw, 1);
@@ -1885,9 +1938,15 @@ static void draw_list(List *L) {
                     if (v->y > y1) y1 = v->y;
                 }
                 const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
-                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u tfx %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
-                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx,
+                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u tfx %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
+                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx,
                        v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a);
+                if (getenv("IW_GPU_AREA_V"))
+                    for (uint32_t k = 0; k < n && k < 24; k++) {
+                        const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+                        rt_log("  v%u: %.3f %.3f  st %.5f %.5f q %.3f box%s %.5f %.5f %.5f %.5f", k, v->x, v->y, v->s, v->t, v->q,
+                               v->pad[0] ? "" : "(off)", v->box[0], v->box[1], v->box[2], v->box[3]);
+                    }
             }
         }
         if (two_pass) {
@@ -1920,6 +1979,7 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
+    glDisableVertexAttribArray(4);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
     glEnableVertexAttribArray(0);
@@ -2197,6 +2257,16 @@ void GsGpu_FrameEnd(void) {
 
 unsigned GsGpu_Frame(void) { return s_frame; }
 /* lists waiting for the render thread or being drawn (the VU worker, on its core, then sleeps between batches) */
+/* the GPU's memory left (the perf report's render line): textures that no longer fit in the 128 MB of video memory
+   go to main memory, slower for the GPU to read */
+void GsGpu_MemInfo(char *buf, int n) {
+#ifdef PLATFORM_VITA
+    snprintf(buf, (size_t)n, "; GPU memory free: video %.1f MB, main %.1f MB, contiguous %.1f MB",
+             vglMemFree(VGL_MEM_VRAM) / 1048576.0, vglMemFree(VGL_MEM_RAM) / 1048576.0, vglMemFree(VGL_MEM_PHYCONT) / 1048576.0);
+#else
+    if (n > 0) buf[0] = 0;
+#endif
+}
 int GsGpu_RenderPending(void) { return __atomic_load_n(&s_qn, __ATOMIC_RELAXED) > 0; }
 int GsGpu_Ready(void) { return s_ready; }
 
