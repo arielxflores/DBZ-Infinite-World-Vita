@@ -13,3 +13,4 @@ void GsGpu_Native(int effect) { (void)effect; }
 void GsGpu_FrameEnd(void) {}
 void GsGpu_FbUpload(int second) { (void)second; }
 void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { (void)dbp; (void)dbw; (void)dpsm; (void)x; (void)y; (void)w; (void)h; }
+void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { (void)sbp; (void)sbw; (void)spsm; (void)x; (void)y; (void)w; (void)h; }

@@ -137,10 +137,40 @@ static int rect_gpu(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t
             return 0;
     return 1;
 }
+/* What a fast read back of GPU pages gives: zeros, or for a whole picture (32-bit, 256 x 224 or more: the stage intro's
+   cross fade reads the 070 buffer back every step, then writes it in again under the new shot's picture) the words
+   FB_MARKER, which the GPU back end knows when they come back (gs_gles.c GsGpu_Transfer: the picture as the GPU had it
+   when the read was set up, GsGpu_ReadBack's copy, put back in instead). IW_FB_FEEDBACK=0: zeros. */
+#define FB_MARKER 0x7a5b3c01u
+static void rb_fill(uint8_t *dst, uint32_t bytes, uint64_t bitbltbuf, uint64_t trxreg) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("IW_FB_FEEDBACK") && atoi(getenv("IW_FB_FEEDBACK")) == 0);
+    uint32_t psm = (uint32_t)(bitbltbuf >> 24) & 0x3F, w = (uint32_t)trxreg & 0xFFF, h = (uint32_t)(trxreg >> 32) & 0xFFF;
+    if (on && psm == 0 && w >= 256 && h >= 224 && !(bytes & 3)) {
+        uint32_t m = FB_MARKER;
+        for (uint32_t i = 0; i < bytes; i += 4)
+            memcpy(dst + i, &m, 4);
+    } else
+        memset(dst, 0, bytes);
+}
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF
     extern volatile uint32_t g_ab_mask, g_ab_mask2;
     extern int g_dec_active;
+#ifdef IW_PC_DEBUG
+    {   /* IW_RB_ALL=1 (PC): every read back, as it begins */
+        static int lg = -1;
+        if (lg < 0) lg = getenv("IW_RB_ALL") != NULL;
+        if (lg) {
+            extern volatile uint32_t g_task_steps;
+            extern uint32_t g_cur_task;
+            rt_log("readback: %u bytes, trx seq %u active %u bitbltbuf %llx trxpos %llx trxreg %llx | last seq %u bitbltbuf %llx trxreg %llx, step %u task %06x dec %d",
+                   bytes, g_rb_trx.seq, g_rb_trx.active, (unsigned long long)g_rb_trx.bitbltbuf, (unsigned long long)g_rb_trx.trxpos,
+                   (unsigned long long)g_rb_trx.trxreg, g_rb_last.seq, (unsigned long long)g_rb_last.bitbltbuf, (unsigned long long)g_rb_last.trxreg,
+                   g_task_steps, g_cur_task, g_dec_active);
+        }
+    }
+#endif
     if (g_rb_fast > 0 && g_dec_active && !g_rb_trx.seq && g_rb_last.seq && !(g_ab_mask & (1u << 25)) && !(g_ab_mask2 & 64u)) {
         /* the setting unknown (a VIF1 transfer longer than the scan's budget since: the stage intro's reads, r149a,
            10.8 a second waiting 25 ms each): the last read's again when that one was of GPU pages (the game reads
@@ -149,7 +179,7 @@ uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
         uint64_t b = t->bitbltbuf;
         if (rect_gpu((uint32_t)b & 0x3FFF, (uint32_t)(b >> 16) & 0x3F, (uint32_t)(b >> 24) & 0x3F, (uint32_t)(t->trxpos >> 16) & 0x7FF,
                      (uint32_t)(t->trxreg >> 32) & 0xFFF)) {
-            memset(dst, 0, bytes);
+            rb_fill(dst, bytes, t->bitbltbuf, t->trxreg);
             g_rb_fast_n++;
             g_rb_slow_why[3]++;
             return bytes;
@@ -172,7 +202,12 @@ uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
             else t->left = 0, t->active = 0;
         }
         if (fast) {
-            memset(dst, 0, bytes);
+            uint64_t b = t->bitbltbuf;
+            if (rect_gpu((uint32_t)b & 0x3FFF, (uint32_t)(b >> 16) & 0x3F, (uint32_t)(b >> 24) & 0x3F, (uint32_t)(t->trxpos >> 16) & 0x7FF,
+                         (uint32_t)(t->trxreg >> 32) & 0xFFF))
+                rb_fill(dst, bytes, t->bitbltbuf, t->trxreg);
+            else
+                memset(dst, 0, bytes);
             g_rb_fast_n++;
             return bytes;
         }

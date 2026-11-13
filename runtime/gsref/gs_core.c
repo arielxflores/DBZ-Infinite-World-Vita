@@ -399,6 +399,27 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
         for (uint32_t c = 0; c < 16; c++)
             clut[c] = Gs_Expand(vram_rw(cbp, 1, cpsm, c & 7, c >> 3, 0, 0), cpsm);
     }
+#ifdef IW_PC_DEBUG
+    {   /* IW_TEX_PROBE=tbp (hex, PC): the palette of each decode of that texture (its first 64) to
+           probe_<tbp>_<n>.clut (256 RGBA words, by index) */
+        static int probe[4] = {-2, -1, -1, -1}, n;
+        if (probe[0] == -2) {
+            const char *e = getenv("IW_TEX_PROBE");
+            probe[0] = -1;
+            for (int k = 0; e && *e && k < 4; k++) {
+                probe[k] = (int)strtoul(e, (char **)&e, 16);
+                while (*e == ',') e++;
+            }
+        }
+        if ((probe[0] == 0xFFFF || probe[0] == (int)tbp || probe[1] == (int)tbp || probe[2] == (int)tbp || probe[3] == (int)tbp) && bits <= 8 && n < 400) {
+            char fn[64];
+            snprintf(fn, sizeof fn, "probe_%04x_%04x_%03d.clut", tbp, cbp, n++);
+            FILE *f = fopen(fn, "wb");
+            if (f) { fwrite(clut, 4, bits == 8 ? 256 : 16, f); fclose(f); }
+            rt_log("tex probe: %04x psm %02x cbp %04x cpsm %x %ux%u -> %s", tbp, psm, cbp, cpsm, w, h, fn);
+        }
+    }
+#endif
     /* the common formats a row at a time with the transfer's tables (the same addresses as vram_rw) */
     const uint8_t *vram8 = (const uint8_t *)sVram;
     const uint16_t *vram16 = (const uint16_t *)sVram;
@@ -977,6 +998,10 @@ static void transfer_begin(void) {
         sRead.h = (gs.trxreg >> 32) & 0xFFF;
         sRead.pos = 0;
         if (sGpu) {
+            /* (the GPU's copy of the picture read, taken now, in draw order: gs.c answers the read with FB_MARKER words,
+               which the GPU back end puts this copy in for when they are written back) */
+            extern void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+            GsGpu_ReadBack(sRead.sbp, sRead.sbw, sRead.spsm, sRead.sx, sRead.sy, sRead.w, sRead.h);
             extern int rt_log_once(const char *key, const char *fmt, ...);
             rt_log_once("gsread", "GS: picture read back from GS memory (%ux%u at page %04x): the GPU's copy is not read",
                         sRead.w, sRead.h, sRead.sbp);
@@ -1203,6 +1228,12 @@ static void stage_hash_more(void) {
         hash_blocks(sHl, sStage + sHashPos, nb);
     }
     sHashPos += nb * 32;
+}
+static void stage_hash_reset_to(const uint8_t *p, uint32_t n) {   /* (the bytes changed in place: hashed again from the start) */
+    (void)p;
+    (void)n;
+    hash_init(sHl);
+    sHashPos = 0;
 }
 static uint64_t stage_hash_end(void) {
     stage_hash_more();
@@ -1798,6 +1829,28 @@ static void transfer_finish(void) {
         stage_release();
         return;
     }
+    {   /* (a picture read back from the GPU's frame, gs.c FB_MARKER, written where no target is: zeros, what such a
+           read gave before; the targets' copies take it in GsGpu_Transfer) */
+        uint32_t m;
+        if (sStageLen >= 1024 && !(sStageLen & 3) && (memcpy(&m, sStage, 4), m == 0x7a5b3c01u) &&
+            (memcpy(&m, sStage + sStageLen - 4, 4), m == 0x7a5b3c01u)) {
+            uint32_t k = 0;
+            for (; k < sStageLen; k += 4) { memcpy(&m, sStage + k, 4); if (m != 0x7a5b3c01u) break; }
+            if (k == sStageLen) {
+                if (sStageDirect || (!sStageInPool && sStage != sStageBuf)) {   /* (the GIF packet's own bytes: not ours) */
+                    if (sStageCap < sStageLen) {
+                        free(sStageBuf);
+                        sStageCap = sStageLen;
+                        sStageBuf = malloc(sStageCap);
+                    }
+                    sStage = sStageBuf;
+                    sStageDirect = 0;
+                }
+                memset(sStage, 0, sStageLen);
+                stage_hash_reset_to(sStage, sStageLen);
+            }
+        }
+    }
     uint64_t h = stage_hash_end();
     {   /* a picture of the game's changed (upload_replace.c: its message pictures without the PS2's name) */
         extern const uint8_t *upload_replacement(uint64_t hash, const uint8_t *src, uint32_t len, uint64_t *new_hash);
@@ -1822,7 +1875,9 @@ static void transfer_finish(void) {
            content, as <hash>_<psm>_<w>x<h>_<dbp>.bin (finding the game's message pictures: tex_replace.c) */
         static const char *dir = (const char *)-1;
         if (dir == (const char *)-1) dir = getenv("IW_UPLOAD_DUMP");
-        if (dir && (dpsm == 0x13 || dpsm == 0x14) && gs.tw * gs.th >= 4096) {
+        static int all = -1;   /* (IW_UPLOAD_DUMP_ALL=1: every format, palettes too) */
+        if (all < 0) all = getenv("IW_UPLOAD_DUMP_ALL") != NULL;
+        if (dir && (((dpsm == 0x13 || dpsm == 0x14) && gs.tw * gs.th >= 4096) || (all && sStageLen >= 64))) {
             char fn[512];
             snprintf(fn, sizeof fn, "%s/%016llx_%02x_%ux%u_%04x.bin", dir, (unsigned long long)bytes_hash(sStage, sStageLen), dpsm,
                      gs.tw, gs.th, dbp);

@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 167.
+Updated 2026-11-10, build 169.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,48 @@ Updated 2026-11-04, build 167.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 169 (2026-11-10): what the user saw playing 168p
+
+The user played 168p by hand: a flash of the loading picture before the first logo; the Options' controller picture
+a PS2 pad; the middle bottom of character select and the bottom of stage select (its clouds) flickering; in a fight
+on Plains glitches in the stage, very low pictures a second with hiccups as the stage came in, and dips in the
+fight. What 169 does about each (host checks only; the Vita was not free):
+
+- The boot's loading picture (the Korin tower, F_0027b450, drawn by "# FADE #"'s Transition_UpdateDispatch 0x27d360
+  while the boot's files load) not drawn until the logos' task (0x2c5450 / 0x2c50f0) has run once (tasks.c,
+  -Wl,--wrap=F_0027b450: its callers are in another file). Host: black until the copyright text, as the BT3 port.
+- The Options' controller picture (Controller, 232x160 8-bit, upload 1fd05d12856851aa) is a PS Vita drawn in the
+  game's own line-art style, in its palette's indices (tools/replace/vitapad.py -> upload_replace_pad.h, RLE, ~8 KB:
+  our drawing, nothing of the game's). The labels' lines point at the Vita's buttons. The Save / Load help lines
+  without "(PS2)" (tools/replace/help_ps2.py -> upload_replace_data2.h: only the cuts are kept).
+- The select screens' flicker: the cloud band (and character select's bottom strip) are sprites baked into boxes
+  (gs_gles.c sprite_bake_box); a sprite whose texture coordinates reach a texel past its box sampled the next
+  sprite's texels with bilinear filtering, now one picture, now another as the clouds scroll by a fraction of a
+  texel: the edges are now always clamped into the box. Host: the strips steady in a 20-picture sequence. Not seen on
+  the Vita yet (r169b).
+- The stage's intro: the cross fade between its shots ("BG CROSS FADE" 0x1ddea0) reads back the 512x448 frame (070)
+  every step and writes it back before blending the new shot over it: on the Vita the CPU copies were ~21 ms a list
+  (the hiccups) and the frame read back was not the GPU's (the cuts went to black first). Now the GPU does both:
+  GsGpu_ReadBack (gs_core.c transfer_begin, trxdir 1) queues OP_SNAPSHOT (the target copied into s_snap_tex), the
+  read back's words are FB_MARKER (gs.c rb_fill: 512x448-ish CT32 reads only), and an upload of nothing but the
+  marker into a target is the snapshot copied back (OP_COPY_TO_TARGET count 2, copy_quad). The cuts are dissolves
+  now, as on the PS2. Uniform-colour uploads into targets are glClear with a scissor (count 1, IW_COPY_FILL=0: not).
+  IW_FB_FEEDBACK=0: the readback zeroes as before. The render line: "copies (n of them fills)".
+- Glitches in the stage: vitaGL's glGenerateMipmap makes the levels with sceGxmTransferDownscale and no sync, so a
+  texture uploaded and drawn in the same list (many as a stage loads) could be read from levels still being written;
+  sceGxmTransferFinish before the next op that is not an upload (s_mip_wait: once for a run of uploads).
+- Shader compiles in the fight's first seconds: more variants compiled at start-up (prog_load's seen[]: 0x009,
+  0x010, 0x019, 0x0cb, 0x100, 0x249, 0x259, 0x289), and prog_load falls back to app0:shaders/<key>.bin (packed from
+  vita/shaders/*.bin by the Makefile; none there yet: copy ux0:data/iw/shaders from a Vita that has played a fight
+  into vita/shaders and rebuild, as MH3's offline shader bank).
+- The fight's own pictures a second (20-23 on the Vita, the draw thread 87-100% busy) are unchanged: r169c / r169d
+  (psp2prof on the draw / game thread) say where to go next.
+
+Builds: 169c (clang PGO ThinLTO, the profile retaken on 169's sources), 169p (169c with -DIW_PLAY, for playing by
+hand). Rounds for when the Vita is free (tools/vita/queue/r169*.req, iw-results/queue-ready): r169a Plains fight
+IW_GPU_PROF=120 (pictures a second, the intro's captures, the copies / fills line), r169b character select then stage
+select lingering (the flicker in the captures), r169c / r169d psp2prof 0x2 / 0x4.
 
 ## Play build 168p and the USB send (2026-11-05)
 

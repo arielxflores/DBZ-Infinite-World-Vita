@@ -124,7 +124,7 @@ typedef struct DState {
     uint16_t sx0, sx1, sy0, sy1;
 } DState;
 
-enum { OP_DRAW, OP_UPLOAD, OP_COPY_TO_TARGET, OP_FREE };
+enum { OP_DRAW, OP_UPLOAD, OP_COPY_TO_TARGET, OP_FREE, OP_SNAPSHOT };
 #define TEX_MOVIE (-100000)      /* the movie player's picture (movie.h) */
 
 typedef struct Op {
@@ -1288,17 +1288,17 @@ static void sprite_bake_box(V *q, const DrawCtx *dc) {
     float wx = (x1 - x0) - 2.0f * hx, wy = (y1 - y0) - 2.0f * hy;
     float ns0 = sa - (sb - sa) / wx * hx, ns1 = sb + (sb - sa) / wx * hx;
     float nt0 = ta - (tb - ta) / wy * hy, nt1 = tb + (tb - ta) / wy * hy;
-    {   /* minified (more than a texel a screen pixel): the edges themselves inside the box */
-        int tgt = dc->ti <= -2 && dc->ti != TEX_MOVIE;
-        float tw = dc->tw * (tgt ? s_rsx : 1.0f), th = dc->th * (tgt ? s_rsy : 1.0f);
-        if (fabsf(ks) * tw > s_rsx) {
-            ns0 = ns0 < b[0] ? b[0] : ns0 > b[2] ? b[2] : ns0;
-            ns1 = ns1 < b[0] ? b[0] : ns1 > b[2] ? b[2] : ns1;
-        }
-        if (fabsf(kt) * th > s_rsy) {
-            nt0 = nt0 < b[1] ? b[1] : nt0 > b[3] ? b[3] : nt0;
-            nt1 = nt1 < b[1] ? b[1] : nt1 > b[3] ? b[3] : nt1;
-        }
+    {   /* the edges themselves inside the box, magnified or minified (build 169: before, only minified): the Vita
+           covers a pixel whose centre lies a fraction past where the outermost centre was worked out (a sprite's
+           edge at 129 GS pixels is 241.875 screen pixels: pixel 241's centre, 241.5, is drawn, 0.125 past the
+           241.375 assumed), and that pixel read past the box. Character and stage select's cloud band at the
+           screen's bottom (five 485-pixel sprites of one picture, region-clamped, scrolling across) then had faint
+           lines at its sprites' edges that moved with it: the bottom flickered. With the edges inside the box the
+           line between them is at most a texel shorter over the whole sprite: the same picture to the eye. */
+        ns0 = ns0 < b[0] ? b[0] : ns0 > b[2] ? b[2] : ns0;
+        ns1 = ns1 < b[0] ? b[0] : ns1 > b[2] ? b[2] : ns1;
+        nt0 = nt0 < b[1] ? b[1] : nt0 > b[3] ? b[3] : nt0;
+        nt1 = nt1 < b[1] ? b[1] : nt1 > b[3] ? b[3] : nt1;
     }
     for (int j = 0; j < 6; j++) {
         q[j].s = q[j].x == x0 ? ns0 : ns1;
@@ -1841,6 +1841,39 @@ back:
     return (int)(loops * nreg);
 }
 
+/* A picture the GPU drew read back (the GS thread, as the read is set up: in draw order): the target's picture as it
+   is at that point copied on the GPU (OP_SNAPSHOT, the render thread), for when gs.c's answer (FB_MARKER words) is
+   written back. The stage intro's cross fade: each step it reads the 070 buffer back (the last picture), draws the
+   new shot, writes the picture it read into 070 and draws the new shot over it a little more opaque each step: a
+   dissolve from one camera shot to the next. Read as zeros (GS memory never holds the GPU's picture) each cut faded
+   up from black, and the seven strips of zeros it wrote back took the Vita's render thread 21 ms a picture. */
+static volatile int s_snap_ok;   /* (a copy has been asked for: the marker's words mean it) */
+void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    (void)sbw;
+    static int on = -1;
+    if (on < 0) on = !(getenv("IW_FB_FEEDBACK") && atoi(getenv("IW_FB_FEEDBACK")) == 0);
+    if (!s_ready || !on || spsm != 0 || w < 256 || h < 224)
+        return;
+    for (int i = 0; i < TARGETS; i++) {
+        if (!s_tgt[i].used || s_tgt[i].fbp * 32 != sbp)
+            continue;
+        List *L = &s_lists[s_fill];
+        GROW(L->op, L->nop, L->cap_op, Op);
+        Op *o = &L->op[L->nop++];
+        memset(o, 0, sizeof *o);
+        o->kind = OP_SNAPSHOT;
+        o->slot = (int)s_tgt[i].fbp;
+        o->x = x;
+        o->y = y;
+        o->w = w;
+        o->h = h;
+        o->pixels = NULL;
+        s_snap_ok = 1;
+        s_have_cur = 0;
+        return;
+    }
+}
+
 /* pixels written into GS memory where a render target lives: copy them into the target, in draw order */
 void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (!s_ready || w == 0 || h == 0)
@@ -1849,6 +1882,49 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
         if (!s_tgt[i].used || s_tgt[i].fbp * 32 != dbp || Gs_PsmBits(dpsm) < 16)
             continue;
         List *L = &s_lists[s_fill];
+        uint32_t *px = malloc((size_t)w * h * 4);
+        int solid = px != NULL;
+        for (uint32_t yy = 0; yy < h; yy++)
+            for (uint32_t xx = 0; xx < w; xx++) {
+                uint32_t c = Gs_Expand(Gs_VramRead(dbp, dbw, dpsm, x + xx, y + yy), dpsm);
+                px[yy * w + xx] = c;
+                solid &= c == px[0];
+            }
+        /* One colour all over (the stage intro's cross fade clears the frame every step by writing 512 x 448 zeros
+           into it, seven strips of 64 rows: on the Vita each list took 21 ms more on the render thread, each strip's
+           pixels drawn out to the screen's resolution by the CPU and written into the target's texture): a fill on
+           the GPU instead, a strip just under the one before with the same colour making it taller. IW_COPY_FILL=0:
+           not. */
+        static int fill_on = -1;
+        if (fill_on < 0) fill_on = !(getenv("IW_COPY_FILL") && atoi(getenv("IW_COPY_FILL")) == 0);
+        /* the words gs.c answered a read back of a GPU picture with (FB_MARKER), written back: the picture as it was
+           at that read (GsGpu_ReadBack's copy) put in instead; a fill of their colour otherwise */
+        int fb = solid && px[0] == 0x7a5b3c01u && s_snap_ok;
+        if (solid && (fill_on || fb)) {
+            uint32_t c = px[0] == 0x7a5b3c01u && !fb ? 0u : px[0];   /* (the marker with no copy taken: zeros, as before) */
+            uint32_t kind = fb ? 2 : 1;
+            free(px);
+            Op *p = L->nop ? &L->op[L->nop - 1] : NULL;
+            if (p && p->kind == OP_COPY_TO_TARGET && p->count == kind && p->first == c && p->slot == (int)s_tgt[i].fbp && p->x == x &&
+                p->w == w && p->y + p->h == y) {
+                p->h += h;
+            } else {
+                GROW(L->op, L->nop, L->cap_op, Op);
+                Op *o = &L->op[L->nop++];
+                memset(o, 0, sizeof *o);
+                o->kind = OP_COPY_TO_TARGET;
+                o->slot = (int)s_tgt[i].fbp;
+                o->x = x;
+                o->y = y;
+                o->w = w;
+                o->h = h;
+                o->count = kind;   /* (1 a fill: its colour in first; 2 the read back picture put in) */
+                o->first = c;
+                o->pixels = NULL;
+            }
+            s_have_cur = 0;
+            return;
+        }
         GROW(L->op, L->nop, L->cap_op, Op);
         Op *o = &L->op[L->nop++];
         memset(o, 0, sizeof *o);
@@ -1858,10 +1934,18 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
         o->y = y;
         o->w = w;
         o->h = h;
-        o->pixels = malloc((size_t)w * h * 4);
-        for (uint32_t yy = 0; yy < h; yy++)
-            for (uint32_t xx = 0; xx < w; xx++)
-                o->pixels[yy * w + xx] = Gs_Expand(Gs_VramRead(dbp, dbw, dpsm, x + xx, y + yy), dpsm);
+        o->pixels = px;
+#ifdef IW_PC_DEBUG
+        {   /* IW_COPY_LOG=1 (PC): each picture written into a target */
+            static int on = -1;
+            if (on < 0) on = getenv("IW_COPY_LOG") != NULL;
+            extern volatile uint32_t g_task_steps;
+            uint32_t hh = 2166136261u, a0 = 0, a1 = 0;
+            for (uint32_t k = 0; k < w * h; k++) { hh = (hh ^ o->pixels[k]) * 16777619u; uint32_t al = o->pixels[k] >> 24; a0 += al == 0; a1 += al >= 0x80; }
+            if (on) rt_log("copy into target %03x: %ux%u at %u,%u psm %02x dbw %u (step %u, list %u, op %u) hash %08x, alpha 0: %u, alpha >= 0x80: %u, px0 %08x", s_tgt[i].fbp, w, h, x, y, dpsm, dbw,
+                           g_task_steps, s_frame, L->nop - 1, hh, a0, a1, o->pixels[w * h / 2]);
+        }
+#endif
         s_have_cur = 0;
         return;
     }
@@ -1869,7 +1953,38 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_vbo, s_ibo, s_hvbo, s_arenabo, s_white, s_black, s_blit_prog, s_grade_prog;
+static GLuint s_vbo, s_ibo, s_hvbo, s_arenabo, s_white, s_black, s_blit_prog, s_grade_prog, s_copy_prog;
+/* the copy of a read back picture (GsGpu_ReadBack): its texture and frame buffer, its size, the GL rows it holds */
+static GLuint s_snap_tex, s_snap_fbo;
+static int s_snap_w, s_snap_h, s_snap_rows;
+volatile uint32_t g_rt_snaps;
+/* a quad of the copy program over the frame buffer bound: x0..x1, y0..y1 in -1..1, the texture's u0..u1, v0..v1, read
+   nearest (each texel onto its own pixel: the same size) */
+static void copy_quad(GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1) {
+    float q[] = {x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1};
+    glUseProgram(s_copy_prog);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glDisableVertexAttribArray(4);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glEnableVertexAttribArray(2);   /* (the draws' own, as draw_list enables them: their pointers set again by vertex_format) */
+    glEnableVertexAttribArray(3);
+    glEnableVertexAttribArray(4);
+}
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
@@ -1895,6 +2010,9 @@ static const char *k_vs =
     "void main() {\n"
     "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
     "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
+#ifdef PLATFORM_VITA
+static int s_mip_wait;   /* (mipmaps made by the transfer engine not yet waited for: see the upload op) */
+#endif
     "  gl_PointSize = 1.0;\n"
     "  vec3 tc = vec3(a_tc.x * u_tscale.x, a_tc.y * u_tscale.y + a_tc.z * u_tscale.z, a_tc.z);\n"
     "  v_tc = u_hv > 1.5 ? tc : tc * w;\n"
@@ -2060,6 +2178,11 @@ static const char *k_blit_fs =
     "varying vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
+static const char *k_copy_fs =   /* (a target's picture copied as it is, its alpha too: GsGpu_ReadBack) */
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n";
 /* the picture onto the screen with a colour grade (u_grade: saturation, contrast, brightness, gamma): the game's
    colours were made for a television of its day (more saturated, more contrast than they are on the Vita's screen) */
 /* the colour grade on the way to the screen: saturation, then a straight line (contrast, brightness and the black
@@ -2140,8 +2263,14 @@ static GLuint prog_load(uint64_t key) {
     char path[96];
     snprintf(path, sizeof path, "ux0:data/iw/shaders/%016llx.bin", (unsigned long long)key);
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-    if (fd < 0)
-        return 0;
+    if (fd < 0) {
+        /* (the ones packed with the build: app0:shaders, the programs a test run made on the Vita, so that a new
+           install starts with none to compile; a file there that will not load is left alone, compiled again) */
+        snprintf(path, sizeof path, "app0:shaders/%016llx.bin", (unsigned long long)key);
+        fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+        if (fd < 0)
+            return 0;
+    }
     int len = (int)sceIoLseek(fd, 0, SCE_SEEK_END);
     sceIoLseek(fd, 0, SCE_SEEK_SET);
     void *buf = len > 64 && len < (1 << 20) ? malloc((size_t)len) : NULL;
@@ -2158,7 +2287,8 @@ static GLuint prog_load(uint64_t key) {
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
         glDeleteProgram(p);
-        sceIoRemove(path);
+        if (path[0] == 'u')
+            sceIoRemove(path);
         return 0;
     }
     return p;
@@ -2688,7 +2818,7 @@ static void gc_blend(const DState *d) {
 
 /* the perf report's render line (render thread) */
 volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
-volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_nodepth, g_rt_deflicker, g_rt_date2;
+volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_fills, g_rt_nodepth, g_rt_deflicker, g_rt_date2;
 
 /* The game's last step for every picture: the frame copied to the displayed buffer in 64-pixel strips, each strip
    drawn twice: as it is, then blended at half strength one line lower (alpha 64, t a texel on): the PS2's
@@ -3475,6 +3605,12 @@ static void draw_list(List *L) {
     GLboolean d3m[4] = {0};   /* (date3: the colour pass's masks, RGB and depth) */
     for (uint32_t i = 0; i < L->nop; i++) {
         Op *o = &L->op[i];
+#ifdef PLATFORM_VITA
+        if (__builtin_expect(s_mip_wait, 0) && o->kind != OP_UPLOAD && o->kind != OP_FREE) {
+            sceGxmTransferFinish();
+            s_mip_wait = 0;
+        }
+#endif
         if (o->kind == OP_UPLOAD) {
             uint64_t tx0 = rt_now_us();
             g_rt_uploads++;
@@ -3491,6 +3627,15 @@ static void draw_list(List *L) {
             s_slot_mip[o->slot] = 0;
             if (o->hv && mip_3d()) {
                 glGenerateMipmap(GL_TEXTURE_2D);
+#ifdef PLATFORM_VITA
+                /* (vitaGL makes the levels with the GPU's transfer engine, sceGxmTransferDownscale, given no sync object:
+                   nothing orders those transfers before the scene that reads them, so a texture uploaded and drawn in
+                   the same picture could be read from levels still being written, garbage for a picture where its
+                   smaller levels show (the far ground as a stage loads, a texture uploaded again in a fight). The
+                   transfers are waited for before the next op that is not an upload (s_mip_wait): once for a run of
+                   uploads, tens of them as a stage loads.) */
+                s_mip_wait = 1;
+#endif
                 s_slot_mip[o->slot] = 1;
                 g_rt_mips++;
             }
@@ -3516,12 +3661,95 @@ static void draw_list(List *L) {
             }
             continue;
         }
+        if (o->kind == OP_SNAPSHOT) {   /* (GsGpu_ReadBack) the target's picture, rows 0 to the read's end, copied */
+            uint64_t tx0 = rt_now_us();
+            RTgt *src = rtarget((uint32_t)o->slot, 0, 0);
+            if (src && s_copy_prog) {
+                int rows = rsy((int)(o->y + o->h));
+                if (rows > src->ph) rows = src->ph;
+                if (!s_snap_tex || s_snap_w != src->pw || s_snap_h < rows) {
+                    if (s_snap_fbo) glDeleteFramebuffers(1, &s_snap_fbo);
+                    if (s_snap_tex) glDeleteTextures(1, &s_snap_tex);
+                    s_snap_w = src->pw;
+                    s_snap_h = rows;
+                    glGenTextures(1, &s_snap_tex);
+                    glBindTexture(GL_TEXTURE_2D, s_snap_tex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s_snap_w, s_snap_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                    glGenFramebuffers(1, &s_snap_fbo);
+                    glBindFramebuffer(GL_FRAMEBUFFER, s_snap_fbo);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_snap_tex, 0);
+                    rt_log("GPU: a copy for read back pictures, %dx%d", s_snap_w, s_snap_h);
+                }
+                glBindFramebuffer(GL_FRAMEBUFFER, s_snap_fbo);
+                glViewport(0, 0, s_snap_w, s_snap_h);
+                glDisable(GL_SCISSOR_TEST);
+                copy_quad(src->tex, -1.0f, 1.0f, -1.0f, -1.0f + 2.0f * (float)rows / (float)s_snap_h, 0.0f, 1.0f, 0.0f,
+                          (float)rows / (float)src->ph);
+                s_snap_rows = rows;
+                src->param = 0;   /* (its filter changed: set again at its next read) */
+                g_rt_snaps++;
+            }
+            gc_reset();
+            cur = NULL;
+            cur_fmt = -1;
+            cur_state = ~0u;
+            g_rt_opx_us += rt_now_us() - tx0;
+            continue;
+        }
         if (o->kind == OP_COPY_TO_TARGET) {
             uint64_t tx0 = rt_now_us();
             g_rt_copies++;
             RTgt *t = rtarget((uint32_t)o->slot, (uint32_t)(s_tgt[target_find((uint32_t)o->slot) >= 0 ? target_find((uint32_t)o->slot) : 0].fbw), 1);
             gc_reset();   /* (a new target sets state of its own) */
             cur_fmt = -1;
+            if (o->count == 2) {   /* the read back picture written in again (GsGpu_Transfer): GsGpu_ReadBack's copy */
+                target_region(t, (int)(o->y + o->h) - 1);
+#ifdef PLATFORM_VITA
+                vglFramebufferDepthMode(t->fbo, GL_FALSE, GL_FALSE);   /* (its depth neither read nor written: kept as it is) */
+#endif
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+                glViewport(0, 0, t->pw, t->ph);
+                int x0 = rsx((int)o->x), y0 = rsy((int)o->y), x1 = rsx((int)(o->x + o->w)), y1 = rsy((int)(o->y + o->h));
+                if (x1 > t->pw) x1 = t->pw;
+                if (y1 > t->ph) y1 = t->ph;
+                if (x1 > x0 && y1 > y0 && s_snap_tex && s_snap_w == t->pw) {
+                    glEnable(GL_SCISSOR_TEST);
+                    glScissor(x0, y0, x1 - x0, y1 - y0);
+                    copy_quad(s_snap_tex, -1.0f, 1.0f, -1.0f, -1.0f + 2.0f * (float)s_snap_h / (float)t->ph, 0.0f, 1.0f, 0.0f, 1.0f);
+                }
+                gc_reset();
+                cur = NULL;
+                cur_fmt = -1;
+                cur_state = ~0u;
+                g_rt_opx_us += rt_now_us() - tx0;
+                continue;
+            }
+            if (o->count == 1) {   /* a fill (GsGpu_Transfer): the target cleared to that colour in the rectangle */
+                g_rt_fills++;
+                target_region(t, (int)(o->y + o->h) - 1);
+#ifdef PLATFORM_VITA
+                vglFramebufferDepthMode(t->fbo, GL_FALSE, GL_FALSE);   /* (its depth neither read nor written: kept as it is) */
+#endif
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+                glViewport(0, 0, t->pw, t->ph);
+                int x0 = rsx((int)o->x), y0 = rsy((int)o->y), x1 = rsx((int)(o->x + o->w)), y1 = rsy((int)(o->y + o->h));
+                if (x1 > t->pw) x1 = t->pw;
+                if (y1 > t->ph) y1 = t->ph;
+                if (x1 > x0 && y1 > y0) {
+                    uint32_t c = o->first;
+                    float a = (float)(c >> 24) / 128.0f;   /* (the GS's 0x80 is 1.0 here) */
+                    glEnable(GL_SCISSOR_TEST);
+                    glScissor(x0, y0, x1 - x0, y1 - y0);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glClearColor((float)(c & 255) / 255.0f, (float)(c >> 8 & 255) / 255.0f, (float)(c >> 16 & 255) / 255.0f, a > 1.0f ? 1.0f : a);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+                gc_reset();
+                cur = NULL;   /* (the next draw binds its target again, a scene of its own) */
+                cur_state = ~0u;
+                g_rt_opx_us += rt_now_us() - tx0;
+                continue;
+            }
             gc_tex(t->tex);
             if (s_rsx == 1.0f && s_rsy == 1.0f) {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
@@ -4103,6 +4331,11 @@ static void render_thread(void *arg) {
     rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
     prog_setup(&s_uber, program(k_vs, k_fs, 0));
     s_blit_prog = program(k_blit_vs, k_blit_fs, 1);
+    s_copy_prog = program(k_blit_vs, k_copy_fs, 1);
+    if (s_copy_prog) {
+        glUseProgram(s_copy_prog);
+        glUniform1i(glGetUniformLocation(s_copy_prog, "u_tex"), 0);
+    }
     int no_shaders = !s_uber.p || !s_blit_prog;
     if (no_shaders)
         rt_log("GPU: no shaders: the game runs on without a picture (the log still measures it)");
@@ -4156,6 +4389,12 @@ static void render_thread(void *arg) {
         prog_for(common[i] | PV_BOX2);
         prog_for(common[i] | PV_BOX3);
     }
+    /* and the others a game's run was seen to use (host and Vita logs, build 167: fights, menus, the stage intros),
+       made now as well: on the Vita each one missing from the memory card took the compiler half a second or more at
+       its first draw, a stall in the middle of a fight (r167c: 0cb, 591 ms) */
+    static const uint16_t seen[] = {0x009, 0x010, 0x019, 0x0cb, 0x100, 0x249, 0x259, 0x289};
+    for (unsigned i = 0; i < sizeof seen / sizeof seen[0]; i++)
+        prog_for(seen[i]);
     }
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);

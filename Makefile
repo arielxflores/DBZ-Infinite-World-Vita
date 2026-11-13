@@ -15,7 +15,7 @@ HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_h
 
 host: $(HOST_DIR)/iw
 $(HOST_DIR)/iw: $(HOST_OBJS)
-	$(HOST_CC) -Wl,--wrap=F_002383a0 -Wl,--wrap=F_00203470 -Wl,--wrap=F_0011def8 -Wl,--wrap=F_0011dd40 -o $@ $^ -lEGL -lGLESv2 -lpthread -lm
+	$(HOST_CC) -Wl,--wrap=F_002383a0 -Wl,--wrap=F_00203470 -Wl,--wrap=F_0011def8 -Wl,--wrap=F_0011dd40 -Wl,--wrap=F_0027b450 -o $@ $^ -lEGL -lGLESv2 -lpthread -lm
 $(HOST_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
@@ -61,13 +61,13 @@ VITA_GCCLIB := $(firstword $(wildcard $(VITASDK)/lib/gcc/arm-vita-eabi/*))
 ifeq ($(VITA_LD),lld)
 VITA_LINK = $(VITA_CLANG) --target=armv7a-none-eabihf --sysroot=$(VITASDK)/arm-vita-eabi -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
   -fuse-ld=lld -nostdlib -no-pie -Wl,-q -Wl,-z,nocopyreloc -Wl,-z,norelro -Wl,-z,max-page-size=4096 -Wl,--no-eh-frame-hdr \
-  -Wl,--no-rosegment -Wl,--pic-veneer -Wl,--gc-sections -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40 \
+  -Wl,--no-rosegment -Wl,--pic-veneer -Wl,--gc-sections -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40,--wrap=F_0027b450 \
   $(VITA_LTO_LDFLAGS) \
   -o $@ $(VITASDK)/arm-vita-eabi/lib/crt0.o $(VITA_GCCLIB)/crti.o $(VITA_GCCLIB)/crtbegin.o $(VITA_OBJS) \
   $(VITA_GCCLIB)/crtend.o $(VITA_GCCLIB)/crtn.o -T tools/vita/ldscript-lld.ld $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -L$(VITA_GCCLIB) -L$(VITASDK)/arm-vita-eabi/lib \
   -Wl,--start-group $(VITA_LIBS) -lgcc -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceSysmem_stub -lSceKernelModulemgr_stub -Wl,--end-group
 else
-VITA_LINK = $(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40 -o $@ $(VITA_OBJS) $(VITA_LIBS)
+VITA_LINK = $(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40,--wrap=F_0027b450 -o $@ $(VITA_OBJS) $(VITA_LIBS)
 endif
 ifneq ($(VITA_LTO),)
 VITA_CFLAGS += -flto=thin
@@ -80,7 +80,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 01.68
+APP_VER ?= 01.69
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
@@ -90,8 +90,11 @@ VPK_ASSETS := -a $(VITA_ICON)=sce_sys/icon0.png \
               -a $(VITA_LA)/frame1.png=sce_sys/livearea/contents/frame1.png \
               -a $(VITA_LA)/startup.png=sce_sys/livearea/contents/startup.png \
               -a vita/sce_sys/pic0.png=sce_sys/pic0.png \
-              -a vita/boot.z=boot.z
-$(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*) vita/sce_sys/pic0.png vita/boot.z
+              -a vita/boot.z=boot.z \
+              $(foreach f,$(wildcard vita/shaders/*.bin),-a $(f)=shaders/$(notdir $(f)))
+# (vita/shaders: the GPU programs a Vita run compiled, from its ux0:data/iw/shaders, packed so that a new install has
+#  none to compile: gs_gles.c prog_load looks in app0:shaders after the memory card)
+$(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*) vita/sce_sys/pic0.png vita/boot.z $(wildcard vita/shaders/*.bin)
 	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -s APP_VER=$(APP_VER) -d ATTRIBUTE2=12 "DBZ Infinite World" $(VITA_DIR)/param.sfo
 	$(VITASDK)/bin/vita-pack-vpk -s $(VITA_DIR)/param.sfo -b $(VITA_DIR)/eboot.bin $(VPK_ASSETS) $@
 $(VITA_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h
