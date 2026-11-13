@@ -448,12 +448,16 @@ void tasks_report(double secs) {
     du0 = g_dec_undrawn;
     {
         extern volatile uint64_t g_skin_us;
-        extern volatile uint32_t g_skin_calls;
+        extern volatile uint32_t g_skin_calls, g_skin_par_calls, g_skin_par_helped, g_skin_groups;
         static uint64_t sk0;
-        static uint32_t skc0;
-        o += snprintf(buf + o, sizeof buf - o, " (the skinning %.1f ms/s, %.0f calls/s)", (g_skin_us - sk0) / secs / 1000.0, (g_skin_calls - skc0) / secs);
+        static uint32_t skc0, spc0, sph0, sg0;
+        uint32_t gr = g_skin_groups - sg0;
+        o += snprintf(buf + o, sizeof buf - o, " (the skinning %.1f ms/s, %.0f calls/s, %.0f of them on two cores, %u%% of the groups by the helper)",
+                      (g_skin_us - sk0) / secs / 1000.0, (g_skin_calls - skc0) / secs, (g_skin_par_calls - spc0) / secs,
+                      gr ? (unsigned)((uint64_t)(g_skin_par_helped - sph0) * 100 / gr) : 0);
         sk0 = g_skin_us;
         skc0 = g_skin_calls;
+        spc0 = g_skin_par_calls; sph0 = g_skin_par_helped; sg0 = g_skin_groups;
     }
     if (s_lat_n || s_why_busy || s_why_behind) {
         extern volatile uint64_t g_sh_bytes;

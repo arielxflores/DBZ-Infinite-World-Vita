@@ -121,8 +121,15 @@ static void matrix_node(uint8_t *m, Mat *M, uint32_t a1, VV vf8, int trans, int 
 volatile uint32_t g_skin_verts, g_skin_groups;   /* (counted for the perf report) */
 #ifndef PLATFORM_VITA
 uint16_t *g_skin_mark;   /* IW_HFP_STATS (PC): per 256 bytes of main memory, the skinning count it was last written in */
+static uint32_t s_skin_lo = ~0u, s_skin_hi;   /* (IW_SKIN_PAR_CHECK: where the in-order run wrote) */
+static int s_skin_span;
 static inline void skin_mark(uint32_t a) {
     if (g_skin_mark) g_skin_mark[(a & 0x1FFFFFF) >> 8] = (uint16_t)(g_skin_groups >> 6 | 1);
+    if (s_skin_span) {
+        uint32_t u = IW_UCAB(a & ~15u);
+        if (u < s_skin_lo) s_skin_lo = u;
+        if (u + 32 > s_skin_hi) s_skin_hi = u + 32;
+    }
 }
 #else
 #define skin_mark(a) ((void)0)
@@ -132,8 +139,8 @@ static inline void skin_mark(uint32_t a) {
 static int s_skin_pf = -1;
 static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
     uint32_t t1 = LW(m, a3 + 4), t2 = LW(m, a3 + 8), t4 = LW(m, a3 + 12), t5 = LW(m, a3 + 16);
-    g_skin_verts += t1 + t4;
-    g_skin_groups++;
+    __atomic_fetch_add(&g_skin_verts, t1 + t4, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_skin_groups, 1, __ATOMIC_RELAXED);
     VV base = VMULB(M->c[3], VF0, 3);   /* mulaw acc, vf31, vf00 */
     if (__builtin_expect(s_skin_pf < 0, 0)) {
         const char *e = getenv("IW_SKIN_PF");
@@ -220,6 +227,92 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
     }
 }
 
+/* ---- The bone groups' vertices on two cores (IW_SKIN_PAR=1, the default on the Vita; IW_AB=skinpar: not every
+   other period). The walk (the matrices, in the guest's order) stays on the game's thread and notes each group with
+   its matrix; then the game's thread and a helper on core 0 take the groups in turns from a counter till all are
+   done, and the call returns only then. Each group writes vertices of its own (the same results, whichever core:
+   IW_SKIN_PAR_CHECK=n on the PC compares with the groups done in order). ---- */
+typedef struct { Mat M; uint32_t a3; uint32_t pad[3]; } SkinJob;
+#define SKJ_MAX 1024
+static SkinJob s_jobs[SKJ_MAX];
+static uint32_t s_njobs;
+static int s_collect;
+static volatile uint32_t s_jnext, s_jdone, s_jn, s_jgen;
+static uint8_t *s_jm;
+static PlatMutex *s_jmx;
+static PlatCond *s_jcv;
+volatile uint32_t g_skin_par_calls, g_skin_par_helped;   /* (the report: calls split, groups the helper did) */
+static void skin_take(uint32_t *mine) {
+    uint32_t n = __atomic_load_n(&s_jn, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t i = __atomic_fetch_add(&s_jnext, 1, __ATOMIC_ACQ_REL);
+        if (i >= n) break;
+        skin_group(s_jm, &s_jobs[i].M, s_jobs[i].a3);
+        (*mine)++;
+        __atomic_fetch_add(&s_jdone, 1, __ATOMIC_ACQ_REL);
+    }
+}
+static void skin_helper(void *arg) {
+    (void)arg;
+    uint32_t seen = 0;
+    for (;;) {
+        plat_mutex_lock(s_jmx);
+        while (__atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE) == seen)
+            plat_cond_wait(s_jcv, s_jmx);
+        seen = __atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE);
+        plat_mutex_unlock(s_jmx);
+        uint32_t mine = 0;
+        skin_take(&mine);
+        __atomic_fetch_add(&g_skin_par_helped, mine, __ATOMIC_RELAXED);
+    }
+}
+static int skin_par_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("IW_SKIN_PAR");
+#ifdef PLATFORM_VITA
+        on = e ? atoi(e) != 0 : 1;
+#else
+        on = e ? atoi(e) != 0 : 0;
+#endif
+        if (on) {
+            s_jmx = plat_mutex_create();
+            s_jcv = plat_cond_create();
+            plat_thread_create("skin", skin_helper, NULL, 64, 0);
+        }
+        rt_log("skinning: the bone groups %s", on ? "on two cores (a helper on core 0; IW_SKIN_PAR=0: not)" : "on the game's thread");
+    }
+    extern volatile uint32_t g_ab_mask;
+    return on && !(g_ab_mask & (1u << 28));
+}
+/* the groups noted, done by both threads */
+static void skin_run_jobs(uint8_t *m) {
+    uint32_t n = s_njobs;
+    if (n < 4) {   /* (too few to be worth the helper's wake) */
+        for (uint32_t i = 0; i < n; i++)
+            skin_group(m, &s_jobs[i].M, s_jobs[i].a3);
+        return;
+    }
+    s_jm = m;
+    __atomic_store_n(&s_jdone, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_jnext, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_jn, n, __ATOMIC_RELEASE);
+    plat_mutex_lock(s_jmx);
+    __atomic_fetch_add(&s_jgen, 1, __ATOMIC_ACQ_REL);
+    plat_cond_signal(s_jcv);
+    plat_mutex_unlock(s_jmx);
+    uint32_t mine = 0;
+    skin_take(&mine);
+    for (int spin = 0; __atomic_load_n(&s_jdone, __ATOMIC_ACQUIRE) < n; spin++) {
+#if defined(__arm__)
+        __asm__ volatile("yield");
+#endif
+        if (spin > 20000) { plat_sleep_us(20); spin = 0; }
+    }
+    __atomic_store_n(&s_jn, 0, __ATOMIC_RELEASE);   /* (a helper late to wake finds nothing) */
+    g_skin_par_calls++;
+}
+
 /* 0x139150: a chain of sibling nodes from a0 and everything below them; M: the parent's world matrix (VF28-31),
    left as it came */
 static void chain(uint8_t *m, uint32_t a0, uint32_t *s0, Mat *M, uint32_t gp) {
@@ -279,7 +372,12 @@ static void chain(uint8_t *m, uint32_t a0, uint32_t *s0, Mat *M, uint32_t gp) {
                     M->c[1] = VSEL(XYZ, VMULB(M->c[1], sc, 1), M->c[1]);
                     M->c[2] = VSEL(XYZ, VMULB(M->c[2], sc, 2), M->c[2]);
                 }
-                skin_group(m, M, a3);
+                if (s_collect && s_njobs < SKJ_MAX) {
+                    s_jobs[s_njobs].M = *M;
+                    s_jobs[s_njobs].a3 = a3;
+                    s_njobs++;
+                } else
+                    skin_group(m, M, a3);
                 *M = S;
             }
             matrix_node(m, M, a1, vf8, 0, 1);
@@ -308,7 +406,43 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
     for (int i = 0; i < 4; i++)
         M.c[i] = VLD(&c->vf[28 + i]);
     uint32_t s0 = c->r[16].w[0];
-    chain(m, c->r[4].w[0], &s0, &M, c->r[28].w[0]);
+#ifndef PLATFORM_VITA
+    static int parchk = -1;
+    if (parchk < 0) parchk = getenv("IW_SKIN_PAR_CHECK") ? atoi(getenv("IW_SKIN_PAR_CHECK")) : 0;
+    static uint8_t *m2;
+    int chk = parchk > 0 && skin_par_on();
+    if (chk) {   /* (the groups in order on a copy first) */
+        parchk--;
+        if (!m2) m2 = malloc(IW_RAM_SIZE);
+        memcpy(m2, m, IW_RAM_SIZE);
+        Mat M2 = M;
+        uint32_t s02 = s0;
+        s_skin_lo = ~0u; s_skin_hi = 0; s_skin_span = 1;
+        s_collect = 0;
+        chain(m2, c->r[4].w[0], &s02, &M2, c->r[28].w[0]);
+        s_skin_span = 0;
+    }
+#endif
+    if (skin_par_on()) {
+        s_njobs = 0;
+        s_collect = 1;
+        chain(m, c->r[4].w[0], &s0, &M, c->r[28].w[0]);
+        s_collect = 0;
+        skin_run_jobs(m);
+#ifndef PLATFORM_VITA
+        if (chk && s_skin_hi > s_skin_lo && s_skin_hi <= IW_RAM_SIZE) {
+            unsigned d = 0;
+            for (uint32_t a = s_skin_lo; a < s_skin_hi; a += 4)
+                d += memcmp(m + a, m2 + a, 4) != 0;
+            static unsigned nchk, nbad;
+            nchk++;
+            if (d) nbad++;
+            if (d || nchk % 50 == 0)
+                rt_log("skin par check %u: %u words differ in %08x-%08x (%u groups; %u of %u checks differed)", nchk, d, s_skin_lo, s_skin_hi, s_njobs, nbad, nchk);
+        }
+#endif
+    } else
+        chain(m, c->r[4].w[0], &s0, &M, c->r[28].w[0]);
     c->r[16].w[0] = s0;
     c->r[16].w[1] = SX(s0);
     c->r[4].w[0] = 0;
