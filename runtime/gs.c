@@ -125,6 +125,9 @@ typedef struct Ring {
     PlatCond *data, *space;
 } Ring;
 
+/* a position in a ring: its sizes are powers of two (a mask, not a division: the Vita's cores have no divide
+   instruction, and a library division at every 32 bytes the draw thread wrote, prefetching, was ~1/5 of its time) */
+#define RPOS(r, x) ((x) & ((r)->size - 1u))
 static void ring_init(Ring *r, uint32_t size) {
     memset(r, 0, sizeof *r);
     r->buf = plat_alloc_ram(size);
@@ -196,7 +199,7 @@ static void ring_publish(Ring *r, uint32_t head) {
 /* the writer: room for an entry of `bytes`, filled by the caller, then ring_commit */
 static uint8_t *ring_reserve(Ring *r, uint32_t kind, uint32_t bytes) {
     uint32_t need = 16 + ((bytes + 15) & ~15u);
-    uint32_t head = r->head, pos = head % r->size;
+    uint32_t head = r->head, pos = RPOS(r, head);
     if (pos + need > r->size) {   /* not enough room before the end: skip to the start */
         ring_wait_tail(r, head + (r->size - pos));
         QHead *w = (QHead *)(r->buf + pos);
@@ -236,9 +239,9 @@ static const QHead *ring_next(Ring *r) {
             plat_mutex_unlock(r->m);
             continue;
         }
-        const QHead *h = (const QHead *)(r->buf + t % r->size);
+        const QHead *h = (const QHead *)(r->buf + RPOS(r, t));
         if (h->kind == Q_WRAP) {
-            __atomic_store_n(&r->tail, t + (r->size - t % r->size), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&r->tail, t + (r->size - RPOS(r, t)), __ATOMIC_SEQ_CST);
             continue;
         }
         return h;
@@ -377,10 +380,54 @@ static void dq_flush(void) {
     s_open = NULL;
     ring_commit(&s_dq);
 }
+/* The draw queue's size (the game's thread writes it, the draw thread reads it): the whole 16 MB, or IW_DQ_KB (a
+   power of two): the draw thread is the slower one, so the queue stays full and it reads what the game wrote a
+   queue's length before; under the 2 MB second-level cache that is still there (16 MB: it comes back from main
+   memory, the Vita's narrowest path). IW_DQ_AB=1 (the Vita's default for now, with 512): the one and the other by
+   turns, each perf report period. */
+static uint32_t s_dq_full, s_dq_small;
+static int s_dq_ab = -1;
+volatile int g_dq_small_turn;
+int gs_dq_report_toggle(void) {   /* the size in the period that ended (KB); the other one next if by turns */
+    int was = (int)(s_dq.size >> 10);
+    if (s_dq_ab > 0)
+        g_dq_small_turn = !g_dq_small_turn;
+    return was;
+}
+static void dq_resize(uint32_t want) {   /* (the game's thread, nothing open: the queue emptied first) */
+    if (want == s_dq.size)
+        return;
+    int was = g_perf_where;
+    g_perf_where = PERF_GPUWAIT;
+    ring_drain(&s_dq);
+    g_perf_where = was;
+    __atomic_store_n(&s_dq.size, want, __ATOMIC_SEQ_CST);   /* (the reader is waiting: it reads it after the next head) */
+}
+static void dq_size_frame(void) {
+    if (s_dq_ab < 0) {
+        s_dq_full = s_dq.size;
+        const char *e = getenv("IW_DQ_KB"), *ab = getenv("IW_DQ_AB");
+#ifdef PLATFORM_VITA
+        uint32_t kb = e ? (uint32_t)atoi(e) : 512;
+        s_dq_ab = ab ? atoi(ab) : 1;
+#else
+        uint32_t kb = e ? (uint32_t)atoi(e) : 0;
+        s_dq_ab = ab ? atoi(ab) : 0;
+#endif
+        while (kb & (kb - 1)) kb &= kb - 1;   /* (a power of two) */
+        s_dq_small = kb >= 256 && (kb << 10) < s_dq_full ? kb << 10 : 0;
+        if (!s_dq_small)
+            s_dq_ab = 0;
+        g_dq_small_turn = s_dq_small != 0;
+        rt_log("draw queue: %u KB%s", (s_dq_small ? s_dq_small : s_dq_full) >> 10,
+               s_dq_ab ? ", and 16 MB by turns (IW_DQ_AB=1)" : "");
+    }
+    dq_resize(g_dq_small_turn && s_dq_small ? s_dq_small : s_dq_full);
+}
 static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     int was = g_perf_where;
     if (s_open) {
-        uint32_t pos = s_dq.pos % s_dq.size, have = s_open->bytes;
+        uint32_t pos = RPOS(&s_dq, s_dq.pos), have = s_open->bytes;
         if (kind == Q_VIF1 && have + bytes <= OPEN_MAX && pos + 16 + have + bytes <= s_dq.size) {
             g_perf_where = PERF_GPUWAIT;
             ring_wait_tail(&s_dq, s_dq.pos + 16 + have + bytes + 16);
@@ -397,7 +444,10 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     if (kind == Q_FRAME) {
         ring_wait_frames(&s_dq, FRAMES_AHEAD);
         s_dq.frames_in++;
+        dq_size_frame();
     }
+    if (16 + bytes + 32 > s_dq.size)
+        dq_resize(s_dq_full);   /* (an entry bigger than the small ring: the whole ring until the next frame) */
     uint8_t *d = ring_reserve(&s_dq, kind, bytes);
     g_perf_where = PERF_GS;
     g_perf_queued_bytes += bytes;
@@ -545,13 +595,13 @@ static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (coun
     if ((int32_t)(s_gq_pf - at) < 0 || (int32_t)(s_gq_pf - want) > 4096)
         s_gq_pf = at & ~31u;
     for (; (int32_t)(want - s_gq_pf) > 0; s_gq_pf += 32)
-        PREFETCH_W(s_gq.buf + s_gq_pf % s_gq.size);
+        PREFETCH_W(s_gq.buf + RPOS(&s_gq, s_gq_pf));
 }
 
 /* room for `bytes` of a packet (filled by the caller, then gs_stage_commit) */
 uint8_t *gs_stage_reserve(uint32_t bytes) {
     if (s_gopen) {
-        uint32_t pos = s_gq.pos % s_gq.size, have = s_gopen->bytes;
+        uint32_t pos = RPOS(&s_gq, s_gq.pos), have = s_gopen->bytes;
         if (have + bytes <= GOPEN_MAX && pos + 16 + have + bytes <= s_gq.size) {
             uint8_t w = g_draw_where;
             g_draw_where = DRW_WAIT_;
@@ -591,8 +641,8 @@ static void gq_size_frame(void) {   /* (the draw thread, at a frame's end, nothi
         s_gq_full = s_gq.size;
         const char *e = getenv("IW_GQ_KB"), *ab = getenv("IW_GQ_AB");
 #ifdef PLATFORM_VITA
-        uint32_t kb = e ? (uint32_t)atoi(e) : 1024;
-        s_gq_ab = ab ? atoi(ab) : 1;
+        uint32_t kb = e ? (uint32_t)atoi(e) : 512;   /* (with the draw queue's 512 KB: both in the 2 MB L2) */
+        s_gq_ab = ab ? atoi(ab) : 0;   /* (test 51: 1 MB and 8 MB the same; the small one kept) */
 #else
         uint32_t kb = e ? (uint32_t)atoi(e) : 0;
         s_gq_ab = ab ? atoi(ab) : 0;
@@ -636,12 +686,18 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         Gs_Gif(p, qwc);
         return;
     }
-    uint8_t *d = gs_stage_reserve(qwc * 16);
-    uint8_t w = g_draw_where;
-    g_draw_where = DRW_STAGE_;
-    plat_copy(d, p, qwc * 16);
-    g_draw_where = w;
-    gs_stage_commit();
+    /* (in pieces of at most 32 KB: the queue may be small, and the GS thread takes a packet's data in pieces) */
+    while (qwc) {
+        uint32_t k = qwc > 2048 ? 2048 : qwc;
+        uint8_t *d = gs_stage_reserve(k * 16);
+        uint8_t w = g_draw_where;
+        g_draw_where = DRW_STAGE_;
+        plat_copy(d, p, k * 16);
+        g_draw_where = w;
+        gs_stage_commit();
+        p += k * 16;
+        qwc -= k;
+    }
 }
 
 /* the GS's part of a frame's end (the picture to the GPU, unless the frame was skipped), with the display
@@ -823,6 +879,7 @@ void vu_wk_drain(void) {
         wk_wait_tail(s_wk_head, 2);
 }
 /* VU memory [lo, lo + len) (quadwords, wrapping at 1024) about to be written: the jobs that read or write it done */
+int vu_wk_active(void) { return s_wk_on > 0; }
 void vu_wk_conflict(uint32_t lo, uint32_t len) {
     if (s_wk_on <= 0)
         return;

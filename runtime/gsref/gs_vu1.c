@@ -26,6 +26,7 @@ VuJob *vu_wk_slot(void);
 void vu_wk_publish(void);
 void vu_wk_drain(void);
 void vu_wk_conflict(uint32_t lo, uint32_t len);
+int vu_wk_active(void);
 
 VuState gVu1;
 #define vu gVu1
@@ -81,14 +82,31 @@ static int sVsCur = VSTAT_N - 1;
 /* native batch loops of the programs in micro memory: by continuation pc (one table entry each; 0: none) */
 static int16_t sNatAt[0x800];
 static int sNatOn = -1;   /* IW_VU_NATIVE=0: never */
+static uint16_t sNatSet[256];   /* the entries of sNatAt set by the last match (only those cleared again: the game
+                                   uploads a program some 300 times a picture, and clearing all 4 KB each time was
+                                   1.2 MB of writes a picture) */
+static int sNatNSet = -1;
 static void nat_match(void) {
-    memset(sNatAt, 0xFF, sizeof sNatAt);
+    if (sNatNSet < 0) {
+        memset(sNatAt, 0xFF, sizeof sNatAt);
+        sNatNSet = 0;
+    }
+    for (int k = 0; k < sNatNSet; k++)
+        sNatAt[sNatSet[k]] = -1;
+    int n = 0, over = 0;
     for (int v = 0; v < sRecNValid; v++) {
         const VuRecProg *p = &gVu1Rec[sRecValid[v]];
         for (int i = 0; i < gVu1NativeCount; i++)
-            if (gVu1Native[i].hash == p->hash && gVu1Native[i].start == p->start)
-                sNatAt[gVu1Native[i].entry & 0x7FF] = (int16_t)i;
+            if (gVu1Native[i].hash == p->hash && gVu1Native[i].start == p->start) {
+                uint16_t e = (uint16_t)(gVu1Native[i].entry & 0x7FF);
+                sNatAt[e] = (int16_t)i;
+                if (n < 256)
+                    sNatSet[n++] = e;
+                else
+                    over = 1;
+            }
     }
+    sNatNSet = over ? -1 : n;   /* (too many to track: all cleared next time) */
 }
 /* the programs' words (gen-usa/vu1_words.c, tools/vu/vuwords.py; weak: without them, hashes) */
 typedef struct VuRecWords { uint32_t start, count; uint64_t hash; const uint32_t *words; } VuRecWords;
@@ -156,7 +174,7 @@ static int rec_call(uint32_t pc) {
         return 0;
     }
     if (sRecDirty) {
-        rec_match();
+        { uint8_t w_ = g_draw_where; g_draw_where = DRW_MATCH; rec_match(); g_draw_where = w_; }
     }
     for (int k = sRecNValid - 1; k >= 0; k--) {
         const VuRecProg *p = &gVu1Rec[sRecValid[k]];
@@ -354,9 +372,11 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     }
     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
-    for (i = 0; i < count; i++) {
-        memcpy(&vu.micro[((addr * 8) + i * 4) & 0x3FFC], &words[i], 4);
-    }
+    if ((addr * 8) + count * 4 <= sizeof(vu.micro))
+        memcpy(&vu.micro[addr * 8], words, count * 4);
+    else
+        for (i = 0; i < count; i++)
+            memcpy(&vu.micro[((addr * 8) + i * 4) & 0x3FFC], &words[i], 4);
 }
 
 /* Words of data an UNPACK command with these parameters is followed by. */
@@ -375,7 +395,7 @@ static uint64_t sUnpackUs;
 static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
 void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
     static unsigned n;
-    {   /* (the quadwords it writes, generously: not where a batch on the worker reads or writes) */
+    if (vu_wk_active()) {   /* (the quadwords it writes, generously: not where a batch on the worker reads or writes) */
         uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), nv = num ? num : 256;
         uint32_t cl = vu.cl ? vu.cl : 1, wl = vu.wl ? vu.wl : 1;
         uint32_t len = cl > wl ? (nv + wl - 1) / wl * cl : nv;
@@ -563,7 +583,14 @@ static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t
 static uint8_t *sCap;          /* IW_VU_NATIVE_CHECK: kicks collected here instead of sent */
 static uint32_t sCapLen, sCapMax;
 static void vu1_send(const uint8_t *src, uint32_t len);
+static void kick_body(uint32_t addr);
 void GsVu1_Kick(uint32_t addr) {
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_KICK;
+    kick_body(addr);
+    g_draw_where = w;
+}
+static void kick_body(uint32_t addr) {
 #define kick GsVu1_Kick
     uint8_t buf[0x4000];
     if (sKickMute) {
@@ -1328,7 +1355,7 @@ static int nat_call(uint32_t pc) {
         return 0;
     if (sRecOn < 0 || sRecDirty) {
         if (sRecOn < 0) return 0;   /* (the first call goes through rec_call, which sets things up) */
-        rec_match();
+        { uint8_t w_ = g_draw_where; g_draw_where = DRW_MATCH; rec_match(); g_draw_where = w_; }
     }
     int i = sNatAt[pc & 0x7FF];
     if (i < 0)
@@ -1646,6 +1673,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
     int dma_was = gs_dma_report_toggle(sHfpMode != 2 || !(period & 1));
     int gs_gq_report_toggle(void);
     int gq_was = gs_gq_report_toggle();
+    int gs_dq_report_toggle(void);
+    int dq_was = gs_dq_report_toggle();
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;
@@ -1677,9 +1706,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     if (!total)
         return 0;
     static unsigned up0, us0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; draw queue %d KB; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
                        unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs, hpc / secs, wk_was ? "" : " (off this period)",
-                       dma_was ? "by reference" : "copied", gq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
+                       dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
     up0 = sUploads; us0 = sUploadsSame;
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;

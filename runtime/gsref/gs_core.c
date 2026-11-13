@@ -1104,14 +1104,32 @@ static void stage_hash_begin(void) {
     hash_init(sHl);
     sHashPos = 0;
 }
+/* A big picture uploaded whole from where it lies (the start screen sends its 1.5 MB of pictures again every frame,
+   the same bytes: hashing them all was a fifth of the GS thread there, read back from main memory): one 32-byte
+   block in four hashed (a quarter of the cache lines read; a picture that changes, changes more than that misses).
+   IW_HASH_FULL=1: all of them. */
+#define SPARSE_MIN (256u << 10)
+static int sHashSparse;
 static void stage_hash_more(void) {
     uint32_t nb = (sStageLen - sHashPos) / 32;
-    hash_blocks(sHl, sStage + sHashPos, nb);
+    if (sHashPos == 0) {
+        static int full = -1;
+        if (full < 0) full = getenv("IW_HASH_FULL") != NULL;
+        sHashSparse = !full && sStageDirect && sStageTotal >= SPARSE_MIN && sStageLen == sStageTotal;
+    }
+    if (sHashSparse) {
+        for (uint32_t b = 0; b + 4 <= nb; b += 4)
+            hash_blocks(sHl, sStage + sHashPos + b * 32, 1);
+        nb &= ~3u;
+    } else {
+        hash_blocks(sHl, sStage + sHashPos, nb);
+    }
     sHashPos += nb * 32;
 }
 static uint64_t stage_hash_end(void) {
     stage_hash_more();
-    return hash_end(sHl, sStage + sHashPos, sStageLen - sHashPos, sStageLen);
+    uint64_t h = hash_end(sHl, sStage + sHashPos, sStageLen - sHashPos, sStageLen);
+    return sHashSparse ? h ^ 0x5350415253450000ull : h;   /* (never equal to a whole one's) */
 }
 
 /* (the same, all at once: for checking) */

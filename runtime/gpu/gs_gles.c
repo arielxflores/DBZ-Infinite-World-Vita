@@ -56,6 +56,7 @@ static float movie_keep(void) {   /* the part of the movie's height shown (1: al
 void rt_log(const char *fmt, ...);
 int rt_log_once(const char *key, const char *fmt, ...);
 uint64_t rt_now_us(void);
+void plat_sleep_us(uint32_t us);
 extern volatile uint32_t g_perf_pictures, g_perf_lists;
 extern volatile uint64_t g_perf_render_us;
 extern uint32_t gs_priv_read32(uint32_t a);
@@ -123,6 +124,7 @@ typedef struct List {
     uint32_t nv, cap_v;
     HV *hv;
     uint32_t nhv, cap_hv;
+    uint32_t arena_end;      /* the arena's records handed out when the list was finished (Vita: arena_fence) */
     DState *st;
     uint32_t nst, cap_st;
     Op *op;
@@ -162,6 +164,85 @@ static int s_busy;
 static int s_ready;
 
 #define GROW(arr, n, cap, T) do { if ((n) >= (cap)) { (cap) = (cap) ? (cap) * 2 : 1024; (arr) = realloc((arr), sizeof(T) * (cap)); } } while (0)
+
+/* ---- The homogeneous fast path's vertices go straight into GPU memory (the Vita): a ring of HV records the GPU
+   reads where they are (vglBufferData: no copy), written by the GS thread as it takes each block in. Before it was
+   written to the list (main memory), then copied by the render thread into vitaGL's pool: a fight's 2 MB a picture
+   written, read and written again on the Vita's narrow memory bus. Space is reused once the GPU is done with the
+   lists that used it: the render thread queues each list's end with the fence of its last scene (vitaGL's
+   query_fence: scenes ended / done by the GPU), the GS thread waits for that before writing over it.
+   IW_ARENA=0: the old way. ---- */
+#define ARENA_RECS (1u << 19)            /* 512 K vertices, 18 MB (a fight: 56 K a picture) */
+static HV *s_arena;                      /* (allocated by the render thread at its start; NULL: the old way) */
+static uint32_t s_arena_head;            /* GS thread: records handed out (counting on) */
+static uint32_t s_arena_free;            /* GS thread: records the GPU is done with (counting on) */
+static struct { uint32_t end, fence; } s_fq[64];   /* lists drawn: the render thread writes, the GS thread reads */
+static uint32_t s_fq_w, s_fq_r;
+static volatile int s_arena_flush;       /* the GS thread waits for space: the render thread ends its open scene */
+volatile uint32_t g_arena_waits, g_arena_wait_us;
+#ifdef PLATFORM_VITA
+extern SceGxmNotification query_fence;   /* (vitaGL's buffers.c) */
+static uint32_t gpu_done(void) { return *(volatile uint32_t *)query_fence.address; }
+static uint32_t gpu_fence_next(void) { return query_fence.value + 1; }   /* (the scene open now, when it ends) */
+#else
+static uint32_t gpu_done(void) { return ~0u; }
+static uint32_t gpu_fence_next(void) { return 0; }
+#endif
+/* n contiguous records for the GS thread (their index in the arena), once the GPU is done with them */
+static uint32_t arena_reserve(uint32_t n) {
+    uint32_t phys = s_arena_head & (ARENA_RECS - 1);
+    if (phys + n > ARENA_RECS) {   /* (a block does not wrap: the rest of the ring left out) */
+        s_arena_head += ARENA_RECS - phys;
+        phys = 0;
+    }
+    uint64_t t0 = 0;
+    while (s_arena_head + n - s_arena_free > ARENA_RECS) {
+        uint32_t r = s_fq_r;
+        if (r != __atomic_load_n(&s_fq_w, __ATOMIC_ACQUIRE) && (int32_t)(gpu_done() - s_fq[r & 63].fence) >= 0) {
+            s_arena_free = s_fq[r & 63].end;
+            __atomic_store_n(&s_fq_r, r + 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (!t0) {
+            t0 = rt_now_us();
+            g_arena_waits++;
+        }
+        s_arena_flush = 1;
+        plat_sleep_us(200);
+    }
+    if (t0)
+        g_arena_wait_us += (uint32_t)(rt_now_us() - t0);
+    s_arena_head += n;
+    return phys;
+}
+/* (the render thread, after it ended the open scene for the GS thread: the last list's space again, with the
+   fence of what just ended) */
+static uint32_t s_fq_last_end;
+static void arena_fence_refresh(void) {
+    uint32_t w = s_fq_w;
+    if (w - __atomic_load_n(&s_fq_r, __ATOMIC_ACQUIRE) >= 64)
+        return;
+    s_fq[w & 63].end = s_fq_last_end;
+#ifdef PLATFORM_VITA
+    s_fq[w & 63].fence = query_fence.value;   /* (glFlush ended the scene: its fence is the current value) */
+#else
+    s_fq[w & 63].fence = 0;
+#endif
+    __atomic_store_n(&s_fq_w, w + 1, __ATOMIC_RELEASE);
+}
+/* (the render thread, after each list it drew: what the GPU must finish before that space is written again) */
+static void arena_fence(const List *L) {
+    if (!s_arena)
+        return;
+    uint32_t w = s_fq_w;
+    while (w - __atomic_load_n(&s_fq_r, __ATOMIC_ACQUIRE) >= 64) {   /* (64 lists unchecked: the GS thread is behind) */
+        plat_sleep_us(100);
+    }
+    s_fq[w & 63].end = L->arena_end;
+    s_fq[w & 63].fence = gpu_fence_next();
+    s_fq_last_end = L->arena_end;
+    __atomic_store_n(&s_fq_w, w + 1, __ATOMIC_RELEASE);
+}
 
 /* ------------------------------------------------------------------------------------------------ textures (game side) */
 
@@ -902,7 +983,7 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
 
 int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
     uint8_t cull = (uint8_t)(flags & HV_CULL), stu = (uint8_t)((flags & HV_STU) != 0);
-    if (!s_ready || n == 0)
+    if (!s_ready || n == 0 || n > 96)
         return 0;
     uint32_t type = (uint32_t)(gGs.prim & 7);
     if (type < 3 || type > 5)
@@ -923,7 +1004,18 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     float zs = 2.0f * dc.zscale * (float)zfac;
     /* draw_begin made (or found) an op of the general vertices: one of the homogeneous ones instead */
     Op *o = dc.o;
-    if (o->hv != 1 || o->xo != xo || o->yo != yo || o->zs != zs || o->cull != cull || o->stu != stu || o->first + o->count != L->nhv) {
+    /* where the vertices go: the GPU arena (their records' index there), or the list */
+    HV *hv;
+    uint32_t base;
+    if (s_arena) {
+        base = arena_reserve(n);
+        hv = &s_arena[base];
+    } else {
+        while (L->cap_hv < L->nhv + n) { L->cap_hv = L->cap_hv ? L->cap_hv * 2 : 4096; L->hv = realloc(L->hv, sizeof(HV) * L->cap_hv); }
+        base = L->nhv;
+        hv = &L->hv[base];
+    }
+    if (o->hv != 1 || o->xo != xo || o->yo != yo || o->zs != zs || o->cull != cull || o->stu != stu || o->first + o->count != base) {
         if (o->count || o->icount || o->hv) {
             GROW(L->op, L->nop, L->cap_op, Op);
             o = &L->op[L->nop++];
@@ -934,7 +1026,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         }
         o->hv = 1;
         o->indexed = 1;
-        o->first = L->nhv;
+        o->first = base;
         o->count = 0;
         o->ifirst = L->nix;
         o->icount = 0;
@@ -943,9 +1035,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         o->stu = stu;
         s_vc_op = ~0u;
     }
-    while (L->cap_hv < L->nhv + n) { L->cap_hv = L->cap_hv ? L->cap_hv * 2 : 4096; L->hv = realloc(L->hv, sizeof(HV) * L->cap_hv); }
     while (L->cap_ix < L->nix + 3 * n) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
-    HV *hv = &L->hv[L->nhv];
     if (flags & HV_SOA)
         hv_from_soa(hv, data, n, (flags >> 3) & 3u);
     else
@@ -964,21 +1054,33 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         }
         for (uint32_t k = 0; k < n; k++) { hv[k].s = cs; hv[k].t = ct; hv[k].q = cq; }
     }
-    /* the triangles, as the GS kicks them: each by its last vertex, unless that vertex has the ADC bit (pad[0]) */
-    uint32_t base = L->nhv, *ix = &L->ix[L->nix], ni = 0;
+    /* the triangles, as the GS kicks them: each by its last vertex, unless that vertex has the ADC bit (its fog
+       word's bit 8: read from the block, not from the records, which may be in the GPU's uncached memory) */
+    uint8_t adc[96];
+    if (flags & HV_SOA) {
+        uint32_t soff = (flags >> 3) & 3u;
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t slot = k + soff;
+            adc[k] = data[144u * (slot >> 2) + 128u + 4u * (slot & 3u) + 1u];
+        }
+    } else {
+        for (uint32_t k = 0; k < n; k++)
+            adc[k] = data[36u * k + 33u];
+    }
+    uint32_t *ix = &L->ix[L->nix], ni = 0;
     if (type == 3) {
         for (uint32_t k = 0; k + 3 <= n; k += 3)
-            if (!hv[k + 2].pad[0]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
+            if (!adc[k + 2]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
     } else if (type == 4) {
         /* (culling: every other triangle of a strip turned round, so that all are wound as the first) */
         for (uint32_t k = 0; k + 3 <= n; k++)
-            if (!hv[k + 2].pad[0]) {
+            if (!adc[k + 2]) {
                 uint32_t sw = cull & k;
                 ix[ni] = base + k + sw; ix[ni + 1] = base + k + 1 - sw; ix[ni + 2] = base + k + 2; ni += 3;
             }
     } else {
         for (uint32_t k = 1; k + 2 <= n; k++)
-            if (!hv[k + 1].pad[0]) { ix[ni] = base; ix[ni + 1] = base + k; ix[ni + 2] = base + k + 1; ni += 3; }
+            if (!adc[k + 1]) { ix[ni] = base; ix[ni + 1] = base + k; ix[ni + 2] = base + k + 1; ni += 3; }
     }
     L->nhv += n;
     L->nix += ni;
@@ -1239,7 +1341,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_vbo, s_ibo, s_hvbo, s_white, s_black, s_blit_prog, s_grade_prog;
+static GLuint s_vbo, s_ibo, s_hvbo, s_arenabo, s_white, s_black, s_blit_prog, s_grade_prog;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
@@ -1806,7 +1908,7 @@ static int deflicker_pass(const List *L, uint32_t i) {
 }
 static void vertex_format(int hv) {
     if (hv) {
-        glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
+        glBindBuffer(GL_ARRAY_BUFFER, s_arena ? s_arenabo : s_hvbo);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)0);
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)16);
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(HV), (void *)28);
@@ -1911,7 +2013,7 @@ static void draw_list(List *L) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ibo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(L->nix * sizeof(uint32_t)), L->ix, GL_STREAM_DRAW);
     }
-    if (L->nhv) {
+    if (L->nhv && !s_arena) {
         glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nhv * sizeof(HV)), L->hv, GL_STREAM_DRAW);
     }
@@ -2335,6 +2437,23 @@ static void render_thread(void *arg) {
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);
     glGenBuffers(1, &s_hvbo);
+#ifdef PLATFORM_VITA
+    {   /* the GPU arena (arena_reserve): GPU memory the homogeneous vertices are written to and drawn from */
+        const char *e = getenv("IW_ARENA");
+        if (!(e && atoi(e) == 0)) {
+            HV *a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_RAM);
+            if (a) {
+                glGenBuffers(1, &s_arenabo);
+                glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
+                vglBufferData(GL_ARRAY_BUFFER, a);   /* (the buffer object reads it where it is: no copy) */
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                __atomic_store_n(&s_arena, a, __ATOMIC_RELEASE);
+            }
+            rt_log("GPU: vertex arena %s (%u KB of GPU memory: the fast path's vertices drawn where the GS thread writes them; IW_ARENA=0 copies)",
+                   a ? "on" : "not allocated: copies", (unsigned)(ARENA_RECS * sizeof(HV) >> 10));
+        }
+    }
+#endif
     glFrontFace(GL_CCW);   /* (GS and window coordinates the same way up: the outlines' facing test culls clockwise) */
     glCullFace(GL_BACK);
     uint32_t white = 0xFFFFFFFFu;
@@ -2351,8 +2470,16 @@ static void render_thread(void *arg) {
     s_ready = 1;
     plat_cond_broadcast(s_cv);
     for (;;) {
-        while (s_qn == 0)
-            plat_cond_timedwait_us(s_cv, s_mx, 100000);
+        while (s_qn == 0) {
+            plat_cond_timedwait_us(s_cv, s_mx, s_arena ? 2000 : 100000);
+            if (s_arena_flush) {   /* (the GS thread waits for arena space the open scene holds: ended now) */
+                s_arena_flush = 0;
+                plat_mutex_unlock(s_mx);
+                glFlush();
+                arena_fence_refresh();
+                plat_mutex_lock(s_mx);
+            }
+        }
         int idx = s_q[s_qh];
         s_busy = 1;
         plat_mutex_unlock(s_mx);
@@ -2403,6 +2530,7 @@ static void render_thread(void *arg) {
         if (L->present && L->has_display)
             g_perf_pictures++;
         movie_render_end(L->frame);
+        arena_fence(L);
         /* the list goes back to the game side before the picture is shown: GL has taken everything it needs (vitaGL
            copies vertices and pixels when called), and showing waits for the display's vertical blank, which the
            next frame's GS work need not wait for */
@@ -2512,6 +2640,7 @@ void GsGpu_FrameEnd(void) {
         }
     }
     L->frame = s_frame;
+    L->arena_end = s_arena_head;
     extern volatile int g_perf_where;
     int was = g_perf_where;
     if (!g_gs_threaded)

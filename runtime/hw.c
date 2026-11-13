@@ -36,11 +36,12 @@ static uint32_t timer_count(int n) {
     uint32_t mode = REG(0x10000010 + n * 0x800);
     uint64_t us = rt_now_us() - s_timer[n].base_us;
     uint64_t ticks;
+    /* (multiplied by the rate as a double: the Vita has no integer divide, a 64-bit one is a slow library call) */
     switch (mode & 3) {
-    case 0: ticks = us * 147456ull / 1000ull; break;           /* BUSCLK 147.456 MHz */
-    case 1: ticks = us * 147456ull / 16000ull; break;
-    case 2: ticks = us * 147456ull / 256000ull; break;
-    default: ticks = us * (IW_NTSC ? 15734ull : 15625ull) / 1000000ull; break;   /* HBLANK */
+    case 0: ticks = (uint64_t)((double)us * 147.456); break;           /* BUSCLK 147.456 MHz */
+    case 1: ticks = (uint64_t)((double)us * (147.456 / 16.0)); break;
+    case 2: ticks = (uint64_t)((double)us * (147.456 / 256.0)); break;
+    default: ticks = (uint64_t)((double)us * (IW_NTSC ? 0.015734 : 0.015625)); break;   /* HBLANK */
     }
     if (!(mode & 0x80))
         ticks = 0;   /* not counting */

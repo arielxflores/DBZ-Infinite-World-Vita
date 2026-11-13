@@ -1447,11 +1447,12 @@ static void where_report(void) {
                                "uploads", "deferred uploads written", "waiting for the render thread",
                                "waiting for the VU worker"};
     static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 calls (the rest)", "program uploads", "GIF copies",
-                               "waiting for the GS thread", "VU1 fast-path loops", "VU1 programs (compiled)"};
+                               "waiting for the GS thread", "VU1 fast-path loops", "VU1 programs (compiled)",
+                               "programs recognised", "GIF kicks"};
     char buf[600];
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;
-        int n = t ? 9 : 10;
+        int n = t ? 11 : 10;
         for (int i = 0; i < 16; i++) sum += c[i];
         if (!sum) continue;
         int o = snprintf(buf, sizeof buf, "%s thread, sampled:", t ? "draw" : "gs");
