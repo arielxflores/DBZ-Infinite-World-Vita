@@ -47,6 +47,12 @@ static int s_core3 = -1;   /* the fourth core can be used: probed once */
 
 static int probe_entry(SceSize len, void *argp) { (void)len; (void)argp; return 0; }
 static int core3_ok(void) {
+    if (s_core3 < 0 && getenv("IW_CORE3") && atoi(getenv("IW_CORE3")) == 0) {
+        /* IW_CORE3=0: the fourth core left alone (a CPU profile: Grarak's psp2prof samples from core 3, so the
+           threads there would not be in it) */
+        s_core3 = 0;
+        rt_log("Vita: fourth CPU core left free (IW_CORE3=0): sound, movies, the timer and the GS thread share core 0");
+    }
     if (s_core3 < 0) {
         SceUID id = sceKernelCreateThread("probe", probe_entry, 160, 4096, 0, CPU_MASK_USER_3, NULL);
         s_core3 = id >= 0;
@@ -465,8 +471,6 @@ void plat_init(void) {
     psvDebugScreenInit();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);   /* (L2 / R2: plat_pad_buttons) */
-    plat_thread_create("screen", screen_thread, NULL, 64, 0);
-    plat_thread_create("vsync", vsync_thread, NULL, 64, 0);
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
     /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */
@@ -487,6 +491,9 @@ void plat_init(void) {
             }
         }
     }
+    /* (after env.txt: IW_CORE3 decides their core) */
+    plat_thread_create("screen", screen_thread, NULL, 64, 0);
+    plat_thread_create("vsync", vsync_thread, NULL, 64, 0);
     {   /* the clocks: ARM 444, bus 222, GPU 222 MHz unless env.txt says otherwise */
         const char *a = getenv("IW_ARM_MHZ"), *b = getenv("IW_BUS_MHZ"), *g = getenv("IW_GPU_MHZ");
         int arm = a ? atoi(a) : 444, bus = b ? atoi(b) : 222, gpu = g ? atoi(g) : 222;
