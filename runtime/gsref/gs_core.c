@@ -1232,6 +1232,18 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
     return 1;
 }
 
+/* every block of the rectangle holds something no upload is known to have put there (32-bit layouts only) */
+static int rect_unknown(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    if (!(psm == 0x00 || psm == 0x01 || psm == 0x1B || psm == 0x24 || psm == 0x2C) || w == 0 || h == 0)
+        return 0;
+    const uint8_t *base = (const uint8_t *)sVram;
+    for (uint32_t y = y0 & ~7u; y < y0 + h; y += 8)
+        for (uint32_t x = x0 & ~7u; x < x0 + w; x += 8)
+            if (sBlockId[(uint32_t)((Gs_BlockPtr(bp, bw, 0x00, x, y) - base) >> 8) & 0x3FFF])
+                return 0;
+    return 1;
+}
+
 /* an upload went into GS memory (or into the pool: pend): its blocks are now its (hash 0: not known). 1: tracked */
 static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t hash,
                          const Pend *pend) {
@@ -1292,12 +1304,23 @@ uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
     uint32_t seq = sBlockWriter[tbp & 0x3FFF];
     const UpRec *r = &sUpLog[seq % UPLOG];
     uint32_t w = tw, h = th;
-    if (seq && r->seq == seq && r->dbp == tbp && r->dbw == tbw && r->dpsm == psm && r->x == 0 && r->y == 0) {
+    /* (only when that upload is the picture, not one piece of it: a movie frame comes as 896 16x16 uploads, and
+       knowing it by its corner alone found an old frame whenever the corner had not changed) */
+    if (seq && r->seq == seq && r->dbp == tbp && r->dbw == tbw && r->dpsm == psm && r->x == 0 && r->y == 0 &&
+        (uint64_t)r->w * r->h * 4 >= (uint64_t)tw * th) {
         if (r->w < w) w = r->w;
         if (r->h < h) h = r->h;
     }
     uint64_t id;
-    if (!rect_blocks(tbp, tbw, psm, 0, 0, w, h, 0, 0, &id)) return 0;
+    if (!rect_blocks(tbp, tbw, psm, 0, 0, w, h, 0, 0, &id)) {
+        /* known down to some row and never written below it (a 512x448 movie frame in a 512x512 texture, uploaded
+           in pieces): known by its upper part, the rows a picture of that size draws from */
+        uint32_t fy = gGsIdFailY;
+        if (gGsIdFailX != 0 || fy < h / 2 || !rect_unknown(tbp, tbw, psm, 0, fy, w, h - fy) ||
+            !rect_blocks(tbp, tbw, psm, 0, 0, w, fy, 0, 0, &id))
+            return 0;
+        h = fy;
+    }
     id = (id ^ ((uint64_t)w << 32 | h)) * 0x9E3779B97F4A7C15ull;
     if (Gs_PsmBits(psm) <= 8) {
         uint32_t cw = Gs_PsmBits(psm) == 8 ? 16 : 8, ch = Gs_PsmBits(psm) == 8 ? 16 : 2;
