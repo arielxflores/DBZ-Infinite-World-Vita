@@ -31,6 +31,27 @@ int vu_wk_active(void);
 VuState gVu1;
 #define vu gVu1
 
+/* n bytes the same (the programs' words against micro memory: some 300 uploads a picture compared whole; newlib's
+   memcmp goes a word at a time, this 64 bytes) */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+static int bytes_equal(const void *a, const void *b, uint32_t n) {
+    const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;
+    for (; n >= 64; n -= 64, p += 64, q += 64) {
+        uint8x16_t d = veorq_u8(vld1q_u8(p), vld1q_u8(q));
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 16), vld1q_u8(q + 16)));
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 32), vld1q_u8(q + 32)));
+        d = vorrq_u8(d, veorq_u8(vld1q_u8(p + 48), vld1q_u8(q + 48)));
+        uint64x2_t w = vreinterpretq_u64_u8(d);
+        if (vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1))
+            return 0;
+    }
+    return n == 0 || memcmp(p, q, n) == 0;
+}
+#else
+static int bytes_equal(const void *a, const void *b, uint32_t n) { return memcmp(a, b, n) == 0; }
+#endif
+
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
 void GsVu1_StateKeep(int restore) {
     static unsigned char *kept;
@@ -143,7 +164,7 @@ static void rec_match(void) {
                 continue;
             }
             if (sRecWords[i]) {
-                sRecIs[i] = memcmp(&vu.micro[start], sRecWords[i], end - start) == 0;
+                sRecIs[i] = bytes_equal(&vu.micro[start], sRecWords[i], end - start);
                 continue;
             }
             for (; pos < end; pos += 4) {
@@ -354,7 +375,7 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     /* (the same words as micro memory has already, as the game sends its programs again and again: nothing to
        look up again) */
     sUploads++;
-    if ((addr * 8) + count * 4 <= sizeof(vu.micro) && memcmp(&vu.micro[addr * 8], words, count * 4) == 0) {
+    if ((addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4)) {
         sUploadsSame++;
     } else {
         sRecDirty = 1;
@@ -388,6 +409,40 @@ uint32_t GsVu1_UnpackWords(uint32_t cmd, uint32_t num) {
         n = vu.cl * (n / vu.wl) + (n % vu.wl > vu.cl ? vu.cl : n % vu.wl);
     }
     return (n * bits + 31) / 32;
+}
+
+/* vectors first .. first+n-1 of an UNPACK V4-32 whose data comes in pieces (gs_core.c's vif: the pieces unpacked as they
+   come instead of collected first, a fifth of the draw thread's copying); 0: not this kind (collected as before) */
+int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n) {
+    uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, masked = (cmd >> 4) & 1;
+    uint32_t cl = vu.cl ? vu.cl : 1, wl = vu.wl ? vu.wl : 1;
+    if (masked || vu.mode != 0 || vn != 3 || vl != 0 || wl > cl || vu_wk_active())
+        return 0;
+    uint32_t base = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0);
+    const uint8_t *src = (const uint8_t *)data;
+    if (cl == wl) {
+        uint32_t a = base + first;
+        while (n) {
+            uint32_t at = a & 0x3FF, run = 0x400 - at;
+            if (run > n)
+                run = n;
+            memcpy(&vu.mem[at * 16], src, run * 16);
+            src += run * 16;
+            a += run;
+            n -= run;
+        }
+    } else {
+        uint32_t cyc = first % wl, a = base + first / wl * cl + cyc;
+        for (; n; n--, src += 16) {
+            memcpy(&vu.mem[(a & 0x3FF) * 16], src, 16);
+            a++;
+            if (++cyc == wl) {
+                a += cl - wl;
+                cyc = 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /* (the time in unpacks, one in 16 timed: the perf report's vu1 line) */

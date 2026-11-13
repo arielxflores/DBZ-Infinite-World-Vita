@@ -28,6 +28,7 @@
 #include "hv_block.h"
 #include "port_addr.h"
 void rt_log(const char *fmt, ...);
+int rt_log_once(const char *key, const char *fmt, ...);
 
 #define SURF_W 1024
 #define SURF_H 1024
@@ -1495,8 +1496,67 @@ static int same_as_before(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x0
     return 1;
 }
 
+/* ---- Uploads the draw thread sends as tokens (gs.c's gs_stage_gif): a picture the game uploads again and again from
+   where it lies in its memory (the start screen: 2 MB a frame, every one a repeat) is hashed there by the draw
+   thread, and when it sent the same bytes lately it sends only the hash: the bytes it sent the first time are still
+   in the pool, where that upload left them (with the hash the GS thread knew them by). The first time, a hint goes
+   ahead of the bytes so that what the upload becomes is remembered under the draw thread's hash. A token whose bytes
+   are not in the pool any more (or that comes out of step) is read from the game's memory as a whole upload. ---- */
+#define TOK_N 4096
+static struct { uint64_t th, hgs; uint32_t len, off; } sTok[TOK_N];
+static uint64_t sTokHintH;
+static uint32_t sTokHintLen;
+unsigned gGsTokHits, gGsTokMiss, gGsTokRegs;
+static uint32_t tok_slot(uint64_t th) { return (uint32_t)(th * 0x9E3779B97F4A7C15ull >> 52) & (TOK_N - 1); }
+static int tok_find(uint64_t th, uint32_t len, uint32_t *off, uint64_t *hgs) {
+    uint32_t k = tok_slot(th);
+    for (int j = 0; j < 2; j++, k = (k + 1) & (TOK_N - 1)) {
+        if (sTok[k].th != th || sTok[k].len != len)
+            continue;
+        uint32_t o = sTok[k].off;
+        if ((int32_t)(o - sPoolTail) < 0 || (int32_t)(sPoolHead - (o + len)) < 0)
+            return 0;   /* (its room went back to the pool) */
+        *off = o;
+        *hgs = sTok[k].hgs;
+        return 1;
+    }
+    return 0;
+}
+static void tok_put(uint64_t th, uint32_t len, uint32_t off, uint64_t hgs) {
+    uint32_t k = tok_slot(th);
+    if (sTok[k].th != 0 && sTok[k].th != th && (sTok[(k + 1) & (TOK_N - 1)].th == 0 || sTok[(k + 1) & (TOK_N - 1)].th == th))
+        k = (k + 1) & (TOK_N - 1);   /* (two ways) */
+    sTok[k].th = th;
+    sTok[k].len = len;
+    sTok[k].off = off;
+    sTok[k].hgs = hgs;
+    gGsTokRegs++;
+}
+/* the draw thread's hash of a picture it may send as a token (the same rule as the uploads' own: a quarter of the
+   blocks of a big one) */
+uint64_t Gs_TokenHash(const uint8_t *p, uint32_t n) {
+    uint32_t l[8];
+    hash_init(l);
+    uint32_t nb = n / 32;
+    if (n >= SPARSE_MIN) {
+        for (uint32_t b = 0; b + 4 <= nb; b += 4)
+            hash_blocks(l, p + b * 32, 1);
+        nb &= ~3u;
+    } else
+        hash_blocks(l, p, nb);
+    uint64_t h = hash_end(l, p + nb * 32, n - nb * 32, n) ^ 0x544F4B454E000000ull;
+    return h ? h : 1;
+}
+void Gs_GifHint(uint64_t th, uint32_t len) {
+    sTokHintH = th;
+    sTokHintLen = len;
+}
+
 static void transfer_finish(void) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
+    uint64_t hint_h = sTokHintLen == sStageLen ? sTokHintH : 0;   /* (the draw thread's hash of these bytes) */
+    sTokHintH = 0;
+    sTokHintLen = 0;
     uint32_t bits = (uint32_t)Gs_PsmBits(dpsm);
     static int uplog = -1;
     if (uplog < 0)
@@ -1619,6 +1679,8 @@ static void transfer_finish(void) {
                 gGsUploadsShared++;
             } else
                 dedup_put(h, sStageLen, off);
+            if (hint_h)
+                tok_put(hint_h, sStageLen, off, h);
             gs.tpos = gs.tw * gs.th;
             gGsUploadsDeferred++;
             /* the pages changed (as transfer_write's end) */
@@ -1637,6 +1699,46 @@ static void transfer_finish(void) {
     gGsUploadsWritten++;
     upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, NULL);
     stage_release();
+}
+
+/* a token's upload: the bytes in the pool at off, known as hgs (as transfer_finish's deferred path, shared); 0: not
+   possible here (the caller reads the bytes) */
+static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
+    uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
+    uint32_t bits = (uint32_t)Gs_PsmBits(dpsm);
+    if (!sGpu || (GsGpu_TargetAt(dbp) && bits >= 16) || (dbp == 0 && dbw == 8) || !(dpsm == 0x00 || dpsm == 0x13 || dpsm == 0x14))
+        return 0;
+    sStaging = 0;
+    sStageInPool = 0;
+    gGsUploadBytes += len;
+    if (same_as_before(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h)) {
+        gs.tpos = gs.tw * gs.th;
+        gGsUploadsSkipped++;
+        return 1;
+    }
+    Pend pe;
+    memset(&pe, 0, sizeof pe);
+    pe.off = off; pe.len = len; pe.dbp = dbp; pe.dbw = dbw; pe.dpsm = dpsm;
+    pe.tx = gs.tx; pe.ty = gs.ty; pe.tw = gs.tw; pe.th = gs.th;
+    pe.shared = 1;
+    if (upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, &pe)) {
+        shared_track(sUpSeqN);
+        gGsUploadsShared++;
+        gGsUploadsDeferred++;
+        uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (gs.ty * rowbytes) / 8192;
+        uint32_t last = dbp / 32 + ((gs.ty + gs.th) * rowbytes + 8191) / 8192;
+        for (uint32_t i = first; i <= last; i++)
+            gGsPageGen[i & 511]++;
+        gGsStateSerial++;
+        gGsUploadSeq++;
+    } else {   /* (not tracked: written now, from the pool) */
+        pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
+        transfer_write(sPool + (off % POOL_BYTES), len);
+        gGsUploadsWritten++;
+        upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, NULL);
+    }
+    gs.tpos = gs.tw * gs.th;
+    return 1;
 }
 
 uint64_t gGsXferUs;   /* time in uploads (the perf line) */
@@ -1894,9 +1996,47 @@ static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
 }
 
 /* One run of GIF data (whole quadwords). */
+static uint64_t sGifTagLo, sGifTagHi;   /* Gs_Gif's current tag: persists across runs */
+static uint32_t sGifLoops, sGifReg;     /* loops left, register index within the loop */
+static void transfer_data(const uint8_t *p, uint32_t bytes);
+/* a token for the next len bytes of IMAGE data (gs.c): the upload from the pool when its bytes are there, else from
+   where they lay in the game's memory (src) */
+void Gs_GifToken(uint64_t th, uint32_t len, const uint8_t *src) {
+    extern int rt_log_once(const char *key, const char *fmt, ...);
+    if (sGifLoops == 0 || ((sGifTagLo >> 58) & 3) != 2 || len % 16 || len / 16 > sGifLoops) {
+        rt_log_once("giftok", "GS: an upload token out of step with the GIF packets (%u bytes, %u loops left)", len, sGifLoops);
+        Gs_Gif(src, len / 16);
+        return;
+    }
+    extern uint64_t rt_now_us(void);
+    uint64_t t0 = rt_now_us();
+    uint8_t w = g_gs_where;
+    g_gs_where = GSW_UPLOAD;
+    uint32_t off;
+    uint64_t hgs;
+    int done = 0;
+    if (gs.transfer && gs.tw != 0 && sStaging && sStageLen == 0 && sStageDeferrable && len == sStageTotal &&
+        tok_find(th, len, &off, &hgs))
+        done = transfer_known(hgs, off, len);
+    if (done)
+        gGsTokHits++;
+    else {
+        gGsTokMiss++;
+        sTokHintH = th;   /* (what it becomes, remembered for the next time) */
+        sTokHintLen = len;
+        transfer_data_(src, len);
+        sTokHintH = 0;
+        sTokHintLen = 0;
+    }
+    sGifLoops -= len / 16;
+    g_gs_where = w;
+    gGsXferUs += rt_now_us() - t0;
+}
 void Gs_Gif(const uint8_t *p, uint32_t qwc) {
-    static uint64_t tag_lo, tag_hi; /* current tag: persists across runs */
-    static uint32_t loops, reg;     /* loops left, register index within the loop */
+#define tag_lo sGifTagLo
+#define tag_hi sGifTagHi
+#define loops sGifLoops
+#define reg sGifReg
     const uint64_t *q = (const uint64_t *)p;
 
     while (qwc != 0) {
@@ -2043,6 +2183,10 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
             loops -= n;
         }
     }
+#undef tag_lo
+#undef tag_hi
+#undef loops
+#undef reg
 }
 
 /* ------------------------------------------------------------------------------------------------ VIF1 */
@@ -2056,17 +2200,29 @@ void GsRef_Vif1(const uint32_t *w, uint32_t count);
    The lines a batch's data takes are asked for when its VU program is started (the program works out of the
    caches meanwhile) and when an unpack begins. IW_VIF_PREFETCH=0: not. */
 static int s_vif_pf = -1;
+static const uint8_t *s_vif_pf_lo, *s_vif_pf_hi;   /* the lines already asked for (a batch's every unpack and its
+                                                      program's start asked for the same lines again: a sample in
+                                                      thirty of the draw thread's was in these loops) */
 static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, uint32_t bytes) {
     const uint8_t *p = (const uint8_t *)&w[i], *e = (const uint8_t *)&w[count];
     if (p + bytes < e)
         e = p + bytes;
-    for (p = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)31); p < e; p += 32)
+    p = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)31);
+    if (p >= s_vif_pf_lo && p < s_vif_pf_hi)
+        p = s_vif_pf_hi;   /* (the part not asked for yet) */
+    else
+        s_vif_pf_lo = p;
+    for (; p < e; p += 32)
         __builtin_prefetch(p);
+    if (e > s_vif_pf_hi || s_vif_pf_lo == (const uint8_t *)((uintptr_t)&w[i] & ~(uintptr_t)31))
+        s_vif_pf_hi = (const uint8_t *)(((uintptr_t)e + 31) & ~(uintptr_t)31);
 }
 extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture skip) */
+int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n);
 static void vif(const uint32_t *w, uint32_t count) {
     static uint32_t direct;                    /* quadwords of GIF data still to come */
     static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
+    static int part;                           /* its data unpacked piece by piece (GsVu1_UnpackPart), not collected */
     uint32_t i = 0;
     if (s_vif_pf < 0)
         s_vif_pf = !(getenv("IW_VIF_PREFETCH") && atoi(getenv("IW_VIF_PREFETCH")) == 0);
@@ -2103,6 +2259,27 @@ static void vif(const uint32_t *w, uint32_t count) {
         }
         if (need != 0) {
             uint32_t n = count - i < need - have ? count - i : need - have;
+            if (have == 0) {   /* (the first piece: an UNPACK V4-32 whose data starts on a quadword is unpacked as it comes) */
+                uint32_t c = (pend >> 24) & 0x7F;
+                part = (c & 0x6F) == 0x6C && ((uintptr_t)&w[i] & 15) == 0;
+            }
+            if (part && n % 4 == 0) {
+                uint32_t c = (pend >> 24) & 0x7F;
+                if (g_vu_skip_unpack || GsVu1_UnpackPart(c, pend & 0xFFFF, have / 4, &w[i], n / 4)) {
+                    have += n;
+                    i += n;
+                    if (have == need)
+                        need = have = 0;
+                    continue;
+                }
+                if (have != 0) {   /* (cannot happen: the state it depends on does not change in between) */
+                    rt_log_once("vifpart", "VIF: an unpack in pieces could not go on as it began");
+                    need = have = 0;
+                    i += n;
+                    continue;
+                }
+            }
+            part = 0;
             if (have + n <= 2048) {
                 memcpy(&buf[have], &w[i], n * 4);
             }

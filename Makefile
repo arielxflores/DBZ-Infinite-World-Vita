@@ -39,7 +39,7 @@ VITA_LIBS := $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -lvitaG
 vita: $(VITA_DIR)/iw.vpk
 # (__sce_headroom: room between the code and data segments for what vita-elf-create appends to the code one)
 $(VITA_DIR)/iw.elf: $(VITA_OBJS) $(wildcard $(VITAGL_DIR)/libvitaGL.a)
-	$(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -o $@ $(VITA_OBJS) $(VITA_LIBS)
+	$(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove -o $@ $(VITA_OBJS) $(VITA_LIBS)
 $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-elf-create $< $(VITA_DIR)/iw.velf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@

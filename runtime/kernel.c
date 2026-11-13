@@ -500,6 +500,11 @@ static void perf_sample(void) {
         tot = 1;
     double pics = (g_perf_pictures - pic0) / s;
     double lists = (g_perf_lists - lists0) / s;
+    {
+        extern void plat_memstats_report(void) __attribute__((weak));
+        if (plat_memstats_report)
+            plat_memstats_report();
+    }
     extern unsigned gGpuTexDecodes, gGpuTexHits, gGsUploadsSkipped, gGsUploadsWritten, gGpuTexById, gGpuTexHashed;
     static unsigned ha0;
     static unsigned id0;
@@ -607,6 +612,19 @@ static void perf_sample(void) {
                (gGsUploadsSkipped + gGsUploadsWritten + gGsUploadsDeferred - us0 - uw0 - de1) / s, (double)(gGsUploadBytes - ub1) / 1024.0 / s,
                (gGsUploadsDeferred - de1) / s, (gGsUploadsShared - sh0) / s, (double)(gGsUploadCopied - cp0) / 1024.0 / s,
                (double)(gGsXferUs - xu0) / 1000.0 / s);
+        {   /* the upload tokens (gs.c, gs_core.c) */
+            extern volatile uint32_t g_tok_n, g_tok_full;
+            extern volatile uint64_t g_tok_bytes;
+            extern unsigned gGsTokHits, gGsTokMiss, gGsTokRegs;
+            static uint32_t tn0, tf0;
+            static uint64_t tb0;
+            static unsigned th0, tm0, tr0;
+            if (g_tok_n != tn0 || g_tok_full != tf0)
+                rt_log("upload tokens: %.0f/s (%.0f KB/s not sent), %.0f/s sent whole; at the GS: %.0f/s from the pool, %.0f/s read again, %.0f/s remembered",
+                       (g_tok_n - tn0) / s, (double)(g_tok_bytes - tb0) / 1024.0 / s, (g_tok_full - tf0) / s, (gGsTokHits - th0) / s,
+                       (gGsTokMiss - tm0) / s, (gGsTokRegs - tr0) / s);
+            tn0 = g_tok_n; tf0 = g_tok_full; tb0 = g_tok_bytes; th0 = gGsTokHits; tm0 = gGsTokMiss; tr0 = gGsTokRegs;
+        }
         sh0 = gGsUploadsShared;
         de1 = gGsUploadsDeferred;
         cp0 = gGsUploadCopied;

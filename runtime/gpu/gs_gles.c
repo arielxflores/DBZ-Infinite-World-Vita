@@ -901,6 +901,43 @@ static void put_box(V *v, int n, const DrawCtx *dc) {
     }
 }
 
+/* A sprite's box (put_box) as its own coordinates instead (IW_BOX_BAKE=0: not): s and t go along x and y in a straight
+   line, so the coordinates are moved to give, at the outermost pixel centres drawn, what the box would have clamped
+   them to there (the rest in a straight line between: a sprite of N texels across is squeezed by under half a texel
+   over its width, the same picture to the eye). Its fragment program then reads the texture with the coordinates
+   as they come from the vertices (a read the GPU starts before the program runs, not one the program asks for after
+   working the coordinates out: the start screen's layers, sprites covering the screen many times over, were most of
+   the GPU's time in those instructions). Sprites under 8 pixels across (a letter of a font) keep the box. */
+static int s_box_bake = -1;
+static void sprite_bake_box(V *q) {
+    if (s_box_bake < 0)
+        s_box_bake = !(getenv("IW_BOX_BAKE") && atoi(getenv("IW_BOX_BAKE")) == 0);
+    if (!s_box_bake || !q[0].pad[0] || (s_box_bake == 2 && (s_frame & 1)))   /* (2: every other list, to compare) */
+        return;
+    float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
+    if (fabsf(x1 - x0) < 8.0f || fabsf(y1 - y0) < 8.0f)
+        return;
+    const float *b = q[0].box;
+    /* at the outermost pixel centres drawn (half a pixel of the screen in from the edges, in GS pixels) */
+    float hx = 0.5f / s_rsx * (x1 > x0 ? 1.0f : -1.0f), hy = 0.5f / s_rsy * (y1 > y0 ? 1.0f : -1.0f);
+    float s0 = q[0].s, s1 = q[2].s, t0 = q[0].t, t1 = q[2].t;
+    float ks = (s1 - s0) / (x1 - x0), kt = (t1 - t0) / (y1 - y0);
+    float sa = s0 + ks * hx, sb = s1 - ks * hx, ta = t0 + kt * hy, tb = t1 - kt * hy;
+    sa = sa < b[0] ? b[0] : sa > b[2] ? b[2] : sa;
+    sb = sb < b[0] ? b[0] : sb > b[2] ? b[2] : sb;
+    ta = ta < b[1] ? b[1] : ta > b[3] ? b[3] : ta;
+    tb = tb < b[1] ? b[1] : tb > b[3] ? b[3] : tb;
+    /* the line through those, out to the edges */
+    float wx = (x1 - x0) - 2.0f * hx, wy = (y1 - y0) - 2.0f * hy;
+    float ns0 = sa - (sb - sa) / wx * hx, ns1 = sb + (sb - sa) / wx * hx;
+    float nt0 = ta - (tb - ta) / wy * hy, nt1 = tb + (tb - ta) / wy * hy;
+    for (int j = 0; j < 6; j++) {
+        q[j].s = q[j].x == x0 ? ns0 : ns1;
+        q[j].t = q[j].y == y0 ? nt0 : nt1;
+        q[j].pad[0] = 0;
+    }
+}
+
 extern int gsSkipFrame;   /* (gs.c's picture skip: this picture's primitives not drawn) */
 void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
     if (gsSkipFrame)
@@ -988,8 +1025,10 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
                 }
             }
         }
-        if (ti != -1)
+        if (ti != -1) {
             put_box(q, 6, &dc);   /* (its edge texels sampled at their centres: no line of the next one along an edge) */
+            sprite_bake_box(q);
+        }
         o->count += 6;
         break;
     }
@@ -1533,40 +1572,58 @@ static const char *k_fs_var =
     "uniform float u_aref;\n"
     "uniform float u_fix;\n"
     "uniform vec4 u_fog;\n"
+    "#if HALF\n"
+    "#define CV4 half4\n"
+    "#define CV3 half3\n"
+    "#define CF half\n"
+    "#else\n"
+    "#define CV4 vec4\n"
+    "#define CV3 vec3\n"
+    "#define CF float\n"
+    "#endif\n"
     "void main() {\n"
+    "  CV4 col = CV4(v_col);\n"
     "#if TEX\n"
-    "  vec4 tx = texture2D(u_tex, clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw));\n"
+    "#if BOX == 1\n"
+    "  CV4 tx = CV4(texture2D(u_tex, clamp(v_tc.xy, v_box.xy, v_box.zw)));\n"
+    "#elif BOX == 3\n"
+    "  CV4 tx = CV4(texture2D(u_tex, v_tc.xy));\n"
+    "#elif BOX == 2\n"
+    "  CV4 tx = CV4(texture2D(u_tex, v_tc.xy / v_tc.z));\n"
+    "#else\n"
+    "  CV4 tx = CV4(texture2D(u_tex, clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw)));\n"
+    "#endif\n"
     "#if TFX == 0\n"
     "#if TCC\n"
-    "  vec4 c = tx * v_col;\n"
+    "  CV4 c = tx * col;\n"
     "#else\n"
-    "  vec4 c = vec4(tx.rgb * v_col.rgb, v_col.a);\n"
+    "  CV4 c = CV4(tx.rgb * col.rgb, col.a);\n"
     "#endif\n"
     "#elif TFX == 1\n"
     "#if TCC\n"
-    "  vec4 c = vec4(tx.rgb, tx.a * 1.9921875);\n"
+    "  CV4 c = CV4(tx.rgb, tx.a * CF(1.9921875));\n"
     "#else\n"
-    "  vec4 c = vec4(tx.rgb, v_col.a);\n"
+    "  CV4 c = CV4(tx.rgb, col.a);\n"
     "#endif\n"
     "#else\n"
-    "  vec4 c;\n"
-    "  c.rgb = tx.rgb * v_col.rgb + v_col.a;\n"
+    "  CV4 c;\n"
+    "  c.rgb = tx.rgb * col.rgb + col.a;\n"
     "#if TCC && TFX == 2\n"
-    "  c.a = (tx.a + v_col.a) * 1.9921875;\n"
+    "  c.a = (tx.a + col.a) * CF(1.9921875);\n"
     "#elif TCC\n"
-    "  c.a = tx.a * 1.9921875;\n"
+    "  c.a = tx.a * CF(1.9921875);\n"
     "#else\n"
-    "  c.a = v_col.a * 1.9921875;\n"
+    "  c.a = col.a * CF(1.9921875);\n"
     "#endif\n"
     "#endif\n"
     "#else\n"
-    "  vec4 c = v_col;\n"
+    "  CV4 c = col;\n"
     "#endif\n"
     "#if FOG\n"
-    "  c.rgb = mix(u_fog.rgb, c.rgb, v_fog);\n"
+    "  c.rgb = mix(CV3(u_fog.rgb), c.rgb, CF(v_fog));\n"
     "#endif\n"
     "#if ATE\n"
-    "  float a = floor(c.a * 128.0 + 0.5);\n"
+    "  float a = floor(float(c.a) * 128.0 + 0.5);\n"
     "  bool keep = true;\n"
     "  if (u_atst < 0.5) keep = false;\n"
     "  else if (u_atst < 1.5) keep = true;\n"
@@ -1578,8 +1635,10 @@ static const char *k_fs_var =
     "  else keep = a != u_aref;\n"
     "  if (!keep) discard;\n"
     "#endif\n"
-    "  if (u_fix >= 0.0) c.a = u_fix;\n"
-    "  gl_FragColor = clamp(c, 0.0, 1.0);\n"
+    "#if FIX\n"
+    "  c.a = CF(u_fix);\n"
+    "#endif\n"
+    "  gl_FragColor = vec4(clamp(c, CF(0.0), CF(1.0)));\n"
     "}\n";
 
 static const char *k_blit_vs =
@@ -1835,7 +1894,12 @@ enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, 
 static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
                                          "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul"};
 typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
-enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, NPV = 64 };
+/* PV_BOX1: every vertex of the draw has its box (2D, q 1: the coordinates clamped, not divided); PV_BOX2: none has
+   (divided, not clamped); neither: some have (both, as the general one) */
+/* (both bits, PV_BOX3: q 1 everywhere and no box: the coordinates as they come, a read the GPU starts itself);
+   PV_FIX: the alpha a fixed value (ALPHA.C 2) */
+enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, PV_BOX1 = 64, PV_BOX2 = 128, PV_BOX3 = 192, PV_FIX = 256, NPV = 512 };
+static int s_fs_half = -1, s_fs_box = -1;   /* IW_FS_HALF=1: colours in half precision; IW_FS_BOX=0: no box variants */
 static Prog s_uber, s_var[NPV];
 static Prog *s_cur;
 volatile uint32_t g_rt_prog_switches;
@@ -1862,16 +1926,29 @@ static Prog *prog_for(int key) {
     }
     if (uber)
         return &s_uber;
+    if (s_fs_half < 0) {
+        s_fs_half = getenv("IW_FS_HALF") ? atoi(getenv("IW_FS_HALF")) != 0 : 1;   /* (r65c: the start screen's draws 5% quicker) */
+        s_fs_box = getenv("IW_FS_BOX") ? atoi(getenv("IW_FS_BOX")) != 0 : 1;
+        rt_log("GPU: fragment programs: colours in %s precision, %s", s_fs_half ? "half" : "full",
+               s_fs_box ? "2D draws' coordinates clamped without a division, 3D draws' divided without a clamp" : "every draw's coordinates divided and clamped");
+    }
+    if (!s_fs_box)
+        key &= ~(PV_BOX1 | PV_BOX2);
     Prog *P = &s_var[key];
     if (P->st == 0) {
         static char src[4096];
         uint64_t t0 = rt_now_us();
-        snprintf(src, sizeof src, "#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n%s",
-                 key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, k_fs_var);
+        int box = (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
+        snprintf(src, sizeof src, "#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n%s",
+                 key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
+                 s_fs_half > 0, key & PV_FIX ? 1 : 0, k_fs_var);
         prog_setup(P, program(k_vs, src, 0));
-        rt_log("GPU: fragment program variant %02x (texture %d, function %d, alpha %d, fog %d, alpha test %d) %s in %u ms", key,
-               key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0,
-               P->st > 0 ? "made" : "does not build: the general one instead", (unsigned)((rt_now_us() - t0) / 1000));
+        rt_log("GPU: fragment program variant %03x (texture %d, function %d, alpha %d, fog %d, alpha test %d, box %d%s%s) %s in %u ms", key,
+               key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
+               key & PV_FIX ? ", fixed alpha" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
+               (unsigned)((rt_now_us() - t0) / 1000));
+        if (P->st <= 0 && (key & (PV_BOX1 | PV_BOX2)))   /* (a box variant that does not build: the plain one) */
+            return prog_for(key & ~(PV_BOX1 | PV_BOX2));
     }
     return P->st > 0 ? P : &s_uber;
 }
@@ -2144,6 +2221,7 @@ static void draw_list(List *L) {
     glActiveTexture(GL_TEXTURE0);
     RTgt *cur = NULL;
     uint32_t cur_state = ~0u;
+    int cur_box = -1;
     int ate_eff = 0, atst_eff = 0, two_pass = 0;
     for (uint32_t i = 0; i < L->nop; i++) {
         Op *o = &L->op[i];
@@ -2224,6 +2302,22 @@ static void draw_list(List *L) {
             g_rt_deflicker++;
             continue;
         }
+        {   /* the draw's vertices with and without their box (the fragment program variant, below) */
+            int bm = PV_BOX2;
+            if (!o->hv && d->tex != -1) {
+                uint32_t n = o->indexed ? o->icount : o->count, with = 0, q1 = 0;
+                for (uint32_t k = 0; k < n; k++) {
+                    const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+                    with += v->pad[0] != 0;
+                    q1 += v->q == 1.0f;
+                }
+                bm = with == n ? PV_BOX1 : with == 0 ? (q1 == n ? PV_BOX3 : PV_BOX2) : 0;
+            }
+            if (bm != cur_box) {
+                cur_box = bm;
+                cur_state = ~0u;   /* (another program: the state set again) */
+            }
+        }
         if (o->state != cur_state) {
             cur_state = o->state;
             RTgt *t = rtarget(d->fbp, d->fbw, 1);
@@ -2268,6 +2362,10 @@ static void draw_list(List *L) {
                     key |= PV_FOG;
                 if (d->ate && d->atst != 1 && !(d->afail != 0 && d->atst == 0))
                     key |= PV_ATE;
+                if (key & PV_TEX)
+                    key |= cur_box;
+                if (d->abe && d->bc == 2)
+                    key |= PV_FIX;
                 use_prog(prog_for(key));
             }
             /* positions are in target pixels: -1..1 in the vertex shader */
@@ -2553,10 +2651,18 @@ static void render_thread(void *arg) {
         }
     }
     /* the variants most draws use, made now rather than at their first draw (each takes the shader compiler a while) */
-    static const uint8_t common[] = {0, PV_TEX | PV_TCC, PV_TEX | PV_TCC | PV_ATE, PV_TEX | 1 * PV_TFX, PV_TEX,
-                                     PV_TEX | PV_TCC | PV_FOG, PV_TEX | PV_TCC | PV_FOG | PV_ATE, PV_ATE};
-    for (unsigned i = 0; i < sizeof common; i++)
-        prog_for(common[i]);
+    static const uint16_t common[] = {0, PV_TEX | PV_TCC, PV_TEX | PV_TCC | PV_ATE, PV_TEX | 1 * PV_TFX, PV_TEX,
+                                      PV_TEX | PV_TCC | PV_FOG, PV_TEX | PV_TCC | PV_FOG | PV_ATE, PV_ATE};
+    for (unsigned i = 0; i < sizeof common / sizeof common[0]; i++) {
+        if (!(common[i] & PV_TEX)) {
+            prog_for(common[i]);
+            continue;
+        }
+        /* (textured: the 2D and the 3D ones; the one for draws with both, when one comes) */
+        prog_for(common[i] | PV_BOX1);
+        prog_for(common[i] | PV_BOX2);
+        prog_for(common[i] | PV_BOX3);
+    }
     }
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);
@@ -2767,11 +2873,7 @@ void GsGpu_FrameEnd(void) {
     L->present = drew;
     {   /* IW_LIST_LOG=n: the first n lists' make-up (which buffers they drew into), for finding pictures cut in two */
         static int ll = -1, nl;
-#ifdef PLATFORM_VITA
-        if (ll < 0) ll = getenv("IW_LIST_LOG") ? atoi(getenv("IW_LIST_LOG")) : 1500;   /* (the intro's lists: flicker hunting) */
-#else
         if (ll < 0) ll = getenv("IW_LIST_LOG") ? atoi(getenv("IW_LIST_LOG")) : 0;
-#endif
         if (nl < ll) {
             char b[400]; int o = 0;
             uint32_t lastfbp = ~0u; int runs = 0;

@@ -119,6 +119,7 @@ typedef struct Ring {
     uint32_t head, tail;           /* bytes written / read, counting on (positions modulo size) */
     uint32_t pos, need;            /* the writer's reservation */
     uint32_t frames_in, frames_out;
+    uint32_t tail_seen;            /* the writer's last look at tail (it only grows: room known without reading it) */
     int game_writes;              /* the game's thread writes it: its waits count as being held back (frame skip) */
     int sleeping, waiters;
     PlatMutex *m;
@@ -144,7 +145,11 @@ volatile uint64_t g_draw_wait_gs_us;   /* the draw thread waiting for the GS thr
 static struct Ring s_gq;
 volatile uint32_t g_gs_readbacks;
 static void ring_wait_tail(Ring *r, uint32_t upto) {
-    if (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) <= r->size)
+    /* (the tail's cache line is the reader's: reading it at every reservation, thousands a frame, cost a miss each) */
+    if (upto - r->tail_seen <= r->size)
+        return;
+    r->tail_seen = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    if (upto - r->tail_seen <= r->size)
         return;
     uint64_t t0 = rt_now_us();
     while (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) > r->size) {
@@ -557,7 +562,11 @@ int gs_dma_end(int ch) {
    list ---- */
 void Gs_Gif(const uint8_t *p, uint32_t qwc);
 void GsRef_FrameEndGs(void);
-enum { G_GIF = 1, G_FRAME, G_SKIP };
+enum { G_GIF = 1, G_FRAME, G_SKIP, G_GIFTOK, G_GIFHINT };
+typedef struct GTok { uint64_t h; uint32_t len; const uint8_t *p; } GTok;   /* (an upload token, gs_stage_gif) */
+void Gs_GifToken(uint64_t th, uint32_t len, const uint8_t *src);
+void Gs_GifHint(uint64_t th, uint32_t len);
+uint64_t Gs_TokenHash(const uint8_t *p, uint32_t n);
 volatile uint64_t g_perf_gs_us;
 
 /* The VU1 programs' packets (thousands a frame, a few hundred bytes each) are gathered into one entry, published
@@ -691,7 +700,7 @@ static uint32_t disp_fbp_draw(void) {   /* (the draw thread: the displayed buffe
     return (uint32_t)(dispfb & 0x1FF);
 }
 static int s_pic_end;                                    /* the displayed buffer drawn into: the picture's last pass */
-static struct { uint32_t left, nreg, flg, reg; uint64_t regs; } s_gscan;   /* the GIF tag being walked */
+static struct { uint32_t left, nreg, flg, reg, total; uint64_t regs; } s_gscan;   /* the GIF tag being walked */
 static uint32_t s_draw_fbp = ~0u;                        /* where the game draws now (FRAME_1's FBP) */
 static void gif_scan(const uint8_t *p, uint32_t qwc) {
     for (uint32_t q = 0; q < qwc; q++, p += 16) {
@@ -706,6 +715,7 @@ static void gif_scan(const uint8_t *p, uint32_t qwc) {
             s_gscan.regs = hi;
             s_gscan.reg = 0;
             s_gscan.left = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            s_gscan.total = s_gscan.left;
             continue;
         }
         if (s_gscan.flg == 0) {
@@ -748,12 +758,98 @@ static void gif_scan(const uint8_t *p, uint32_t qwc) {
 }
 
 /* GIF packets for the GS: to the GS thread, or straight to the GS */
+static void stage_raw(const uint8_t *p, uint32_t qwc);
+static void stage_small(uint32_t kind, const void *payload, uint32_t bytes) {
+    gq_flush();
+    uint8_t w = g_draw_where;
+    g_draw_where = DRW_WAIT_;
+    uint8_t *d = ring_reserve(&s_gq, kind, bytes);
+    g_draw_where = w;
+    memcpy(d, payload, bytes);
+    ring_commit(&s_gq);
+}
+/* ---- Upload tokens (gs_core.c's Gs_GifToken): a picture's bytes that lie in the game's memory (VIF1 DIRECT data,
+   by reference), whole in one piece, 4 KB or more, are hashed here; when the same bytes went to the GS thread
+   lately (within the last few MB of pictures sent whole, so that they are still in its pool), only the hash goes.
+   The start screen sends 2 MB of the same pictures every frame through this thread: copied into the GS queue (512
+   KB), then copied again by the GS thread and hashed, and the draw thread waited for the room while the game waited
+   for the draw thread. IW_GS_TOKENS=0: off. ---- */
+#define TOKS_N 4096
+#define TOK_MIN_QW 256                 /* (4 KB) */
+#define TOK_WINDOW (3u << 20)          /* pictures sent whole since: within this the GS thread's pool has them */
+static struct { uint64_t h; uint32_t len; uint64_t at; } s_toks[TOKS_N];
+static uint64_t s_tok_sent;            /* picture bytes sent whole, counting on */
+static int s_tok_on = -1;
+volatile uint32_t g_tok_n, g_tok_full;
+volatile uint64_t g_tok_bytes;
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
+    struct { uint32_t left, flg, total; } st = {s_gscan.left, s_gscan.flg, s_gscan.total};   /* (the walk before this run) */
     gif_scan(p, qwc);
     if (!g_gs_split) {
         Gs_Gif(p, qwc);
         return;
     }
+    if (s_tok_on < 0) {
+        s_tok_on = !(getenv("IW_GS_TOKENS") && atoi(getenv("IW_GS_TOKENS")) == 0);
+        rt_log("GS: repeated uploads %s", s_tok_on ? "sent as tokens (IW_GS_TOKENS=0: not)" : "sent whole (IW_GS_TOKENS=0)");
+    }
+    if (!s_tok_on || p < g_ram || p + qwc * 16 > g_ram + IW_RAM_SIZE) {
+        stage_raw(p, qwc);
+        if (st.flg == 2 || s_gscan.flg == 2)
+            s_tok_sent += qwc * 16;
+        return;
+    }
+    const uint8_t *run = p;   /* the bytes not sent yet */
+    uint32_t q = 0;
+    while (q < qwc) {
+        if (st.left == 0) {   /* a tag */
+            uint64_t lo;
+            memcpy(&lo, p + q * 16, 8);
+            uint32_t nloop = (uint32_t)(lo & 0x7FFF), flg = (uint32_t)((lo >> 58) & 3), nreg = (uint32_t)((lo >> 60) & 15);
+            if (!nreg) nreg = 16;
+            st.flg = flg;
+            st.left = st.total = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            q++;
+            continue;
+        }
+        uint32_t n = st.left < qwc - q ? st.left : qwc - q;
+        if (st.flg == 2 && n == st.left && st.left == st.total && n >= TOK_MIN_QW) {
+            /* a whole picture's bytes */
+            const uint8_t *img = p + q * 16;
+            uint32_t bytes = n * 16;
+            uint64_t h = Gs_TokenHash(img, bytes);
+            uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 52) & (TOKS_N - 1);
+            if (img > run)
+                stage_raw(run, (uint32_t)(img - run) / 16);
+            if (s_toks[k].h == h && s_toks[k].len == bytes && s_tok_sent - s_toks[k].at < TOK_WINDOW) {
+                GTok t = {h, bytes, img};
+                stage_small(G_GIFTOK, &t, sizeof t);
+                g_tok_n++;
+                g_tok_bytes += bytes;
+            } else {
+                GTok t = {h, bytes, NULL};
+                stage_small(G_GIFHINT, &t, sizeof t);
+                stage_raw(img, n);
+                s_toks[k].h = h;
+                s_toks[k].len = bytes;
+                s_toks[k].at = s_tok_sent;
+                s_tok_sent += bytes;
+                g_tok_full++;
+            }
+            run = img + bytes;
+            st.left = 0;
+            q += n;
+            continue;
+        }
+        if (st.flg == 2)
+            s_tok_sent += n * 16;
+        st.left -= n;
+        q += n;
+    }
+    if (p + qwc * 16 > run)
+        stage_raw(run, (uint32_t)(p + qwc * 16 - run) / 16);
+}
+static void stage_raw(const uint8_t *p, uint32_t qwc) {
     /* (in pieces of at most 128 KB, a quarter of the small queue: an upload up to that size is hashed where it lies by
        the GS thread; build 55 cut at 32 KB and every upload above it was copied first) */
     while (qwc) {
@@ -823,6 +919,13 @@ static void gs_thread(void *arg) {
         uint64_t t0 = timed ? rt_now_us() : 0;
         if (h->kind == G_GIF) {
             Gs_Gif((const uint8_t *)(h + 1), h->bytes / 16);
+        } else if (h->kind == G_GIFTOK || h->kind == G_GIFHINT) {
+            GTok t;
+            memcpy(&t, h + 1, sizeof t);
+            if (h->kind == G_GIFTOK)
+                Gs_GifToken(t.h, t.len, t.p);
+            else
+                Gs_GifHint(t.h, t.len);
         } else if (h->kind == G_SKIP) {
             gsSkipFrame = (int)h->pad;
         } else {
