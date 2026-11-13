@@ -277,6 +277,18 @@ int plat_gl_init(void) {
     vglSetupRuntimeShaderCompiler(SHARK_OPT_DEFAULT, GL_TRUE, GL_FALSE, GL_FALSE);
     /* (this vitaGL's init returns whether it had to lower the resolution, not whether it worked: GL_FALSE is the
        normal outcome) */
+    /* scenes a render target can have under way at once (GXM's scenesPerFrame; vitaGL's default 1): the game
+       draws into a target, then another, then the first again in one frame, and a target is begun again while its
+       last scene may still be on the GPU (build 56, a scene per draw by mistake: the top of the picture came from
+       another frame). IW_RT_SCENES (the targets; the screen: 2) */
+    {
+        const char *e = getenv("IW_RT_SCENES");
+        int n = e ? atoi(e) : 4;
+        if (n < 1) n = 1;
+        if (n > 8) n = 8;
+        vglSetupRenderTargetScenesNum(2, (uint8_t)n);
+        rt_log("vitaGL: render targets for %d scenes at once (the screen 2)", n);
+    }
     /* (as vglInitExtended, but leaving 16 MB of physically contiguous memory to the movie player's pictures) */
     GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 16 * 1024 * 1024,
                                              SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, SCE_GXM_MULTISAMPLE_NONE);

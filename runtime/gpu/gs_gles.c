@@ -1963,9 +1963,9 @@ static void vertex_format(int hv) {
     }
 }
 
-/* The GPU's time, scene by scene, for one list now and then (IW_GPU_PROF lists apart, 240 by default; 0 none):
+/* The GPU's time, scene by scene, for one list now and then (IW_GPU_PROF lists apart, 600 by default; 0 none):
    vitagl-iw.patch's vglProfileScenes waits for the GPU at the end of each scene of that list and its picture's
-   showing. IW_GPU_PROF_OPS (lists apart, 960 by default; 0 none): a list of at most 80 draws drawn a scene per draw,
+   showing. IW_GPU_PROF_OPS (lists apart, a multiple of IW_GPU_PROF; none by default): a list of at most 80 draws drawn a scene per draw,
    each draw's time logged with what it is (the scenes' own loads and stores included: compare them). */
 #ifdef PLATFORM_VITA
 void vglProfileScenes(GLboolean on);
@@ -1976,14 +1976,17 @@ static GLuint s_shown_fbo_id(void);
 static int s_prof_on, s_prof_ops;
 static uint32_t s_prof_list;
 static int s_prof_op_at[128], s_prof_nops;
+static void prof_presented(void);
 static void prof_list_begin(const List *L) {
 #ifdef PLATFORM_VITA
     static int every = -1, ops_every = -1;
     if (every < 0) {
-        every = getenv("IW_GPU_PROF") ? atoi(getenv("IW_GPU_PROF")) : 240;
-        ops_every = getenv("IW_GPU_PROF_OPS") ? atoi(getenv("IW_GPU_PROF_OPS")) : 960;
+        every = getenv("IW_GPU_PROF") ? atoi(getenv("IW_GPU_PROF")) : 600;
+        ops_every = getenv("IW_GPU_PROF_OPS") ? atoi(getenv("IW_GPU_PROF_OPS")) : 0;
     }
-    if (s_prof_on || every <= 0 || (s_rframe + 1) % (unsigned)every != 0)
+    if (s_prof_on)   /* (the profiled list was not shown: what it had, now; the scenes of one list only) */
+        prof_presented();
+    if (every <= 0 || (s_rframe + 1) % (unsigned)every != 0)
         return;
     uint32_t draws = 0;
     for (uint32_t i = 0; i < L->nop; i++)
@@ -1999,7 +2002,8 @@ static void prof_list_begin(const List *L) {
 }
 static void prof_op_done(uint32_t i) {
 #ifdef PLATFORM_VITA
-    if (!s_prof_ops)
+    if (!s_prof_ops || !s_prof_on || s_rframe != s_prof_list)   /* (build 56: the flag outlived its list, a scene
+                                                                    per draw for 240 lists: 1 picture a second) */
         return;
     glFlush();   /* (vitaGL: the scene ends here; the next draw starts another) */
     if (s_prof_nops < 128)
@@ -2017,6 +2021,8 @@ static void prof_presented(void) {
     int n = vglProfileRead(fbs, us, 128);
     vglProfileScenes(GL_FALSE);
     s_prof_on = 0;
+    int ops = s_prof_ops;
+    s_prof_ops = 0;
     char line[600];
     int o = snprintf(line, sizeof line, "gpu: list %u, %d scenes:", s_prof_list, n);
     uint32_t total = 0;
@@ -2031,7 +2037,7 @@ static void prof_presented(void) {
                 if (s_rt[t].used && s_rt[t].fbo == fbs[k]) { snprintf(nm, sizeof nm, "%03x", s_rt[t].fbp); what = nm; }
         }
         total += us[k];
-        if (s_prof_ops && opk < s_prof_nops && fbs[k] != 0 && fbs[k] != s_shown_fbo_id()) {
+        if (ops && opk < s_prof_nops && fbs[k] != 0 && fbs[k] != s_shown_fbo_id()) {
             rt_log("gpu op: list %u op %d (target %s): %.2f ms", s_prof_list, s_prof_op_at[opk], what, us[k] / 1000.0);
             opk++;
         }

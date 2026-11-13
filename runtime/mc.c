@@ -18,9 +18,15 @@
 
 static int s_cmd, s_result, s_pending;
 static FILE *s_fd[16];
+static uint32_t s_rd[16], s_wr[16], s_rdn[16], s_wrn[16];   /* bytes read / written, calls (logged at close) */
 static char s_cwd[256] = "/";
 
 static void done(CPU *c, int cmd, int result) {
+    static const char *nm[20] = {"?", "getinfo", "open", "close", "seek", "read", "write", "?", "?", "?", "flush", "mkdir",
+                                 "chdir", "getdir", "setfileinfo", "delete", "format", "unformat", "getentspace", "rename"};
+    if (cmd != 1 && cmd != 5 && cmd != 6 && cmd != 4)   /* (getinfo: asked every frame; reads, writes and seeks: their
+                                                           totals at close) */
+        rt_log("mc: %s -> %d", cmd < 20 ? nm[cmd] : "?", result);
     s_cmd = cmd;
     s_result = result;
     s_pending = 1;
@@ -104,6 +110,9 @@ HLE(hle_sceMcClose) {
     (void)m;
     int fd = (int)A0;
     if (fd >= 0 && fd < 16 && s_fd[fd]) {
+        rt_log("mc: close %d: %u bytes read in %u, %u written in %u, %ld bytes long", fd, s_rd[fd], s_rdn[fd], s_wr[fd],
+               s_wrn[fd], (fseek(s_fd[fd], 0, SEEK_END), ftell(s_fd[fd])));
+        s_rd[fd] = s_wr[fd] = s_rdn[fd] = s_wrn[fd] = 0;
         fclose(s_fd[fd]);
         s_fd[fd] = NULL;
         done(c, 3, 0);
@@ -130,7 +139,12 @@ HLE(hle_sceMcRead) {
         done(c, 5, -4);
         return;
     }
-    done(c, 5, (int)fread(p, 1, A2, s_fd[fd]));
+    int n = (int)fread(p, 1, A2, s_fd[fd]);
+    s_rd[fd] += (uint32_t)n;
+    s_rdn[fd]++;
+    if (n != (int)A2)
+        rt_log("mc: read %d: %u bytes asked, %d read", fd, A2, n);
+    done(c, 5, n);
 }
 
 HLE(hle_sceMcWrite) {
@@ -143,6 +157,10 @@ HLE(hle_sceMcWrite) {
     }
     int n = (int)fwrite(p, 1, A2, s_fd[fd]);
     fflush(s_fd[fd]);
+    s_wr[fd] += (uint32_t)(n > 0 ? n : 0);
+    s_wrn[fd]++;
+    if (n != (int)A2)
+        rt_log("mc: write %d: %u bytes asked, %d written", fd, A2, n);
     done(c, 6, n);
 }
 
@@ -153,6 +171,7 @@ HLE(hle_sceMcMkdir) {
     char name[256], path[512];
     rt_strncpy_from_guest(name, A2, sizeof name);
     host_path(path, sizeof path, name);
+    rt_log("mc: mkdir %s", name);
     struct stat st;
     if (stat(path, &st) == 0) {
         done(c, 11, -4);   /* exists */
@@ -165,6 +184,7 @@ HLE(hle_sceMcChdir) {
     (void)m;
     char name[256];
     rt_strncpy_from_guest(name, A2, sizeof name);
+    rt_log("mc: chdir %s", name);
     if (A3) {
         uint8_t *p = gptr(A3);
         if (p) strcpy((char *)p, s_cwd);
@@ -236,7 +256,7 @@ HLE(hle_sceMcGetDir) {
         }
         closedir(d);
     }
-    LOGV("mc: getdir %s -> %d", name, n);
+    rt_log("mc: getdir %s (%d at most) -> %d", name, maxent, n);
     done(c, 13, n);
 }
 
@@ -247,6 +267,7 @@ HLE(hle_sceMcDelete) {
     char name[256], path[512];
     rt_strncpy_from_guest(name, A2, sizeof name);
     host_path(path, sizeof path, name);
+    rt_log("mc: delete %s", name);
     int r = remove(path);
     done(c, 15, r == 0 ? 0 : -4);
 }
