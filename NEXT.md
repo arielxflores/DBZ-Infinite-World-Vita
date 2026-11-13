@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-11, build 174.
+Updated 2026-11-11, build 176.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,30 @@ Updated 2026-11-11, build 174.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 176 (2026-11-11): the Options' Vita centred on its grid, as much body below the screen as above
+
+iw-vita-176c.vpk (md5 9a3ca852), iw-vita-176p.vpk (IW_PLAY, md5 55021389), APP_VER 01.76. Rounds r176a-g.
+The user (175p's screenshot of the Options' "Controller" panel): the Vita higher and centred on the green grid, and
+no longer below the screen than above it. The body's bottom 185 -> 180 (20 above the screen, 20 below). The same
+picture (one upload, hash 1fd05d12) is also the Controller page's (the game's label lines end at its buttons) and the
+Custom page's (the game's L and R above its shoulders, dark palette), so it is moved only on the panel: vitapad.py
+writes two versions (OFFSETS: the pages' as before, the panel's 2 units right and 30.5 up: its outline's centre at
+(687, 282) on the 175p screenshot's grid, x 431..944, y 165..398), and upload_replace.c picks by the Options task's
+function as the game uploads it: 0x2d3280 / 0x2d3290 (the main menu: the panel) -> the moved one, otherwise
+(0x2d2e80 the Controller page, 0x2d2d20 going back, the Custom page) as before. The game uploads it as the panel
+comes up and on each picture of either. Host: the panel centred, the Controller page as before, back to the panel
+centred again. PC: IW_PAD_UPLOAD_LOG=1 logs each upload of it with the task list.
+
+## Build 175 (2026-11-11): the Options' Vita as the BT3 Vita port's
+
+iw-vita-175c.vpk (md5 5b8fd8da), iw-vita-175p.vpk (IW_PLAY, md5 9166a151), APP_VER 01.75. Rounds r175a-g (r174 renamed).
+The user (174p's screenshot): the picture's proportions and button spacing as the BT3 Vita port's
+(github.com/arielxflores/Tenkaichi3Decomp-Vita port/vita/tools/vita_pic.py, a 128-unit picture): tools/replace/vitapad.py
+now takes its layout at 2.42 x (the body 300 x 138 here, 124 x 56 there): corner radius 61, the screen 160 x 93
+(107..267, 67..160), the d-pad at (73, 89) in a recess of 23, the face buttons at (301, 89) 16.2 apart (radius 8.3), the
+sticks at (89 / 284, 143) radius 13.5; no PS / SELECT / START or camera (BT3's has none). Side by side: each within
+about a percent of the body.
 
 ## Build 174 (2026-11-11): what the user saw playing 173p
 

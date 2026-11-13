@@ -23,7 +23,7 @@ static int ps_task_present(uint32_t fn) {
             return 1;
     return 0;
 }
-static void ps_task_list(char *buf, size_t sz) {
+void ps_task_list(char *buf, size_t sz) {
     size_t o = 0;
     buf[0] = 0;
     uint32_t n = ps_w(PS_TASK_HEAD);

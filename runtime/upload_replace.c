@@ -25,6 +25,28 @@ static inline void px_set(uint8_t *b, uint32_t i, int v) {
 }
 
 static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash);
+
+/* (the Vita picture's version: 1 while the Options screen's task is on its main menu, where its "Controller" panel shows
+   the picture alone on its grid (task "Option Main" at 0x2d3280, 0x2d3290 as it opens: tools/replace/vitapad.py moves
+   it to the grid's middle there); 0 on the Controller page (0x2d2e80: its label lines end at the buttons) and
+   elsewhere. The game uploads it as the panel comes up and on each picture of the Controller page.) */
+static int pad_variant(void) {
+    uint32_t n, v;
+    memcpy(&n, g_ram + 0x4acd58u, 4);
+    for (int k = 0; k < 256 && n && (n & 0x1FFFFFFu) != 0x4acd70u; k++) {
+        memcpy(&v, g_ram + ((n + 0x1cu) & 0x1FFFFFFu), 4);
+        if (v == 0x2d3280u || v == 0x2d3290u)
+            return 1;
+        memcpy(&n, g_ram + ((n + 0x28u) & 0x1FFFFFFu), 4);
+    }
+    return 0;
+}
+static int is_pad8(uint64_t h) {
+    for (unsigned i = 0; k_paint8[i].len; i++)
+        if (k_paint8[i].hash == h)
+            return 1;
+    return 0;
+}
 /* src: the upload's bytes (len). The changed picture (a buffer of ours, until the next call), or NULL. */
 const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash) {
     static int off = -1;
@@ -39,7 +61,7 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
     static uint64_t last_in, last_out;
     static uint32_t last_len;
     static const uint8_t *last_buf;
-    if (last_buf && h == last_in && len == last_len) {
+    if (last_buf && h == last_in && len == last_len && !is_pad8(h)) {   /* (the Vita picture: its version may change) */
         *new_hash = last_out;
         return last_buf;
     }
@@ -54,9 +76,14 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
 }
 
 static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash) {
+    int pv = -1;
     for (unsigned i = 0; k_paint8[i].len; i++) {
         const Paint8 *r = &k_paint8[i];
         if (r->hash != h || r->len != len || (uint32_t)r->w * r->h != len)
+            continue;
+        if (pv < 0)
+            pv = pad_variant();
+        if (r->variant != pv)
             continue;
         static uint8_t *p8;
         static uint32_t p8cap;

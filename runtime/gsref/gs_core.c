@@ -1882,6 +1882,15 @@ static void transfer_finish(void) {
         extern const uint8_t *upload_replacement(uint64_t hash, const uint8_t *src, uint32_t len, uint64_t *new_hash);
         uint64_t nh;
         const uint8_t *rep = upload_replacement(h, sStage, sStageLen, &nh);
+#ifdef IW_PC_DEBUG
+        if (h == 0x1fd05d12856851aaull && getenv("IW_PAD_UPLOAD_LOG"))
+        {
+            extern void ps_task_list(char *out, size_t n);
+            char tl[600];
+            ps_task_list(tl, sizeof tl);
+            rt_log("padpic: upload to dbp %x dbw %u psm %x at %u,%u %ux%u; tasks: %s", dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, tl);
+        }
+#endif
         if (rep) {
             if (sStageDirect || (!sStageInPool && sStage != sStageBuf)) {   /* (the GIF packet's own bytes: not ours) */
                 if (sStageCap < sStageLen) {
