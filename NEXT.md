@@ -11,6 +11,15 @@ thread, 0x8). Never cores 0xF. Then a fight round (Plains, 360 s) against r146e-
 state key: the GS thread's "draw states" were 24-26% of it there), IW_AB=vifnext. Look at: character select's steps a
 second (60?), drawn, "for an even pace", the draw thread's ms a picture, the mirror's copies; stage select; the fights'
 music underruns (cri line); the pause; stage select's stars; the eyes; the boot picture / LiveArea.
+Note: r152a's fights were the draw thread's (91-96% busy, the GS thread 57-59%, 60 steps, ~20 drawn): the draw state
+key (158) lightens the GS thread (the select screens' limit) more than it can raise a fight's pictures; for those,
+159's command read-ahead and pooled program pieces, and above all the per-batch cost (~12 us a batch, ~3 of it the
+native loop: VIF commands' loads, unpacks, program uploads, the call). An idea not tried: a second draw thread on
+core 0 for every other picture, VU1 memory brought up to date by replaying the last picture's uploads (UNPACK / MPG)
+without its programs; first check with IW_VU_POISON=3 whether the poisoned words the kicks send (59% of the other
+programs' in build 9x's check) all come from uploads rather than from programs' own writes.
+Host soak (build 159, the draw thread 20 ms slower a picture): the whole sequence, character select and stage
+select decimated, three rounds of the fight loop, no hang.
 
 ## Builds 149+ (2026-11-03): select screens, stage intro, Square mashing
 
