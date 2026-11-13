@@ -1740,6 +1740,53 @@ int GsGpu_Enabled(void) {
 
 /* ------------------------------------------------------------------------------------------------ GIF */
 
+int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n);
+int Gs_GpuOn(void) { return sGpu && sDrawFrom == 0; }
+
+/* The homogeneous fast path's block (gs_vu1.c, tools/vu/vuhfp.py): a batch's vertices before the division by w,
+   after the GIF tag its packet had (PRE / PRIM written as for that tag). To the GPU as they are; when the GPU's
+   path cannot take them (flat shading through PRMODE, a debugging mode), as the packet would have been: divided
+   here, through the registers. */
+static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n) {
+    if (((rlo >> 46) & 1) && ((rlo >> 58) & 3) == 0)
+        reg_write(0, (rlo >> 47) & 0x7FF);
+    if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE && GsGpu_HV(rlo, rhi, data, n))
+        return;
+    uint32_t nreg = (uint32_t)(rlo >> 60) & 15, has_st = 0, xyz2 = 0;
+    if (!nreg) nreg = 16;
+    for (uint32_t r = 0; r < nreg; r++) {
+        uint32_t id = (uint32_t)(rhi >> (4 * r)) & 15;
+        if (id == 2) has_st = 1;
+        if (id == 5) xyz2 = 1;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        const uint8_t *v = data + 36 * k;
+        float pos[4], st[3];
+        uint32_t col, f;
+        memcpy(pos, v, 16);
+        memcpy(st, v + 16, 12);
+        memcpy(&col, v + 28, 4);
+        memcpy(&f, v + 32, 4);
+        if (has_st) {
+            uint32_t s32, t32;
+            memcpy(&s32, &st[0], 4);
+            memcpy(&t32, &st[1], 4);
+            gs.st = s32 | (uint64_t)t32 << 32;
+            gs.q = st[2];
+        }
+        reg_write(1, (uint64_t)col | (uint64_t)*(uint32_t *)&gs.q << 32);
+        float iw = pos[3] != 0.0f ? 1.0f / pos[3] : 0.0f;
+        uint32_t x = (uint32_t)(int32_t)(pos[0] * iw * 16.0f) & 0xFFFF, y = (uint32_t)(int32_t)(pos[1] * iw * 16.0f) & 0xFFFF;
+        double z = (double)pos[2] * (double)iw * (xyz2 ? 16.0 : 1.0);
+        uint32_t zi = z <= 0.0 ? 0u : z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z;
+        int kick = !((f >> 8) & 1);
+        if (xyz2)
+            vertex(x, y, zi, kick, (uint32_t)(gs.fog >> 56));
+        else
+            vertex(x, y, zi & 0xFFFFFF, kick, f & 0xFF);
+    }
+}
+
 /* One run of GIF data (whole quadwords). */
 void Gs_Gif(const uint8_t *p, uint32_t qwc) {
     static uint64_t tag_lo, tag_hi; /* current tag: persists across runs */
@@ -1755,6 +1802,19 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
             tag_hi = q[1];
             q += 2;
             qwc--;
+            if (tag_lo == IW_HV_MAGIC_LO && tag_hi == IW_HV_MAGIC_HI && qwc >= 2) {
+                /* the homogeneous fast path's block: the packet's own tag, a header, the vertices */
+                uint32_t hn, hq;
+                memcpy(&hn, q + 2, 4);
+                memcpy(&hq, (const uint8_t *)(q + 2) + 4, 4);
+                if (2 + hq <= qwc) {
+                    hv_block(q[0], q[1], (const uint8_t *)(q + 4), hn);
+                    q += 2 * (2 + hq);
+                    qwc -= 2 + hq;
+                }
+                loops = 0;
+                continue;
+            }
             loops = tag_lo & 0x7FFF;
             reg = 0;
             if (loops != 0 && ((tag_lo >> 46) & 1) && ((tag_lo >> 58) & 3) == 0) {

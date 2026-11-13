@@ -58,6 +58,7 @@ int g_gs_split, gVuSkipFrame;
 static uint8_t sStageBuf[0x4000];
 uint8_t *gs_stage_reserve(uint32_t bytes) { (void)bytes; return sStageBuf; }
 void gs_stage_commit(void) {}
+int Gs_GpuOn(void) { return 0; }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -76,6 +77,30 @@ int main(int argc, char **argv) {
     }
     int native = argc > 2 && !strcmp(argv[2], "native");
     int nativerun = argc > 2 && !strcmp(argv[2], "nativerun");   /* the native loops only, once per call (counting) */
+    int hfprun = argc > 2 && !strcmp(argv[2], "hfprun");         /* the homogeneous fast paths only, once per call */
+    if (hfprun) {
+        static uint8_t out[96 * 36 + 64];
+        int used = 0, lim = argc > 3 ? atoi(argv[3]) : 2000;
+        static VuState recs1;
+        FILE *f2 = fopen(argv[1], "rb");
+        uint32_t sz2;
+        if (fread(&sz2, 4, 1, f2) != 1) return 1;
+        int first = 1;
+        for (int i = 0; i < lim; i++) {
+            uint32_t pc;
+            if (fread(&pc, 4, 1, f2) != 1 || fread(&recs1, sizeof recs1, 1, f2) != 1) break;
+            memcpy(&gVu1, &recs1, sizeof gVu1);
+            if (first) { rec_call(pc); memcpy(&gVu1, &recs1, sizeof gVu1); first = 0; }
+            sRecDirty = 1;
+            rec_match();
+            sRecDirty = 0;
+            int k = sNatAt[pc & 0x7FF];
+            if (k >= 0 && gVu1Native[k].hfn && gVu1Native[k].hfn(out))
+                used++;
+        }
+        rt_log("homogeneous fast paths run: %d", used);
+        return 0;
+    }
     int repeat = argc > 2 && !native && !nativerun ? atoi(argv[2]) : 0;
     static VuState recs[2000];
     static uint32_t pcs[2000];

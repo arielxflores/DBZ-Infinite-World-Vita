@@ -109,8 +109,12 @@ typedef struct VuNativeProg {
     uint32_t entry;         /* the continuation (instruction address) */
     uint32_t (*fn)(void);
     uint32_t live_vf, live_vi;   /* the registers a later call may read (for IW_VU_NATIVE_CHECK) */
+    uint32_t (*hfn)(uint8_t *out);   /* the homogeneous fast path (tools/vu/vuhfp.py), or NULL: the vertices for the
+                                        GS thread (36 bytes each) at out; returns the next pc, or 0 */
+    uint32_t hkick;                  /* where (from TOP) the batch kicks its packet */
 } VuNativeProg;
 extern const VuNativeProg gVu1Native[];
+
 extern const int gVu1NativeCount;
 
 #endif

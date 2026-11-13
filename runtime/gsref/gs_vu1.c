@@ -958,6 +958,82 @@ static int hle_program6(void) {
     return 1;
 }
 
+/* ---- the homogeneous fast path (tools/vu/vuhfp.py): IW_VU_HFP=0 off ---- */
+typedef float v4sf __attribute__((vector_size(16)));
+int g_vu_hfp = -1;
+static unsigned sHfpCalls;
+int Gs_GpuOn(void);
+/* can the GS thread take the batch's packet as homogeneous vertices: its tag (before anything is written) is the one
+   tag of a gouraud triangle packet (list, strip, fan) of the registers the batch makes in that order */
+int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout) {
+    uint64_t lo, hi;
+    memcpy(&lo, &tag, 8);
+    memcpy(&hi, (const uint8_t *)&tag + 8, 8);
+    if ((lo & 0x7FFF) != n || !((lo >> 46) & 1) || ((lo >> 58) & 3) != 0)
+        return 0;
+    uint32_t prim = (uint32_t)(lo >> 47) & 0x7FF, type = prim & 7;
+    if (type < 3 || type > 5 || !((prim >> 3) & 1))
+        return 0;
+    uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+    if (nreg != (layout & 15))
+        return 0;
+    for (uint32_t i = 0; i < nreg; i++) {
+        uint32_t r = (uint32_t)(hi >> (4 * i)) & 15, want = (layout >> (4 + 4 * i)) & 15;
+        if (r != want && !(want == 4 && r == 5))
+            return 0;
+    }
+    return 1;
+}
+static int sHfpMode = -1;   /* IW_VU_HFP: 0 off, 1 on, 2 on and off by perf report period (comparing them) */
+static int hfp_on(void) {
+    if (g_vu_hfp < 0) {
+        const char *e = getenv("IW_VU_HFP");
+#ifdef PLATFORM_VITA
+        sHfpMode = e ? atoi(e) : 2;   /* (for now: both ways by turns, to compare them on the device) */
+#else
+        sHfpMode = e ? atoi(e) : 1;
+#endif
+        if (!g_gs_split || !Gs_GpuOn())
+            sHfpMode = 0;
+        g_vu_hfp = sHfpMode != 0;
+        rt_log("VU1: homogeneous fast path %s", sHfpMode == 2 ? "on and off by turns (IW_VU_HFP=2)" : g_vu_hfp ? "on (the GPU divides and clips)" : "off");
+    }
+    return g_vu_hfp;
+}
+/* the batch through its fast path: its vertices into the GS thread's stream as a block, then what its packet has
+   after them (the program's closing tags); 1 done, 0 not (nothing changed) */
+static int hfp_call(const VuNativeProg *np) {
+    uint32_t top = vu.top & 0x3FF, n;
+    memcpy(&n, &vu.mem[top * 16 + 4], 4);
+    n &= 0xFFFF;
+    if (n < 1 || n > 96)
+        return 0;
+    uint32_t data = (n * 36 + 15) & ~15u;
+    uint8_t *d = gs_stage_reserve(48 + data);
+    uint32_t r = np->hfn(d + 48);
+    if (!r)
+        return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
+    uint32_t ka = (top + np->hkick) & 0x3FF;
+    static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
+    memcpy(d, magic, 16);
+    memcpy(d + 16, &vu.mem[ka * 16], 16);
+    uint32_t hdr[4] = {n, data / 16, 0, 0};
+    memcpy(d + 32, hdr, 16);
+    if (data > n * 36)
+        memset(d + 48 + n * 36, 0, data - n * 36);
+    gs_stage_commit();
+    uint64_t lo;
+    memcpy(&lo, &vu.mem[ka * 16], 8);
+    if (!((lo >> 15) & 1)) {
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        GsVu1_Kick(ka + 1 + n * nreg);
+    }
+    sHfpCalls++;
+    vu.pc = r & 0x7FF;
+    return 1;
+}
+
 /* a batch continuation (MSCNT) through its native loop: 1 done, 0 not (the compiled program runs it) */
 static unsigned sNatCalls, sNatFall, sNatChecks, sNatBad;
 static int nat_call(uint32_t pc) {
@@ -1049,6 +1125,10 @@ static int nat_call(uint32_t pc) {
         return 1;
     }
 #endif
+    if (np->hfn && hfp_on() && hfp_call(np)) {
+        sNatCalls++;
+        return 1;
+    }
     uint32_t r = np->fn();
 #ifndef PLATFORM_VITA
     {   /* IW_VU_NATIVE_STATS: which batch entries fall back how often */
@@ -1246,15 +1326,20 @@ int GsVu1_Report(char *buf, int n, double secs) {
     if (sSoaMode < 0) {
         const char *e = getenv("IW_VU_SOA");
 #ifdef PLATFORM_VITA
-        sSoaMode = e ? atoi(e) : 2;
+        sSoaMode = e ? atoi(e) : 1;
 #else
         sSoaMode = e ? atoi(e) : 1;
 #endif
         g_vu_soa = sSoaMode != 0;
     }
-    int soa_was = g_vu_soa;
+    int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;
+    if (sHfpMode == 2)
+        g_vu_hfp = !g_vu_hfp;
+    static unsigned hf0;
+    unsigned hfc = sHfpCalls - hf0;
+    hf0 = sHfpCalls;
     static uint32_t c0[VSTAT_N], q0[VSTAT_N];
     static uint64_t u0[VSTAT_N];
     uint32_t dc[VSTAT_N], dq[VSTAT_N];
@@ -1268,8 +1353,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
     }
     if (!total)
         return 0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs (%s):", (double)total / 1000.0 / secs,
-                       soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time");
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs (%s, homogeneous fast path %s: %.0f batches/s):", (double)total / 1000.0 / secs,
+                       soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs);
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;
         for (int i = 0; i < VSTAT_N; i++)

@@ -482,10 +482,14 @@ static void perf_sample(void) {
         static uint64_t pu0;
         static uint32_t pv0, sb0, sh0;
         static uint64_t gb0, gc0;
-        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s, %.1f of it working out the draw, %.0f packets/s), %.0f draw states worked out/s (%.0f more found worked out before)", (g_gs_packed_verts - pv0) / 1000.0 / s,
+        static uint32_t hv0, hb0;
+        extern volatile uint32_t g_gs_hv_verts, g_gs_hv_blocks;
+        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s, %.1f of it working out the draw, %.0f packets/s), %.0fk homogeneous vertices/s (%.0f blocks/s), %.0f draw states worked out/s (%.0f more found worked out before)", (g_gs_packed_verts - pv0) / 1000.0 / s,
                (double)(g_gs_packed_us - pu0) / 1000.0 / s, (double)(g_gs_begin_us - gb0) / 1000.0 / s, (double)(g_gs_packed_calls - gc0) / s,
+               (g_gs_hv_verts - hv0) / 1000.0 / s, (g_gs_hv_blocks - hb0) / s,
                (g_gs_state_builds - sb0) / s, (g_gs_state_hits - sh0) / s);
         pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds; sh0 = g_gs_state_hits; gb0 = g_gs_begin_us; gc0 = g_gs_packed_calls;
+        hv0 = g_gs_hv_verts; hb0 = g_gs_hv_blocks;
     }
     {   /* the render thread: per list */
         extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;

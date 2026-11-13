@@ -101,4 +101,10 @@ const char *Port_GetEnv(const char *name);
    change while the game runs). Asked in the middle of drawing, the search in Port_GetEnv was 3% of a frame. */
 #define getenv(name) (__extension__({ static const char *v_; static int k_; if (!k_) { v_ = Port_GetEnv(name); k_ = 1; } v_; }))
 
+/* the homogeneous fast path's block in the GIF stream (gs_vu1.c, tools/vu/vuhfp.py): a tag no game makes (NLOOP 0,
+   bits 16-45 set to this), then the packet's own tag, a header (vertex count, quadwords of vertices), the vertices
+   (36 bytes each, padded to a quadword) */
+#define IW_HV_MAGIC_LO 0x00002B5AA5B40000ull
+#define IW_HV_MAGIC_HI 0x48565F424C4F434Bull
+
 #endif

@@ -46,6 +46,15 @@ typedef struct V {
     uint8_t f, pad[3];       /* fog coefficient */
 } V;
 
+/* a vertex of the homogeneous fast path (tools/vu/vuhfp.py): the position before the division by w (the GPU
+   divides, and clips), the GS's s t q, colour, fog; 36 bytes, as the VU1 side writes them */
+typedef struct HV {
+    float x, y, z, w;
+    float s, t, q;
+    uint8_t r, g, b, a;
+    uint8_t f, pad[3];
+} HV;
+
 typedef struct DState {
     uint32_t fbp, fbw;
     int tex;                 /* -1 none, >= 0 texture slot, <= -2: render target with fbp = -2 - tex, TEX_MOVIE */
@@ -68,7 +77,9 @@ typedef struct Op {
     uint32_t state;          /* index into states */
     uint32_t first, count;   /* vertices */
     uint8_t indexed;         /* triangles through indices (shared vertices of strips): ifirst / icount */
+    uint8_t hv;              /* the vertices are the list's homogeneous ones (hv): first / indices into those */
     uint32_t ifirst, icount;
+    float xo, yo, zs;        /* hv: the GS's XYOFFSET / 16 and the depth scale (times 2), uniforms */
     /* uploads: a texture slot gets new pixels; copies: pixels drawn into a render target */
     int slot;
     uint32_t w, h, x, y;
@@ -78,6 +89,8 @@ typedef struct Op {
 typedef struct List {
     V *v;
     uint32_t nv, cap_v;
+    HV *hv;
+    uint32_t nhv, cap_hv;
     DState *st;
     uint32_t nst, cap_st;
     Op *op;
@@ -540,7 +553,7 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     GLenum prim = type == 0 ? GL_POINTS : type == 1 ? GL_LINES : GL_TRIANGLES;
     uint8_t indexed = want_indexed && d.iip;   /* gouraud triangles through indices */
     Op *o = L->nop ? &L->op[L->nop - 1] : NULL;
-    if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF) || o->indexed != indexed) {
+    if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF) || o->indexed != indexed || o->hv) {
         GROW(L->op, L->nop, L->cap_op, Op);
         o = &L->op[L->nop++];
         memset(o, 0, sizeof *o);
@@ -645,6 +658,88 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
    FOG, NOP) for gouraud triangles, lists, strips or fans. The same as the registers one at a time through
    gs_core.c's vertex() and GsGpu_Draw, without them: each vertex is made once, the triangles are indices. The GS's
    vertex queue is handed back as the general path keeps it. Returns 0 when the tag is not one of those. ---- */
+/* ---- the homogeneous fast path's vertices (gs_core.c: a block in the GIF stream after its tag's PRIM was
+   written): one indexed draw of them, the GS's state as for any draw; the GPU divides by w and clips ---- */
+volatile uint32_t g_gs_hv_verts, g_gs_hv_blocks;
+int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n) {
+    if (!s_ready || n == 0)
+        return 0;
+    uint32_t type = (uint32_t)(gGs.prim & 7);
+    if (type < 3 || type > 5)
+        return 0;
+    uint32_t nreg = (uint32_t)(tag_lo >> 60) & 15, has_st = 0, zfac = 1;
+    if (!nreg) nreg = 16;
+    for (uint32_t r = 0; r < nreg; r++) {
+        uint32_t id = (uint32_t)(tag_hi >> (4 * r)) & 15;
+        if (id == 2) has_st = 1;
+        if (id == 5) zfac = 16;   /* (XYZ2: z is the whole word, FTOI4's four fraction bits included) */
+    }
+    int ctx = (int)((gGs.prim >> 9) & 1);
+    List *L = &s_lists[s_fill];
+    DrawCtx dc;
+    if (!draw_begin(3, ctx, 1, &dc))
+        return 0;
+    float xo = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f, yo = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+    float zs = 2.0f * dc.zscale * (float)zfac;
+    /* draw_begin made (or found) an op of the general vertices: one of the homogeneous ones instead */
+    Op *o = dc.o;
+    if (o->hv != 1 || o->xo != xo || o->yo != yo || o->zs != zs || o->first + o->count != L->nhv) {
+        if (o->count || o->icount || o->hv) {
+            GROW(L->op, L->nop, L->cap_op, Op);
+            o = &L->op[L->nop++];
+            memset(o, 0, sizeof *o);
+            o->kind = OP_DRAW;
+            o->prim = (uint8_t)GL_TRIANGLES;
+            o->state = L->nst - 1;
+        }
+        o->hv = 1;
+        o->indexed = 1;
+        o->first = L->nhv;
+        o->count = 0;
+        o->ifirst = L->nix;
+        o->icount = 0;
+        o->xo = xo; o->yo = yo; o->zs = zs;
+        s_vc_op = ~0u;
+    }
+    while (L->cap_hv < L->nhv + n) { L->cap_hv = L->cap_hv ? L->cap_hv * 2 : 4096; L->hv = realloc(L->hv, sizeof(HV) * L->cap_hv); }
+    while (L->cap_ix < L->nix + 3 * n) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
+    HV *hv = &L->hv[L->nhv];
+    memcpy(hv, data, sizeof(HV) * n);
+    if (!has_st || dc.fst) {
+        /* texture coordinates from the registers: UV (fst), or ST / Q as they are */
+        float cs, ct, cq = 1.0f;
+        if (dc.fst) {
+            cs = (float)(gGs.uv & 0x3FFF) / 16.0f / dc.tw;
+            ct = (float)((gGs.uv >> 16) & 0x3FFF) / 16.0f / dc.th;
+        } else {
+            uint32_t s32 = (uint32_t)gGs.st, t32 = (uint32_t)(gGs.st >> 32);
+            memcpy(&cs, &s32, 4);
+            memcpy(&ct, &t32, 4);
+            cq = gGs.q != 0.0f ? gGs.q : 1.0f;
+        }
+        for (uint32_t k = 0; k < n; k++) { hv[k].s = cs; hv[k].t = ct; hv[k].q = cq; }
+    }
+    /* the triangles, as the GS kicks them: each by its last vertex, unless that vertex has the ADC bit (pad[0]) */
+    uint32_t base = L->nhv, *ix = &L->ix[L->nix], ni = 0;
+    if (type == 3) {
+        for (uint32_t k = 0; k + 3 <= n; k += 3)
+            if (!hv[k + 2].pad[0]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
+    } else if (type == 4) {
+        for (uint32_t k = 0; k + 3 <= n; k++)
+            if (!hv[k + 2].pad[0]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
+    } else {
+        for (uint32_t k = 1; k + 2 <= n; k++)
+            if (!hv[k + 1].pad[0]) { ix[ni] = base; ix[ni + 1] = base + k; ix[ni + 2] = base + k + 1; ni += 3; }
+    }
+    L->nhv += n;
+    L->nix += ni;
+    o->count += n;
+    o->icount += ni;
+    g_gs_hv_verts += n;
+    g_gs_hv_blocks++;
+    return 1;
+}
+
 int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc) {
     if (!s_ready || (uint64_t)loops * nreg > qwc || loops == 0)
         return 0;
@@ -881,13 +976,17 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_prog, s_vbo, s_ibo, s_white, s_black, s_blit_prog;
-static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog, u_xy;
+static GLuint s_prog, s_vbo, s_ibo, s_hvbo, s_white, s_black, s_blit_prog;
+static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog, u_xy, u_ofs, u_hv;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
+/* Positions in GS pixels already offset (w = 1, the general vertices have no w: not read); or, for the homogeneous
+   fast path (u_hv), before the division by w: the offset and depth scale applied here, times w. s t q times w: the
+   GPU's perspective-correct interpolation then gives the GS's (linear s, t, q in screen space; the fragment shader
+   divides by q). */
 static const char *k_vs =
-    "attribute vec3 a_pos;\n"
+    "attribute vec4 a_pos;\n"
     "attribute vec3 a_tc;\n"
     "attribute vec4 a_col;\n"
     "attribute float a_fog;\n"
@@ -895,10 +994,13 @@ static const char *k_vs =
     "varying vec4 v_col;\n"
     "varying float v_fog;\n"
     "uniform vec2 u_xy;\n"
+    "uniform vec3 u_ofs;\n"
+    "uniform float u_hv;\n"
     "void main() {\n"
-    "  gl_Position = vec4(a_pos.xy * u_xy - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
+    "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
     "  gl_PointSize = 1.0;\n"
-    "  v_tc = a_tc;\n"
+    "  v_tc = a_tc * w;\n"
     "  v_col = a_col;\n"
     "  v_fog = a_fog;\n"
     "}\n";
@@ -1203,6 +1305,22 @@ static void gc_blend(const DState *d) {
 /* the perf report's render line (render thread) */
 volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
 volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies;
+static void vertex_format(int hv) {
+    if (hv) {
+        glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)0);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)16);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(HV), (void *)28);
+        glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(HV), (void *)32);
+    } else {
+        glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)0);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)12);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)24);
+        glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)28);
+    }
+}
+
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
@@ -1213,15 +1331,17 @@ static void draw_list(List *L) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ibo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(L->nix * sizeof(uint32_t)), L->ix, GL_STREAM_DRAW);
     }
+    if (L->nhv) {
+        glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nhv * sizeof(HV)), L->hv, GL_STREAM_DRAW);
+    }
     glUseProgram(s_prog);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)0);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)12);
-    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)24);
-    glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)28);
+    int cur_fmt = -1;   /* the vertex arrays set up for: 0 the general vertices, 1 the homogeneous ones */
+#define VERTEX_FORMAT(f) do { if (cur_fmt != (f)) { cur_fmt = (f); vertex_format(f); } } while (0)
     glUniform1i(u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
     RTgt *cur = NULL;
@@ -1249,6 +1369,7 @@ static void draw_list(List *L) {
             g_rt_copies++;
             RTgt *t = rtarget((uint32_t)o->slot, (uint32_t)(s_tgt[target_find((uint32_t)o->slot) >= 0 ? target_find((uint32_t)o->slot) : 0].fbw), 1);
             gc_reset();   /* (a new target sets state of its own) */
+            cur_fmt = -1;
             glUseProgram(s_prog);
             gc_tex(t->tex);
             glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
@@ -1264,6 +1385,7 @@ static void draw_list(List *L) {
             if (t != cur) {
                 if (!cur || t->fbo != cur->fbo) {
                     gc_reset();   /* (a new target may have been made: rtarget sets state of its own) */
+                    cur_fmt = -1;
                     glUseProgram(s_prog);
                 }
                 cur = t;
@@ -1361,6 +1483,12 @@ static void draw_list(List *L) {
             gc_u4(8, u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
         }
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
+        VERTEX_FORMAT(o->hv);
+        if (o->hv)
+            gc_u3(10, u_ofs, o->xo, o->yo, o->zs);
+        else
+            gc_u3(10, u_ofs, 0.0f, 0.0f, 2.0f);
+        gc_u1(11, u_hv, o->hv ? 1.0f : 0.0f);
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         DRAW_OP();
@@ -1368,7 +1496,7 @@ static void draw_list(List *L) {
             static int every = -2;
             if (every == -2)
                 every = getenv("IW_GPU_AREA") ? atoi(getenv("IW_GPU_AREA")) : 0;
-            if (every > 0 && s_rframe % (unsigned)every == 0) {
+            if (every > 0 && s_rframe % (unsigned)every == 0 && !o->hv) {
                 float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
                 uint32_t n = o->indexed ? o->icount : o->count;
                 for (uint32_t k = 0; k < n; k++) {
@@ -1483,11 +1611,14 @@ static void render_thread(void *arg) {
     u_fix = glGetUniformLocation(s_prog, "u_fix");
     u_fog = glGetUniformLocation(s_prog, "u_fog");
     u_xy = glGetUniformLocation(s_prog, "u_xy");
+    u_ofs = glGetUniformLocation(s_prog, "u_ofs");
+    u_hv = glGetUniformLocation(s_prog, "u_hv");
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
     }
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);
+    glGenBuffers(1, &s_hvbo);
     uint32_t white = 0xFFFFFFFFu;
     glGenTextures(1, &s_white);
     glBindTexture(GL_TEXTURE_2D, s_white);
@@ -1547,7 +1678,7 @@ static void render_thread(void *arg) {
             for (uint32_t i = 0; i < L->nop; i++)
                 dr += L->op[i].kind == OP_DRAW;
             g_perf_draws += dr;
-            g_perf_verts += L->nv;
+            g_perf_verts += L->nv + L->nhv;
             g_perf_states += L->nst;
         }
         if (L->present && L->has_display)
@@ -1559,7 +1690,7 @@ static void render_thread(void *arg) {
         List shown = *L;
         for (uint32_t i = 0; i < L->nop; i++)
             free(L->op[i].pixels);
-        L->nv = L->nst = L->nop = L->nix = 0;
+        L->nv = L->nst = L->nop = L->nix = L->nhv = 0;
         plat_mutex_lock(s_mx);
         s_qh = (s_qh + 1) % NLISTS;
         s_qn--;
