@@ -21,11 +21,12 @@ $(HOST_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h
 VITA_DIR := build/vita
 VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
-               -I$(RT) -I$(GEN) -DPLATFORM_VITA -w -ffunction-sections
-VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_vita.c $(RT)/vita/debugScreen.c)
+               -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections
+VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_vita.c $(RT)/vita/debugScreen.c \
+             $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c)
 VITA_LIBS := -lSceDisplay_stub -lSceGxm_stub -lSceSysmodule_stub -lSceCtrl_stub -lSceCommonDialog_stub \
              -lSceAppUtil_stub -lSceAppMgr_stub -lScePower_stub -lSceKernelThreadMgr_stub -lSceLibKernel_stub \
-             -lSceIofilemgr_stub -lSceTouch_stub -lSceProcessmgr_stub -lm -lc
+             -lSceIofilemgr_stub -lSceTouch_stub -lSceProcessmgr_stub -lpthread -lm -lc
 
 vita: $(VITA_DIR)/iw.vpk
 $(VITA_DIR)/iw.elf: $(VITA_OBJS)

@@ -730,3 +730,6 @@ PsvDebugScreenFont *psvDebugScreenScaleFont2x(PsvDebugScreenFont *source_font) {
 #undef F
 
 #endif
+
+/* Infinite World port: the frame buffer, to draw the game's picture under the text */
+void *psvDebugScreenBase(void) { return (void *)base; }

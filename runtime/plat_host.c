@@ -87,6 +87,24 @@ void plat_init(void) {
 }
 
 void plat_present_text(void) {}
+
+/* IW_SHOW=n: every n-th picture the game puts up is written to shots/show_<n>.ppm */
+void plat_present_picture(const uint32_t *rgba, int w, int h) {
+    static int every = -1, count;
+    if (every < 0)
+        every = getenv("IW_SHOW") ? atoi(getenv("IW_SHOW")) : 0;
+    if (every <= 0 || count++ % every)
+        return;
+    char name[64];
+    snprintf(name, sizeof name, "shots/show_%05u.ppm", g_frame_count);
+    FILE *f = fopen(name, "wb");
+    if (!f)
+        return;
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++)
+        fwrite(&rgba[i], 1, 3, f);
+    fclose(f);
+}
 uint32_t plat_pad_buttons(void) {
     /* IW_PAD_AUTO=1: press START now and then (to get through title screens unattended) */
     static int autopress = -1;

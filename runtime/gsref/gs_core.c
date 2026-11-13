@@ -1519,10 +1519,40 @@ void GsRef_Gif(const uint8_t *p, uint32_t qwc) {
         return;
     Gs_Gif(p, qwc);
 }
+/* the picture on screen: the frame buffer DISPFB points at, as RGBA, w x h (from the display registers) */
+extern uint32_t gs_priv_read32(uint32_t a);
+static uint32_t sShow[640 * 512];
+void plat_present_picture(const uint32_t *rgba, int w, int h);
+static void show_display(void) {
+    uint32_t pmode = gs_priv_read32(0x12000000);
+    uint32_t off = (pmode & 2) ? 0x90 : 0x70;   /* circuit 2 if enabled, else 1 */
+    uint64_t dispfb = gs_priv_read32(0x12000000 + off) | (uint64_t)gs_priv_read32(0x12000004 + off) << 32;
+    uint64_t display = gs_priv_read32(0x12000010 + off) | (uint64_t)gs_priv_read32(0x12000014 + off) << 32;
+    uint32_t fbp = (uint32_t)(dispfb & 0x1FF), fbw = (uint32_t)((dispfb >> 9) & 0x3F), psm = (uint32_t)((dispfb >> 15) & 0x1F);
+    uint32_t dbx = (uint32_t)((dispfb >> 32) & 0x7FF), dby = (uint32_t)((dispfb >> 43) & 0x7FF);
+    uint32_t magh = (uint32_t)((display >> 23) & 15) + 1, magv = (uint32_t)((display >> 27) & 3) + 1;
+    uint32_t dw = (uint32_t)((display >> 32) & 0xFFF) + 1, dh = (uint32_t)((display >> 44) & 0x7FF) + 1;
+    int w = (int)(dw / magh), h = (int)(dh / magv);
+    if (fbw == 0) fbw = 10;
+    if (w <= 0 || w > 640) w = 640;
+    if (h <= 0 || h > 512) h = 448;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint32_t c = vram_rw(fbp << 5, fbw, psm, (uint32_t)x + dbx, (uint32_t)y + dby, 0, 0);
+            if (Gs_PsmBits(psm) == 16)
+                c = (c & 31) << 3 | ((c >> 5) & 31) << 11 | ((c >> 10) & 31) << 19;
+            sShow[y * w + x] = c | 0xFF000000u;
+        }
+    plat_present_picture(sShow, w, h);
+}
+
 /* the end of a displayed frame (the runtime calls it at the vertical blank when something was drawn) */
 void GsRef_FrameEnd(void) {
+    static unsigned n;
     if (!gs_on())
         return;
+    if (n++ % 3 == 0)   /* the picture is converted every third frame (it is slow in software) */
+        show_display();
     memset(sPix, 0, sizeof(sPix));
     memset(sStat, 0, sizeof(sStat));
     GsVu1_FrameEnd();

@@ -887,6 +887,7 @@ class Emitter:
         nodes = [a for a in sorted(insns) if a not in ds_of and a < end]
         labels = set()
         jtab = {}            # jr pc -> list of targets
+        unknown_jr = set()   # jr whose table was not found: the targets are guesses
         succ = {}
         exits = set()
         for a in nodes:
@@ -915,6 +916,19 @@ class Emitter:
                                 labels.add(t)
                     else:
                         self.unresolved_jr.append((fn.name, a))
+                        # unknown targets: allow every block start after an unconditional transfer (where the
+                        # cases of a switch begin) and every label; the edges count for the dirty analysis
+                        cand = set()
+                        for b in sorted(insns):
+                            ib = insns[b]
+                            if ib.kind in ('jump', 'jr') or (ib.kind == 'branch' and ib.rs == ib.rt and ib.op in ('beq', 'beql')):
+                                cand.add(b + 8)
+                        cand = {t for t in cand if start <= t < end and t not in ds_of and t in insns}
+                        jtab[a] = sorted(cand)
+                        unknown_jr.add(a)
+                        for t in cand:
+                            s.append(t)
+                            labels.add(t)
             elif i.kind in ('call', 'jalr', 'syscall'):
                 s.append(nxt)
             elif i.kind == 'break':
@@ -1220,15 +1234,22 @@ class Emitter:
         raise ValueError(o)
 
     def find_jump_table(self, insns, jr_pc, start, end):
+        r = self.find_jump_table_w(insns, jr_pc, start, end, False)
+        if r is None:
+            r = self.find_jump_table_w(insns, jr_pc, start, end, True)
+        return r
+
+    def find_jump_table_w(self, insns, jr_pc, start, end, wide):
         """Switch tables: evaluate the block before the jr with constants (lui / addiu / ori, $gp) and
         'constant + unknown index' values, to find the table address in   lw rX, k(base); jr rX.
         The number of entries comes from a preceding sltiu bound when there is one."""
         GP = 0x4a3df0
         jr = insns[jr_pc]
         first = jr_pc
-        while first - 4 >= start and first - 4 >= jr_pc - 80:
+        while first - 4 >= start and first - 4 >= jr_pc - 96:
             i = insns.get(first - 4)
-            if i is None or i.kind in ('branch', 'jump', 'jr', 'call', 'jalr'):
+            # wide: conditional branches are crossed (the bound check jumps away to the default case)
+            if i is None or i.kind in ('jump', 'jr', 'call', 'jalr') or (not wide and i.kind == 'branch'):
                 break
             first -= 4
         val = {0: ('c', 0), 28: ('c', GP)}
@@ -1272,7 +1293,7 @@ class Emitter:
             return None
         # bound
         count = None
-        pc = first - 4
+        pc = jr_pc - 4
         while pc >= start and pc >= first - 24:
             i = insns.get(pc)
             if i is not None and i.op == 'sltiu':

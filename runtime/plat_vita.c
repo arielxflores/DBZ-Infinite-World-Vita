@@ -112,13 +112,39 @@ void plat_log_write(const char *s, size_t n) {
     s_text_dirty = 1;
 }
 
+static volatile uint64_t s_picture_time;   /* when the game last put a picture up */
+
 void plat_present_text(void) {
     if (!s_text_dirty)
         return;
     s_text_dirty = 0;
+    if (plat_time_us() - s_picture_time < 1000000) {
+        /* a picture is up: only the last lines, at the top */
+        psvDebugScreenPrintf("\033[H");
+        int from = s_nlines > 3 ? s_nlines - 3 : 0;
+        for (int i = from; i < s_nlines; i++)
+            psvDebugScreenPrintf("%-118.118s\n", s_lines[i]);
+        return;
+    }
     psvDebugScreenPrintf("\033[H\033[2J");
     for (int i = 0; i < s_nlines; i++)
         psvDebugScreenPrintf("%.118s\n", s_lines[i]);
+}
+
+/* the game's picture (RGBA, w x h): scaled to the screen's height, 4:3, centred */
+void *psvDebugScreenBase(void);
+void plat_present_picture(const uint32_t *rgba, int w, int h) {
+    uint32_t *fb = psvDebugScreenBase();
+    if (!fb || w <= 0 || h <= 0)
+        return;
+    const int dh = 544, dw = 725, x0 = (960 - dw) / 2;
+    for (int y = 0; y < dh; y++) {
+        const uint32_t *src = rgba + (size_t)(y * h / dh) * w;
+        uint32_t *dst = fb + (size_t)y * 960 + x0;
+        for (int x = 0; x < dw; x++)
+            dst[x] = src[x * w / dw];
+    }
+    s_picture_time = plat_time_us();
 }
 
 static void screen_thread(void *arg) {
@@ -130,6 +156,7 @@ static void screen_thread(void *arg) {
 }
 
 void plat_init(void) {
+    setenv("BT3_GS", "1", 0);   /* the reference renderer draws (in software, for now) */
     sceIoMkdir("ux0:data/iw", 0777);
     s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
     psvDebugScreenInit();
