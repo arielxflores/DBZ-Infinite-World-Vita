@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gs_internal.h"
+void rt_log(const char *fmt, ...);
+void rt_log_once(const char *key, const char *fmt, ...);
 
 typedef union Reg {
     float f[4];
@@ -34,6 +36,10 @@ static struct {
     uint32_t clipLatest;                /* clipping results including those still in the pipeline */
     struct { uint32_t cycle, value; } clipQueue[8];
     int clipHead, clipCount;
+    uint32_t mac;                       /* MAC flags as the flag instructions see them (Infinite World reads them) */
+    uint32_t statusSticky;
+    struct { uint32_t cycle, value; } macQueue[8];
+    int macHead, macCount;
     uint32_t pc;                        /* in instructions */
     uint8_t mem[0x4000], micro[0x4000];
     /* VIF1 side */
@@ -264,6 +270,11 @@ static void run(uint32_t start) {
             vu.clipHead = (vu.clipHead + 1) & 7;
             vu.clipCount--;
         }
+        while (vu.macCount != 0 && vu.macQueue[vu.macHead].cycle <= vu.cycle) {
+            vu.mac = vu.macQueue[vu.macHead].value;
+            vu.macHead = (vu.macHead + 1) & 7;
+            vu.macCount--;
+        }
         dest = (hi >> 21) & 15;
         ft = (hi >> 16) & 31;
         fs = (hi >> 11) & 31;
@@ -357,7 +368,9 @@ static void run(uint32_t start) {
             case 0x22: EACH res.f[c] = clampf(A(c) + vu.i); TO_ACC; break;
             case 0x23: EACH res.f[c] = clampf(vu.acc.f[c] + A(c) * vu.i); TO_ACC; break;
             case 0x24: EACH res.f[c] = clampf(A(c) - vu.q); TO_ACC; break;
+            case 0x25: EACH res.f[c] = clampf(vu.acc.f[c] - A(c) * vu.q); TO_ACC; break;
             case 0x26: EACH res.f[c] = clampf(A(c) - vu.i); TO_ACC; break;
+            case 0x27: EACH res.f[c] = clampf(vu.acc.f[c] - A(c) * vu.i); TO_ACC; break;
             case 0x28: EACH res.f[c] = clampf(A(c) + B(c)); TO_ACC; break;
             case 0x29: EACH res.f[c] = clampf(vu.acc.f[c] + A(c) * B(c)); TO_ACC; break;
             case 0x2A: EACH res.f[c] = clampf(A(c) * B(c)); TO_ACC; break;
@@ -368,6 +381,25 @@ static void run(uint32_t start) {
             case 0x2F: break; /* NOP */
             default: sUnknown[0][64 + (sp & 63)]++; break;
             }
+        }
+        /* MAC flags (zero and sign of each written field) from the FMAC operations: not MAX / MINI, the
+           conversions, ABS or CLIP. They become visible four instructions later, like the clipping flags. */
+        if (wmask != 0 && !(op < 0x3C ? ((op >= 0x10 && op <= 0x17) || op == 0x1D || op == 0x1F || op == 0x2B || op == 0x2F)
+                                       : ((((fd << 2) | bc) >= 0x10 && ((fd << 2) | bc) <= 0x17) || ((fd << 2) | bc) == 0x1D))) {
+            uint32_t f = 0, st;
+            int slot;
+            for (c = 0; c < 4; c++) {
+                if ((wmask >> (3 - c)) & 1) {
+                    if ((res.u[c] & 0x7F800000u) == 0) { f |= 1u << (3 - c); }
+                    if (res.u[c] & 0x80000000u) { f |= 0x10u << (3 - c); }
+                }
+            }
+            st = (f & 0xF ? 1u : 0u) | (f & 0xF0 ? 2u : 0u);
+            vu.statusSticky |= st << 6;
+            slot = (vu.macHead + vu.macCount) & 7;
+            vu.macQueue[slot].cycle = vu.cycle + 4;
+            vu.macQueue[slot].value = f | st << 16;
+            if (vu.macCount < 8) { vu.macCount++; } else { vu.macHead = (vu.macHead + 1) & 7; }
         }
 upper_done:
         /* ---- lower instruction ---- */
@@ -390,6 +422,13 @@ upper_done:
             case 0x12: SETVI(1, (vu.clip & lo & 0xFFFFFF) != 0); break;
             case 0x13: SETVI(1, ((vu.clip | lo) & 0xFFFFFF) == 0xFFFFFF); break;
             case 0x1C: SETVI(it, vu.clip & 0xFFF); break;
+            case 0x14: SETVI(1, (((vu.mac >> 16) & 0x3F) | vu.statusSticky) == (lo & 0xFFF)); break;   /* FSEQ */
+            case 0x15: vu.statusSticky = lo & 0xFC0; break;                                             /* FSSET */
+            case 0x16: SETVI(it, (((vu.mac >> 16) & 0x3F) | vu.statusSticky) & (((lo >> 10) & 0x800) | (lo & 0x7FF))); break; /* FSAND */
+            case 0x17: SETVI(it, (((vu.mac >> 16) & 0x3F) | vu.statusSticky) | (((lo >> 10) & 0x800) | (lo & 0x7FF))); break;  /* FSOR */
+            case 0x18: SETVI(it, (vu.mac & 0xFFFF) == vu.vi[is & 15]); break;                          /* FMEQ */
+            case 0x1A: SETVI(it, vu.mac & 0xFFFF & vu.vi[is & 15]); break;                             /* FMAND */
+            case 0x1B: SETVI(it, (vu.mac & 0xFFFF) | vu.vi[is & 15]); break;                           /* FMOR */
             case 0x20: branch = 2; target = (vu.pc + 1 + (uint32_t)imm11) & 0x7FF; break;
             case 0x21: SETVI(it, (vu.pc + 2) & 0x7FF); branch = 2; target = (vu.pc + 1 + (uint32_t)imm11) & 0x7FF; break;
             case 0x24: branch = 2; target = vu.vi[is & 15] & 0x7FF; break; /* JR: the register holds an instruction number */
@@ -481,15 +520,16 @@ upper_done:
         static int reported;
         if (!reported++) {
             uint32_t k, lo2, hi2;
-            { FILE *fp = fopen("port/build/vu1_micro.bin", "wb"); if (fp) { fwrite(vu.micro, 1, sizeof(vu.micro), fp); fclose(fp); }
-              fp = fopen("port/build/vu1_mem.bin", "wb"); if (fp) { fwrite(vu.mem, 1, sizeof(vu.mem), fp); fclose(fp); } }
-            fprintf(stderr, "vu1: program at %u did not end; pc %u, vi:", start, vu.pc);
-            for (k = 0; k < 16; k++) { fprintf(stderr, " %04x", vu.vi[k]); }
-            fprintf(stderr, "\n  top %u tops %u base %u ofst %u itop %u; code around pc:\n", vu.top, vu.tops, vu.base, vu.ofst, vu.itop);
+            { FILE *fp = fopen("shots/vu1_micro.bin", "wb"); if (fp) { fwrite(vu.micro, 1, sizeof(vu.micro), fp); fclose(fp); }
+              fp = fopen("shots/vu1_mem.bin", "wb"); if (fp) { fwrite(vu.mem, 1, sizeof(vu.mem), fp); fclose(fp); } }
+            rt_log("VU1: program at %u did not end; pc %u, vi %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                   start, vu.pc, vu.vi[0], vu.vi[1], vu.vi[2], vu.vi[3], vu.vi[4], vu.vi[5], vu.vi[6], vu.vi[7], vu.vi[8],
+                   vu.vi[9], vu.vi[10], vu.vi[11], vu.vi[12], vu.vi[13], vu.vi[14], vu.vi[15]);
+            rt_log("  top %u tops %u base %u ofst %u itop %u; code around pc:", vu.top, vu.tops, vu.base, vu.ofst, vu.itop);
             for (k = (vu.pc > 24 ? vu.pc - 24 : 0); k < vu.pc + 12; k++) {
                 memcpy(&lo2, &vu.micro[(k & 0x7FF) * 8], 4);
                 memcpy(&hi2, &vu.micro[(k & 0x7FF) * 8 + 4], 4);
-                fprintf(stderr, "  %4u: %08x %08x\n", k, hi2, lo2);
+                rt_log("  %4u: %08x %08x", k, hi2, lo2);
             }
         }
     }
@@ -679,7 +719,12 @@ void GsVu1_Call(int addr) {
            by the rest of the list, which is still walked. */
         return;
     }
-    if (getenv("BT3_VU_DUMP") != NULL && (int)gGsFrame == atoi(getenv("BT3_VU_DUMP")) && sProgSize == 127) {
+    static int envDump = -2, envCalls = -1;
+    if (envDump == -2) {
+        envDump = getenv("BT3_VU_DUMP") ? atoi(getenv("BT3_VU_DUMP")) : -1;
+        envCalls = getenv("BT3_VU_CALLS") != NULL;
+    }
+    if (envDump >= 0 && (int)gGsFrame == envDump && sProgSize == 127) {
         static int shown;
         if (shown < 3 && addr < 0) {
             uint32_t q, w[4];
@@ -696,7 +741,7 @@ void GsVu1_Call(int addr) {
             }
         }
     }
-    if (getenv("BT3_VU_CALLS") != NULL) { /* which entry addresses each program is called with (-1 = MSCNT) */
+    if (envCalls) { /* which entry addresses each program is called with (-1 = MSCNT) */
         static struct { unsigned size; int addr; unsigned n; } seen[64];
         static unsigned total;
         int k;
@@ -711,7 +756,7 @@ void GsVu1_Call(int addr) {
             }
         }
     }
-    if (sProgSize == 399 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
+    if (sProgSize == 399 && 0 && GsGpu_Enabled()) {
         if (addr >= 0) {          /* MSCALF 0: constants only */
             sP4Batches = 0;
             sHle++;
@@ -729,7 +774,7 @@ void GsVu1_Call(int addr) {
         run(0);
         vu.pc = 21;
     }
-    if (sProgSize == 451 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
+    if (sProgSize == 451 && 0 && GsGpu_Enabled()) {
         if (addr >= 0) {          /* MSCALF 0: constants to registers only */
             sP6Batches = 0;
             sHle++;
@@ -743,7 +788,7 @@ void GsVu1_Call(int addr) {
         sHle++;
         return;
     }
-    if ((sProgSize == 94 || sProgSize == 104) && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
+    if ((sProgSize == 94 || sProgSize == 104) && 0 && GsGpu_Enabled()) {
         /* MSCALF 0 only loads registers; every MSCNT is one batch */
         if (addr >= 0 || hle_program78(sProgSize == 94 ? 3 : 4)) {
             sHle++;
@@ -752,7 +797,7 @@ void GsVu1_Call(int addr) {
         run(0); /* a batch the shader path cannot take: give the interpreter the registers the setup loads */
         vu.pc = sProgSize == 94 ? 15 : 52;
     }
-    if ((sProgSize == 99 || sProgSize == 101) && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
+    if ((sProgSize == 99 || sProgSize == 101) && 0 && GsGpu_Enabled()) {
         /* MSCALF 0 only loads registers; every MSCNT is one batch */
         if (addr >= 0 || hle_program2()) {
             sHle++;
@@ -761,7 +806,7 @@ void GsVu1_Call(int addr) {
         run(0); /* a batch the shader path cannot take: give the interpreter the registers the setup loads */
         vu.pc = 16;
     }
-    if (sProgSize == 124 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
+    if (sProgSize == 124 && 0 && GsGpu_Enabled()) {
         /* MSCALF 0 only loads registers; every MSCNT is one batch */
         if (addr >= 0 || hle_program1()) {
             sHle++;
@@ -770,7 +815,7 @@ void GsVu1_Call(int addr) {
         run(0);
         vu.pc = 15;
     }
-    if (sProgSize == 127 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
+    if (sProgSize == 127 && 0 && GsGpu_Enabled()) {
         /* MSCALF 0 only prepares derived constants (the shader derives them itself); every MSCNT is one batch */
         if (addr >= 0 || hle_program0()) {
             sHle++;
@@ -796,7 +841,9 @@ void GsVu1_FrameEnd(void) {
     for (k = 0; k < 2; k++) {
         for (i = 0; i < 128; i++) {
             if (sUnknown[k][i] != 0) {
-                fprintf(stderr, "vu1: unimplemented %s instruction %s%02x, %u times\n", k ? "lower" : "upper", i >= 64 ? "special " : "", i & 63, sUnknown[k][i]);
+                char key[24];
+                snprintf(key, sizeof key, "vu1u%d_%d", k, i);
+                rt_log_once(key, "VU1: unimplemented %s instruction %s%02x (%u times in a frame)", k ? "lower" : "upper", i >= 64 ? "special " : "", i & 63, sUnknown[k][i]);
                 sUnknown[k][i] = 0;
             }
         }
