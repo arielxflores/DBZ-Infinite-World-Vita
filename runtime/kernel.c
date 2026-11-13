@@ -506,8 +506,11 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
         break;
     }
     case 0x21: /* DeleteThread */
-        if (a0(c) < MAX_THREADS && s_threads[a0(c)].status == TS_DORMANT)
+        if (a0(c) < MAX_THREADS && s_threads[a0(c)].status == TS_DORMANT) {
             s_threads[a0(c)].status = TS_FREE;   /* the host thread stays (reused) */
+            ret = a0(c);
+        } else
+            ret = (uint32_t)-1;
         break;
     case 0x22: { /* StartThread(id, arg) */
         int id = (int)a0(c);
@@ -535,11 +538,13 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
     case 0x25: case 0x26: { /* TerminateThread */
         int id = (int)a0(c);
         if (id > 0 && id < MAX_THREADS && id != cur_id()) {
-            if (s_threads[id].status == TS_WAIT && s_threads[id].wait_type == WT_SEMA)
+            if ((s_threads[id].status == TS_WAIT || s_threads[id].status == TS_WAITSUSPEND) && s_threads[id].wait_type == WT_SEMA)
                 s_semas[s_threads[id].wait_id].waiting--;
             s_threads[id].status = TS_DORMANT;
             s_threads[id].restart = 1;
-        }
+            ret = (uint32_t)id;
+        } else
+            ret = (uint32_t)-1;
         break;
     }
     case 0x27: s_dispatch_disabled = 1; break;
@@ -565,6 +570,7 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
     case 0x2b: case 0x2c: { /* RotateThreadReadyQueue(prio) */
         int prio = (int)a0(c);
         int self = cur_id();
+        ret = (uint32_t)prio;
         if (num == 0x2b && self && s_threads[self].prio == prio && !s_in_irq) {
             make_ready(self);             /* to the back of its queue */
             int next = pick_next();
@@ -587,11 +593,16 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
     }
     case 0x2d: case 0x2e: { /* ReleaseWaitThread */
         int id = (int)a0(c);
-        if (id > 0 && id < MAX_THREADS && s_threads[id].status == TS_WAIT) {
+        if (id > 0 && id < MAX_THREADS && (s_threads[id].status == TS_WAIT || s_threads[id].status == TS_WAITSUSPEND)) {
             if (s_threads[id].wait_type == WT_SEMA)
                 s_semas[s_threads[id].wait_id].waiting--;
             s_threads[id].wait_result = -418;
-            make_ready(id);
+            s_threads[id].wait_type = WT_NONE;
+            ret = (uint32_t)id;
+            if (s_threads[id].status == TS_WAITSUSPEND)
+                s_threads[id].status = TS_SUSPEND;
+            else
+                make_ready(id);
             if (num == 0x2d) {
                 reschedule(cur_id());
             } else
@@ -638,11 +649,15 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
             break;
         }
         GThread *t = &s_threads[id];
-        if (t->status == TS_WAIT && t->wait_type == WT_SLEEP) {
+        if (t->status == TS_WAITSUSPEND && t->wait_type == WT_SLEEP) {
+            /* asleep and suspended: the sleep ends, the suspension stays (ResumeThread makes it ready) */
+            t->wait_type = WT_NONE;
+            t->status = TS_SUSPEND;
+        } else if (t->status == TS_WAIT && t->wait_type == WT_SLEEP) {
             t->wait_type = WT_NONE;
             make_ready(id);
             if (num == 0x33) {
-                set_ret(c, 0);
+                set_ret(c, (uint32_t)id);
                 reschedule(cur_id());
                 plat_mutex_unlock(K);
                 return;
@@ -650,6 +665,7 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
             iw_pending = 1;
         } else
             t->wakeup_count++;
+        ret = (uint32_t)id;
         break;
     }
     case 0x35: case 0x36: { /* CancelWakeupThread */
@@ -671,7 +687,9 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
             else if (t->status == TS_WAIT)
                 t->status = TS_WAITSUSPEND;
             t->suspend_count++;
-        }
+            ret = (uint32_t)id;
+        } else
+            ret = (uint32_t)-1;
         break;
     }
     case 0x39: case 0x3a: { /* ResumeThread */
@@ -679,15 +697,21 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
         if (id > 0 && id < MAX_THREADS) {
             GThread *t = &s_threads[id];
             if (t->suspend_count > 0 && --t->suspend_count == 0) {
-                if (t->status == TS_SUSPEND)
+                if (t->status == TS_SUSPEND) {
                     make_ready(id);
-                else if (t->status == TS_WAITSUSPEND)
+                    iw_pending = 1;
+                } else if (t->status == TS_WAITSUSPEND)
                     t->status = TS_WAIT;
             }
+            ret = (uint32_t)id;
             if (num == 0x39) {
+                set_ret(c, ret);
                 reschedule(cur_id());
+                plat_mutex_unlock(K);
+                return;
             }
-        }
+        } else
+            ret = (uint32_t)-1;
         break;
     }
     case 0x3c: { /* SetupThread(gp, stack, stack_size, args, root) -> sp */
@@ -879,43 +903,57 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
         break;
     case 0x66: case 0x6a: /* CpuConfig */
         break;
-    case 0x70: case 0x71: /* GsGetIMR */
+    /* numbers as this game's libkernel uses them (the i-variants are the negative ones) */
+    case 0x70: /* GsGetIMR / iGsGetIMR */
         ret = s_gs_imr;
         break;
-    case 0x72: case 0x73: /* GsPutIMR */
+    case 0x71: /* GsPutIMR / iGsPutIMR */
+        ret = s_gs_imr;
         s_gs_imr = a0(c);
         break;
-    case 0x75: /* SetVSyncFlag(flag, csr) */
+    case 0x72: /* SetPgifHandler */
+        break;
+    case 0x73: /* SetVSyncFlag(flag, csr) */
         s_vsync_flag_addr = a0(c);
         s_vsync_csr_addr = a1(c);
         break;
-    case 0x77: { /* _print */
+    case 0x75: { /* _print */
         char buf[256];
         rt_strncpy_from_guest(buf, a0(c), sizeof buf);
         rt_log("guest print: %s", buf);
         break;
     }
-    case 0x78: case 0x79: /* sceSifDmaStat: done */
+    case 0x76: /* sceSifDmaStat / isceSifDmaStat: done */
         ret = (uint32_t)-1;
         break;
-    case 0x7a: case 0x7b: /* sceSifSetDma */
+    case 0x77: { /* sceSifSetDma / isceSifSetDma(sceSifDmaData *, count) */
+        uint32_t p = a0(c);
+        int cnt = (int)a1(c);
+        uint8_t *io = iop_ram();
+        for (int i = 0; i < cnt; i++) {
+            uint32_t src = g_r32(p + i * 16), dst = g_r32(p + i * 16 + 4) & 0x1FFFFF, size = g_r32(p + i * 16 + 8);
+            uint8_t *sp = gptr(src);
+            if (sp && io && dst + size <= 0x200000) {
+                memcpy(io + dst, sp, size);
+                cri_sif_dma(dst, size);
+            }
+        }
         ret = 1;
-        rt_log_once("sifsetdma", "sceSifSetDma system call (not handled at a higher level) from %08x", pc);
         break;
-    case 0x7c: case 0x7d:
+    }
+    case 0x78: /* sceSifSetDChain */
+    case 0x79: /* sceSifSetReg */
         break;
-    case 0x7e: /* sceSifSetReg */
-        break;
-    case 0x7f: /* sceSifGetReg */
+    case 0x7a: /* sceSifGetReg */
         ret = 0x60000;   /* SIF initialised */
         break;
-    case 0x81: /* Deci2Call */
+    case 0x7c: /* Deci2Call */
         ret = (uint32_t)-1;
         break;
-    case 0x82: case 0x83: /* PSMode, MachineType */
+    case 0x7d: case 0x7e: /* PSMode, MachineType */
         ret = 0;
         break;
-    case 0x84: /* GetMemorySize */
+    case 0x7f: /* GetMemorySize */
         ret = IW_RAM_SIZE;
         break;
     case 0x6b: /* sceSifStopDma */
@@ -924,7 +962,11 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
         LOGV("SetSyscall(%u, %08x) ignored", a0(c), a1(c));
         break;
     default:
-        rt_log("unhandled system call 0x%x (%d) at %08x in %s", num, (int)n, pc, guest_fn_name(pc));
+        {
+            char key[24];
+            snprintf(key, sizeof key, "sys%d", (int)n);
+            rt_log_once(key, "unhandled system call 0x%x (%d) at %08x in %s", num, (int)n, pc, guest_fn_name(pc));
+        }
         break;
     }
     set_ret(c, ret);

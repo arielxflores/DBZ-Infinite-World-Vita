@@ -26,7 +26,7 @@ ELF_OFF = 0x80
 LO, HI = 32, 33          # register numbers used for LO / HI in the dirty analysis
 FBASE = 64               # FPR n is "register" 64 + n in the dirty analysis
 FACC, FCOND = 96, 97
-CS = frozenset(list(range(16, 24)) + [30, 31])   # callee-saved: s0-s7, fp, ra
+CS = frozenset() if os.environ.get('IW_NO_CS') else frozenset(list(range(16, 24)) + [30, 31])   # callee-saved: s0-s7, fp, ra
 
 
 class Program:
@@ -983,15 +983,19 @@ class Emitter:
             while work:
                 a = work.popleft()
                 i = insns[a]
-                d = set(din[a]) | regs_of(i)[1]
+                base = set(din[a]) | regs_of(i)[1]
+                d = set(base)
                 if has_delay_slot(i) and (a + 4) in insns:
                     d |= regs_of(insns[a + 4])[1]
                 d = frozenset(d & CS)
+                # a likely branch runs its delay slot only when taken: the fall-through does not get its writes
+                dnot = frozenset(base & CS) if (i.kind == 'branch' and i.likely) else d
                 for t in succ.get(a, []):
                     if t not in din:
                         continue
+                    dd = d if (i.kind != 'branch' or t == i.branch_target) else dnot
                     old = din[t]
-                    new = d if old is None else (old & d)
+                    new = dd if old is None else (old & dd)
                     if new != old:
                         din[t] = new
                         work.append(t)
