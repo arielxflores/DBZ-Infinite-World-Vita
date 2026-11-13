@@ -306,12 +306,12 @@ void kernel_vblank(int start) {
 
 volatile int g_perf_where;
 volatile uint32_t g_perf_pictures, g_perf_lists;
-volatile uint64_t g_perf_render_us;
+volatile uint64_t g_perf_render_us, g_perf_vu1_us, g_perf_draw_us;
 
 /* every 5 seconds: what the EE thread did (sampled each time the timer thread wakes) and what the GPU side did */
 static void perf_sample(void) {
     static uint32_t n[PERF_N + 1], vbl0, pic0, lists0;
-    static uint64_t t0, r0;
+    static uint64_t t0, r0, vu0, d0;
     n[s_current ? g_perf_where & 3 : PERF_N]++;
     uint64_t now = rt_now_us();
     if (!t0) {
@@ -327,16 +327,20 @@ static void perf_sample(void) {
         tot += n[i];
     if (!tot)
         tot = 1;
-    rt_log("perf: %.1f vblanks/s, %.1f pictures/s, %.1f lists/s | EE thread: game %u%%, GS %u%%, VU1 %u%%, waiting for the GPU %u%%, idle %u%% | render thread busy %u%%",
-           (g_frame_count - vbl0) / s, (g_perf_pictures - pic0) / s, (g_perf_lists - lists0) / s,
-           n[PERF_GAME] * 100 / tot, n[PERF_GS] * 100 / tot, n[PERF_VU1] * 100 / tot, n[PERF_GPUWAIT] * 100 / tot,
-           n[PERF_N] * 100 / tot, (unsigned)((g_perf_render_us - r0) / 10000 / s));
+    double pics = (g_perf_pictures - pic0) / s;
+    rt_log("perf: %.1f vblanks/s, %.1f pictures/s, %.1f lists/s | EE thread: game %u%%, GS %u%%, VU1 %u%% (%.1f ms per picture), waiting for the GPU %u%%, idle %u%% | draw thread busy %u%% | render thread busy %u%%",
+           (g_frame_count - vbl0) / s, pics, (g_perf_lists - lists0) / s,
+           n[PERF_GAME] * 100 / tot, n[PERF_GS] * 100 / tot, n[PERF_VU1] * 100 / tot,
+           pics > 0 ? (double)(g_perf_vu1_us - vu0) / 1000.0 / s / pics : 0.0, n[PERF_GPUWAIT] * 100 / tot,
+           n[PERF_N] * 100 / tot, (unsigned)((g_perf_draw_us - d0) / 10000 / s), (unsigned)((g_perf_render_us - r0) / 10000 / s));
     memset(n, 0, sizeof n);
     t0 = now;
     vbl0 = g_frame_count;
     pic0 = g_perf_pictures;
     lists0 = g_perf_lists;
     r0 = g_perf_render_us;
+    vu0 = g_perf_vu1_us;
+    d0 = g_perf_draw_us;
 }
 
 /* the timer thread: VBLANK start / end at the video rate (59.94 Hz NTSC, 50 Hz PAL), alarms; runs handlers when the EE is idle */

@@ -1622,13 +1622,14 @@ void GsRef_Gif(const uint8_t *p, uint32_t qwc) {
 }
 /* the picture on screen: the frame buffer DISPFB points at, as RGBA, w x h (from the display registers) */
 extern uint32_t gs_priv_read32(uint32_t a);
+uint32_t gs_disp_read32(uint32_t a);
 static uint32_t sShow[640 * 512];
 void plat_present_picture(const uint32_t *rgba, int w, int h);
 static void show_display(void) {
-    uint32_t pmode = gs_priv_read32(0x12000000);
+    uint32_t pmode = gs_disp_read32(0x12000000);
     uint32_t off = (pmode & 2) ? 0x90 : 0x70;   /* circuit 2 if enabled, else 1 */
-    uint64_t dispfb = gs_priv_read32(0x12000000 + off) | (uint64_t)gs_priv_read32(0x12000004 + off) << 32;
-    uint64_t display = gs_priv_read32(0x12000010 + off) | (uint64_t)gs_priv_read32(0x12000014 + off) << 32;
+    uint64_t dispfb = gs_disp_read32(0x12000000 + off) | (uint64_t)gs_disp_read32(0x12000004 + off) << 32;
+    uint64_t display = gs_disp_read32(0x12000010 + off) | (uint64_t)gs_disp_read32(0x12000014 + off) << 32;
     uint32_t fbp = (uint32_t)(dispfb & 0x1FF), fbw = (uint32_t)((dispfb >> 9) & 0x3F), psm = (uint32_t)((dispfb >> 15) & 0x1F);
     uint32_t dbx = (uint32_t)((dispfb >> 32) & 0x7FF), dby = (uint32_t)((dispfb >> 43) & 0x7FF);
     uint32_t magh = (uint32_t)((display >> 23) & 15) + 1, magv = (uint32_t)((display >> 27) & 3) + 1;

@@ -20,31 +20,10 @@
 void rt_log(const char *fmt, ...);
 void rt_log_once(const char *key, const char *fmt, ...);
 
-typedef union Reg {
-    float f[4];
-    uint32_t u[4];
-    int32_t i[4];
-} Reg;
+#include "vu1_state.h"
 
-static struct {
-    Reg vf[32], acc;
-    uint16_t vi[16];
-    float q, i, p;
-    float qPending;
-    uint32_t qReady, cycle;
-    uint32_t clip;                      /* what the flag instructions see */
-    uint32_t clipLatest;                /* clipping results including those still in the pipeline */
-    struct { uint32_t cycle, value; } clipQueue[8];
-    int clipHead, clipCount;
-    uint32_t mac;                       /* MAC flags as the flag instructions see them (Infinite World reads them) */
-    uint32_t statusSticky;
-    struct { uint32_t cycle, value; } macQueue[8];
-    int macHead, macCount;
-    uint32_t pc;                        /* in instructions */
-    uint8_t mem[0x4000], micro[0x4000];
-    /* VIF1 side */
-    uint32_t top, tops, base, ofst, dbf, itop, itops, mode, mask, cl, wl, row[4], col[4];
-} vu;
+VuState gVu1;
+#define vu gVu1
 
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
 void GsVu1_StateKeep(int restore) {
@@ -65,15 +44,7 @@ static unsigned sProgSize;
 static unsigned sHle; /* program calls served by shader versions this frame */
 static struct { unsigned size, runs, instr, kicks; } sProg[16]; /* per loaded program, this frame */
 
-static inline float clampf(float v) {
-    uint32_t u;
-    memcpy(&u, &v, 4);
-    if ((u & 0x7F800000u) == 0x7F800000u) {
-        u = (u & 0x80000000u) | 0x7F7FFFFFu;
-        memcpy(&v, &u, 4);
-    }
-    return v;
-}
+#define clampf vu_clampf
 
 /* ---------------------------------------------------------------------------------------------- VIF1 side */
 
@@ -86,8 +57,163 @@ void GsVu1_SetMask(uint32_t v) { vu.mask = v; }
 void GsVu1_SetRow(const uint32_t *v) { memcpy(vu.row, v, 16); }
 void GsVu1_SetCol(const uint32_t *v) { memcpy(vu.col, v, 16); }
 
+/* ---- recompiled programs (vu1_state.h): which of them are in micro memory, found again after each upload ---- */
+static int sKickMute;   /* IW_VU_CHECK: the compiled run of a call that the interpreter runs again draws nothing */
+static void run(uint32_t start);
+static int sRecOn = -1;        /* IW_VU_REC=0: always the interpreter */
+static int sRecDirty = 1;
+static int sRecValid[64], sRecNValid;
+static uint32_t sUpStart, sUpEnd;   /* the program being uploaded: its extent in micro memory (bytes) */
+static unsigned sRecCalls, sRecMiss;
+
+static void rec_match(void) {
+    int i = 0;
+    sRecNValid = 0;
+    while (i < gVu1RecCount) {
+        uint32_t start = gVu1Rec[i].start, pos = start;
+        uint64_t h = 1469598103934665603ull;
+        for (; i < gVu1RecCount && gVu1Rec[i].start == start; i++) {
+            for (; pos < gVu1Rec[i].end && pos < sizeof(vu.micro); pos += 4) {
+                uint32_t w;
+                memcpy(&w, &vu.micro[pos], 4);
+                h = (h ^ w) * 1099511628211ull;
+            }
+            if (h == gVu1Rec[i].hash && sRecNValid < 64) {
+                sRecValid[sRecNValid++] = i;
+            }
+        }
+    }
+    sRecDirty = 0;
+}
+
+/* runs the call in a recompiled program if the one in micro memory is one; 0: not (the interpreter runs it) */
+static int rec_call(uint32_t pc) {
+    if (sRecOn < 0) {
+        sRecOn = !(getenv("IW_VU_REC") && atoi(getenv("IW_VU_REC")) == 0);
+        rt_log("VU1: %d programs compiled ahead of time%s", gVu1RecCount, sRecOn ? "" : " (not used: IW_VU_REC=0)");
+    }
+    if (!sRecOn) {
+        return 0;
+    }
+    if (sRecDirty) {
+        rec_match();
+    }
+    for (int k = sRecNValid - 1; k >= 0; k--) {
+        const VuRecProg *p = &gVu1Rec[sRecValid[k]];
+        if (pc * 8 >= p->start && pc * 8 < p->end) {
+#ifndef PLATFORM_VITA
+            static int check = -1;
+            if (check < 0) {
+                check = getenv("IW_VU_CHECK") != NULL;
+            }
+            if (check) {
+                /* IW_VU_CHECK: every call runs compiled (drawing nothing), then again in the interpreter from the
+                   same state; the two results must be the same */
+                static VuState before, after;
+                memcpy(&before, &vu, sizeof vu);
+                sKickMute = 1;
+                uint32_t r = p->fn(pc);
+                if (r & VU_REC_INTERP) {
+                    run(r & 0x7FF);
+                } else {
+                    vu.pc = r & 0x7FF;
+                }
+                sKickMute = 0;
+                memcpy(&after, &vu, sizeof vu);
+                memcpy(&vu, &before, sizeof vu);
+                run(pc);
+                const char *what = NULL;
+                int at = -1;
+                for (int i = 1; i < 32 && !what; i++)
+                    if (memcmp(&after.vf[i], &vu.vf[i], 16)) { what = "vf"; at = i; }
+                for (int i = 1; i < 16 && !what; i++)
+                    if (after.vi[i] != vu.vi[i]) { what = "vi"; at = i; }
+                if (!what && memcmp(&after.acc, &vu.acc, 16)) what = "acc";
+                for (int i = 0; i < 0x4000 && !what; i += 16)
+                    if (memcmp(&after.mem[i], &vu.mem[i], 16)) { what = "mem"; at = i / 16; }
+                if (!what && after.pc != vu.pc) what = "pc";
+                if (!what && (after.q != vu.q || after.qPending != vu.qPending || after.qReady != vu.qReady)) what = "q";
+                if (!what && after.clip != vu.clip) what = "clip";
+                /* (the MAC flags differ by design: the compiled code only makes those a flag instruction reads) */
+                if (!what && after.cycle != vu.cycle) what = "cycle";
+                static unsigned checks, bad;
+                checks++;
+                if (what) {
+                    bad++;
+                    char key[64];
+                    snprintf(key, sizeof key, "vuchk_%s_%u_%s", p->name, pc, what);
+                    if (strcmp(what, "vf") == 0 || strcmp(what, "acc") == 0 || strcmp(what, "mem") == 0) {
+                        const Reg *a = !strcmp(what, "vf") ? &after.vf[at] : !strcmp(what, "acc") ? &after.acc : (const Reg *)&after.mem[at * 16];
+                        const Reg *b = !strcmp(what, "vf") ? &vu.vf[at] : !strcmp(what, "acc") ? &vu.acc : (const Reg *)&vu.mem[at * 16];
+                        rt_log_once(key, "VU1 check: program %s from %u: %s %d differs: compiled %08x %08x %08x %08x, interpreter %08x %08x %08x %08x",
+                                    p->name, pc, what, at, a->u[0], a->u[1], a->u[2], a->u[3], b->u[0], b->u[1], b->u[2], b->u[3]);
+                    } else {
+                        rt_log_once(key, "VU1 check: program %s from %u: %s %d differs", p->name, pc, what, at);
+                    }
+                }
+                if (checks % 20000 == 0) {
+                    rt_log("VU1 check: %u calls compared, %u differed", checks, bad);
+                }
+                return 1;
+            }
+#endif
+            uint32_t r = p->fn(pc);
+            sRecCalls++;
+            if (r & VU_REC_INTERP) {
+                char key[64];
+                snprintf(key, sizeof key, "vurec_%s_%u", p->name, r & 0x7FF);
+                rt_log_once(key, "VU1: program %s: instruction %u is not an entry of the compiled code (interpreted)", p->name, r & 0x7FF);
+                return (int)(0x10000 | (r & 0x7FF));
+            }
+            vu.pc = r & 0x7FF;
+            return 1;
+        }
+    }
+    sRecMiss++;
+    {
+        /* a program that was not compiled: once per image, its extent and hash (IW_VU_DUMP=dir writes the image for
+           tools/vu/vurecomp.py) */
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t pos = sUpStart; pos < sUpEnd; pos += 4) {
+            uint32_t w;
+            memcpy(&w, &vu.micro[pos], 4);
+            h = (h ^ w) * 1099511628211ull;
+        }
+        char key[64];
+        snprintf(key, sizeof key, "vumiss_%016llx", (unsigned long long)h);
+        rt_log_once(key, "VU1: program not compiled: instructions %u..%u, hash %016llx (called at %u)", sUpStart / 8, sUpEnd / 8,
+                    (unsigned long long)h, pc);
+#ifndef PLATFORM_VITA
+        static int dumped[16], nd;
+        const char *dir = getenv("IW_VU_DUMP");
+        if (dir && nd < 16) {
+            int seen = 0;
+            for (int k = 0; k < nd; k++) seen |= dumped[k] == (int)(h & 0x7FFFFFFF);
+            if (!seen) {
+                char path[512];
+                dumped[nd++] = (int)(h & 0x7FFFFFFF);
+                snprintf(path, sizeof path, "%s/vu1_%04x_%016llx.bin", dir, sUpStart / 8, (unsigned long long)h);
+                FILE *f = fopen(path, "wb");
+                if (f) { fwrite(&vu.micro[sUpStart], 1, sUpEnd - sUpStart, f); fclose(f); }
+            }
+        }
+#endif
+    }
+    return 0;
+}
+
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t i;
+    sRecDirty = 1;
+    if (addr * 8 == sUpEnd) {
+        sUpEnd += count * 4;
+    } else {
+        sUpStart = addr * 8;
+        sUpEnd = addr * 8 + count * 4;
+    }
+    if (sUpEnd > sizeof(vu.micro)) {
+        sUpEnd = sizeof(vu.micro);
+    }
     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
     for (i = 0; i < count; i++) {
@@ -206,8 +332,12 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
 
 /* ---------------------------------------------------------------------------------------------- interpreter */
 
-static void kick(uint32_t addr) {
+void GsVu1_Kick(uint32_t addr) {
+#define kick GsVu1_Kick
     uint8_t buf[0x4000];
+    if (sKickMute) {
+        return;
+    }
     uint32_t a = (addr & 0x3FF) * 16, len = 0;
 
     sStatKicks++;
@@ -824,10 +954,22 @@ void GsVu1_Call(int addr) {
     }
     {
         extern volatile int g_perf_where;
+        extern volatile uint64_t g_perf_vu1_us;
+        uint64_t rt_now_us(void);
+        extern int g_gs_threaded;
         int was = g_perf_where;
-        g_perf_where = 2;   /* PERF_VU1 */
-        run(addr < 0 ? vu.pc : (uint32_t)addr);
-        g_perf_where = was;
+        if (!g_gs_threaded)
+            g_perf_where = 2;   /* PERF_VU1 */
+        uint64_t t0 = rt_now_us();
+        int r = rec_call(addr < 0 ? vu.pc : (uint32_t)addr);
+        if (r == 0) {
+            run(addr < 0 ? vu.pc : (uint32_t)addr);
+        } else if (r & 0x10000) {
+            run((uint32_t)r & 0x7FF);
+        }
+        g_perf_vu1_us += rt_now_us() - t0;
+        if (!g_gs_threaded)
+            g_perf_where = was;
     }
 }
 

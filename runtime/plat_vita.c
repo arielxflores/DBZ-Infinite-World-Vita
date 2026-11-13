@@ -30,9 +30,11 @@ static int thread_entry(SceSize len, void *argp) {
     return 0;
 }
 
-/* Cores: the game's (EE) threads on core 0 (one of them runs at a time), the GPU submission thread on core 1, the
-   timer on core 2, sound and the movie decoder on core 3 when a plugin (CapUnlocker) gives apps the fourth core,
-   else on core 2 too. */
+/* Cores (as Grarak's Monster Hunter Tri port lays them out): the render thread (vitaGL) on core 0, the draw thread
+   (VIF, VU1 programs, GS: the frame's list) on core 1, the game's (EE) threads alone on core 2, the rest (sound,
+   movie decoding, the vertical-blank timer, the text screen) on core 3 when a plugin (CapUnlocker) gives apps
+   the fourth core, else on core 0 beside the render thread. Threads are made on their core (changing a running
+   thread's core was seen not to take). */
 #define CPU_MASK_USER_3 0x00080000
 static int s_core3 = -1;   /* the fourth core can be used: probed once */
 
@@ -46,21 +48,19 @@ static int core3_ok(void) {
             sceKernelWaitThreadEnd(id, NULL, NULL);
             sceKernelDeleteThread(id);
         }
-        rt_log("Vita: fourth CPU core %s", s_core3 ? "available (sound and movies run there)" : "not available");
+        rt_log("Vita: fourth CPU core %s", s_core3 ? "available: sound, movies and the timer run there" : "not available: sound, movies and the timer share core 0");
     }
     return s_core3;
 }
 
 static int role_mask(const char *name) {
-    if (!strcmp(name, "audio") || !strcmp(name, "ipu"))
-        return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_2;
-    if (!strcmp(name, "timer"))
-        return SCE_KERNEL_CPU_MASK_USER_2;
     if (!strcmp(name, "render"))
+        return SCE_KERNEL_CPU_MASK_USER_0;
+    if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
-    if (!strcmp(name, "screen"))
-        return SCE_KERNEL_CPU_MASK_USER_ALL;
-    return SCE_KERNEL_CPU_MASK_USER_0;   /* the game's threads */
+    if (!strcmp(name, "audio") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen"))
+        return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
+    return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
 }
 
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core) {
@@ -223,7 +223,6 @@ void plat_init(void) {
     psvDebugScreenInit();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
-    plat_thread_pin("main");   /* the main thread runs the game's first thread: core 0 */
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
 }
@@ -282,8 +281,19 @@ void plat_file_close(void *f) {
 }
 
 int iw_main(int argc, char **argv);
+static int s_argc;
+static char **s_argv;
+static void game_main(void *arg) {
+    (void)arg;
+    iw_main(s_argc, s_argv);
+    sceKernelExitProcess(0);
+}
+/* the game runs on a thread of its own made on core 2 (the main thread's core cannot be chosen) */
 int main(int argc, char **argv) {
-    iw_main(argc, argv);
+    s_argc = argc;
+    s_argv = argv;
+    PlatThread *t = plat_thread_create("game", game_main, NULL, 2048, 0);
+    sceKernelWaitThreadEnd(t->id, NULL, NULL);
     sceKernelExitProcess(0);
     return 0;
 }

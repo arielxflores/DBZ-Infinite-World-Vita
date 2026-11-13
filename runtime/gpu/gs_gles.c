@@ -13,7 +13,6 @@
  * whose address is a render target's (or lies whole page rows inside one) is sampled from that target.
  * Colour as the GS has it: 0x80 = 1.0 for vertex colour and alpha (the shader rescales). Alpha is stored / 128.
  */
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,8 +84,22 @@ typedef struct List {
 
 static List s_lists[2];
 static int s_fill;               /* the list the game thread is filling */
-static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
+/* the platform's threads and locks (rt.h): on the Vita kernel lightweight mutexes and conditions, which do not
+   lose wake-ups as pthread-embedded's conditions can; the waits re-check on a timeout anyway */
+typedef struct PlatThread PlatThread;
+typedef struct PlatMutex PlatMutex;
+typedef struct PlatCond PlatCond;
+PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core);
+PlatMutex *plat_mutex_create(void);
+void plat_mutex_lock(PlatMutex *m);
+void plat_mutex_unlock(PlatMutex *m);
+PlatCond *plat_cond_create(void);
+int plat_cond_timedwait_us(PlatCond *c, PlatMutex *m, uint32_t us);
+void plat_cond_broadcast(PlatCond *c);
+uint32_t gs_disp_read32(uint32_t a);
+extern int g_gs_threaded;
+static PlatMutex *s_mx;
+static PlatCond *s_cv;
 static int s_pending = -1;        /* list handed to the render thread, -1 none */
 static int s_busy;
 static int s_ready;
@@ -859,13 +872,11 @@ static void to_clip(List *L) {
     }
 }
 
-void plat_thread_pin(const char *role);
-static void *render_thread(void *arg) {
+static void render_thread(void *arg) {
     (void)arg;
-    plat_thread_pin("render");
     if (plat_gl_init() != 0) {
         rt_log("GPU: no GL context");
-        return NULL;
+        return;
     }
     plat_gl_screen(&s_screen_w, &s_screen_h);
     rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
@@ -888,15 +899,15 @@ static void *render_thread(void *arg) {
     glGenTextures(1, &s_white);
     glBindTexture(GL_TEXTURE_2D, s_white);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
-    pthread_mutex_lock(&s_mx);
+    plat_mutex_lock(s_mx);
     s_ready = 1;
-    pthread_cond_broadcast(&s_cv);
+    plat_cond_broadcast(s_cv);
     for (;;) {
         while (s_pending < 0)
-            pthread_cond_wait(&s_cv, &s_mx);
+            plat_cond_timedwait_us(s_cv, s_mx, 100000);
         int idx = s_pending;
         s_busy = 1;
-        pthread_mutex_unlock(&s_mx);
+        plat_mutex_unlock(s_mx);
         List *L = &s_lists[idx];
         uint64_t t0 = rt_now_us();
         to_clip(L);
@@ -933,24 +944,21 @@ static void *render_thread(void *arg) {
         for (uint32_t i = 0; i < L->nop; i++)
             free(L->op[i].pixels);
         L->nv = L->nst = L->nop = 0;
-        pthread_mutex_lock(&s_mx);
+        plat_mutex_lock(s_mx);
         s_pending = -1;
         s_busy = 0;
-        pthread_cond_broadcast(&s_cv);
+        plat_cond_broadcast(s_cv);
     }
-    return NULL;
 }
 
 int GsGpu_Init(void) {
-    pthread_t t;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 512 * 1024);
-    pthread_create(&t, &at, render_thread, NULL);
-    pthread_mutex_lock(&s_mx);
+    s_mx = plat_mutex_create();
+    s_cv = plat_cond_create();
+    plat_thread_create("render", render_thread, NULL, 512, 0);
+    plat_mutex_lock(s_mx);
     while (!s_ready)
-        pthread_cond_wait(&s_cv, &s_mx);
-    pthread_mutex_unlock(&s_mx);
+        plat_cond_timedwait_us(s_cv, s_mx, 100000);
+    plat_mutex_unlock(s_mx);
     return 1;
 }
 
@@ -961,10 +969,10 @@ void GsGpu_FrameEnd(void) {
     if (!s_ready)
         return;
     List *L = &s_lists[s_fill];
-    uint32_t pmode = gs_priv_read32(0x12000000);
+    uint32_t pmode = gs_disp_read32(0x12000000);
     uint32_t off = (pmode & 2) ? 0x90 : 0x70;
-    uint64_t dispfb = gs_priv_read32(0x12000000 + off) | (uint64_t)gs_priv_read32(0x12000004 + off) << 32;
-    uint64_t display = gs_priv_read32(0x12000010 + off) | (uint64_t)gs_priv_read32(0x12000014 + off) << 32;
+    uint64_t dispfb = gs_disp_read32(0x12000000 + off) | (uint64_t)gs_disp_read32(0x12000004 + off) << 32;
+    uint64_t display = gs_disp_read32(0x12000010 + off) | (uint64_t)gs_disp_read32(0x12000014 + off) << 32;
     L->disp_fbp = (uint32_t)(dispfb & 0x1FF);
     L->disp_fbw = (uint32_t)((dispfb >> 9) & 0x3F);
     L->disp_dbx = (uint32_t)((dispfb >> 32) & 0x7FF);
@@ -987,15 +995,17 @@ void GsGpu_FrameEnd(void) {
     L->present = drew;
     extern volatile int g_perf_where;
     int was = g_perf_where;
-    g_perf_where = 3;   /* PERF_GPUWAIT */
-    pthread_mutex_lock(&s_mx);
+    if (!g_gs_threaded)
+        g_perf_where = 3;   /* PERF_GPUWAIT */
+    plat_mutex_lock(s_mx);
     while (s_pending >= 0)
-        pthread_cond_wait(&s_cv, &s_mx);
-    g_perf_where = was;
+        plat_cond_timedwait_us(s_cv, s_mx, 100000);
+    if (!g_gs_threaded)
+        g_perf_where = was;
     s_pending = s_fill;
     s_fill ^= 1;
-    pthread_cond_broadcast(&s_cv);
-    pthread_mutex_unlock(&s_mx);
+    plat_cond_broadcast(s_cv);
+    plat_mutex_unlock(s_mx);
     s_have_cur = 0;
     s_frame++;
 }
