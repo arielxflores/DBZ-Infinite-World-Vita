@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 187.
+Updated 2026-11-13, build 188.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,31 @@ Updated 2026-11-13, build 187.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 188 (2026-11-13): "Controls" in the Options; the quick menu in fights
+
+iw-vita-188c.vpk (md5 199e2ab6), iw-vita-188p.vpk (IW_PLAY, md5 7365857c), iw-vita-188m.vpk (+ 4x multisampling, md5 6805a2c1),
+iw-vita-188n.vpk (188p with the fourth core left to the system, md5 66810ea8), APP_VER 01.88. Rounds r188a-k = r187a-k on 188c (r187 superseded).
+
+- The user (187p): the quick menu opened on the title screen (186p's freeze gone), but in a fight it opened once and
+  after it neither it nor the LiveArea came up again, the game going on (play, pause, the character). 188n is the
+  test of the fourth core (the shell's: its PS button handling and the quick menu run there; ours has the GS
+  thread at 160, busy 60-75% in a fight, the sound, the timer and the blanks' thread). Also wanted: 187p's log of
+  that fight (iwlog.sh 187p: a "back after ... away" line would say the clocks were set while the menu was up).
+- The user: "Controller" over the Vita picture and in Pan's line as "Controls", in the lettering the words have
+  (tools/replace/controls.py -> runtime/upload_replace_ctl.h). Pan's "Adjust the controller / buttons to your
+  liking." becomes "Adjust the controls / to your liking." with the game's own letters moved at upload time (the
+  second "l", "e" and "r" cleared, the "s" of "Adjust" set two columns after the "l", "buttons " cut, both lines
+  centred; nothing drawn). The title (8-bit, 232 x 200, all five panel titles): "Control" stays the game's; from
+  the second "l" on the columns are ours: an "s" (Nunito Black at the lower-case fill rows 53-66) with the fill's
+  colour by row, the 2-pixel black outline, the 2-pixel light halo by row and the shadow under the halo fading over
+  four rows (0.195 0.117 0.055 0.016, read under the game's first "l"), each pixel the nearest of the picture's 256
+  entries; the word centred again (moved 11). upload_replace.c: Edit8 (a rectangle of ours and rows moved across,
+  8-bit) and k_rep_ctl (more 4-bit cuts). Host IW_REPLACE_CHECK=1: both "as made". The left list's "Controller"
+  (another picture, tex 688) left as it is.
+- The replaced pictures are kept four at a time (copies of their own): the Options' panel uploads its help line,
+  title and buttons by turns every picture, and the one remembered was made anew 60 times a second (host: the help
+  line made 2181 times in a run, now once).
 
 ## Build 187 (2026-11-13): the quick menu froze over 186p
 

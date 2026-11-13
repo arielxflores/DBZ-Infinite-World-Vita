@@ -23,6 +23,14 @@ typedef struct { uint64_t hash; uint32_t len; uint64_t new_hash; uint16_t w, y0,
 #include "upload_replace_paint.h"
 /* 8-bit pictures drawn over whole (tools/replace/vitapad.py: the Options' controller picture as a PS Vita) */
 #include "upload_replace_pad.h"
+/* 8-bit pictures with a rectangle of ours and rows moved across (tools/replace/controls.py: the Options' title
+   "Controller" as "Controls"), and more of the 4-bit cuts (its help line) */
+typedef struct {
+    uint64_t hash; uint32_t len; uint16_t w, h; uint64_t new_hash;
+    uint16_t px0, py0, pw, ph; const uint8_t *pix;   /* (ours: pw x ph indices at px0, py0) */
+    uint16_t sy0, sy1, shift; uint8_t fill;          /* (then rows sy0..sy1 moved right by shift, fill from the left) */
+} Edit8;
+#include "upload_replace_ctl.h"
 
 static inline int px_get(const uint8_t *b, uint32_t i) { return (b[i >> 1] >> ((i & 1) * 4)) & 15; }
 static inline void px_set(uint8_t *b, uint32_t i, int v) {
@@ -112,20 +120,34 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
     }
     if (off)
         return NULL;
-    /* (the last picture changed, again: menus upload their help lines every picture, ~60 times a second) */
-    static uint64_t last_in, last_out;
-    static uint32_t last_len;
-    static const uint8_t *last_buf;
-    if (last_buf && h == last_in && len == last_len && !is_pad8(h)) {   /* (the Vita picture: its version may change) */
-        *new_hash = last_out;
-        return last_buf;
-    }
+    /* (the last four pictures changed, again: menus upload their help lines every picture, ~60 times a second, and
+       the Options' panel uploads its help line, its title and its buttons by turns: one remembered was made anew
+       each time. Each kept in a copy of its own: the makers' buffers are shared.) */
+    static struct { uint64_t in, out; uint32_t len, cap; uint8_t *buf; } kept[4];
+    static unsigned next;
+    const int pad = is_pad8(h);   /* (the Vita picture: its version may change) */
+    if (!pad)
+        for (int k = 0; k < 4; k++)
+            if (kept[k].buf && kept[k].in == h && kept[k].len == len) {
+                *new_hash = kept[k].out;
+                return kept[k].buf;
+            }
     const uint8_t *res = upload_replacement_make(h, src, len, new_hash);
-    if (res) {
-        last_in = h;
-        last_len = len;
-        last_out = *new_hash;
-        last_buf = res;
+    if (res && !pad) {
+        unsigned k = next++ & 3;
+        if (kept[k].cap < len) {
+            free(kept[k].buf);
+            kept[k].buf = malloc(len);
+            kept[k].cap = kept[k].buf ? len : 0;
+        }
+        if (kept[k].buf) {
+            memcpy(kept[k].buf, res, len);
+            kept[k].in = h;
+            kept[k].len = len;
+            kept[k].out = *new_hash;
+            return kept[k].buf;
+        }
+        kept[k].len = 0;
     }
     return res;
 }
@@ -179,8 +201,40 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         *new_hash = r->new_hash;
         return pbuf;
     }
-    for (unsigned i = 0; k_rep[i].len; i++) {
-        const Rep *r = &k_rep[i];
+    for (unsigned i = 0; k_edit8[i].len; i++) {
+        const Edit8 *e = &k_edit8[i];
+        if (e->hash != h || e->len != len || (uint32_t)e->w * e->h != len || e->px0 + e->pw > e->w || e->py0 + e->ph > e->h ||
+            e->sy1 > e->h || e->shift >= e->w)
+            continue;
+        static uint8_t *ebuf;
+        static uint32_t ecap;
+        if (ecap < len) {
+            free(ebuf);
+            ebuf = malloc(len);
+            ecap = ebuf ? len : 0;
+        }
+        if (!ebuf)
+            return NULL;
+        memcpy(ebuf, src, len);
+        for (uint32_t y = 0; y < e->ph; y++)
+            memcpy(ebuf + (uint32_t)(e->py0 + y) * e->w + e->px0, e->pix + y * e->pw, e->pw);
+        for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
+            uint8_t *row = ebuf + y * e->w;
+            memmove(row + e->shift, row, (size_t)(e->w - e->shift));
+            memset(row, e->fill, e->shift);
+        }
+        *new_hash = e->new_hash;
+#ifndef PLATFORM_VITA
+        if (getenv("IW_REPLACE_CHECK")) {
+            extern uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n);
+            rt_log("pictures: %016llx changed: %s", (unsigned long long)h, Gs_BytesHash(ebuf, len) == e->new_hash ? "as made" : "DIFFERENT from controls.py's");
+        }
+#endif
+        return ebuf;
+    }
+    for (unsigned t = 0; t < 2; t++)
+    for (unsigned i = 0; (t ? k_rep_ctl : k_rep)[i].len; i++) {
+        const Rep *r = &(t ? k_rep_ctl : k_rep)[i];
         if (r->hash != h || r->len != len || r->w > 1024)
             continue;
         static uint8_t *buf;
@@ -246,7 +300,7 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         if (getenv("IW_REPLACE_CHECK")) {   /* (PC: the same bytes as messages.py made) */
             extern uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n);
             uint64_t got = Gs_BytesHash(buf, len);
-            rt_log("pictures: %016llx changed: %s", (unsigned long long)h, got == r->new_hash ? "as made" : "DIFFERENT from messages.py's");
+            rt_log("pictures: %016llx changed: %s", (unsigned long long)h, got == r->new_hash ? "as made" : "DIFFERENT from the tool's");
         }
 #endif
         return buf;
