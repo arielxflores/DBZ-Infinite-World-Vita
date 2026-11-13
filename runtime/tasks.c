@@ -300,8 +300,11 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             if (s_dec_shadow < 0)
                 s_dec_shadow = !(getenv("IW_DEC_SHADOW") && atoi(getenv("IW_DEC_SHADOW")) == 0);
             int behind = kernel_dec_step_start(active);
-            if (g_dec_active && !active)
+            if (g_dec_active && !active) {
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
+                g_rb_trx.active = 0;        /* (hw.c's notes of the reads back's setting, kept in a fight only) */
+                g_rb_trx.seq = 0;
+            }
             g_dec_active = active;
             gs_dec_hybrid(async);
             s_dec_async_now = async;

@@ -411,7 +411,10 @@ static void dma_kick_body(int ch) {
     void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes);
     int mix = ch == 1 && !drop && (chcr & 1) && gs_vif1_mix_on();
     extern volatile uint32_t g_ab_mask;
-    int live = g_rb_fast > 0 && !(g_ab_mask & (1u << 25)) && !drop && (ch == 2 || (ch == 1 && (chcr & 1)));   /* (the fast reads back's scan; IW_AB=rbfast) */
+    extern int g_dec_active;
+    /* (the fast reads back's scan, in a decimated fight only: there the game's only FINISHes are its reads back's;
+       IW_AB=rbfast) */
+    int live = g_rb_fast > 0 && g_dec_active && !(g_ab_mask & (1u << 25)) && !drop && (ch == 2 || (ch == 1 && (chcr & 1)));
     if (live) {
         LiveScan *ls = ch == 2 ? &s_lgif : &s_lvif;
         ls->left = ls->gleft = ls->partn = 0;

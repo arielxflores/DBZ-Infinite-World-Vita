@@ -110,7 +110,8 @@ int GsRef_RectEmpty(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF
     extern volatile uint32_t g_ab_mask;
-    if (g_rb_fast > 0 && g_rb_trx.seq && !(g_ab_mask & (1u << 25))) {   /* (hw.c: what the transfers set up, nothing in the pages read: zeros) */
+    extern int g_dec_active;
+    if (g_rb_fast > 0 && g_dec_active && g_rb_trx.seq && !(g_ab_mask & (1u << 25))) {   /* (hw.c: what the transfers set up, nothing in the pages read: zeros) */
         RbTrx *t = &g_rb_trx;
         int fast = !t->active;   /* (the read done: the GS gives zeros too) */
         if (t->active) {
