@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "trace.h"
 #include "target.h"
 
 volatile uint32_t iw_pending;
@@ -43,6 +44,8 @@ typedef struct GThread {
     PlatThread *host;
     uint32_t status_addr;         /* the guest's ee_thread_t */
     int restart;                  /* when next scheduled, start again from the entry point */
+    uint64_t blk_t0;              /* (the perf report's "waits:" by thread: when it blocked, and on what) */
+    uint8_t blk_wt, blk_wid;
     jmp_buf jb;
 } GThread;
 
@@ -131,9 +134,28 @@ static int pick_next(void) {
     return best;
 }
 
+/* each thread's blocked time by what it waited for and what made it ready (the perf report's "ee waits:" line):
+   the waker is the interrupt line / DMA channel / alarm / callback being delivered, else the thread running */
+#define TW_N 48
+typedef struct { uint8_t tid, wt, wid, wake; } TwKey;
+static struct { TwKey k; uint64_t us; uint32_t n; } s_tw[TW_N];
+static uint8_t s_cur_event;   /* 1 + line: INTC, 32 + ch: DMAC, 64 alarm, 65 callback; 0: a thread's call */
 static void make_ready(int id) {
-    s_threads[id].status = TS_READY;
-    s_threads[id].ready_seq = ++s_seq;
+    GThread *t = &s_threads[id];
+    if (t->blk_t0) {
+        uint64_t dt = rt_now_us() - t->blk_t0;
+        TwKey k = {(uint8_t)id, t->blk_wt, t->blk_wid, s_cur_event ? s_cur_event : (uint8_t)(128 + (s_current & 63))};
+        int i;
+        for (i = 0; i < TW_N && s_tw[i].n && memcmp(&s_tw[i].k, &k, sizeof k); i++) {}
+        if (i < TW_N) {
+            s_tw[i].k = k;
+            s_tw[i].us += dt;
+            s_tw[i].n++;
+        }
+        t->blk_t0 = 0;
+    }
+    t->status = TS_READY;
+    t->ready_seq = ++s_seq;
 }
 
 /* With K held, on the host thread of `self` (or of the timer when self == 0): give the EE to the most urgent
@@ -188,9 +210,11 @@ static void reschedule(int self) {
         s_current = next;
         s_threads[next].status = TS_RUN;
         s_runs[next]++;
+        tr_ev('W', (uint8_t)next, 0);
         plat_cond_signal(s_threads[next].cond);
     } else {
         if (s_current != 0 || !s_idle_t0) {
+            tr_ev('I', 0, 0);
             s_idle_t0 = rt_now_us();
             s_idle_pipe = gs_pipe_busy();
             s_idle_key = s_block_key;
@@ -214,6 +238,9 @@ static int block_current(void) {
     s_block_key.tid = (uint8_t)self;
     s_block_key.wt = (uint8_t)s_threads[self].wait_type;
     s_block_key.wid = (uint8_t)s_threads[self].wait_id;
+    s_threads[self].blk_t0 = rt_now_us();
+    s_threads[self].blk_wt = (uint8_t)s_threads[self].wait_type;
+    s_threads[self].blk_wid = (uint8_t)s_threads[self].wait_id;
     reschedule(self);
     return s_threads[self].wait_result;
 }
@@ -327,6 +354,42 @@ int kernel_idle_report(char *buf, int n, uint64_t wall_us) {
     return k;
 }
 
+/* "ee waits: thread 1: 70% (sleep 0 woken by intc2 55/s, sema 3 by thread 4 ...) | ...": each thread's blocked time
+   in the period, by its wait and what made it ready */
+int kernel_waits_report(char *buf, int n, uint64_t wall_us) {
+    plat_mutex_lock(K);
+    static const char *wt[] = {"", "sleep", "sema", "join"};
+    double secs = (double)wall_us / 1e6;
+    int k = snprintf(buf, n, "ee waits:");
+    for (int tid = 1; tid < MAX_THREADS && k < n - 160; tid++) {
+        uint64_t tot = 0;
+        for (int i = 0; i < TW_N; i++)
+            if (s_tw[i].n && s_tw[i].k.tid == tid) tot += s_tw[i].us;
+        if (tot * 50 < wall_us)
+            continue;   /* (under 2%) */
+        k += snprintf(buf + k, n - k, " | thread %d (from %08x): %.0f%%", tid, s_threads[tid].entry, (double)tot * 100.0 / (double)wall_us);
+        for (int pass = 0; pass < 3 && k < n - 80; pass++) {
+            int best = -1;
+            for (int i = 0; i < TW_N; i++)
+                if (s_tw[i].n && s_tw[i].k.tid == tid && (best < 0 || s_tw[i].us > s_tw[best].us)) best = i;
+            if (best < 0 || s_tw[best].us * 100 < wall_us) break;
+            TwKey *q = &s_tw[best].k;
+            char wk[24];
+            if (q->wake >= 128) snprintf(wk, sizeof wk, "thread %d", q->wake - 128);
+            else if (q->wake <= 15) snprintf(wk, sizeof wk, "intc%d", q->wake - 1);
+            else if (q->wake < 64) snprintf(wk, sizeof wk, "dmac%d", q->wake - 32);
+            else snprintf(wk, sizeof wk, q->wake == 64 ? "alarm" : "callback");
+            k += snprintf(buf + k, n - k, "%s %s %u %.0f%% by %s %.0f/s", pass ? "," : "", wt[q->wt < 4 ? q->wt : 0], q->wid,
+                          (double)s_tw[best].us * 100.0 / (double)wall_us, wk, s_tw[best].n / secs);
+            s_tw[best].n = 0;   /* (taken) */
+            s_tw[best].us = 0;
+        }
+    }
+    memset(s_tw, 0, sizeof s_tw);
+    plat_mutex_unlock(K);
+    return k;
+}
+
 /* for the log ("irq:" line): interrupts delivered by INTC line and DMA channel, and safe points that took them */
 static uint32_t s_n_intc[15], s_n_dmac[16], s_n_safe;
 int kernel_irq_report(char *buf, int n) {
@@ -360,23 +423,30 @@ static void deliver_locked(void) {
         for (int line = 0; line < 15; line++)
             if (intc & (1u << line)) {
                 s_n_intc[line]++;
+                s_cur_event = (uint8_t)(1 + line);
+                tr_ev('h', (uint8_t)line, 0);
                 run_handlers_locked(0, line);
                 WAKE_NOTE(1 + line);
             }
         for (int ch = 0; ch < 16; ch++)
             if (dmac & (1u << ch)) {
                 s_n_dmac[ch]++;
+                s_cur_event = (uint8_t)(32 + ch);
+                tr_ev('H', (uint8_t)ch, 0);
                 run_handlers_locked(1, ch);
                 WAKE_NOTE(32 + ch);
             }
         if (alarms) {
+            s_cur_event = 64;
             run_alarms_locked();
             WAKE_NOTE(64);
         }
         if (s_ncbs) {
+            s_cur_event = 65;
             run_cbs_locked();
             WAKE_NOTE(65);
         }
+        s_cur_event = 0;
 #undef WAKE_NOTE
     }
     s_in_irq = 0;
@@ -450,6 +520,7 @@ static void watch_words(void) {
 void kernel_vblank(int start) {
     if (start) {
         g_frame_count++;
+        tr_ev('V', 1, 0);
         watch_words();
 #ifndef PLATFORM_VITA
         {   /* IW_RAM_DUMP=frame,frame,...: main memory written to ram_<frame>.bin at those vertical blanks (PC) */
@@ -557,6 +628,7 @@ static void perf_sample(void) {
     extern volatile uint32_t g_perf_skipped;
     n[s_current ? g_perf_where & 3 : PERF_N]++;
     prof_sample();
+    tr_tick();
     uint64_t now = rt_now_us();
     if (!t0) {
         t0 = now;
@@ -784,7 +856,7 @@ static void perf_sample(void) {
         if (plat_vsync_report(cb, sizeof cb, now - t0) > 0)
             rt_log("%s", cb);
         int kernel_threads_report(char *buf, int n), ipu_report(char *buf, int n), cri_report(char *buf, int n);
-        char tb[768];
+        char tb[1200];
         if (kernel_threads_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
         if (ipu_report(tb, sizeof tb) > 0)
@@ -794,8 +866,18 @@ static void perf_sample(void) {
         int kernel_irq_report(char *buf, int n);
         if (kernel_irq_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
+        {
+            extern volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal;
+            static uint32_t cr0, cf0, cs0;
+            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s, SIGNAL %.0f/s; IMR %04x", (g_csr_reads - cr0) / s,
+                   (g_csr_finish - cf0) / s, (g_csr_signal - cs0) / s, (unsigned)kernel_gs_imr());
+            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal;
+        }
         int kernel_idle_report(char *buf, int n, uint64_t wall_us);
         if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)
+            rt_log("%s", tb);
+        int kernel_waits_report(char *buf, int n, uint64_t wall_us);
+        if (kernel_waits_report(tb, sizeof tb, now - t0) > 9)
             rt_log("%s", tb);
     }
     de0 = gGsUploadsDeferred;

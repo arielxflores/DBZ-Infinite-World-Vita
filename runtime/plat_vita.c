@@ -297,6 +297,12 @@ int plat_gl_init(void) {
         vglSetupRenderTargetScenesNum(2, (uint8_t)n);
         rt_log("vitaGL: render targets for %d scenes at once (the screen 2)", n);
     }
+    /* IW_VGL_CACHED=1 (a test): vitaGL's memory pools in cached memory (vglUseCachedMem): its copies of vertices and
+       textures (sceClibMemcpy, a fifth of the render thread) into uncached memory become cached writes */
+    if (getenv("IW_VGL_CACHED") && atoi(getenv("IW_VGL_CACHED")) != 0) {
+        vglUseCachedMem(GL_TRUE);
+        rt_log("vitaGL: memory pools cached (IW_VGL_CACHED)");
+    }
     /* (as vglInitExtended, but leaving 16 MB of physically contiguous memory to the movie player's pictures) */
     GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 16 * 1024 * 1024,
                                              SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, SCE_GXM_MULTISAMPLE_NONE);
@@ -467,7 +473,11 @@ void plat_startup_report(void) {
 void plat_init(void) {
     setenv("BT3_GS", "gpu", 0);   /* the GPU back end draws (runtime/gpu/gs_gles.c on vitaGL) */
     sceIoMkdir("ux0:data/iw", 0777);
-    s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    /* (each run its own log: the last one kept as log-prev.txt; appended run after run it grew to 9 MB, which the
+       tests' Wi-Fi fetch timed out on, and a memory card would only fill) */
+    sceIoRemove("ux0:data/iw/log-prev.txt");
+    sceIoRename("ux0:data/iw/log.txt", "ux0:data/iw/log-prev.txt");
+    s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     psvDebugScreenInit();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);   /* (L2 / R2: plat_pad_buttons) */

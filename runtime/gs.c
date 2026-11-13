@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "trace.h"
 
 static uint64_t s_priv[0x2000 / 8];
 static uint64_t s_disp[0x100 / 8];   /* the display registers as they were when the frame being finished was queued */
@@ -17,9 +18,11 @@ static uint64_t s_gif_qw, s_gif_packets, s_prims;
 static uint32_t s_last_report;
 int g_gs_threaded;                   /* the GS work runs on the draw thread (IW_GS_THREAD=0: on the game's thread) */
 
+volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal;   /* (the perf report: the game's CSR reads, FINISH / SIGNAL) */
 uint32_t gs_priv_read32(uint32_t a) {
     a &= 0x1FFF;
     if (a == 0x1000 || a == 0x1004) {
+        g_csr_reads++;
         /* CSR: FIFO empty, FIELD, VSINT once a VBLANK went by */
         uint32_t v = __atomic_load_n(&s_csr, __ATOMIC_ACQUIRE) | (2u << 14) | ((uint32_t)s_field << 13) | (0x1Bu << 16) | (0x55u << 24);
         return a == 0x1000 ? v : 0;
@@ -54,6 +57,8 @@ void gs_priv_write64(uint32_t a, uint64_t v) {
 /* SIGNAL / FINISH register writes: the CSR event bits, and the GS interrupt when IMR lets it through */
 uint32_t kernel_gs_imr(void);
 void gs_csr_event(uint32_t bits) {
+    if (bits & 1) g_csr_signal++;
+    if (bits & 2) g_csr_finish++;
     __atomic_fetch_or(&s_csr, bits, __ATOMIC_ACQ_REL);
     uint32_t imr = kernel_gs_imr();
     if ((bits & 1 && !(imr & 0x100)) || (bits & 2 && !(imr & 0x200)))
@@ -232,12 +237,18 @@ static uint8_t *ring_reserve(Ring *r, uint32_t kind, uint32_t bytes) {
 }
 static void ring_commit(Ring *r) { ring_publish(r, r->pos + r->need); }
 /* the reader: the next entry (waiting for one) */
+static Ring s_dq;
+static int s_dq_tr_wait;   /* (the timeline: the draw thread's wait for the game marked once) */
 static const QHead *ring_next(Ring *r) {
     for (;;) {
         uint32_t t = r->tail;
         if (__atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == t) {
             if (!r->idle)
                 __atomic_store_n(&r->idle, 1, __ATOMIC_RELAXED);
+            if (g_tr_on && r == &s_dq && !s_dq_tr_wait) {
+                s_dq_tr_wait = 1;
+                tr_ev('w', 0, 0);
+            }
 #ifdef PLATFORM_VITA
             int spin;
             for (spin = 0; spin < 3000 && __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == t; spin++)
@@ -247,14 +258,18 @@ static const QHead *ring_next(Ring *r) {
 #endif
             plat_mutex_lock(r->m);
             __atomic_store_n(&r->sleeping, 1, __ATOMIC_SEQ_CST);
+            if (r == &s_dq) tr_ev('S', 0, 0);
             if (__atomic_load_n(&r->head, __ATOMIC_SEQ_CST) == t)
                 plat_cond_timedwait_us(r->data, r->m, 5000);
             __atomic_store_n(&r->sleeping, 0, __ATOMIC_SEQ_CST);
+            if (r == &s_dq) tr_ev('A', 0, 0);
             plat_mutex_unlock(r->m);
             continue;
         }
         if (r->idle)
             __atomic_store_n(&r->idle, 0, __ATOMIC_RELAXED);
+        if (r == &s_dq)
+            s_dq_tr_wait = 0;
         const QHead *h = (const QHead *)(r->buf + RPOS(r, t));
         if (h->kind == Q_WRAP) {
             __atomic_store_n(&r->tail, t + (r->size - RPOS(r, t)), __ATOMIC_SEQ_CST);
@@ -378,6 +393,7 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
 }
 
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
+    tr_ev('r', (uint8_t)kind, kind == Q_VIF1REF || kind == Q_GIFREF ? ((const DmaRef *)p)->bytes : bytes);
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
     case Q_GIF: GsRef_Gif(p, bytes / 16); break;
@@ -393,10 +409,11 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         /* each transfer's end is signalled (D_STAT, the interrupts); STR goes off when none is left */
         uint32_t ch = *(const uint32_t *)p;
         int last = __atomic_sub_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST) == 0;
+        tr_ev('D', (uint8_t)ch, last);
         dma_end_signal((int)ch, last);
         break;
     }
-    case Q_FRAME: memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
+    case Q_FRAME: tr_ev('F', (uint8_t)gVuSkipFrame, 0); memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
     }
 }
 
@@ -798,9 +815,11 @@ void gs_dma_begin(int ch) {
     }
     s_dma_ch = ch;
     s_dma_refs = 0;
+    tr_ev('K', (uint8_t)ch, 0);
 }
 int gs_dma_end(int ch) {
     s_dma_ch = -1;
+    tr_ev('E', (uint8_t)ch, (uint32_t)s_dma_refs);
     if (g_gs_threaded)
         dq_flush();   /* the transfer's data to the draw thread now */
     if (s_dma_refs == 0 || s_dma_early || s_dma_hyb)
@@ -828,7 +847,7 @@ volatile uint64_t g_perf_gs_us;
    to the next, so packets back to back in one entry are the same to it as one after the other.) */
 static QHead *s_gopen;               /* the entry being filled (not yet published) */
 static uint32_t s_gpend;             /* bytes reserved in it by gs_stage_reserve, not yet committed */
-#define GOPEN_MAX (64u << 10)
+#define GOPEN_MAX (s_gq.size >= (256u << 10) ? (64u << 10) : s_gq.size >> 2)   /* (a quarter of a small queue) */
 #define GOPEN_PUBLISH (12u << 10)
 static void gq_flush(void) {
     if (!s_gopen)
@@ -911,7 +930,7 @@ static void gq_size_frame(void) {   /* (the draw thread, at a frame's end, nothi
         s_gq_ab = ab ? atoi(ab) : 0;
 #endif
         while (kb & (kb - 1)) kb &= kb - 1;   /* (a power of two) */
-        s_gq_small = kb >= 256 && (kb << 10) < s_gq_full ? kb << 10 : 0;
+        s_gq_small = kb >= 64 && (kb << 10) < s_gq_full ? kb << 10 : 0;   /* (64 KB or more: IW_GQ_KB) */
         if (!s_gq_small)
             s_gq_ab = 0;
         g_gq_small_turn = s_gq_small != 0;
@@ -1114,7 +1133,9 @@ static void stage_raw(const uint8_t *p, uint32_t qwc) {
     /* (in pieces of at most 128 KB, a quarter of the small queue: an upload up to that size is hashed where it lies by
        the GS thread; build 55 cut at 32 KB and every upload above it was copied first) */
     while (qwc) {
-        uint32_t k = qwc > 8192 ? 8192 : qwc;
+        uint32_t maxq = s_gq.size >> 6;   /* (a quarter of the queue, in quadwords: 8192 for 512 KB) */
+        if (maxq > 8192) maxq = 8192;
+        uint32_t k = qwc > maxq ? maxq : qwc;
         uint8_t *d = gs_stage_reserve(k * 16);
         uint8_t w = g_draw_where;
         g_draw_where = DRW_STAGE_;
@@ -1190,6 +1211,7 @@ static void gs_thread(void *arg) {
         } else if (h->kind == G_SKIP) {
             gsSkipFrame = (int)h->pad;
         } else {
+            tr_ev('G', (uint8_t)h->pad, 0);
             memcpy(s_disp_gs, h + 1, sizeof s_disp_gs);
             if (!h->pad)
                 GsRef_FrameEndGs();
@@ -1426,6 +1448,7 @@ static void pic_start(void) {
         g_vu_skip_unpack = skip && s_pic_unpack;
         s_pic_skipping = skip;
     }
+    tr_ev('P', (uint8_t)skip, (uint32_t)(waited > 0xFFFFFFFFu ? 0xFFFFFFFFu : waited));
     if (skip) {
         g_pic_skipped++;
         g_perf_skipped++;

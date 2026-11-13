@@ -20,6 +20,7 @@
 #include "../gsref/gs_internal.h"
 #include "../gsref/hv_block.h"
 #include "../movie.h"
+#include "../trace.h"
 
 /* The full-screen movies on the 16:9 screen (wide.c): their 4:3 pictures stretched to the width, all of them shown
    (default), or IW_MOVIE_CROP percent of their height cut off (top and bottom halves) and the rest stretched less:
@@ -48,6 +49,8 @@ static float movie_keep(void) {   /* the part of the movie's height shown (1: al
 
 #ifdef PLATFORM_VITA
 #include <vitaGL.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/gxm.h>
 #else
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
@@ -2889,7 +2892,28 @@ static void render_thread(void *arg) {
     {   /* the GPU arena (arena_reserve): GPU memory the homogeneous vertices are written to and drawn from */
         const char *e = getenv("IW_ARENA");
         if (!(e && atoi(e) == 0)) {
-            HV *a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_RAM);
+            HV *a = NULL;
+            /* IW_ARENA_CACHED=1 (a test): memory the CPU caches (USER_RW, mapped for the GPU), instead of vitaGL's
+               uncached RAM, where the GS thread writes a fight's 1.9 MB of vertices a picture at ~130 MB/s. No write-back
+               is done (the user side has none): right only if the GPU's reads see the CPU's caches, as vitaGL's own
+               cached mode (vglUseCachedMem) assumes. */
+            const char *ec = getenv("IW_ARENA_CACHED");
+            if (ec && atoi(ec) != 0) {
+                uint32_t sz = (ARENA_RECS * (uint32_t)sizeof(HV) + 0xFFFFFu) & ~0xFFFFFu;
+                SceUID blk = sceKernelAllocMemBlock("iw_arena", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, sz, NULL);
+                void *base = NULL;
+                int mr = -1;
+                if (blk >= 0 && sceKernelGetMemBlockBase(blk, &base) >= 0)
+                    mr = sceGxmMapMemory(base, sz, SCE_GXM_MEMORY_ATTRIB_READ);
+                if (mr >= 0)
+                    a = (HV *)base;
+                else if (blk >= 0)
+                    sceKernelFreeMemBlock(blk);
+                rt_log("GPU: vertex arena in cached memory (IW_ARENA_CACHED): %s (block %08x, map %08x)", a ? "yes" : "no",
+                       (unsigned)blk, (unsigned)mr);
+            }
+            if (!a)
+                a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_RAM);
             if (a) {
                 glGenBuffers(1, &s_arenabo);
                 glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
@@ -2953,6 +2977,7 @@ static void render_thread(void *arg) {
         plat_mutex_unlock(s_mx);
         List *L = &s_lists[idx];
         uint64_t t0 = rt_now_us();
+        tr_ev('L', (uint8_t)(L->present && L->has_display), 0);
         static int null_gpu = -1;
         if (null_gpu < 0)
             null_gpu = getenv("IW_GPU_NULL") != NULL || no_shaders;   /* host tests: the CPU side alone (nothing is drawn) */
@@ -3028,6 +3053,8 @@ static void render_thread(void *arg) {
             unswapped = 0;
             prof_presented();
         }
+        tr_ev('l', 0, 0);
+        tr_ev('l', 0, 0);
         g_perf_render_us += rt_now_us() - t0;
         plat_mutex_lock(s_mx);
     }
