@@ -98,7 +98,7 @@ typedef struct DState {
     uint16_t sx0, sx1, sy0, sy1;
 } DState;
 
-enum { OP_DRAW, OP_UPLOAD, OP_COPY_TO_TARGET };
+enum { OP_DRAW, OP_UPLOAD, OP_COPY_TO_TARGET, OP_FREE };
 #define TEX_MOVIE (-100000)      /* the movie player's picture (movie.h) */
 
 typedef struct Op {
@@ -177,6 +177,8 @@ typedef struct Slot {
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
+static uint64_t s_tex_bytes;   /* the decoded textures' size in the slots (each RGBA, its full 2^n size) */
+volatile uint32_t g_tex_mb, g_tex_freed;
 unsigned gGpuTexDecodes, gGpuTexHits, gGpuTexById, gGpuTexHashed;
 uint64_t Gs_PagesHash(uint32_t p, uint32_t n);
 uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa);
@@ -272,6 +274,9 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     if (free_slot < 0)
         free_slot = oldest;
     Slot *s = &s_slots[free_slot];
+    if (s->used)
+        s_tex_bytes -= (uint64_t)s->w * s->h * 4;
+    s_tex_bytes += (uint64_t)tw * th * 4;
     s->used = 1;
     s->key_tex0 = key;
     s->key_texa = ktexa;
@@ -318,10 +323,60 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     return free_slot;
 }
 
+/* The textures' memory kept within a budget (IW_TEX_MB, 40 MB by default): the slots are never freed otherwise, and a
+   fight filled the Vita's video memory with them (2.9 MB left; the rest went to main memory, the GPU's slower
+   memory). Over the budget, the slots least recently used, none in the last two seconds, are given up (their GL
+   textures deleted by the render thread, at an op in the list after every draw that could have used them) until the
+   slots take three quarters of it. A texture wanted again is decoded again. */
+static void tex_budget(void) {
+    static uint64_t budget;
+    if (!budget) {
+        const char *e = getenv("IW_TEX_MB");
+        budget = (uint64_t)(e ? atoi(e) : 40) << 20;
+        if (budget < (8u << 20)) budget = 8u << 20;
+    }
+    g_tex_mb = (uint32_t)(s_tex_bytes >> 20);
+    if (s_tex_bytes <= budget || (s_frame & 15))
+        return;
+    List *L = &s_lists[s_fill];
+    uint64_t goal = budget / 4 * 3;
+    while (s_tex_bytes > goal) {
+        int oldest = -1;
+        for (int i = 0; i < SLOTS; i++)
+            if (s_slots[i].used && s_frame - s_slots[i].last_frame > 120 &&
+                (oldest < 0 || s_slots[i].last_frame < s_slots[oldest].last_frame))
+                oldest = i;
+        if (oldest < 0)
+            break;
+        Slot *sl = &s_slots[oldest];
+        s_tex_bytes -= (uint64_t)sl->w * sl->h * 4;
+        sl->used = 0;
+        GROW(L->op, L->nop, L->cap_op, Op);
+        Op *o = &L->op[L->nop++];
+        memset(o, 0, sizeof *o);
+        o->kind = OP_FREE;
+        o->slot = oldest;
+        g_tex_freed++;
+    }
+    g_tex_mb = (uint32_t)(s_tex_bytes >> 20);
+}
+
 /* ------------------------------------------------------------------------------------------------ render targets (both sides) */
 
 #define TARGETS 24
-#define TGT_H 1024
+/* the GS rows a render target keeps (IW_TGT_H, 512 by default): the game's frame buffers are 448 rows (000 and 070
+   one after the other in GS memory), its others less; 1024 made each target 960 x 1243 at the screen's resolution,
+   colour and depth 9.5 MB of the Vita's 128 MB of video memory (with the textures, a fight ran out of it) */
+static int tgt_h(void) {
+    static int h;
+    if (!h) {
+        const char *e = getenv("IW_TGT_H");
+        h = e ? atoi(e) : 512;
+        h = h <= 256 ? 256 : h <= 512 ? 512 : 1024;
+    }
+    return h;
+}
+#define TGT_H tgt_h()
 typedef struct Tgt {
     uint32_t fbp, fbw;
     int used;
@@ -612,8 +667,11 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     GLenum prim = type == 0 ? GL_POINTS : type == 1 ? GL_LINES : GL_TRIANGLES;
     if (s_rsx <= 0.0f)
         res_init();
-    /* gouraud triangles through indices; not textured ones drawn bigger: each triangle keeps its own box */
-    uint8_t indexed = want_indexed && d.iip && !(d.tex != -1 && (s_rsx != 1.0f || s_rsy != 1.0f));
+    /* gouraud triangles through indices; not textured ones of the general path drawn bigger: each triangle keeps its
+       own box (want_indexed 2: the homogeneous fast path's, 3D, no box, always indexed: build 52 sent them all through
+       the general path, a fight's vertices divided and drawn one triangle at a time) */
+    uint8_t indexed = want_indexed && d.iip &&
+                      (want_indexed == 2 || !(d.tex != -1 && (s_rsx != 1.0f || s_rsy != 1.0f)));
     Op *o = L->nop ? &L->op[L->nop - 1] : NULL;
     if (!o || o->kind != OP_DRAW || o->state != L->nst - 1 || o->prim != (uint8_t)(prim & 0xFF) || o->indexed != indexed || o->hv) {
         GROW(L->op, L->nop, L->cap_op, Op);
@@ -859,7 +917,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     int ctx = (int)((gGs.prim >> 9) & 1);
     List *L = &s_lists[s_fill];
     DrawCtx dc;
-    if (!draw_begin(3, ctx, 1, &dc))
+    if (!draw_begin(3, ctx, 2, &dc))
         return 0;
     float xo = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f, yo = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
     float zs = 2.0f * dc.zscale * (float)zfac;
@@ -950,7 +1008,21 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
     static unsigned tb_n;
     int tb = (tb_n++ & 15) == 0;
     uint64_t tb0 = tb ? rt_now_us() : 0;
-    int ib = draw_begin(3, ctx, 1, &dc);
+    /* textured and drawn bigger: indexed (shared vertices) only when the packet is 3D (a q other than 1); a 2D
+       one's triangles each keep their own box, through the general path */
+    int want = 2;
+    if (((gGs.prim >> 4) & 1) && (s_rsx != 1.0f || s_rsy != 1.0f)) {
+        want = 1;
+        uint64_t lay0 = regs & (nreg >= 16 ? ~0ull : ((1ull << (4 * nreg)) - 1));
+        if (nreg == 3 && lay0 == 0x412 && !((gGs.prim >> 8) & 1))
+            for (uint32_t l = 0; l < loops; l++) {
+                float fq;
+                uint32_t q32 = (uint32_t)q[l * 6 + 1];
+                memcpy(&fq, &q32, 4);
+                if (fq != 1.0f && fq != 0.0f) { want = 2; break; }
+            }
+    }
+    int ib = draw_begin(3, ctx, want, &dc);
     if (tb)
         g_gs_begin_us += (rt_now_us() - tb0) * 16;
     if (!ib)
@@ -1188,18 +1260,28 @@ static const char *k_vs =
     "uniform vec2 u_xy;\n"
     "uniform vec3 u_ofs;\n"
     "uniform float u_hv;\n"
+    "uniform vec3 u_tscale;\n"
+    "uniform vec4 u_cmul;\n"
     "void main() {\n"
     "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
     "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
     "  gl_PointSize = 1.0;\n"
-    "  v_tc = u_hv > 1.5 ? a_tc : a_tc * w;\n"
-    "  v_col = a_col;\n"
+    "  vec3 tc = vec3(a_tc.x * u_tscale.x, a_tc.y * u_tscale.y + a_tc.z * u_tscale.z, a_tc.z);\n"
+    "  v_tc = u_hv > 1.5 ? tc : tc * w;\n"
+    "  v_col = a_col * u_cmul;\n"
     "  v_fog = a_fog.x;\n"
-    "  v_box = a_fog.y > 0.5 ? a_box : vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
+    "  vec2 b0 = vec2(a_box.x * u_tscale.x, a_box.y * u_tscale.y + u_tscale.z);\n"
+    "  vec2 b1 = vec2(a_box.z * u_tscale.x, a_box.w * u_tscale.y + u_tscale.z);\n"
+    "  v_box = a_fog.y > 0.5 ? vec4(min(b0, b1), max(b0, b1)) : vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
     "}\n";
 
-/* colours in the GS's 0..255 range, 0x80 = 1.0. (On the Vita vitaGL turns this into Cg: avoid Cg's reserved words
-   such as pass/texture/sampler/half/fixed, and the names s, t, st that its header #defines; tools/cg/cgcheck.py checks.) */
+/* Colours in GL's units, the GS's arithmetic folded into factors: the vertex shader multiplies the vertex colour by
+   u_cmul (cmul() below: 255/128 where the GS divides by 128, 255*255/128/128 for a modulated alpha), so that the
+   fragment shader's texture function is one multiply (a pixel's work was some twenty instructions, the GS's 0..255
+   units scaled in and out: the start screen's layers at the screen's resolution were the GPU's whole frame time).
+   Alpha out: 1.0 = the GS's 0x80. The texture coordinates come scaled to the texture already (u_tscale), the box
+   too. (On the Vita vitaGL turns this into Cg: avoid Cg's reserved words such as pass/texture/sampler/half/fixed,
+   and the names s, t, st that its header #defines; tools/cg/cgcheck.py checks.) */
 static const char *k_fs =
     "precision mediump float;\n"
     "varying vec3 v_tc;\n"
@@ -1213,23 +1295,20 @@ static const char *k_fs =
     "uniform float u_ate;\n"
     "uniform float u_atst;\n"
     "uniform float u_aref;\n"
-    "uniform vec3 u_tscale;\n"
     "uniform float u_fix;\n"
     "uniform vec4 u_fog;\n"
     "void main() {\n"
-    "  vec4 vc = v_col * 255.0;\n"
-    "  vec4 c = vc;\n"
+    "  vec4 c = v_col;\n"
     "  if (u_textured > 0.5) {\n"
-    "    vec2 uv = clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw);\n"
-    "    vec4 tx = texture2D(u_tex, vec2(uv.x * u_tscale.x, uv.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
-    "    if (u_tfx < 0.5) { c.rgb = tx.rgb * vc.rgb / 128.0; c.a = u_tcc > 0.5 ? tx.a * vc.a / 128.0 : vc.a; }\n"
-    "    else if (u_tfx < 1.5) { c.rgb = tx.rgb; c.a = u_tcc > 0.5 ? tx.a : vc.a; }\n"
-    "    else if (u_tfx < 2.5) { c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? tx.a + vc.a : vc.a; }\n"
-    "    else { c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? tx.a : vc.a; }\n"
+    "    vec4 tx = texture2D(u_tex, clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw));\n"
+    "    if (u_tfx < 0.5) { c.rgb = tx.rgb * v_col.rgb; c.a = u_tcc > 0.5 ? tx.a * v_col.a : v_col.a; }\n"
+    "    else if (u_tfx < 1.5) { c.rgb = tx.rgb; c.a = u_tcc > 0.5 ? tx.a * 1.9921875 : v_col.a; }\n"
+    "    else if (u_tfx < 2.5) { c.rgb = tx.rgb * v_col.rgb + v_col.a; c.a = (u_tcc > 0.5 ? tx.a + v_col.a : v_col.a) * 1.9921875; }\n"
+    "    else { c.rgb = tx.rgb * v_col.rgb + v_col.a; c.a = (u_tcc > 0.5 ? tx.a : v_col.a) * 1.9921875; }\n"
     "  }\n"
     "  if (u_fog.w > 0.5) c.rgb = mix(u_fog.rgb, c.rgb, v_fog);\n"
     "  if (u_ate > 0.5) {\n"
-    "    float a = floor(c.a + 0.5);\n"
+    "    float a = floor(c.a * 128.0 + 0.5);\n"
     "    bool keep = true;\n"
     "    if (u_atst < 0.5) keep = false;\n"
     "    else if (u_atst < 1.5) keep = true;\n"
@@ -1241,8 +1320,8 @@ static const char *k_fs =
     "    else keep = a != u_aref;\n"
     "    if (!keep) discard;\n"
     "  }\n"
-    "  float oa = u_fix >= 0.0 ? u_fix : c.a;\n"
-    "  gl_FragColor = vec4(clamp(c.rgb / 255.0, 0.0, 1.0), clamp(oa / 128.0, 0.0, 1.0));\n"
+    "  if (u_fix >= 0.0) c.a = u_fix;\n"
+    "  gl_FragColor = clamp(c, 0.0, 1.0);\n"
     "}\n";
 
 /* The same for one combination of texture function, alpha source, fog and alpha test (#defines in front): no branches,
@@ -1256,44 +1335,44 @@ static const char *k_fs_var =
     "varying float v_fog;\n"
     "varying vec4 v_box;\n"
     "uniform sampler2D u_tex;\n"
-    "uniform vec3 u_tscale;\n"
     "uniform float u_atst;\n"
     "uniform float u_aref;\n"
     "uniform float u_fix;\n"
     "uniform vec4 u_fog;\n"
     "void main() {\n"
-    "  vec4 vc = v_col * 255.0;\n"
-    "  vec4 c = vc;\n"
     "#if TEX\n"
-    "  vec2 uv = clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw);\n"
-    "  vec4 tx = texture2D(u_tex, vec2(uv.x * u_tscale.x, uv.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
+    "  vec4 tx = texture2D(u_tex, clamp(v_tc.xy / v_tc.z, v_box.xy, v_box.zw));\n"
     "#if TFX == 0\n"
-    "  c.rgb = tx.rgb * vc.rgb / 128.0;\n"
     "#if TCC\n"
-    "  c.a = tx.a * vc.a / 128.0;\n"
+    "  vec4 c = tx * v_col;\n"
+    "#else\n"
+    "  vec4 c = vec4(tx.rgb * v_col.rgb, v_col.a);\n"
     "#endif\n"
     "#elif TFX == 1\n"
-    "  c.rgb = tx.rgb;\n"
     "#if TCC\n"
-    "  c.a = tx.a;\n"
-    "#endif\n"
-    "#elif TFX == 2\n"
-    "  c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a;\n"
-    "#if TCC\n"
-    "  c.a = tx.a + vc.a;\n"
+    "  vec4 c = vec4(tx.rgb, tx.a * 1.9921875);\n"
+    "#else\n"
+    "  vec4 c = vec4(tx.rgb, v_col.a);\n"
     "#endif\n"
     "#else\n"
-    "  c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a;\n"
-    "#if TCC\n"
-    "  c.a = tx.a;\n"
+    "  vec4 c;\n"
+    "  c.rgb = tx.rgb * v_col.rgb + v_col.a;\n"
+    "#if TCC && TFX == 2\n"
+    "  c.a = (tx.a + v_col.a) * 1.9921875;\n"
+    "#elif TCC\n"
+    "  c.a = tx.a * 1.9921875;\n"
+    "#else\n"
+    "  c.a = v_col.a * 1.9921875;\n"
     "#endif\n"
     "#endif\n"
+    "#else\n"
+    "  vec4 c = v_col;\n"
     "#endif\n"
     "#if FOG\n"
     "  c.rgb = mix(u_fog.rgb, c.rgb, v_fog);\n"
     "#endif\n"
     "#if ATE\n"
-    "  float a = floor(c.a + 0.5);\n"
+    "  float a = floor(c.a * 128.0 + 0.5);\n"
     "  bool keep = true;\n"
     "  if (u_atst < 0.5) keep = false;\n"
     "  else if (u_atst < 1.5) keep = true;\n"
@@ -1305,8 +1384,8 @@ static const char *k_fs_var =
     "  else keep = a != u_aref;\n"
     "  if (!keep) discard;\n"
     "#endif\n"
-    "  float oa = u_fix >= 0.0 ? u_fix : c.a;\n"
-    "  gl_FragColor = vec4(clamp(c.rgb / 255.0, 0.0, 1.0), clamp(oa / 128.0, 0.0, 1.0));\n"
+    "  if (u_fix >= 0.0) c.a = u_fix;\n"
+    "  gl_FragColor = clamp(c, 0.0, 1.0);\n"
     "}\n";
 
 static const char *k_blit_vs =
@@ -1426,6 +1505,7 @@ static inline int rsy(int y) { return (int)((float)y * s_rsy + 0.5f); }
    scene then). IW_VALID_REGION=0: all of it. */
 #ifdef PLATFORM_VITA
 void vglFramebufferValidRegion(GLuint fb, GLint w, GLint h);
+void vglFramebufferDepthMode(GLuint fb, GLboolean load, GLboolean store);
 #endif
 static void target_region(RTgt *t, int sy1) {
     static int on = -1;
@@ -1532,9 +1612,9 @@ static struct {
 
 /* the programs: the general one and the variants (made when first wanted; one that does not build is not tried
    again and the general one stands in), each with its uniforms' locations and the values last given them */
-enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, NU };
+enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, NU };
 static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
-                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex"};
+                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul"};
 typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
 enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, NPV = 64 };
 static Prog s_uber, s_var[NPV];
@@ -1676,7 +1756,39 @@ static void gc_blend(const DState *d) {
 
 /* the perf report's render line (render thread) */
 volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
-volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies;
+volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_nodepth, g_rt_deflicker;
+
+/* The game's last step for every picture: the frame copied to the displayed buffer in 64-pixel strips, each strip
+   drawn twice: as it is, then blended at half strength one line lower (alpha 64, t a texel on): the PS2's
+   deflicker filter for an interlaced television, a vertical blur of a line. At the Vita's resolution on its
+   progressive screen it only softens the picture (and is one more full-screen pass): the second strip left out
+   (IW_DEFLICKER=1 keeps it). Recognised as a draw from a target texture over exactly the vertices of the draw before
+   it (same target and texture, that one not blended), blended, its texture rows less than 0.004 away (a line of the 1024-row frame buffer: 0.001). */
+static int deflicker_pass(const List *L, uint32_t i) {
+    static int keep = -1;
+    if (keep < 0) {
+        keep = getenv("IW_DEFLICKER") ? atoi(getenv("IW_DEFLICKER")) != 0 : 0;
+        rt_log("GPU: the game's deflicker pass %s", keep ? "kept (IW_DEFLICKER=1)" : "left out (sharper; IW_DEFLICKER=1 keeps it)");
+    }
+    if (keep || i == 0)
+        return 0;
+    const Op *o = &L->op[i], *p = &L->op[i - 1];
+    if (o->kind != OP_DRAW || p->kind != OP_DRAW || o->hv || p->hv || o->indexed || p->indexed || o->count != 6 || p->count != 6)
+        return 0;
+    const DState *d = &L->st[o->state], *pd = &L->st[p->state];
+    if (d->tex > -2 || d->tex == TEX_MOVIE || d->tex != pd->tex || d->fbp != pd->fbp || !d->abe || pd->abe)
+        return 0;
+    const V *a = &L->v[o->first], *b = &L->v[p->first];
+    float dt = 0.0f;
+    for (int k = 0; k < 6; k++) {
+        if (a[k].x != b[k].x || a[k].y != b[k].y || a[k].s != b[k].s || a[k].a >= 128)
+            return 0;
+        float e = a[k].t - b[k].t;
+        if (e < 0) e = -e;
+        if (e > dt) dt = e;
+    }
+    return dt > 0.0f && dt < 0.004f;   /* (a texel of a 512 or 1024 high texture: 0.002 or 0.001) */
+}
 static void vertex_format(int hv) {
     if (hv) {
         glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
@@ -1737,6 +1849,16 @@ static void draw_list(List *L) {
             g_rt_opx_us += rt_now_us() - tx0;
             continue;
         }
+        if (o->kind == OP_FREE) {
+            if (s_slot_tex[o->slot]) {
+                GLuint t = (GLuint)s_slot_tex[o->slot];
+                if (G.tex == t) G.tex = ~0u;
+                glDeleteTextures(1, &t);
+                s_slot_tex[o->slot] = 0;
+                s_slot_param[o->slot] = 0;
+            }
+            continue;
+        }
         if (o->kind == OP_COPY_TO_TARGET) {
             uint64_t tx0 = rt_now_us();
             g_rt_copies++;
@@ -1785,6 +1907,10 @@ static void draw_list(List *L) {
             if (sk) continue;
         }
 #endif
+        if (deflicker_pass(L, i)) {
+            g_rt_deflicker++;
+            continue;
+        }
         if (o->state != cur_state) {
             cur_state = o->state;
             RTgt *t = rtarget(d->fbp, d->fbw, 1);
@@ -1798,6 +1924,26 @@ static void draw_list(List *L) {
                 g_rt_switches++;
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
                 glViewport(0, 0, t->pw, t->ph);
+#ifdef PLATFORM_VITA
+                {   /* the draws to this target until the next one: none testing or writing depth (2D: the final copy,
+                       the start screen's layers), its depth neither loaded nor stored at the scene (960 x 583 x 4
+                       bytes each way) */
+                    int zuse = 0;
+                    for (uint32_t j = i; j < L->nop && !zuse; j++) {
+                        const Op *oj = &L->op[j];
+                        if (oj->kind != OP_DRAW)
+                            continue;
+                        const DState *dj = &L->st[oj->state];
+                        if (dj->fbp != d->fbp)
+                            break;
+                        zuse = !(dj->ztst == 1 && dj->zmsk);
+                    }
+                    static int zkeep = -1;
+                    if (zkeep < 0) zkeep = getenv("IW_DEPTH_KEEP") != NULL;
+                    vglFramebufferDepthMode(t->fbo, zuse || zkeep, zuse || zkeep);
+                    if (!zuse) g_rt_nodepth++;
+                }
+#endif
             }
             /* the fragment program for this state (the alpha test as worked out below: on unless it always passes,
                or never passes with AFAIL writing) */
@@ -1909,8 +2055,15 @@ static void draw_list(List *L) {
             gc_u1(U_ATE, (float)ate_eff);
             gc_u1(U_ATST, (float)atst_eff);
             gc_u1(U_AREF, (float)d->aref);
-            gc_u1(U_FIX, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
-            gc_u4(U_FOG, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
+            gc_u1(U_FIX, (d->abe && d->bc == 2) ? (float)d->fix / 128.0f : -1.0f);
+            gc_u4(U_FOG, (float)d->fog_r / 255.0f, (float)d->fog_g / 255.0f, (float)d->fog_b / 255.0f, (float)d->fge);
+            {   /* the vertex colour's factors for the texture function (k_fs's comment) */
+                const float k = 255.0f / 128.0f;
+                if (d->tex == -1) gc_u4(U_CMUL, 1.0f, 1.0f, 1.0f, k);
+                else if ((d->tfx & 3) == 0) gc_u4(U_CMUL, k, k, k, d->tcc ? k * k : k);
+                else if ((d->tfx & 3) == 1) gc_u4(U_CMUL, 1.0f, 1.0f, 1.0f, k);
+                else gc_u4(U_CMUL, k, k, k, 1.0f);
+            }
         }
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
         VERTEX_FORMAT(o->hv);
@@ -1942,7 +2095,7 @@ static void draw_list(List *L) {
                        s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx,
                        v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a);
                 if (getenv("IW_GPU_AREA_V"))
-                    for (uint32_t k = 0; k < n && k < 24; k++) {
+                    for (uint32_t k = 0; k < n && k < 96; k++) {
                         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
                         rt_log("  v%u: %.3f %.3f  st %.5f %.5f q %.3f box%s %.5f %.5f %.5f %.5f", k, v->x, v->y, v->s, v->t, v->q,
                                v->pad[0] ? "" : "(off)", v->box[0], v->box[1], v->box[2], v->box[3]);
@@ -2253,6 +2406,7 @@ void GsGpu_FrameEnd(void) {
     plat_mutex_unlock(s_mx);
     s_have_cur = 0;
     s_frame++;
+    tex_budget();
 }
 
 unsigned GsGpu_Frame(void) { return s_frame; }
