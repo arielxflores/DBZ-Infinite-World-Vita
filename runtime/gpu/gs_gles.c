@@ -1392,30 +1392,26 @@ static void sprite_bake_box(V *q, const DrawCtx *dc) {
 }
 
 /* The Options' Vita picture (upload_replace.c) is uploaded as the Controller page has it; on the main menu's grid it
-   is drawn moved by (-1.24, +25.2) texels (its picture up and to the right: on the grid's middle), eased over a
-   quarter of a second as the menu changes (before build 178 two pictures, the grid's uploaded when the menu came back:
-   it jumped into place). The move's share 0..1 (smoothstep), once per frame. */
-static float s_pad_t = -1.0f;
-static uint32_t s_pad_frame, s_pad_seen;
-static float pad_shift(void) {
-    if (s_pad_frame != s_frame || s_pad_t < 0.0f) {
-        extern int pad_variant_now(void);
-        float tgt = (float)pad_variant_now();
-#ifdef IW_PC_DEBUG
-        if (s_pad_t != tgt && getenv("IW_PAD_LOG"))
-            rt_log("padpic: frame %u step %u: moved %.3f, to %.0f%s", s_frame, g_task_steps, s_pad_t, tgt,
-                   s_frame - s_pad_seen > 8u ? " (at once)" : "");
-#endif
-        if (s_pad_t < 0.0f || s_frame - s_pad_seen > 8u)
-            s_pad_t = tgt;   /* (not drawn just before: where it belongs at once) */
-        else if (s_pad_t < tgt)
-            s_pad_t = s_pad_t + 1.0f / 18.0f > tgt ? tgt : s_pad_t + 1.0f / 18.0f;
-        else if (s_pad_t > tgt)
-            s_pad_t = s_pad_t - 1.0f / 18.0f < tgt ? tgt : s_pad_t - 1.0f / 18.0f;
-        s_pad_frame = s_frame;
+   is drawn moved by (-1.24, +25.2) texels (its picture up and to the right: on the grid's middle). The game slides the
+   picture between the page's place (x 191) and the grid's (x 267) over ten steps as either opens, in a straight line;
+   the move goes with that slide, in proportion (one diagonal glide, on the way in and out alike). Before build 178 two
+   pictures, the grid's uploaded when the menu came back: it jumped into place; 178 eased it over 18 pictures once the
+   menu was back, after Pan's speech bubble. Only while the Options' main task is on its grid or the Controller page
+   (pad_in_options: once a picture). x0: the sprite's left edge as drawn (GS pixels). The move's share 0..1. */
+#define PAD_X_PAGE 191.0f
+#define PAD_X_GRID 267.0f
+static float pad_shift(float x0) {
+    static uint32_t frame = ~0u;
+    static int in;
+    if (frame != s_frame) {
+        extern int pad_in_options(void);
+        in = pad_in_options();
+        frame = s_frame;
     }
-    s_pad_seen = s_frame;
-    return s_pad_t * s_pad_t * (3.0f - 2.0f * s_pad_t);
+    if (!in)
+        return 0.0f;
+    float t = (x0 - PAD_X_PAGE) / (PAD_X_GRID - PAD_X_PAGE);
+    return t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
 }
 
 extern int gsSkipFrame;   /* (gs.c's picture skip: this picture's primitives not drawn) */
@@ -1508,7 +1504,17 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         if (ti != -1) {
             put_box(q, 6, &dc);   /* (its edge texels sampled at their centres: no line of the next one along an edge) */
             if (ti >= 0 && s_slots[ti].vita) {   /* (moved inside its box: past its edges, the edges' empty texels) */
-                float e = pad_shift();
+                float e = pad_shift(q[0].x);
+#ifdef IW_PC_DEBUG
+                if (getenv("IW_PAD_LOG")) {   /* (where the game draws it, as that changes) */
+                    static float lx, ly, lw;
+                    float w = q[2].x - q[0].x;
+                    if (q[0].x != lx || q[0].y != ly || w != lw) {
+                        rt_log("padpic: step %u: drawn at %.1f, %.1f, %.1f wide (moved %.2f)", g_task_steps, q[0].x, q[0].y, w, e);
+                        lx = q[0].x; ly = q[0].y; lw = w;
+                    }
+                }
+#endif
                 if (e > 0.0f) {
                     float ds = -1.2422f * e / tw, dt = 25.2066f * e / th;
                     for (int j = 0; j < 6; j++) {

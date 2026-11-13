@@ -42,14 +42,47 @@ static int pad_variant(void) {
     return 0;
 }
 /* (IW_PAD_ANIM=0: the grid's own picture uploaded, as before build 178; else the pages' one always, the GPU back end
-   moving it on the grid: pad_variant_now) */
+   moving it on the grid: pad_in_options) */
 static int pad_anim(void) {
     static int on = -1;
     if (on < 0)
         on = !(getenv("IW_PAD_ANIM") && atoi(getenv("IW_PAD_ANIM")) == 0);
     return on;
 }
-int pad_variant_now(void) { return pad_anim() ? pad_variant() : 0; }
+/* the Options' main task on its grid (0x2d3280, opening 0x2d3290) or the Controller page (0x2d2e80, going back
+   0x2d2d20): where the GPU back end moves the Vita picture with the game's own slide (gs_gles.c pad_shift) */
+int pad_in_options(void) {
+#ifndef PLATFORM_VITA
+    if (getenv("IW_PAD_LOG")) {   /* (the Options' tasks' functions, logged as they change) */
+        static uint32_t last[8];
+        uint32_t cur[8] = {0}, n, v;
+        int k = 0;
+        memcpy(&n, g_ram + 0x4acd58u, 4);
+        for (int i = 0; i < 64 && n && (n & 0x1FFFFFFu) != 0x4acd70u; i++) {
+            memcpy(&v, g_ram + ((n + 0x1cu) & 0x1FFFFFFu), 4);
+            if (v >= 0x2d0000u && v < 0x2d8000u && k < 8)
+                cur[k++] = v;
+            memcpy(&n, g_ram + ((n + 0x28u) & 0x1FFFFFFu), 4);
+        }
+        if (memcmp(cur, last, sizeof cur)) {
+            extern volatile uint32_t g_task_steps;
+            rt_log("padpic: step %u: options tasks %x %x %x %x %x %x", g_task_steps, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
+            memcpy(last, cur, sizeof cur);
+        }
+    }
+#endif
+    if (!pad_anim())
+        return 0;
+    uint32_t n, v;
+    memcpy(&n, g_ram + 0x4acd58u, 4);
+    for (int k = 0; k < 256 && n && (n & 0x1FFFFFFu) != 0x4acd70u; k++) {
+        memcpy(&v, g_ram + ((n + 0x1cu) & 0x1FFFFFFu), 4);
+        if (v == 0x2d3280u || v == 0x2d3290u || v == 0x2d2e80u || v == 0x2d2d20u)
+            return 1;
+        memcpy(&n, g_ram + ((n + 0x28u) & 0x1FFFFFFu), 4);
+    }
+    return 0;
+}
 /* the Vita picture as uploaded (the pages' version) */
 int pad_pic_hash(uint64_t h) {
     for (unsigned i = 0; h && k_paint8[i].len; i++)

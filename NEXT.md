@@ -79,6 +79,20 @@ Updated 2026-11-11, build 177.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Build 179 (2026-11-12): the Vita picture glides with the game's own slide
+
+iw-vita-179c.vpk (md5 32e4fb01), iw-vita-179p.vpk (IW_PLAY, md5 381da86b), APP_VER 01.79. Rounds r179a-h = r178a-h
+on 179c (r178 superseded).
+
+- The user (178p): the Vita picture should be in place before Pan's speech bubble comes, right after leaving the
+  Controller page. 178 eased it once the Options' task was back on its grid (0x2d3280, 120 steps after leaving:
+  after the bubble), and on the way in before the game's own move. The game itself slides the picture between the
+  page's place (GS x 191) and the grid's (x 267) in a straight line over ten steps, 30 steps after leaving
+  (0x2d2d20) and 35 after the page opens (0x2d2e80) (host IW_PAD_LOG=1 logs where it is drawn). The upward move
+  now goes with that slide, in proportion to x (gs_gles.c pad_shift(x0)): one diagonal glide both ways, done long
+  before the bubble. Only while the Options' main task is on the grid or the Controller page (upload_replace.c
+  pad_in_options, once a picture); elsewhere the picture is drawn as uploaded. IW_PAD_ANIM=0: 177's two pictures.
+
 ## Build 178 (2026-11-11 night): what the user saw playing 177p
 
 iw-vita-178c.vpk (md5 0d490a21), iw-vita-178p.vpk (IW_PLAY, md5 f83334aa), APP_VER 01.78, PGO profile 177's (the
