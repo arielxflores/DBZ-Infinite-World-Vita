@@ -22,12 +22,16 @@ executable (SLES_553.47): about 10,000 functions, half of them hand-named. The p
   - `disc.iso`: your disc image (put there once with `iwdisc.sh`)
   - `log.txt`: the log (every run appends; a run starts with `new run`)
   - `mc0/`: memory card 1
+  - `movies/`: the game's movies as MP4 (`iw-results/movies`, converted from the disc's SFD files), played by
+    the Vita's hardware video decoder instead of an emulated PS2 decoder (`runtime/movie.c`,
+    `runtime/gpu/movie_gl.c`); `iwmovies.sh` puts them there (`iwtest.sh` runs it each time: only what is
+    missing is sent). A movie without its MP4 plays the old, slow way.
 - Quit: hold START + SELECT + L.
 
 ## Test round
 
     bash iwdisc.sh /mnt/c/path/to/InfiniteWorld.iso     (once)
-    bash iwtest.sh <build number> [seconds]
+    bash iwtest.sh <build number> [seconds]           (sends the movies too, the first time)
 
 `iwtest.sh` expects the VPK as `OneDrive/Documents/iw-results/iw-vita-<N>.vpk` and leaves
 `iw-results/test-<N>.zip` (log + captures) to attach in the chat.

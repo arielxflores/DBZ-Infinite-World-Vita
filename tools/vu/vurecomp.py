@@ -672,9 +672,16 @@ PRELUDE = r'''#include <math.h>
 typedef float v4sf __attribute__((vector_size(16)));
 typedef uint32_t v4su __attribute__((vector_size(16)));
 typedef int32_t v4si __attribute__((vector_size(16)));
+#ifdef __clang__
+#define SH4_1(v, a, b, c, d) __builtin_shufflevector((v), (v), a, b, c, d)
+#define SH4_2(u, v, a, b, c, d) __builtin_shufflevector((u), (v), a, b, c, d)
+#else
+#define SH4_1(v, a, b, c, d) __builtin_shuffle((v), (v4si){a, b, c, d})
+#define SH4_2(u, v, a, b, c, d) __builtin_shuffle((u), (v), (v4si){a, b, c, d})
+#endif
 #define VF0 ((v4sf){0.0f, 0.0f, 0.0f, 1.0f})
 #define SPL(x) ((v4sf){(x), (x), (x), (x)})
-#define SH(v, a, b, c, d) __builtin_shuffle((v), (v4si){a, b, c, d})
+#define SH(v, a, b, c, d) SH4_1((v), a, b, c, d)
 #define SEL(m, a, b) ((v4sf)(((v4su)(a) & (m)) | ((v4su)(b) & ~(m))))
 #define VUMEM(a) (gVu1.mem + (((uint32_t)(a)) & 0x3FFu) * 16)
 /* No infinities (nor NaNs): the largest finite value instead, as the interpreter's clampf. On the Vita NEON's
@@ -718,7 +725,7 @@ static inline v4sf CL(v4sf x) {
     return (v4sf)_mm_min_ps(_mm_max_ps((__m128)x, _mm_set1_ps(-3.40282347e38f)), _mm_set1_ps(3.40282347e38f));
 }
 #endif
-#define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
+#define BC(v, n) SH4_1((v), n, n, n, n)
 #else
 #if !defined(VU_NOCLAMP)
 static inline v4sf CL(v4sf x) {
@@ -727,7 +734,7 @@ static inline v4sf CL(v4sf x) {
     return (v4sf)((e & ((u & 0x80000000u) | 0x7F7FFFFFu)) | (~e & u));
 }
 #endif
-#define BC(v, n) __builtin_shuffle((v), (v4si){n, n, n, n})
+#define BC(v, n) SH4_1((v), n, n, n, n)
 #endif
 #if !defined(__ARM_NEON)
 #define MULB(a, b, n) ((a) * BC(b, n))

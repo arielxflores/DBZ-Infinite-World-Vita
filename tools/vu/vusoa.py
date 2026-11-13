@@ -642,20 +642,20 @@ static inline __attribute__((always_inline)) void soa_st4s_m(uint8_t *p, int str
 #else
 static inline __attribute__((always_inline)) void soa_ld4(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
     v4sf a = LDQ(p0), b = LDQ(p1), c = LDQ(p2), d = LDQ(p3);
-    v4sf t0 = __builtin_shuffle(a, b, (v4si){0, 4, 1, 5}), t1 = __builtin_shuffle(a, b, (v4si){2, 6, 3, 7});
-    v4sf t2 = __builtin_shuffle(c, d, (v4si){0, 4, 1, 5}), t3 = __builtin_shuffle(c, d, (v4si){2, 6, 3, 7});
-    *x = __builtin_shuffle(t0, t2, (v4si){0, 1, 4, 5});
-    *y = __builtin_shuffle(t0, t2, (v4si){2, 3, 6, 7});
-    *z = __builtin_shuffle(t1, t3, (v4si){0, 1, 4, 5});
-    *w = __builtin_shuffle(t1, t3, (v4si){2, 3, 6, 7});
+    v4sf t0 = SH4_2(a, b, 0, 4, 1, 5), t1 = SH4_2(a, b, 2, 6, 3, 7);
+    v4sf t2 = SH4_2(c, d, 0, 4, 1, 5), t3 = SH4_2(c, d, 2, 6, 3, 7);
+    *x = SH4_2(t0, t2, 0, 1, 4, 5);
+    *y = SH4_2(t0, t2, 2, 3, 6, 7);
+    *z = SH4_2(t1, t3, 0, 1, 4, 5);
+    *w = SH4_2(t1, t3, 2, 3, 6, 7);
 }
 static inline __attribute__((always_inline)) void soa_st4(uint8_t *p0, uint8_t *p1, uint8_t *p2, uint8_t *p3, v4sf x, v4sf y, v4sf z, v4sf w) {
-    v4sf t0 = __builtin_shuffle(x, y, (v4si){0, 4, 1, 5}), t1 = __builtin_shuffle(x, y, (v4si){2, 6, 3, 7});
-    v4sf t2 = __builtin_shuffle(z, w, (v4si){0, 4, 1, 5}), t3 = __builtin_shuffle(z, w, (v4si){2, 6, 3, 7});
-    STQ(p0, __builtin_shuffle(t0, t2, (v4si){0, 1, 4, 5}));
-    STQ(p1, __builtin_shuffle(t0, t2, (v4si){2, 3, 6, 7}));
-    STQ(p2, __builtin_shuffle(t1, t3, (v4si){0, 1, 4, 5}));
-    STQ(p3, __builtin_shuffle(t1, t3, (v4si){2, 3, 6, 7}));
+    v4sf t0 = SH4_2(x, y, 0, 4, 1, 5), t1 = SH4_2(x, y, 2, 6, 3, 7);
+    v4sf t2 = SH4_2(z, w, 0, 4, 1, 5), t3 = SH4_2(z, w, 2, 6, 3, 7);
+    STQ(p0, SH4_2(t0, t2, 0, 1, 4, 5));
+    STQ(p1, SH4_2(t0, t2, 2, 3, 6, 7));
+    STQ(p2, SH4_2(t1, t3, 0, 1, 4, 5));
+    STQ(p3, SH4_2(t1, t3, 2, 3, 6, 7));
 }
 static inline __attribute__((always_inline)) void soa_ld4s(const uint8_t *p, int stride, v4sf *x, v4sf *y, v4sf *z, v4sf *w) {
     soa_ld4(p, p + stride, p + 2 * stride, p + 3 * stride, x, y, z, w);
@@ -664,11 +664,11 @@ static inline __attribute__((always_inline)) void soa_st4s(uint8_t *p, int strid
     soa_st4(p, p + stride, p + 2 * stride, p + 3 * stride, x, y, z, w);
 }
 static inline __attribute__((always_inline)) void soa_st4s_n(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w, uint32_t n) {
-    v4sf t0 = __builtin_shuffle(x, y, (v4si){0, 4, 1, 5}), t1 = __builtin_shuffle(x, y, (v4si){2, 6, 3, 7});
-    v4sf t2 = __builtin_shuffle(z, w, (v4si){0, 4, 1, 5}), t3 = __builtin_shuffle(z, w, (v4si){2, 6, 3, 7});
-    STQ(p, __builtin_shuffle(t0, t2, (v4si){0, 1, 4, 5}));
-    if (n > 1) STQ(p + stride, __builtin_shuffle(t0, t2, (v4si){2, 3, 6, 7}));
-    if (n > 2) STQ(p + 2 * stride, __builtin_shuffle(t1, t3, (v4si){0, 1, 4, 5}));
+    v4sf t0 = SH4_2(x, y, 0, 4, 1, 5), t1 = SH4_2(x, y, 2, 6, 3, 7);
+    v4sf t2 = SH4_2(z, w, 0, 4, 1, 5), t3 = SH4_2(z, w, 2, 6, 3, 7);
+    STQ(p, SH4_2(t0, t2, 0, 1, 4, 5));
+    if (n > 1) STQ(p + stride, SH4_2(t0, t2, 2, 3, 6, 7));
+    if (n > 2) STQ(p + 2 * stride, SH4_2(t1, t3, 0, 1, 4, 5));
 }
 static inline __attribute__((always_inline)) void soa_st4s_m(uint8_t *p, int stride, v4sf x, v4sf y, v4sf z, v4sf w, uint32_t n) {
     if (n >= 4) {

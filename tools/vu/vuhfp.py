@@ -662,10 +662,10 @@ static inline __attribute__((always_inline)) void hv_put4(uint8_t *o, int stride
     vst1q_lane_u32((uint32_t *)(o + 32 + 2 * stride), (uint32x4_t)f, 2);
     vst1q_lane_u32((uint32_t *)(o + 32 + 3 * stride), (uint32x4_t)f, 3);
 #else
-    memcpy(o + 32, &f[0], 4);
-    memcpy(o + 32 + stride, &f[1], 4);
-    memcpy(o + 32 + 2 * stride, &f[2], 4);
-    memcpy(o + 32 + 3 * stride, &f[3], 4);
+    { __typeof__(f[0]) e_ = f[0]; memcpy(o + 32, &e_, 4); }
+    { __typeof__(f[0]) e_ = f[1]; memcpy(o + 32 + stride, &e_, 4); }
+    { __typeof__(f[0]) e_ = f[2]; memcpy(o + 32 + 2 * stride, &e_, 4); }
+    { __typeof__(f[0]) e_ = f[3]; memcpy(o + 32 + 3 * stride, &e_, 4); }
 #endif
 }
 /* the SoA layout: four vertices from their fields, as whole vectors (o: the group's start) */
@@ -706,8 +706,8 @@ static inline void hv_puts(uint8_t *out, uint32_t slot, v4sf pos, v4sf st, v4sf 
 #else
     v4su c = (v4su)rgba & 0xFFu;
     uint32_t col = c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24;
-    memcpy(b, &pos[0], 4); memcpy(b + 16, &pos[1], 4); memcpy(b + 32, &pos[2], 4); memcpy(b + 48, &pos[3], 4);
-    memcpy(b + 64, &st[0], 4); memcpy(b + 80, &st[1], 4); memcpy(b + 96, &st[2], 4);
+    { __typeof__(pos[0]) e_ = pos[0]; memcpy(b, &e_, 4); } { __typeof__(pos[0]) e_ = pos[1]; memcpy(b + 16, &e_, 4); } { __typeof__(pos[0]) e_ = pos[2]; memcpy(b + 32, &e_, 4); } { __typeof__(pos[0]) e_ = pos[3]; memcpy(b + 48, &e_, 4); }
+    { __typeof__(st[0]) e_ = st[0]; memcpy(b + 64, &e_, 4); } { __typeof__(st[0]) e_ = st[1]; memcpy(b + 80, &e_, 4); } { __typeof__(st[0]) e_ = st[2]; memcpy(b + 96, &e_, 4); }
     memcpy(b + 112, &col, 4);
 #endif
     memcpy(b + 128, &f, 4);

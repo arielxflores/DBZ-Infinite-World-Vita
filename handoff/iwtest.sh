@@ -38,6 +38,22 @@ if grep -q '"failed"' "$OUT/install.json"; then
   exit 1
 fi
 
+step "movies on the Vita (only those not sent before: the first time about 400 MB, a few minutes)"
+if [ -f "$R/iwmovies.sh" ]; then
+  bash "$R/iwmovies.sh" || echo "  (some did not go: those play the old way for now; the next run sends them)"
+else
+  echo "  (no iwmovies.sh next to this script)"
+fi
+
+step "checking for the shader compiler on the Vita (libshacccg.suprx)"
+rm -f "$OUT/shacccg.txt"
+for d in ur0:data ur0:data/external; do
+  echo "--- $d" >> "$OUT/shacccg.txt"
+  $VA fs list "$d" >> "$OUT/shacccg.txt" 2>&1
+  echo >> "$OUT/shacccg.txt"
+done
+if grep -iq 'libshacccg' "$OUT/shacccg.txt"; then echo "  found libshacccg.suprx"; else echo "  libshacccg.suprx not seen in ur0:data (the game's log will confirm)"; fi
+
 step "starting the game for $SECS seconds"
 $VA app launch $TID | tail -1
 n=0
