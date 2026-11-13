@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 185.
+Updated 2026-11-13, build 186.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,17 @@ Updated 2026-11-13, build 185.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 186 (2026-11-13): a play build with 4x multisampling to try
+
+iw-vita-186c.vpk (md5 ec56c5c7), iw-vita-186p.vpk (IW_PLAY, md5 5155cfac), iw-vita-186m.vpk (IW_PLAY with
+-DIW_MSAA_DEFAULT=4: every render target 4x multisampled, md5 d1bbc020), APP_VER 01.86. Rounds r186a-k = r185a-k
+on 186c (r185 superseded).
+
+- A play build reads no env.txt, so IW_MSAA could not be tried by hand: 186m has it built in (IW_MSAA_DEFAULT; the
+  Makefile's play recipe with VITA_EXTRA="-DIW_NO_FNPROF -DIW_PLAY -DIW_MSAA_DEFAULT=4" into build/vita-msaa). If
+  it crashes or slows a fight down, 186p is the same without it.
+- The clocks set again only when below the game's (an overclock the player chose with a plugin is left alone).
 
 ## Build 185 (2026-11-13): the shown picture the frame pixel for pixel
 

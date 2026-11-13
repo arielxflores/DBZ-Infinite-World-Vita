@@ -244,12 +244,13 @@ static void clocks_check(void) {
         return;
     int a = scePowerGetArmClockFrequency(), b = scePowerGetBusClockFrequency(), g = scePowerGetGpuClockFrequency(),
         x = scePowerGetGpuXbarClockFrequency();
-    if ((s_clk_arm > 0 && a != s_clk_arm) || (s_clk_bus > 0 && b != s_clk_bus) || (s_clk_gpu > 0 && g != s_clk_gpu) ||
-        (s_clk_xbar > 0 && x != s_clk_xbar)) {
-        if (s_clk_arm > 0) scePowerSetArmClockFrequency(s_clk_arm);
-        if (s_clk_bus > 0) scePowerSetBusClockFrequency(s_clk_bus);
-        if (s_clk_gpu > 0) scePowerSetGpuClockFrequency(s_clk_gpu);
-        if (s_clk_xbar > 0) scePowerSetGpuXbarClockFrequency(s_clk_xbar);
+    /* (only clocks below the game's: one a plugin raised (an overclock the player chose) is left as it is) */
+    if ((s_clk_arm > 0 && a < s_clk_arm) || (s_clk_bus > 0 && b < s_clk_bus) || (s_clk_gpu > 0 && g < s_clk_gpu) ||
+        (s_clk_xbar > 0 && x < s_clk_xbar)) {
+        if (s_clk_arm > 0 && a < s_clk_arm) scePowerSetArmClockFrequency(s_clk_arm);
+        if (s_clk_bus > 0 && b < s_clk_bus) scePowerSetBusClockFrequency(s_clk_bus);
+        if (s_clk_gpu > 0 && g < s_clk_gpu) scePowerSetGpuClockFrequency(s_clk_gpu);
+        if (s_clk_xbar > 0 && x < s_clk_xbar) scePowerSetGpuXbarClockFrequency(s_clk_xbar);
         if (++s_clk_again <= 5 || s_clk_again % 100 == 0)   /* (the log not flooded if the system keeps refusing) */
             rt_log("Vita: the clocks were ARM %d, bus %d, GPU %d, crossbar %d MHz (back from the LiveArea or sleep?): set again (%u times)",
                    a, b, g, x, s_clk_again);
@@ -544,9 +545,12 @@ int plat_gl_init(void) {
     /* IW_MSAA=2 / 4 (a test): every render target multisampled (vitaGL's msaa mode is global: the frame, the
        copies, the shadow maps; depth buffers 2 / 4 times the samples), the edges of the 3D smoothed as Killzone
        Mercenary's at the screen's resolution; the GPU's cost and the memory to be seen (IW_GPU_PROF) */
+#ifndef IW_MSAA_DEFAULT
+#define IW_MSAA_DEFAULT 0   /* (-DIW_MSAA_DEFAULT=4: a play build with it, iw-vita-NNNm.vpk) */
+#endif
     SceGxmMultisampleMode msaa = SCE_GXM_MULTISAMPLE_NONE;
     {
-        int m = getenv("IW_MSAA") ? atoi(getenv("IW_MSAA")) : 0;
+        int m = getenv("IW_MSAA") ? atoi(getenv("IW_MSAA")) : IW_MSAA_DEFAULT;
         if (m == 2) msaa = SCE_GXM_MULTISAMPLE_2X;
         else if (m >= 4) msaa = SCE_GXM_MULTISAMPLE_4X;
         if (m) rt_log("vitaGL: %dx multisampling (IW_MSAA)", m >= 4 ? 4 : 2);
