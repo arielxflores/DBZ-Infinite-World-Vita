@@ -457,6 +457,21 @@ static void perf_sample(void) {
            (gGpuTexDecodes - dec0) / s, (gGpuTexHits - hit0) / s, (gGpuTexById - id0) / s, (gGpuTexHashed - ha0) / s,
            (gGsUploadsSkipped + gGsUploadsWritten - us0 - uw0) / s, pics > 0 ? (double)(gGsUploadBytes - ub0) / 1024.0 / s / pics : 0.0,
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
+    {   /* the GS thread's uploads: how many shared bytes already in the pool, how much was copied, time in them */
+        extern unsigned gGsUploadsShared;
+        extern uint64_t gGsUploadCopied, gGsXferUs;
+        static unsigned sh0, de1;
+        static uint64_t cp0, xu0, ub1;
+        rt_log("uploads: %.0f/s, %.0f KB/s (%.0f deferred/s, %.0f of them sharing bytes already there), %.0f KB/s copied, %.1f ms/s in them on the GS thread",
+               (gGsUploadsSkipped + gGsUploadsWritten + gGsUploadsDeferred - us0 - uw0 - de1) / s, (double)(gGsUploadBytes - ub1) / 1024.0 / s,
+               (gGsUploadsDeferred - de1) / s, (gGsUploadsShared - sh0) / s, (double)(gGsUploadCopied - cp0) / 1024.0 / s,
+               (double)(gGsXferUs - xu0) / 1000.0 / s);
+        sh0 = gGsUploadsShared;
+        de1 = gGsUploadsDeferred;
+        cp0 = gGsUploadCopied;
+        xu0 = gGsXferUs;
+        ub1 = gGsUploadBytes;
+    }
     {
         int plat_cpu_report(char *buf, int n, uint64_t wall_us);
         char cb[512];

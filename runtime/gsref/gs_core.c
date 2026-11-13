@@ -893,9 +893,10 @@ uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
 static void transfer_write(const uint8_t *p, uint32_t bytes);
 static void transfer_stage_begin(void);
 int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc);
-static uint8_t *sStage;
+static uint8_t *sStage;           /* where the upload being collected goes: sStageBuf, or straight into the pool */
 static uint32_t sStageLen;
 static int sStaging;
+static void stage_release(void);
 static void transfer_begin(void) {
     if ((gs.trxdir & 3) == 1) {
         sRead.active = 1;
@@ -1038,25 +1039,81 @@ static void transfer_write(const uint8_t *p, uint32_t bytes) {
    generations are what they were after that upload), GS memory already holds them: nothing is written, nothing
    changes, and the GPU back end keeps its decoded textures. ---- */
 static uint32_t sStageCap, sStageTotal;
+static uint8_t *sStageBuf;
+static int sStageInPool;          /* sStage is the pool's bytes at sStageOff */
+static uint32_t sStageOff;
+static uint32_t sStagePieces;
+static int sStageDeferrable;       /* the upload being collected can be deferred (format, not into a target) */
+static int sStageDirect;           /* sStage is the GIF packet's own bytes (the upload came whole) */
+static void stage_alloc(void);
 static struct { uint64_t key, hash; uint32_t gens; } sUpSeen[512];
 unsigned gGsUploadsSkipped, gGsUploadsWritten;
 uint64_t gGsUploadBytes;
 extern int GsGpu_TargetAt(uint32_t dbp);
 
-static uint64_t bytes_hash(const uint8_t *p, uint32_t n) {
-    uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full, c = 0x165667B19E3779F9ull, d = 0x27D4EB2F165667C5ull;
-    uint32_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        uint64_t w[4];
-        memcpy(w, p + i, 32);
-        a = (a ^ w[0]) * 0x9E3779B97F4A7C15ull;
-        b = (b ^ w[1]) * 0xC2B2AE3D27D4EB4Full;
-        c = (c ^ w[2]) * 0x165667B19E3779F9ull;
-        d = (d ^ w[3]) * 0x27D4EB2F165667C5ull;
+/* The hash that knows an upload by its bytes: eight 32-bit lanes, each (lane ^ word) * odd constant (a bijection,
+   so a difference in one word always shows), folded into 64 bits at the end. Lanes of 32 bits so that the Vita's
+   NEON does 32 bytes in four instructions (64-bit multiplies cost several each on its 32-bit cores). Computed as the
+   bytes come in (stage_hash_more after each piece, while the piece is still in the cache). */
+static const uint32_t kHashK[8] = {0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du, 0x27D4EB2Fu,
+                                   0x165667B1u, 0xD3A2646Du, 0xFD7046C5u, 0xB55A4F09u};
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+static void hash_blocks(uint32_t l[8], const uint8_t *p, uint32_t nblk) {
+    uint32x4_t a = vld1q_u32(l), b = vld1q_u32(l + 4);
+    const uint32x4_t ka = vld1q_u32(kHashK), kb = vld1q_u32(kHashK + 4);
+    for (uint32_t i = 0; i < nblk; i++, p += 32) {
+        a = vmulq_u32(veorq_u32(a, vreinterpretq_u32_u8(vld1q_u8(p))), ka);
+        b = vmulq_u32(veorq_u32(b, vreinterpretq_u32_u8(vld1q_u8(p + 16))), kb);
     }
-    for (; i < n; i++)
-        a = (a ^ p[i]) * 1099511628211ull;
-    return a ^ (b << 1) ^ (c << 2) ^ (d << 3) ^ n;
+    vst1q_u32(l, a);
+    vst1q_u32(l + 4, b);
+}
+#else
+static void hash_blocks(uint32_t l[8], const uint8_t *p, uint32_t nblk) {
+    for (uint32_t i = 0; i < nblk; i++, p += 32) {
+        uint32_t w[8];
+        memcpy(w, p, 32);
+        for (int j = 0; j < 8; j++)
+            l[j] = (l[j] ^ w[j]) * kHashK[j];
+    }
+}
+#endif
+static uint64_t hash_end(const uint32_t l[8], const uint8_t *tail, uint32_t ntail, uint32_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (int j = 0; j < 8; j++)
+        h = (h ^ l[j]) * 0xC2B2AE3D27D4EB4Full;
+    for (uint32_t i = 0; i < ntail; i++)
+        h = (h ^ tail[i]) * 1099511628211ull;
+    h ^= n;
+    return h ^ (h >> 29);
+}
+static void hash_init(uint32_t l[8]) {
+    for (int j = 0; j < 8; j++)
+        l[j] = 0x811C9DC5u + (uint32_t)j * 0x01000193u;
+}
+static uint32_t sHl[8];
+static uint32_t sHashPos;
+static void stage_hash_begin(void) {
+    hash_init(sHl);
+    sHashPos = 0;
+}
+static void stage_hash_more(void) {
+    uint32_t nb = (sStageLen - sHashPos) / 32;
+    hash_blocks(sHl, sStage + sHashPos, nb);
+    sHashPos += nb * 32;
+}
+static uint64_t stage_hash_end(void) {
+    stage_hash_more();
+    return hash_end(sHl, sStage + sHashPos, sStageLen - sHashPos, sStageLen);
+}
+
+/* (the same, all at once: for checking) */
+static uint64_t bytes_hash(const uint8_t *p, uint32_t n) {
+    uint32_t l[8];
+    hash_init(l);
+    hash_blocks(l, p, n / 32);
+    return hash_end(l, p + (n & ~31u), n & 31u, n);
 }
 
 static uint32_t upload_gens(uint32_t dbp, uint32_t dbw, uint32_t bits, uint32_t ty, uint32_t th) {
@@ -1075,7 +1132,7 @@ static uint32_t upload_gens(uint32_t dbp, uint32_t dbw, uint32_t bits, uint32_t 
    of a format the block tables follow is therefore kept in a pool and written into GS memory only when something
    reads one of its blocks; one that later uploads cover completely is never written at all. Each block is written
    from the upload that owns it now (sBlockWriter), so the order they are written in does not matter. ---- */
-struct Pend { uint32_t seq, off, len, dbp, dbw, dpsm, tx, ty, tw, th, owned; uint8_t pending; };
+struct Pend { uint32_t seq, off, len, dbp, dbw, dpsm, tx, ty, tw, th, owned; uint8_t pending, shared; };
 #define PEND_N 4096
 static Pend sPend[PEND_N];
 #define POOL_BYTES (8u << 20)
@@ -1171,6 +1228,56 @@ static inline void block_owner(uint32_t blk, uint32_t seq) {
     sBlockWriter[blk] = seq;
 }
 
+/* ---- Uploads of bytes already in the pool share them: the game sends the same few dozen textures again every
+   frame (the title screen: 36 a frame, 1.5 MB, every one a repeat), in turn into the same places. An upload that
+   came whole in one GIF packet is hashed where it lies; when the same bytes are in the pool from an upload still
+   ahead of the pool's tail, it points at them instead of copying them (a "shared" upload). A shared upload's bytes
+   are older than the uploads after it, so when the tail passes them it is written into GS memory then (while they
+   are still there), before any newer upload can reuse their room. ---- */
+#define DEDUP_N 2048
+static struct { uint64_t h; uint32_t off, len; } sDedup[DEDUP_N];
+static uint32_t sShared[PEND_N], sSharedN;
+unsigned gGsUploadsShared;
+uint64_t gGsUploadCopied;
+static int dedup_find(uint64_t h, uint32_t len, uint32_t *off) {
+    uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 53) % DEDUP_N;
+    if (sDedup[k].h != h || sDedup[k].len != len)
+        return 0;
+    uint32_t o = sDedup[k].off;
+    if ((int32_t)(o - sPoolTail) < 0 || (int32_t)(sPoolHead - (o + len)) < 0)
+        return 0;   /* (its room went back to the pool) */
+    *off = o;
+    return 1;
+}
+static void dedup_put(uint64_t h, uint32_t len, uint32_t off) {
+    uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 53) % DEDUP_N;
+    sDedup[k].h = h;
+    sDedup[k].len = len;
+    sDedup[k].off = off;
+}
+/* shared uploads whose bytes the tail has passed: written now */
+static void shared_check(void) {
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < sSharedN; i++) {
+        Pend *e = pend_of(sShared[i]);
+        if (!e)
+            continue;
+        if ((int32_t)(e->off - sPoolTail) < 0) {
+            if (e->owned) pend_write(e);
+            e->pending = 0;
+            continue;
+        }
+        sShared[j++] = sShared[i];
+    }
+    sSharedN = j;
+}
+static void shared_track(uint32_t seq) {
+    if (sSharedN == PEND_N)
+        shared_check();
+    if (sSharedN < PEND_N)
+        sShared[sSharedN++] = seq;
+}
+
 /* room in the pool: the oldest uploads give theirs back (written first when they still own blocks) */
 static int pool_alloc(uint32_t len, uint32_t *off) {
     if (!sPool) {
@@ -1193,6 +1300,8 @@ static int pool_alloc(uint32_t len, uint32_t *off) {
     sPoolHead += pad;
     *off = sPoolHead;
     sPoolHead += len;
+    if (sSharedN)
+        shared_check();   /* (before the caller writes into the new room) */
     return 1;
 }
 
@@ -1380,15 +1489,46 @@ static void transfer_finish(void) {
         transfer_write(sStage, sStageLen);
         gGsUploadsWritten++;
         upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, 0, NULL);
+        stage_release();
         return;
     }
-    uint64_t h = bytes_hash(sStage, sStageLen);
+    uint64_t h = stage_hash_end();
+    {
+        static int chk = -1;
+        if (chk < 0) chk = getenv("IW_HASH_CHECK") != NULL;
+        if (chk && h != bytes_hash(sStage, sStageLen)) {
+            extern void rt_log(const char *fmt, ...);
+            rt_log("GS: upload hash mismatch (%u bytes)", sStageLen);
+        }
+    }
     if (!h) h = 1;
+    {   /* (temporary: how many uploads repeat bytes seen recently, and in how many pieces they came) */
+        static int st = -1;
+        if (st < 0) st = getenv("IW_UPLOAD_STATS") != NULL;
+        if (st) {
+            static uint64_t seen[16384];
+            static unsigned n, rep, onepiece, frames; static uint64_t bytes, repbytes;
+            static unsigned lastframe;
+            extern uint32_t g_frame_count;
+            uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 50);
+            n++; bytes += sStageLen;
+            if (seen[k] == h) { rep++; repbytes += sStageLen; }
+            seen[k] = h;
+            if (sStagePieces <= 1) onepiece++;
+            if (g_frame_count - lastframe >= 300) {
+                extern void rt_log(const char *fmt, ...);
+                rt_log("uploads: %u (%llu KB), repeats %u (%llu KB), in one piece %u", n, (unsigned long long)(bytes >> 10), rep,
+                       (unsigned long long)(repbytes >> 10), onepiece);
+                n = rep = onepiece = 0; bytes = repbytes = 0; lastframe = g_frame_count;
+            }
+        }
+    }
     if (same_as_before(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h)) {
         /* the same bytes as the upload that still owns every block there: nothing changes (a movie sends its
            frame again at every vertical blank, 896 pieces of 16x16) */
         gs.tpos = gs.tw * gs.th;
         gGsUploadsSkipped++;
+        stage_release();
         return;
     }
     Pend pe;
@@ -1397,12 +1537,27 @@ static void transfer_finish(void) {
     if (defer < 0) {
         defer = !(getenv("IW_GS_DEFER") && atoi(getenv("IW_GS_DEFER")) == 0);
     }
-    if (defer && (dpsm == 0x00 || dpsm == 0x13 || dpsm == 0x14) && pool_alloc(sStageLen, &off)) {
-        memcpy(sPool + (off % POOL_BYTES), sStage, sStageLen);
+    int in_pool = sStageInPool, shared = 0;
+    if (in_pool)
+        off = sStageOff;   /* (collected there already) */
+    else if (defer && sStageDirect && dedup_find(h, sStageLen, &off))
+        shared = 1;        /* (the same bytes are there already) */
+    if (defer && (dpsm == 0x00 || dpsm == 0x13 || dpsm == 0x14) && (in_pool || shared || pool_alloc(sStageLen, &off))) {
+        if (!in_pool && !shared) {
+            memcpy(sPool + (off % POOL_BYTES), sStage, sStageLen);
+            gGsUploadCopied += sStageLen;
+        }
+        sStageInPool = 0;   /* (the pool bytes are the deferred upload's now) */
         memset(&pe, 0, sizeof pe);
         pe.off = off; pe.len = sStageLen; pe.dbp = dbp; pe.dbw = dbw; pe.dpsm = dpsm;
         pe.tx = gs.tx; pe.ty = gs.ty; pe.tw = gs.tw; pe.th = gs.th;
+        pe.shared = (uint8_t)shared;
         if (upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, &pe)) {
+            if (shared) {
+                shared_track(sUpSeqN);
+                gGsUploadsShared++;
+            } else
+                dedup_put(h, sStageLen, off);
             gs.tpos = gs.tw * gs.th;
             gGsUploadsDeferred++;
             /* the pages changed (as transfer_write's end) */
@@ -1420,9 +1575,18 @@ static void transfer_finish(void) {
     transfer_write(sStage, sStageLen);
     gGsUploadsWritten++;
     upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, NULL);
+    stage_release();
 }
 
+uint64_t gGsXferUs;   /* time in uploads (the perf line) */
+static void transfer_data_(const uint8_t *p, uint32_t bytes);
 static void transfer_data(const uint8_t *p, uint32_t bytes) {
+    extern uint64_t rt_now_us(void);
+    uint64_t t0 = rt_now_us();
+    transfer_data_(p, bytes);
+    gGsXferUs += rt_now_us() - t0;
+}
+static void transfer_data_(const uint8_t *p, uint32_t bytes) {
     if (!gs.transfer || gs.tw == 0) {
         return;
     }
@@ -1439,8 +1603,25 @@ static void transfer_data(const uint8_t *p, uint32_t bytes) {
     if (sStageLen + n > sStageTotal) {
         n = sStageTotal - sStageLen;
     }
+    if (sStageLen == 0) {
+        if (sStageDeferrable && n == sStageTotal) {
+            /* the whole upload in this piece: hashed where it is, copied only if its bytes are new */
+            sStage = (uint8_t *)p;
+            sStageLen = n;
+            sStagePieces = 1;
+            sStageDirect = 1;
+            stage_hash_more();
+            transfer_finish();
+            sStageDirect = 0;
+            return;
+        }
+        stage_alloc();
+    }
     memcpy(sStage + sStageLen, p, n);
+    gGsUploadCopied += n;
     sStageLen += n;
+    sStagePieces++;
+    stage_hash_more();
     if (sStageLen >= sStageTotal) {
         transfer_finish();
     }
@@ -1456,14 +1637,44 @@ static void transfer_stage_begin(void) {
     if (total == 0 || total > (4u << 20)) {
         return;
     }
-    if (sStageCap < total) {
-        free(sStage);
-        sStageCap = (uint32_t)total;
-        sStage = malloc(sStageCap);
-    }
     sStageTotal = (uint32_t)total;
     sStageLen = 0;
     sStaging = 1;
+    sStagePieces = 0;
+    stage_hash_begin();
+    /* an upload that will be deferred: hashed where it lies if it comes whole (transfer_data), else collected
+       straight into the pool (one copy of the bytes, not two) */
+    uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F;
+    static int defer = -1;
+    if (defer < 0)
+        defer = !(getenv("IW_GS_DEFER") && atoi(getenv("IW_GS_DEFER")) == 0);
+    sStageInPool = 0;
+    sStageDeferrable = defer && (dpsm == 0x00 || dpsm == 0x13 || dpsm == 0x14) && !(GsGpu_TargetAt(dbp) && bits >= 16) &&
+                       !(dbp == 0 && dbw == 8);
+}
+
+/* where an upload that comes in pieces is collected (at its first piece) */
+static void stage_alloc(void) {
+    uint32_t off;
+    if (sStageDeferrable && pool_alloc(sStageTotal, &off)) {
+        sStage = sPool + (off % POOL_BYTES);
+        sStageOff = off;
+        sStageInPool = 1;
+        return;
+    }
+    if (sStageCap < sStageTotal) {
+        free(sStageBuf);
+        sStageCap = sStageTotal;
+        sStageBuf = malloc(sStageCap);
+    }
+    sStage = sStageBuf;
+}
+
+/* the upload collected into the pool is not kept there after all: its room back when it is the latest */
+static void stage_release(void) {
+    if (sStageInPool && sPoolHead == sStageOff + sStageTotal)
+        sPoolHead = sStageOff;
+    sStageInPool = 0;
 }
 
 /* PRMODECONT.AC = 1: the attributes (shading, texturing, fogging, blending, ...) are PRIM's own; AC = 0: they come
