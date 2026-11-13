@@ -1275,6 +1275,18 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     }
     /* the triangles, as the GS kicks them: each by its last vertex, unless that vertex has the ADC bit (its fog
        word's bit 8: read from the block, not from the records, which may be in the GPU's uncached memory) */
+    uint32_t *ix = &L->ix[L->nix], ni = 0;
+    if (!(flags & (HV_ARENA | HV_SOA)) && type == 4) {
+        /* (one vertex after another, a strip: the ADC bytes read where they lie, no pass to gather them first: the
+           strips are most of the fast path's blocks, and that pass was 4% of the GS thread's instructions) */
+        const uint8_t *ab = data + 36u * 2u + 33u;
+        for (uint32_t k = 0; k + 3 <= n; k++, ab += 36)
+            if (!*ab) {
+                uint32_t sw = cull & k;
+                ix[ni] = base + k + sw; ix[ni + 1] = base + k + 1 - sw; ix[ni + 2] = base + k + 2; ni += 3;
+            }
+        goto hv_indexed;
+    }
     uint8_t adc[96];
     if (flags & HV_ARENA) {
         for (uint32_t k = 0; k < n; k++)
@@ -1289,7 +1301,6 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         for (uint32_t k = 0; k < n; k++)
             adc[k] = data[36u * k + 33u];
     }
-    uint32_t *ix = &L->ix[L->nix], ni = 0;
     if (type == 3) {
         for (uint32_t k = 0; k + 3 <= n; k += 3)
             if (!adc[k + 2]) { ix[ni] = base + k; ix[ni + 1] = base + k + 1; ix[ni + 2] = base + k + 2; ni += 3; }
@@ -1304,6 +1315,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         for (uint32_t k = 1; k + 2 <= n; k++)
             if (!adc[k + 1]) { ix[ni] = base; ix[ni + 1] = base + k; ix[ni + 2] = base + k + 1; ni += 3; }
     }
+hv_indexed:
     L->nix += ni;
     o->count += n;
     o->icount += ni;
