@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 186.
+Updated 2026-11-13, build 187.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,18 @@ Updated 2026-11-13, build 186.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 187 (2026-11-13): the quick menu froze over 186p
+
+iw-vita-187c.vpk (md5 398d0588), iw-vita-187p.vpk (IW_PLAY, md5 21e12ca1), iw-vita-187m.vpk (IW_PLAY + 4x
+multisampling, md5 2d7fd498), APP_VER 01.87. Rounds r187a-k = r186a-k on 187c (r186 superseded).
+
+- The user (186p, the start screen): the quick menu (the PS button held) froze while the game behind it went on
+  (music, animation, play). Suspect: 184's clock check, every two seconds from the vertical blanks' thread, setting
+  the clocks whenever they were lower, against the system while its menu was up. Now as the BT3 port: only when the
+  whole program was put aside (more than a second between two of that thread's blanks: the LiveArea, sleep), logged
+  ("back after N ms away ... the clocks were ..."). The power tick during films is gone too. To check: 186p's log
+  (iwlog.sh 186p: "set again" lines when the menu opened?) and 183p (none of 184-186) with the quick menu.
 
 ## Build 186 (2026-11-13): a play build with 4x multisampling to try
 

@@ -235,40 +235,37 @@ uint64_t plat_time_us(void) {
 volatile uint64_t g_plat_vblank_us;
 static volatile uint32_t s_vbl_n, s_vbl_min = ~0u, s_vbl_max;
 /* The clocks the game set (plat_init): back from the LiveArea (the PS button) or from the system's sleep the system
-   has its own clocks again, and the game ran on at 333 MHz (the BT3 port's "clocks set again"). Checked every two
-   seconds by the vertical blanks' thread, set again when they differ. */
+   has its own clocks again, and the game ran on at 333 MHz (the BT3 port's "clocks set again"). As the BT3 port:
+   only when the whole program was put aside, more than a second between two vertical blanks of this thread (184-186
+   looked every two seconds and set them whenever lower: the quick menu (PS button held) froze over a running game
+   in 186p), and only clocks below the game's (an overclock the player chose with a plugin is left as it is). */
 static volatile int s_clk_arm, s_clk_bus, s_clk_gpu, s_clk_xbar;
 static volatile uint32_t s_clk_again;
-static void clocks_check(void) {
+static void clocks_back(uint32_t away_ms) {
     if (!s_clk_arm)
         return;
     int a = scePowerGetArmClockFrequency(), b = scePowerGetBusClockFrequency(), g = scePowerGetGpuClockFrequency(),
         x = scePowerGetGpuXbarClockFrequency();
-    /* (only clocks below the game's: one a plugin raised (an overclock the player chose) is left as it is) */
-    if ((s_clk_arm > 0 && a < s_clk_arm) || (s_clk_bus > 0 && b < s_clk_bus) || (s_clk_gpu > 0 && g < s_clk_gpu) ||
-        (s_clk_xbar > 0 && x < s_clk_xbar)) {
+    int low = (s_clk_arm > 0 && a < s_clk_arm) || (s_clk_bus > 0 && b < s_clk_bus) || (s_clk_gpu > 0 && g < s_clk_gpu) ||
+              (s_clk_xbar > 0 && x < s_clk_xbar);
+    if (low) {
         if (s_clk_arm > 0 && a < s_clk_arm) scePowerSetArmClockFrequency(s_clk_arm);
         if (s_clk_bus > 0 && b < s_clk_bus) scePowerSetBusClockFrequency(s_clk_bus);
         if (s_clk_gpu > 0 && g < s_clk_gpu) scePowerSetGpuClockFrequency(s_clk_gpu);
         if (s_clk_xbar > 0 && x < s_clk_xbar) scePowerSetGpuXbarClockFrequency(s_clk_xbar);
-        if (++s_clk_again <= 5 || s_clk_again % 100 == 0)   /* (the log not flooded if the system keeps refusing) */
-            rt_log("Vita: the clocks were ARM %d, bus %d, GPU %d, crossbar %d MHz (back from the LiveArea or sleep?): set again (%u times)",
-                   a, b, g, x, s_clk_again);
+        s_clk_again++;
     }
+    if (s_clk_again <= 20)
+        rt_log("Vita: back after %u ms away (the LiveArea or sleep); the clocks were ARM %d, bus %d, GPU %d, crossbar %d MHz%s",
+               away_ms, a, b, g, x, low ? ": set again" : "");
 }
 static void vsync_thread(void *arg) {
     (void)arg;
     for (;;) {
         sceDisplayWaitVblankStart();
-        if ((s_vbl_n & 127) == 64) {
-            clocks_check();
-            /* a film playing (the opening, the story's films) keeps the screen from dimming and the system from
-               its sleep, as a pad's buttons do; elsewhere the system's own timers, as in any game */
-            extern int movie_gl_fullscreen(void);
-            if (movie_gl_fullscreen())
-                sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
-        }
         uint64_t t = sceKernelGetProcessTimeWide(), d = t - g_plat_vblank_us;
+        if (g_plat_vblank_us && d > 1000000)
+            clocks_back((uint32_t)(d / 1000));
         __atomic_store_n(&s_time_base, t, __ATOMIC_RELAXED);
         if (g_plat_vblank_us && d < 1000000) {
             if (d < s_vbl_min) s_vbl_min = (uint32_t)d;
@@ -1002,7 +999,7 @@ void plat_init(void) {
         int xbar = x ? atoi(x) : 166;
         int rx = xbar > 0 ? scePowerSetGpuXbarClockFrequency(xbar) : 0;
         s_clk_bus = bus; s_clk_gpu = gpu; s_clk_xbar = xbar;
-        s_clk_arm = arm != 0 ? arm : -1;   /* (last: clocks_check starts once it is set) */
+        s_clk_arm = arm != 0 ? arm : -1;   /* (last: clocks_back acts once it is set) */
         rt_log("Vita: clocks set (%08x %08x %08x %08x): ARM %d MHz, bus %d MHz, GPU %d MHz, GPU crossbar %d MHz", (unsigned)ra, (unsigned)rb,
                (unsigned)rg, (unsigned)rx, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(),
                scePowerGetGpuXbarClockFrequency());
