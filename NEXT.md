@@ -135,6 +135,8 @@ Updated 2026-11-03, build 149.
   each picture (TBP moves round a ring in GS memory), whose slot is found by identity anyway. IW_SCACHE_CHECK=1 (PC):
   each state found also worked out and compared: 500000, none different. IW_TGEN_LOG=1 (PC): the targets'
   generation moves and the table's misses every 120 lists; IW_SCACHE_LOG=n: n missed keys.
+  In a fight (host, the same run with IW_SCACHE_FULLKEY=1 against without): 1220-2567 states worked out a second
+  -> 106-180 (fogcol's junk most of it): the fight's "draw states" were 27% of the GS thread on the Vita (r146e).
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host
