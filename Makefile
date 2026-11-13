@@ -7,7 +7,7 @@ RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)
 
 HOST_DIR := build/host
 HOST_CC := gcc
-HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w
+HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w -MMD -MP
 HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_host.c $(RT)/selftest.c \
              $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c)
 
@@ -25,7 +25,7 @@ VITA_DIR := build/vita
 VITASDK ?= /root/vita/sdk
 VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
-               -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections
+               -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections -MMD -MP
 VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_vita.c $(RT)/vita/debugScreen.c \
              $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c)
 VITA_LIBS := -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub \
@@ -51,3 +51,5 @@ $(VITA_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h
 	$(VITA_CC) $(VITA_CFLAGS) -c $< -o $@
 
 .PHONY: host vita
+# header dependencies (written by -MMD)
+-include $(HOST_OBJS:.o=.d) $(VITA_OBJS:.o=.d)

@@ -489,7 +489,23 @@ static void pixel(Target *sf, int ctx, int x, int y, uint32_t z, uint32_t src) {
 }
 
 /* Vertex colour and texture combined (TEX0.TFX / TCC). */
-static uint32_t shade(int ctx, uint32_t vc, float s, float t, float q, int u, int v) {
+/* PRIM.FGE: the colour (not alpha) towards FOGCOL by the fog coefficient: (F * C + (255 - F) * FOGCOL) >> 8 */
+static uint32_t fog(uint32_t c, uint32_t f) {
+    uint32_t out = c & 0xFF000000u;
+    for (int i = 0; i < 3; i++) {
+        uint32_t cc = (c >> (8 * i)) & 0xFF, fc = (uint32_t)(gs.fogcol >> (8 * i)) & 0xFF;
+        out |= ((f * cc + (255 - f) * fc) >> 8) << (8 * i);
+    }
+    return out;
+}
+
+static uint32_t shade_tex(int ctx, uint32_t vc, float s, float t, float q, int u, int v);
+static uint32_t shade(int ctx, uint32_t vc, float s, float t, float q, int u, int v, uint32_t f) {
+    uint32_t c = shade_tex(ctx, vc, s, t, q, u, v);
+    return (gs.prim >> 5) & 1 ? fog(c, f) : c;
+}
+
+static uint32_t shade_tex(int ctx, uint32_t vc, float s, float t, float q, int u, int v) {
     uint64_t pr = gs.prim, t0 = gs.tex0[ctx];
     uint32_t tc, c[4], out = 0, tfx = (t0 >> 35) & 3, tcc = (t0 >> 34) & 1;
     int i;
@@ -536,7 +552,7 @@ static void draw_sprite(Target *sf, int ctx, const Vertex *a, const Vertex *b) {
         for (x = xa; x < xb; x++) {
             float fx = x1 != x0 ? ((float)x - x0) / (x1 - x0) : 0.0f;
             pixel(sf, ctx, x, y, b->z, shade(ctx, col, a->s + (b->s - a->s) * fx, a->t + (b->t - a->t) * fy, b->q,
-                                             (int)((float)a->u + (float)(b->u - a->u) * fx), (int)((float)a->v + (float)(b->v - a->v) * fy)));
+                                             (int)((float)a->u + (float)(b->u - a->u) * fx), (int)((float)a->v + (float)(b->v - a->v) * fy), b->f));
         }
     }
 }
@@ -580,7 +596,7 @@ static void draw_triangle(Target *sf, int ctx, const Vertex *a, const Vertex *b,
             pixel(sf, ctx, x, y, (uint32_t)((double)a->z * w0 + (double)b->z * w1 + (double)c->z * w2 + 0.5),
                   shade(ctx, col, (float)(a->s * w0 + b->s * w1 + c->s * w2), (float)(a->t * w0 + b->t * w1 + c->t * w2),
                         (float)(a->q * w0 + b->q * w1 + c->q * w2), (int)(a->u * w0 + b->u * w1 + c->u * w2),
-                        (int)(a->v * w0 + b->v * w1 + c->v * w2)));
+                        (int)(a->v * w0 + b->v * w1 + c->v * w2), (uint32_t)(a->f * w0 + b->f * w1 + c->f * w2 + 0.5)));
         }
     }
 }
@@ -591,12 +607,12 @@ static void draw_line(Target *sf, int ctx, const Vertex *a, const Vertex *b) {
 
     for (i = 0; i <= n; i++) {
         float f = n ? (float)i / (float)n : 0.0f;
-        pixel(sf, ctx, (int)(a->x + dx * f), (int)(a->y + dy * f), b->z, vcol(b));
+        pixel(sf, ctx, (int)(a->x + dx * f), (int)(a->y + dy * f), b->z, (gs.prim >> 5) & 1 ? fog(vcol(b), b->f) : vcol(b));
     }
 }
 
 /* A vertex arrives (XYZ2 / XYZF2 with kick = 1, XYZ3 / XYZF3 with kick = 0). */
-static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick) {
+static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick, uint32_t f) {
     int ctx = (gs.prim >> 9) & 1, type = gs.prim & 7;
     Target *sf;
     Vertex v;
@@ -615,6 +631,7 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick) {
     { uint32_t tt = (uint32_t)(gs.st >> 32); memcpy(&v.t, &tt, 4); }
     v.q = gs.q;
     v.u = gs.uv & 0x3FFF; v.v = (gs.uv >> 16) & 0x3FFF;
+    v.f = (uint8_t)f;
     if (gs.vcount < 3) {
         gs.vtx[gs.vcount++] = v;
     } else {
@@ -872,12 +889,14 @@ static void reg_write(uint32_t addr, uint64_t d) {
     case 0x01: gs.rgbaq = d; { uint32_t q = (uint32_t)(d >> 32); memcpy(&gs.q, &q, 4); } break;
     case 0x02: gs.st = d; break;
     case 0x03: gs.uv = d; break;
-    case 0x04: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)((d >> 32) & 0xFFFFFF), 1); break;
-    case 0x05: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 1); break;
+    case 0x04: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)((d >> 32) & 0xFFFFFF), 1, (uint32_t)(d >> 56)); break;
+    case 0x05: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 1, (uint32_t)(gs.fog >> 56)); break;
     case 0x06: case 0x07: gs.tex0[addr - 6] = d; break;
     case 0x08: case 0x09: gs.clamp[addr - 8] = d; break;
-    case 0x0C: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)((d >> 32) & 0xFFFFFF), 0); break;
-    case 0x0D: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 0); break;
+    case 0x0A: gs.fog = d; break;
+    case 0x0C: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)((d >> 32) & 0xFFFFFF), 0, (uint32_t)(d >> 56)); break;
+    case 0x0D: vertex(d & 0xFFFF, (d >> 16) & 0xFFFF, (uint32_t)(d >> 32), 0, (uint32_t)(gs.fog >> 56)); break;
+    case 0x3D: gs.fogcol = d; break;
     case 0x14: case 0x15: gs.tex1[addr - 0x14] = d; break;
     case 0x16: case 0x17: gs.tex0[addr - 0x16] = (gs.tex0[addr - 0x16] & ~0x1FFFFFE003F00000ull) | (d & 0x1FFFFFE003F00000ull); break; /* TEX2: PSM and CLUT fields */
     case 0x18: case 0x19: gs.xyoffset[addr - 0x18] = d; break;
@@ -948,10 +967,11 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                                    (uint64_t)*(uint32_t *)&gs.q << 32); break;
             case 0x2: gs.st = lo; { uint32_t qq = (uint32_t)hi; memcpy(&gs.q, &qq, 4); } break;
             case 0x3: reg_write(3, (lo & 0x3FFF) | ((lo >> 32) & 0x3FFF) << 16); break;
-            case 0x4: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)((hi >> 4) & 0xFFFFFF), !((hi >> 47) & 1)); break;
-            case 0x5: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)hi, !((hi >> 47) & 1)); break;
-            case 0xC: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)((hi >> 4) & 0xFFFFFF), 0); break;
-            case 0xD: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)hi, 0); break;
+            case 0x4: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)((hi >> 4) & 0xFFFFFF), !((hi >> 47) & 1), (uint32_t)(hi >> 36) & 0xFF); break;
+            case 0x5: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)hi, !((hi >> 47) & 1), (uint32_t)(gs.fog >> 56)); break;
+            case 0xA: gs.fog = ((hi >> 36) & 0xFF) << 56; break;
+            case 0xC: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)((hi >> 4) & 0xFFFFFF), 0, (uint32_t)(hi >> 36) & 0xFF); break;
+            case 0xD: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)hi, 0, (uint32_t)(gs.fog >> 56)); break;
             case 0xE: reg_write((uint32_t)(hi & 0xFF), lo); break;
             case 0xF: break;
             default: reg_write(r, lo); break;
@@ -1146,8 +1166,8 @@ static void screenshot(void) {
     /* host tests: a file "dump.req" in the working folder lists the next frame's primitives (as BT3_GS_DUMP) */
     if ((sFrame & 7) == 0 && remove("dump.req") == 0) {
         sDumpFrame = (int)sFrame + 1;
-        sDumpEnd = sDumpFrame + 6;
-        fprintf(stderr, "dump of frames %u..%u follows\n", sFrame + 1, sFrame + 6);
+        sDumpEnd = sDumpFrame + 16;
+        fprintf(stderr, "dump of frames %u..%u follows\n", sFrame + 1, sFrame + 16);
     }
 #endif
 }

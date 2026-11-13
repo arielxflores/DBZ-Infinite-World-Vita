@@ -10,6 +10,7 @@ typedef struct GsVertex {
     float s, t, q;    /* texture coordinates when PRIM.FST = 0 */
     int u, v;         /* texel coordinates, 12.4, when PRIM.FST = 1 */
     uint8_t r, g, b, a;
+    uint8_t f;        /* fog coefficient (XYZF2 / XYZF3, or the FOG register): 255 = no fog */
 } GsVertex;
 
 typedef struct GsState {
@@ -19,6 +20,7 @@ typedef struct GsState {
     uint64_t tex0[2], tex1[2], clamp[2], xyoffset[2], scissor[2], alpha[2], test[2], frame[2], zbuf[2];
     uint64_t fba[2]; /* FBA: 1 = every pixel written gets alpha bit 7 set (the masks of the HUD bars) */
     uint64_t bitbltbuf, trxpos, trxreg, trxdir;
+    uint64_t fog, fogcol; /* FOG (F in bits 56-63), FOGCOL (R, G, B) */
     float q;
     GsVertex vtx[3];
     int vcount; /* vertices in the queue */

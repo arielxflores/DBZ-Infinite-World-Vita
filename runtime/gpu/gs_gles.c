@@ -42,6 +42,7 @@ typedef struct V {
     float x, y, z;
     float s, t, q;
     uint8_t r, g, b, a;
+    uint8_t f, pad[3];       /* fog coefficient */
 } V;
 
 typedef struct DState {
@@ -52,6 +53,7 @@ typedef struct DState {
     uint8_t ate, atst, aref, afail;
     uint8_t abe, ba, bb, bc, bd, fix;
     uint8_t zte, ztst, zmsk, iip;
+    uint8_t fge, fog_r, fog_g, fog_b;
     uint8_t mask_r, mask_g, mask_b, mask_a;
     uint16_t sx0, sx1, sy0, sy1;
 } DState;
@@ -283,6 +285,12 @@ static void state_for(int ctx, DState *d) {
         d->ztst = 1;
     d->zmsk = (uint8_t)((zbuf >> 32) & 1);
     d->iip = (uint8_t)((prim >> 3) & 1);
+    if ((prim >> 5) & 1) {   /* FGE */
+        d->fge = 1;
+        d->fog_r = (uint8_t)gGs.fogcol;
+        d->fog_g = (uint8_t)(gGs.fogcol >> 8);
+        d->fog_b = (uint8_t)(gGs.fogcol >> 16);
+    }
     uint32_t fbmsk = (uint32_t)(frame >> 32);
     d->mask_r = (fbmsk & 0xFF) == 0xFF;
     d->mask_g = (fbmsk & 0xFF00) == 0xFF00;
@@ -313,6 +321,7 @@ static void put(List *L, const GsVertex *g, const GsVertex *col, float tw, float
     v->g = col->g;
     v->b = col->b;
     v->a = col->a;
+    v->f = g->f;
     (void)ti;
 }
 
@@ -369,6 +378,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         c1.y = b.y; c1.v = b.v; c1.t = b.t;
         c2.y = a.y; c2.v = a.v; c2.t = a.t;
         a.z = b.z; c1.z = b.z; c2.z = b.z;
+        a.f = b.f; c1.f = b.f; c2.f = b.f;
         put(L, &a, &gv[1], tw, th, fst, zscale, ti, a.x, a.y);
         put(L, &c2, &gv[1], tw, th, fst, zscale, ti, b.x, a.y);
         put(L, &b, &gv[1], tw, th, fst, zscale, ti, b.x, b.y);
@@ -416,7 +426,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
 static GLuint s_prog, s_vbo, s_white, s_blit_prog;
-static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix;
+static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
@@ -424,13 +434,16 @@ static const char *k_vs =
     "attribute vec3 a_pos;\n"
     "attribute vec3 a_tc;\n"
     "attribute vec4 a_col;\n"
+    "attribute float a_fog;\n"
     "varying vec3 v_tc;\n"
     "varying vec4 v_col;\n"
+    "varying float v_fog;\n"
     "void main() {\n"
     "  gl_Position = vec4(a_pos.xy, a_pos.z * 2.0 - 1.0, 1.0);\n"
     "  gl_PointSize = 1.0;\n"
     "  v_tc = a_tc;\n"
     "  v_col = a_col;\n"
+    "  v_fog = a_fog;\n"
     "}\n";
 
 /* colours in the GS's 0..255 range, 0x80 = 1.0 */
@@ -438,6 +451,7 @@ static const char *k_fs =
     "precision mediump float;\n"
     "varying vec3 v_tc;\n"
     "varying vec4 v_col;\n"
+    "varying float v_fog;\n"
     "uniform sampler2D u_tex;\n"
     "uniform float u_textured;\n"
     "uniform float u_tfx;\n"
@@ -447,6 +461,7 @@ static const char *k_fs =
     "uniform float u_aref;\n"
     "uniform vec3 u_tscale;\n"
     "uniform float u_fix;\n"
+    "uniform vec4 u_fog;\n"
     "void main() {\n"
     "  vec4 vc = v_col * 255.0;\n"
     "  vec4 c = vc;\n"
@@ -458,6 +473,7 @@ static const char *k_fs =
     "    else if (u_tfx < 2.5) { c.rgb = t.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? t.a + vc.a : vc.a; }\n"
     "    else { c.rgb = t.rgb * vc.rgb / 128.0 + vc.a; c.a = u_tcc > 0.5 ? t.a : vc.a; }\n"
     "  }\n"
+    "  if (u_fog.w > 0.5) c.rgb = mix(u_fog.rgb, c.rgb, v_fog);\n"
     "  if (u_ate > 0.5) {\n"
     "    float a = floor(c.a + 0.5);\n"
     "    bool pass = true;\n"
@@ -511,6 +527,7 @@ static GLuint program(const char *vs, const char *fs, int blit) {
         glBindAttribLocation(p, 0, "a_pos");
         glBindAttribLocation(p, 1, "a_tc");
         glBindAttribLocation(p, 2, "a_col");
+        glBindAttribLocation(p, 3, "a_fog");
     }
     glLinkProgram(p);
     GLint ok = 0;
@@ -667,9 +684,11 @@ static void draw_list(List *L) {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
+    glEnableVertexAttribArray(3);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)0);
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(V), (void *)12);
     glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)24);
+    glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), (void *)28);
     glUniform1i(u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
     RTgt *cur = NULL;
@@ -749,6 +768,7 @@ static void draw_list(List *L) {
             glUniform1f(u_atst, (float)d->atst);
             glUniform1f(u_aref, (float)d->aref);
             glUniform1f(u_fix, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
+            glUniform4f(u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
         }
         glDrawArrays(o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS,
                      (GLint)o->first, (GLsizei)o->count);
@@ -770,6 +790,7 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
     glEnableVertexAttribArray(0);
@@ -859,6 +880,7 @@ static void *render_thread(void *arg) {
     u_aref = glGetUniformLocation(s_prog, "u_aref");
     u_tscale = glGetUniformLocation(s_prog, "u_tscale");
     u_fix = glGetUniformLocation(s_prog, "u_fix");
+    u_fog = glGetUniformLocation(s_prog, "u_fog");
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
     glGenBuffers(1, &s_vbo);
