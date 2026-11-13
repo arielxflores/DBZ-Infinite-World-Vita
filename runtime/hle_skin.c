@@ -132,7 +132,14 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
     g_skin_verts += t1 + t4;
     g_skin_groups++;
     VV base = VMULB(M->c[3], VF0, 3);   /* mulaw acc, vf31, vf00 */
+    /* (prefetching: the inputs a few vertices on, and where the next vertex goes, for writing: the vertices are a
+       fifth of the game thread's fight, which starts each picture alone, the draw thread waiting for its packets) */
     for (; t1; t1--, t2 += 32) {
+        if (t1 > 1) {
+            uint32_t na = (LW(m, t2 + 44) | UNC) & (IW_RAM_SIZE - 1u);
+            __builtin_prefetch(m + na, 1);
+            __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
+        }
         VV p = ld(m, t2), n = ld(m, t2 + 16);
         uint32_t at = LW(m, t2 + 12) | UNC;
         VV a = VMADDB(base, M->c[0], p, 0);
@@ -146,6 +153,11 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
         skin_mark(at);
     }
     for (; t4; t4--, t5 += 16) {
+        if (t4 > 1) {
+            uint32_t na = (LW(m, t5 + 28) | UNC) & (IW_RAM_SIZE - 1u);
+            __builtin_prefetch(m + na, 1);
+            __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
+        }
         VV p = ld(m, t5);
         uint32_t at = LW(m, t5 + 12) | UNC;
         VV a = VMADDB(base, M->c[0], p, 0);

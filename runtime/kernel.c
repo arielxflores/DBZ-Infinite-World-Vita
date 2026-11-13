@@ -772,6 +772,24 @@ static void perf_sample(void) {
             cb0 = g_cq_bytes; fb0 = g_cq_fwd_bytes; fn0 = g_cq_fwd_n; ce0 = g_cq_ends; fe0 = g_cq_fwd_ends;
             pb0 = g_cq_pool_bytes; pw0 = g_cq_pool_wait_us;
         }
+        {   /* the L2 prefetcher (gs.c, IW_L2PF) */
+            extern volatile uint64_t g_l2pf_bytes;
+            extern volatile uint32_t g_l2pf_behind;
+            static uint64_t lb0;
+            static uint32_t lh0;
+            if (g_l2pf_bytes != lb0 || g_l2pf_behind != lh0)
+                rt_log("l2pf: %.0f KB/s read ahead of the draw thread, overtaken by it %.0f/s",
+                       (double)(g_l2pf_bytes - lb0) / 1024.0 / s, (g_l2pf_behind - lh0) / s);
+            lb0 = g_l2pf_bytes; lh0 = g_l2pf_behind;
+        }
+        {   /* VIF1 transfers ended early, their tails copied (gs.c, IW_DMA_TAIL_KB) */
+            extern volatile uint32_t g_dtail_early, g_dtail_plain;
+            static uint32_t de0, dp0;
+            if (g_dtail_early != de0 || g_dtail_plain != dp0)
+                rt_log("dma tails: %.0f/s transfers ended with their tails copied, %.0f/s ended when worked (a last reference too big)",
+                       (g_dtail_early - de0) / s, (g_dtail_plain - dp0) / s);
+            de0 = g_dtail_early; dp0 = g_dtail_plain;
+        }
         {   /* the upload tokens (gs.c, gs_core.c) */
             extern volatile uint32_t g_tok_n, g_tok_full;
             extern volatile uint64_t g_tok_bytes;

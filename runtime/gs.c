@@ -421,6 +421,126 @@ static void gq_flush(void);
 extern volatile uint8_t g_gs_where, g_draw_where;
 enum { GSW_IDLE_, GSW_GIF_ };          /* (gs_internal.h's GSW_IDLE, GSW_GIF) */
 enum { DRW_IDLE_, DRW_VIF_, DRW_UNPACK_, DRW_VU_, DRW_PROG_, DRW_STAGE_, DRW_WAIT_ };   /* (and its DRW_*) */
+/* ---- a VIF1 transfer's end signalled before its last bytes are worked (IW_DMA_TAIL_KB, 16; 0: off; IW_AB=dtail:
+   off every other perf period). The game's DMA queue runs its transfers one after another from its DMA handler, so at
+   each transfer's end the draw thread waited for the game's side: the end reaching the handler, the handler kicking
+   the next transfer, ~110 us, ~55 times a picture (r73a's timeline: 6-7 ms of a fight's picture). The transfer's last
+   references (up to IW_DMA_TAIL_KB) are copied first, so the game may have their memory back, and their end goes out
+   then: the next transfer comes while the draw thread works the copies. ---- */
+static int s_cq_on;
+extern volatile uint32_t g_ab_mask;
+static int s_dtail_kb = -1;
+static uint8_t *s_dtail_buf;
+static int s_dtail_state;                 /* 0 nothing known, 1 the tail known, 2 its end signalled, 3 worked as it is */
+static uint32_t s_dtail_split, s_dtail_done;   /* (ring positions, counting on) the tail's first reference; the end */
+#define DTAIL_N 512
+static uint32_t s_dtail_rpos[DTAIL_N], s_dtail_roff[DTAIL_N];
+static int s_dtail_n, s_dtail_i;
+volatile uint32_t g_dtail_early, g_dtail_plain;
+static int dtail_on(void) {
+    if (s_dtail_kb < 0) {
+        const char *e = getenv("IW_DMA_TAIL_KB");
+        s_dtail_kb = e ? atoi(e) : 16;
+        if (s_dtail_kb > 256) s_dtail_kb = 256;
+        if (s_dtail_kb > 0)
+            s_dtail_buf = plat_alloc_ram(((uint32_t)s_dtail_kb << 10) + 64);
+        if (!s_dtail_buf)
+            s_dtail_kb = 0;
+        rt_log("DMA: a VIF1 transfer's end signalled %s", s_dtail_kb ? "once its last references are copied (IW_DMA_TAIL_KB)" : "when the draw thread is done with it");
+    }
+    return s_dtail_kb > 0 && !s_cq_on && !(g_ab_mask & 64);
+}
+static void dtail_plan(uint32_t t) {   /* (the draw thread at a reference: the transfer's end published yet?) */
+    static uint32_t rpos[DTAIL_N * 8], rbytes[DTAIL_N * 8];
+    int n = 0;
+    uint32_t head = __atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE);
+    for (uint32_t pos = t; pos != head;) {
+        const QHead *h = (const QHead *)(s_dq.buf + RPOS(&s_dq, pos));
+        if (h->kind == Q_WRAP) {
+            pos += s_dq.size - RPOS(&s_dq, pos);
+            continue;
+        }
+        if (h->kind == Q_DMADONE) {
+            if (*(const uint32_t *)(h + 1) != 1)
+                return;
+            uint32_t lim = (uint32_t)s_dtail_kb << 10, sum = 0;
+            int k = n;
+            while (k > 0 && n - k < DTAIL_N && sum + ((rbytes[k - 1] + 15) & ~15u) <= lim) {
+                sum += (rbytes[k - 1] + 15) & ~15u;
+                k--;
+            }
+            s_dtail_done = pos;
+            if (k == n) {   /* (its last reference alone is too big) */
+                s_dtail_state = 3;
+                g_dtail_plain++;
+                return;
+            }
+            s_dtail_split = rpos[k];
+            s_dtail_state = 1;
+            return;
+        }
+        if (h->kind == Q_VIF1REF) {
+            if (n >= DTAIL_N * 8)
+                return;
+            rpos[n] = pos;
+            rbytes[n] = ((const DmaRef *)(h + 1))->bytes;
+            n++;
+        }
+        pos += 16 + ((h->bytes + 15) & ~15u);
+    }
+}
+static void dtail_copy_and_end(uint32_t t) {   /* (at the tail's first reference) */
+    uint32_t off = 0;
+    s_dtail_n = s_dtail_i = 0;
+    for (uint32_t pos = t; pos != s_dtail_done;) {
+        const QHead *h = (const QHead *)(s_dq.buf + RPOS(&s_dq, pos));
+        if (h->kind == Q_WRAP) {
+            pos += s_dq.size - RPOS(&s_dq, pos);
+            continue;
+        }
+        if (h->kind == Q_VIF1REF && s_dtail_n < DTAIL_N) {
+            const DmaRef *r = (const DmaRef *)(h + 1);
+            memcpy(s_dtail_buf + off, g_ram + r->off, r->bytes);
+            s_dtail_rpos[s_dtail_n] = pos;
+            s_dtail_roff[s_dtail_n] = off;
+            s_dtail_n++;
+            off += (r->bytes + 15) & ~15u;
+        }
+        pos += 16 + ((h->bytes + 15) & ~15u);
+    }
+    int last = __atomic_sub_fetch(&s_dma_outstanding[1], 1, __ATOMIC_SEQ_CST) == 0;
+    tr_ev('D', 1, (uint32_t)last | 2u);
+    dma_end_signal(1, last);
+    s_dtail_state = 2;
+    g_dtail_early++;
+}
+/* the entry at ring position t: worked here (1) or by ref_process (0) */
+static int dtail_entry(const QHead *h, uint32_t t) {
+    if (s_dtail_state == 0) {
+        if (h->kind != Q_VIF1REF || !dtail_on())
+            return 0;
+        dtail_plan(t);
+    }
+    if (s_dtail_state == 1 && h->kind == Q_VIF1REF && (int32_t)(t - s_dtail_split) >= 0)
+        dtail_copy_and_end(t);
+    if (s_dtail_state == 2) {
+        if (h->kind == Q_VIF1REF && s_dtail_i < s_dtail_n && s_dtail_rpos[s_dtail_i] == t) {
+            const DmaRef *r = (const DmaRef *)(h + 1);
+            tr_ev('r', (uint8_t)Q_VIF1REF, r->bytes);
+            GsRef_Vif1((const uint32_t *)(s_dtail_buf + s_dtail_roff[s_dtail_i]), r->bytes / 4);
+            s_dtail_i++;
+            return 1;
+        }
+        if (h->kind == Q_DMADONE && t == s_dtail_done) {   /* (signalled already) */
+            s_dtail_state = 0;
+            return 1;
+        }
+    }
+    if (s_dtail_state == 3 && h->kind == Q_DMADONE && t == s_dtail_done)
+        s_dtail_state = 0;   /* (and ref_process signals it) */
+    return 0;
+}
+
 static void draw_thread(void *arg) {
     (void)arg;
     for (;;) {
@@ -430,7 +550,8 @@ static void draw_thread(void *arg) {
         static unsigned n;
         int timed = (n++ & 15) == 0;   /* (one entry in 16 timed: thousands a frame, and the clock is a system call) */
         uint64_t t0 = timed ? rt_now_us() : 0;
-        ref_process(h->kind, (const uint8_t *)(h + 1), h->bytes);
+        if (!dtail_entry(h, s_dq.tail))
+            ref_process(h->kind, (const uint8_t *)(h + 1), h->bytes);
         if (timed)
             g_perf_draw_us += (rt_now_us() - t0) * 16;
         /* nothing more to do after this: the GS thread gets the packets gathered so far (before this entry is
@@ -830,6 +951,106 @@ int gs_dma_end(int ch) {
     return 1;
 }
 
+/* ---- the L2 prefetcher (IW_L2PF=1): a thread on the game's core, below the game's threads (it runs while they
+   sleep: most of a fight's picture, 45 of 66 ms), walks the draw queue ahead of the draw thread and reads the VIF1
+   data its references point at into the second-level cache, which the cores share. A fight's VIF data, ~3 MB a
+   picture that the game's thread wrote up to tens of milliseconds before, came from main memory at the draw thread's
+   pace: its VIF read-ahead and unpacks were a third of its time (r73a's timeline: the draw thread at work 47-52 ms a
+   picture, the game's 22, one after the other). At most IW_L2PF_KB (256) ahead of the draw thread. IW_AB=l2pf: off
+   every other perf period. ---- */
+extern volatile uint32_t g_ab_mask;
+static int s_l2pf = -1;
+volatile uint64_t g_l2pf_bytes;           /* (the perf report) data read ahead */
+volatile uint32_t g_l2pf_behind;          /* times the draw thread got there first */
+static volatile uint32_t s_l2pf_sink;
+static void l2pf_touch(const uint8_t *p, uint32_t n) {
+    const uint8_t *e = p + n;
+    p = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)31);
+    uint32_t s = 0;
+    for (; p + 256 <= e; p += 256) {   /* (eight lines' loads in flight at once) */
+        s += p[0] + p[32] + p[64] + p[96];
+        s += p[128] + p[160] + p[192] + p[224];
+    }
+    for (; p < e; p += 32)
+        s += p[0];
+    s_l2pf_sink += s;
+}
+#define L2PF_N 2048
+static void l2pf_thread(void *arg) {
+    (void)arg;
+    static uint32_t epos[L2PF_N], ebytes[L2PF_N];
+    uint32_t eh = 0, et = 0, out = 0, pos = 0;
+    const char *e = getenv("IW_L2PF_KB");
+    uint32_t limit = (e ? (uint32_t)atoi(e) : 256) << 10;
+    int idle = 0;
+    for (;;) {
+        if (s_cq_on || (g_ab_mask & 32)) {
+            plat_sleep_us(2000);
+            pos = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE);
+            eh = et = out = 0;
+            continue;
+        }
+        uint32_t tail = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE);
+        while (et != eh && (int32_t)(tail - epos[et % L2PF_N]) >= 0) {
+            out -= ebytes[et % L2PF_N];
+            et++;
+        }
+        if ((int32_t)(pos - tail) < 0) {   /* (the draw thread got there first) */
+            pos = tail;
+            eh = et = out = 0;
+            g_l2pf_behind++;
+        }
+        uint32_t head = __atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE);
+        if (pos == head || out >= limit || eh - et >= L2PF_N) {
+            if (++idle < 2000) {
+                __asm__ volatile("" ::: "memory");
+#if defined(__arm__)
+                __asm__ volatile("yield");
+#endif
+            } else {
+                plat_sleep_us(100);
+                idle = 0;
+            }
+            continue;
+        }
+        idle = 0;
+        const QHead *h = (const QHead *)(s_dq.buf + RPOS(&s_dq, pos));
+        uint32_t kind = h->kind, bytes = h->bytes;
+        if (kind == Q_WRAP) {
+            pos += s_dq.size - RPOS(&s_dq, pos);
+            continue;
+        }
+        if (bytes > s_dq.size) {   /* (overwritten under us: start again where the draw thread is) */
+            pos = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE);
+            eh = et = out = 0;
+            continue;
+        }
+        uint32_t next = pos + 16 + ((bytes + 15) & ~15u);
+        if (kind == Q_VIF1REF) {
+            DmaRef r;
+            memcpy(&r, h + 1, sizeof r);
+            if (r.bytes <= (1u << 20) && r.off < IW_RAM_SIZE && r.off + r.bytes <= IW_RAM_SIZE) {
+                l2pf_touch(g_ram + r.off, r.bytes);
+                g_l2pf_bytes += r.bytes;
+                epos[eh % L2PF_N] = next;
+                ebytes[eh % L2PF_N] = r.bytes;
+                out += r.bytes;
+                eh++;
+            }
+        }
+        pos = next;
+    }
+}
+static void l2pf_start(void) {
+    const char *e = getenv("IW_L2PF");
+    s_l2pf = e ? atoi(e) != 0 : 0;
+    if (s_l2pf) {
+        plat_thread_create("l2pf", l2pf_thread, NULL, 64, 0);
+        rt_log("DMA: the VIF1 data read into the L2 ahead of the draw thread (IW_L2PF, %s KB ahead)",
+               getenv("IW_L2PF_KB") ? getenv("IW_L2PF_KB") : "256");
+    }
+}
+
 /* ---- the GS thread: the GIF packets the draw thread's VIF and VU1 programs send the GS, turned into the GPU's
    list ---- */
 void Gs_Gif(const uint8_t *p, uint32_t qwc);
@@ -923,7 +1144,8 @@ static void gq_size_frame(void) {   /* (the draw thread, at a frame's end, nothi
         s_gq_full = s_gq.size;
         const char *e = getenv("IW_GQ_KB"), *ab = getenv("IW_GQ_AB");
 #ifdef PLATFORM_VITA
-        uint32_t kb = e ? (uint32_t)atoi(e) : 512;   /* (with the draw queue's 512 KB: both in the 2 MB L2) */
+        uint32_t kb = e ? (uint32_t)atoi(e) : 128;   /* (r73b: 128 KB drew a fight's pictures 15% faster than 512 KB: the
+                                                        draw thread's stores into the queue hit the L2) */
         s_gq_ab = ab ? atoi(ab) : 0;   /* (test 51: 1 MB and 8 MB the same; the small one kept) */
 #else
         uint32_t kb = e ? (uint32_t)atoi(e) : 0;
@@ -931,11 +1153,20 @@ static void gq_size_frame(void) {   /* (the draw thread, at a frame's end, nothi
 #endif
         while (kb & (kb - 1)) kb &= kb - 1;   /* (a power of two) */
         s_gq_small = kb >= 64 && (kb << 10) < s_gq_full ? kb << 10 : 0;   /* (64 KB or more: IW_GQ_KB) */
+        {   /* IW_GQ_KB2: the other size by turns with IW_GQ_AB=1 (8 MB, the whole queue, by default) */
+            const char *e2 = getenv("IW_GQ_KB2");
+            uint32_t k2 = e2 ? (uint32_t)atoi(e2) : 0;
+            while (k2 & (k2 - 1)) k2 &= k2 - 1;
+            if (k2 >= 64 && (k2 << 10) < s_gq_full)
+                s_gq_full = k2 << 10;
+        }
         if (!s_gq_small)
             s_gq_ab = 0;
         g_gq_small_turn = s_gq_small != 0;
-        rt_log("GS queue: %u KB%s", (s_gq_small ? s_gq_small : s_gq_full) >> 10,
-               s_gq_ab ? ", and 8 MB by turns (IW_GQ_AB=1)" : "");
+        if (s_gq_ab)
+            rt_log("GS queue: %u KB, and %u KB by turns (IW_GQ_AB=1, IW_GQ_KB2)", s_gq_small >> 10, s_gq_full >> 10);
+        else
+            rt_log("GS queue: %u KB", (s_gq_small ? s_gq_small : s_gq_full) >> 10);
     }
     uint32_t want = g_gq_small_turn && s_gq_small ? s_gq_small : s_gq_full;
     if (want != s_gq.size) {
@@ -1474,6 +1705,7 @@ void gs_init(void) {
             ring_init(&s_dq, 16u << 20);
             s_dq.game_writes = 1;
             plat_thread_create("draw", draw_thread, NULL, 512, 0);
+            l2pf_start();
             const char *sp = getenv("IW_GS_SPLIT");
             g_gs_split = !(sp && atoi(sp) == 0);
             if (g_gs_split) {
