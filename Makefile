@@ -1,5 +1,5 @@
 # Infinite World, recompiled. make host / make vita
-GEN := gen
+GEN := gen-usa
 RT := runtime
 GEN_SRC := $(wildcard $(GEN)/code_*.c) $(GEN)/table.c
 RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)/mmi.c $(RT)/vu0.c \
@@ -7,7 +7,7 @@ RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)
 
 HOST_DIR := build/host
 HOST_CC := gcc
-HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -w
+HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w
 HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_host.c $(RT)/selftest.c \
              $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c)
 

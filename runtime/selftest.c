@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "target.h"
 
 #define SCRATCH 0x01800000u
 
@@ -14,7 +15,7 @@ static int s_fail, s_pass;
 
 static void setup(void) {
     memset(&s_c, 0, sizeof s_c);
-    s_c.r[28].w[0] = 0x004a3df0;
+    s_c.r[28].w[0] = IW_GP;
     s_c.r[29].w[0] = 0x01F00000 - 0x100;
     s_c.vf[0].f[3] = 1.0f;
 }

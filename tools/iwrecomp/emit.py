@@ -26,14 +26,31 @@ ELF_OFF = 0x80
 LO, HI = 32, 33          # register numbers used for LO / HI in the dirty analysis
 FBASE = 64               # FPR n is "register" 64 + n in the dirty analysis
 FACC, FCOND = 96, 97
+CS = frozenset(list(range(16, 24)) + [30, 31])   # callee-saved: s0-s7, fp, ra
 
 
 class Program:
     def __init__(self, elf_path):
         self.data = open(elf_path, 'rb').read()
         # one PT_LOAD at 0x100000 (file offset 0x80); the rest is bss
-        self.filesz = 0x39c600
+        phoff, = struct.unpack_from('<I', self.data, 28)
+        self.filesz = struct.unpack_from('<I', self.data, phoff + 16)[0]
         self.end = TEXT_BASE + self.filesz
+        # gp: lui a0 / addiu a0 / or gp, a0, zero before the SetupThread syscall in the start-up code
+        self.gp = 0
+        for a in range(0x100008, 0x100400, 4):
+            if self.word(a) == 0x0080e025:
+                hi = lo = None
+                for b in range(a - 4, a - 48, -4):
+                    w = self.word(b)
+                    if w >> 16 == 0x3c04 and hi is None:
+                        hi = (w & 0xFFFF) << 16
+                    if w >> 16 == 0x2484 and lo is None:
+                        lo = w & 0xFFFF
+                        lo = lo - 0x10000 if lo & 0x8000 else lo
+                if hi is not None and lo is not None:
+                    self.gp = (hi + lo) & 0xFFFFFFFF
+                break
 
     def word(self, a):
         o = a - TEXT_BASE + ELF_OFF
@@ -864,7 +881,8 @@ class Emitter:
         e('}')
 
     # -- one function ------------------------------------------------------------------------------------------
-    def function(self, fn, out):
+    def cfg(self, fn, record=False):
+        """instructions, nodes (non delay slot instructions) and successors of a function"""
         prog = self.prog
         start, end = fn.start, fn.end
         insns = {}
@@ -889,7 +907,6 @@ class Emitter:
         jtab = {}            # jr pc -> list of targets
         unknown_jr = set()   # jr whose table was not found: the targets are guesses
         succ = {}
-        exits = set()
         for a in nodes:
             i = insns[a]
             s = []
@@ -899,7 +916,8 @@ class Emitter:
                 if start <= t < end:
                     s.append(t)
                     labels.add(t)
-                s.append(nxt)
+                if not (i.op in ('beq', 'beql') and i.rs == i.rt and not i.link):
+                    s.append(nxt)     # (b, written as beq zero, zero, never falls through)
             elif i.kind == 'jump':
                 t = i.target
                 if start <= t < end:
@@ -915,7 +933,8 @@ class Emitter:
                                 s.append(t)
                                 labels.add(t)
                     else:
-                        self.unresolved_jr.append((fn.name, a))
+                        if record:
+                            self.unresolved_jr.append((fn.name, a))
                         # unknown targets: allow every block start after an unconditional transfer (where the
                         # cases of a switch begin) and every label; the edges count for the dirty analysis
                         cand = set()
@@ -938,9 +957,112 @@ class Emitter:
             else:
                 s.append(nxt)
             succ[a] = [x for x in s if x < end or x == end]
-        # labels for targets that are delay slots: handled by emitting the delay slot again after the branch
+        return insns, nodes, succ, labels, jtab, unknown_jr, ds_of
+
+    # -- callee-saved registers ------------------------------------------------------------------------------
+    # s0-s7, fp and ra are not stored before calls nor read back after them: a function that follows the ABI
+    # only saves and restores them, so the caller's C locals stay right whatever c holds. The exceptions are
+    # found here: sin[f] = callee-saved registers f (or a function it calls or jumps to) reads as a value
+    # before writing them, other than to save them on the stack; sout[f] = those it writes without saving.
+    def analyze_cs(self):
+        local = {}
+        for a0, fn in self.funcs.items():
+            insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn)
+            start, end = fn.start, fn.end
+            saved, writes = set(), set()
+            for a, i in insns.items():
+                if i.kind == 'store' and i.rs == 29 and i.rt in CS:
+                    saved.add(i.rt)
+                writes |= regs_of(i)[1] & CS
+            writes.discard(31)
+            # must-defined, forward
+            din = {a: None for a in nodes}
+            if nodes:
+                din[nodes[0]] = frozenset()
+            work = collections.deque(nodes[:1])
+            while work:
+                a = work.popleft()
+                i = insns[a]
+                d = set(din[a]) | regs_of(i)[1]
+                if has_delay_slot(i) and (a + 4) in insns:
+                    d |= regs_of(insns[a + 4])[1]
+                d = frozenset(d & CS)
+                for t in succ.get(a, []):
+                    if t not in din:
+                        continue
+                    old = din[t]
+                    new = d if old is None else (old & d)
+                    if new != old:
+                        din[t] = new
+                        work.append(t)
+
+            def reads(i):
+                r = regs_of(i)[0] & CS
+                if i.kind == 'store' and i.rs == 29:
+                    r.discard(i.rt)
+                if i.kind == 'jr' and i.rs == 31:
+                    r.discard(31)
+                return r
+            lin = set()
+            calls = []
+            for a in nodes:
+                i = insns[a]
+                d = din[a] if din[a] is not None else frozenset()
+                lin |= reads(i) - d
+                ds = insns.get(a + 4) if has_delay_slot(i) else None
+                dd = d | (regs_of(i)[1] & CS)
+                if ds is not None and not has_delay_slot(ds):
+                    lin |= reads(ds) - dd
+                    dd = dd | (regs_of(ds)[1] & CS)
+                t = None
+                if i.kind == 'call' or (i.kind == 'branch' and i.link):
+                    t = i.branch_target if i.kind == 'branch' else i.target
+                elif i.kind == 'jump' and not (start <= i.target < end):
+                    t = i.target
+                elif i.kind == 'branch' and not (start <= i.branch_target < end):
+                    t = i.branch_target
+                if t is not None:
+                    calls.append((t, frozenset(dd)))
+            if nodes:
+                li = insns[nodes[-1]]
+                if li.kind not in ('jump', 'jr') and li.op != 'eret':
+                    nxt = nodes[-1] + (8 if has_delay_slot(li) else 4)
+                    calls.append((nxt, frozenset()))
+            for a in jtab:
+                if a in unknown_jr or any(not (start <= t < end) for t in jtab[a]):
+                    lin |= CS - {31}     # a jump anywhere: the code there may use any saved register
+            local[a0] = (lin, calls, saved, writes)
+        sin = {a: set(v[0]) for a, v in local.items()}
+        sout = {a: set(v[3]) - v[2] for a, v in local.items()}
+        changed = True
+        rounds = 0
+        while changed:
+            changed = False
+            rounds += 1
+            for a, (lin, calls, saved, writes) in local.items():
+                ni, no = sin[a], sout[a]
+                for t, d in calls:
+                    if t in self.hle or t not in sin:
+                        continue
+                    add = sin[t] - d
+                    if not add <= ni:
+                        ni |= add
+                        changed = True
+                    addo = sout[t] - saved
+                    if not addo <= no:
+                        no |= addo
+                        changed = True
+        self.sin = {a: frozenset(v) for a, v in sin.items()}
+        self.sout = {a: frozenset(v) for a, v in sout.items()}
+        self.stats['cs: functions reading saved registers'] = sum(1 for v in sin.values() if v)
+        self.stats['cs: functions changing saved registers'] = sum(1 for v in sout.values() if v)
+        self.stats['cs: rounds'] = rounds
+
+    def function(self, fn, out):
+        start, end = fn.start, fn.end
+        insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn, record=True)
+        sout_f = self.sout.get(start, frozenset())
         node_set = set(nodes)
-        bad_labels = [t for t in labels if t not in node_set and t in insns]
         # registers
         used = set()
         for a, i in insns.items():
@@ -967,7 +1089,11 @@ class Emitter:
             i = insns[a]
             d = set(dirty_in[a])
             if i.kind in ('call', 'jalr', 'syscall'):
-                d = set()     # stored before the call, reloaded after
+                # stored before the call and read back after, except the callee-saved ones (see analyze_cs)
+                d = d | written(i)
+                if has_delay_slot(i) and (a + 4) in insns:
+                    d |= written(insns[a + 4])
+                d &= CS
             else:
                 d |= written(i)
                 if has_delay_slot(i) and (a + 4) in insns:
@@ -1006,8 +1132,9 @@ class Emitter:
                     parts.append('c->fcond = fcond;')
             return ' '.join(parts)
 
-        def reload():
-            parts = ['r%d = c->r[%d].w[0]; h%d = c->r[%d].w[1];' % (x, x, x, x) for x in gprs]
+        def reload(extra=frozenset()):
+            parts = ['r%d = c->r[%d].w[0]; h%d = c->r[%d].w[1];' % (x, x, x, x) for x in gprs
+                     if x not in CS or x in extra]
             parts += ['f%d = c->f[%d];' % (x, x) for x in fprs]
             if uses_lohi:
                 parts.append('lo = c->lo.w[0]; loh = c->lo.w[1]; hi = c->hi.w[0]; hih = c->hi.w[1];')
@@ -1016,6 +1143,23 @@ class Emitter:
             if uses_fcond:
                 parts.append('fcond = c->fcond;')
             return ' '.join(parts)
+
+        gset = set(gprs)
+
+        def nocs(regs):
+            """what to store when leaving the function or handing c to code that does not read s0-s7 / fp / ra:
+            the caller-saved registers, and the callee-saved ones this function may change for its caller"""
+            return {x for x in regs if x not in CS or x in sout_f}
+
+        def call_store(t, regs):
+            """what to store before calling guest function t"""
+            st = {x for x in regs if x not in CS}
+            if t not in self.hle and t in self.entries:
+                st |= set(self.sin.get(t, ())) & gset
+            return st
+
+        def call_reload(t):
+            return reload(self.sout.get(t, frozenset()) if t not in self.hle else frozenset())
 
         def call_target(t):
             """C expression calling guest address t"""
@@ -1044,11 +1188,11 @@ class Emitter:
             self.insn(i, sink, fn)
 
         def tail_jump(t, dirty, sink):
-            st = store(dirty)
+            st = store(nocs(dirty) | call_store(t, dirty))
             sink.append('  { %s %s return; }' % (st, call_target(t)))
 
         def irq_check(dirty, sink):
-            sink.append('  if (IW_UNLIKELY(iw_pending)) { %s iw_irq(c, m); %s }' % (store(dirty), reload()))
+            sink.append('  if (IW_UNLIKELY(iw_pending)) { %s iw_irq(c, m); %s }' % (store({x for x in dirty if x not in CS}), reload()))
 
         for a in nodes:
             i = insns[a]
@@ -1077,12 +1221,12 @@ class Emitter:
                         e('  if (b_) {')
                         for l in ds_lines:
                             e('    ' + l)
-                        e('    %s %s %s' % (store(d_taken), call_target(t), reload()))
+                        e('    %s %s %s' % (store(call_store(t, d_taken)), call_target(t), call_reload(t)))
                         e('  } }')
                     else:
                         for l in ds_lines:
                             e('    ' + l)
-                        e('  if (b_) { %s %s %s } }' % (store(d_taken), call_target(t), reload()))
+                        e('  if (b_) { %s %s %s } }' % (store(call_store(t, d_taken)), call_target(t), call_reload(t)))
                     continue
                 if i.likely:
                     e('  if (%s) {' % cond)
@@ -1135,7 +1279,8 @@ class Emitter:
                 e('  r31 = 0x%xu; h31 = 0;' % (a + 8))
                 for l in ds_lines:
                     e('  ' + l)
-                e('  %s c->pc = 0x%xu; %s %s' % (store(set(d_in) | dsw | {31}), a, call_target(i.target), reload()))
+                e('  %s IW_SETPC(c, 0x%xu); %s %s' % (store(call_store(i.target, set(d_in) | dsw | {31})), a,
+                                                    call_target(i.target), call_reload(i.target)))
                 continue
             if k == 'jalr':
                 e('  { uint32_t t_ = %s;' % R(i.rs))
@@ -1143,14 +1288,14 @@ class Emitter:
                     e('  r%d = 0x%xu; h%d = 0;' % (i.rd, a + 8, i.rd))
                 for l in ds_lines:
                     e('  ' + l)
-                e('  %s iw_call(c, m, t_, 0x%xu); %s }' % (store(set(d_in) | dsw | ({i.rd} - {0})), a, reload()))
+                e('  %s iw_call(c, m, t_, 0x%xu); %s }' % (store({x for x in set(d_in) | dsw | ({i.rd} - {0}) if x not in CS}), a, reload()))
                 continue
             if k == 'jr':
                 d = set(d_in) | dsw
                 if i.rs == 31:
                     for l in ds_lines:
                         e('  ' + l)
-                    e('  %s return;' % store(d))
+                    e('  %s return;' % store(nocs(d)))
                     continue
                 e('  { uint32_t t_ = %s;' % R(i.rs))
                 for l in ds_lines:
@@ -1163,10 +1308,10 @@ class Emitter:
                         if start <= t < end:
                             e('    case 0x%xu: goto L_%x;' % (t, t))
                     e('  }')
-                e('  %s iw_call(c, m, t_, 0x%xu); return; }' % (store(d), a))
+                e('  %s iw_call(c, m, t_, 0x%xu); return; }' % (store(set(d) | (CS & gset) - {31}), a))
                 continue
             if k == 'syscall':
-                e('  %s c->pc = 0x%xu; iw_syscall(c, m, 0x%xu); %s' % (store(set(d_in)), a, a, reload()))
+                e('  %s IW_SETPC(c, 0x%xu); iw_syscall(c, m, 0x%xu); %s' % (store({x for x in d_in if x not in CS}), a, a, reload()))
                 continue
             if k == 'cop0' and i.op == 'eret':
                 e('  iw_cop0(c, m, 0x%08xu, 0x%08xu); %s return;  /* eret: back to (Error)EPC, here the caller */' % (a, i.word, store(set(d_in))))
@@ -1186,7 +1331,7 @@ class Emitter:
                 falls = True
             if falls:
                 e('  /* falls through to %08x */' % nxt)
-                e('  { %s %s return; }' % (store(alld), call_target(nxt)))
+                e('  { %s %s return; }' % (store(nocs(alld) | call_store(nxt, alld)), call_target(nxt)))
         if not nodes:
             e('  return;')
         e('}')
@@ -1243,7 +1388,7 @@ class Emitter:
         """Switch tables: evaluate the block before the jr with constants (lui / addiu / ori, $gp) and
         'constant + unknown index' values, to find the table address in   lw rX, k(base); jr rX.
         The number of entries comes from a preceding sltiu bound when there is one."""
-        GP = 0x4a3df0
+        GP = self.prog.gp
         jr = insns[jr_pc]
         first = jr_pc
         while first - 4 >= start and first - 4 >= jr_pc - 96:
@@ -1350,6 +1495,9 @@ def main():
     elf, fcsv, outdir = sys.argv[1:4]
     nfiles = 64
     hle_path = None
+    entries_path = None
+    text_end = 0x382700
+    boot = 'SLES_553.47'
     args = sys.argv[4:]
     while args:
         if args[0] == '--hle':
@@ -1357,6 +1505,15 @@ def main():
             args = args[2:]
         elif args[0] == '--files':
             nfiles = int(args[1])
+            args = args[2:]
+        elif args[0] == '--entries':
+            entries_path = args[1]
+            args = args[2:]
+        elif args[0] == '--text-end':
+            text_end = int(args[1], 16)
+            args = args[2:]
+        elif args[0] == '--boot':
+            boot = args[1]
             args = args[2:]
         else:
             raise SystemExit('unknown argument ' + args[0])
@@ -1381,6 +1538,31 @@ def main():
     entries = set(starts)
     added = []
 
+    # switch tables whose cases lie past the function's end (Ghidra split the function there): the function
+    # is extended over them (the pieces it swallows stay functions of their own as well)
+    tmp = Emitter(prog, funcs, hle, entries)
+    grown = 0
+    for s_ in starts:
+        f = funcs[s_]
+        for _ in range(8):
+            insns = {pc: decode(prog.word(pc), pc) for pc in range(f.start, f.end + 4, 4)}
+            far = 0
+            for pc, i in insns.items():
+                if pc < f.end and i.kind == 'jr' and i.rs != 31:
+                    ts = tmp.find_jump_table(insns, pc, f.start, f.end)
+                    for t in ts or ():
+                        if f.end <= t < f.end + 0x2000 and not t & 3:
+                            far = max(far, t)
+            if not far:
+                break
+            g = containing(far)
+            new_end = g.end if g is not None else far + 4
+            if new_end <= f.end:
+                break
+            f.end = new_end
+            grown += 1
+    print('functions extended over their switch cases: %d' % grown)
+
     def outside_targets(f):
         res = set()
         for pc in range(f.start, f.end, 4):
@@ -1401,7 +1583,7 @@ def main():
             res.add(f.end + 4 if has_delay_slot(last) else f.end)
         return res
 
-    extra = os.path.join(os.path.dirname(os.path.abspath(fcsv)), 'config', 'entries.txt')
+    extra = entries_path or os.path.join(os.path.dirname(os.path.abspath(fcsv)), 'config', 'entries.txt')
     if os.path.exists(extra):
         for line in open(extra):
             line = line.split('#')[0].strip()
@@ -1431,14 +1613,20 @@ def main():
             work.append(ef)
     pending = added
     em = Emitter(prog, funcs, hle, entries)
+    em.analyze_cs()
     os.makedirs(outdir, exist_ok=True)
     allf = sorted(funcs)
     # files by fixed address ranges, so that a change only rewrites the files it touches
-    span = (0x382700 - TEXT_BASE + nfiles - 1) // nfiles
+    span = (text_end - TEXT_BASE + nfiles - 1) // nfiles
     groups = [[] for _ in range(nfiles)]
     for s_ in allf:
         groups[min((s_ - TEXT_BASE) // span, nfiles - 1)].append(s_)
     groups = [g for g in groups if g]
+    write_if_changed(os.path.join(outdir, 'target.h'),
+                     '/* generated by tools/iwrecomp/emit.py: the executable this code was made from */\n'
+                     '#define IW_BOOT_ELF "%s"\n#define IW_TEXT_HI 0x%08xu\n#define IW_GP 0x%08xu\n'
+                     '#define IW_CHECK_ADDR 0x001001acu\n#define IW_CHECK_WORD 0x%08xu\n'
+                     % (boot, (text_end + 0xFF) & ~0xFF, prog.gp, prog.word(0x1001ac)))
     hdr = os.path.join(outdir, 'iwfuncs.h')
     import io
     with io.StringIO() as h:

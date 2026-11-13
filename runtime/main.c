@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "target.h"   /* generated: which executable the code was recompiled from */
 
 uint8_t *g_ram;
 uint8_t g_spr[0x4000] __attribute__((aligned(64)));
@@ -124,7 +125,7 @@ extern const GuestFn iw_fn_ptr[];
 extern const char *const iw_fn_name[];
 
 #define TEXT_LO 0x00100000u
-#define TEXT_HI 0x00382800u
+#define TEXT_HI IW_TEXT_HI
 static GuestFn *s_direct;   /* (addr - TEXT_LO) / 4 -> function */
 
 static int fn_index(uint32_t a) {
@@ -246,7 +247,7 @@ static uint8_t *read_file(const char *path, size_t *size) {
     return b;
 }
 
-#define BOOT_ELF "SLES_553.47"
+#define BOOT_ELF IW_BOOT_ELF
 
 int iw_main(int argc, char **argv) {
     (void)argc;
@@ -297,8 +298,8 @@ int iw_main(int argc, char **argv) {
         rt_fatal("the executable is not an ELF file");
     free(elf);
     /* the recompiled code is for this exact executable: check a few words of it */
-    static const uint32_t check[][2] = {{0x00100008, 0x70000c28}, {0x001001c8, 0x0000000c}, {0x001498d8, 0}};
-    for (int i = 0; i < 2; i++)
+    static const uint32_t check[][2] = {{0x00100008, 0x70000c28}, {0x001001c8, 0x0000000c}, {IW_CHECK_ADDR, IW_CHECK_WORD}};
+    for (int i = 0; i < 3; i++)
         if (g_r32(check[i][0]) != check[i][1])
             rt_fatal("this is not the executable the code was recompiled from (word at %08x)", check[i][0]);
 

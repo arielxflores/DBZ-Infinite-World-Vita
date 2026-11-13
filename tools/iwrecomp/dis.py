@@ -1,6 +1,7 @@
 import struct, sys
 from r5900 import decode, REG
-data=open('/root/iwport/SLES_553.47','rb').read()
+import os
+data=open(os.environ.get('IW_ELF','/root/iwport/SLUS_218.42'),'rb').read()
 def word(a): return struct.unpack_from('<I',data,a-0x100000+0x80)[0]
 def fmt(i):
     o=i.op; R=REG

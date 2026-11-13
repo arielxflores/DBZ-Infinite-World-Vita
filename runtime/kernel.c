@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "target.h"
 
 volatile uint32_t iw_pending;
 uint32_t g_frame_count;
@@ -708,7 +709,7 @@ void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
             g_w32(args, 1);                 /* argc */
             g_w32(args + 4, args + 16);     /* argv[0] */
             g_w32(args + 8, 0);
-            memcpy(gptr(args + 16), "cdrom0:\\SLES_553.47;1", 22);
+            snprintf((char *)gptr(args + 16), 32, "cdrom0:\\%s;1", IW_BOOT_ELF);
         }
         break;
     }

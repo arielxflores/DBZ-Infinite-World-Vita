@@ -74,6 +74,13 @@ void io_w32(uint32_t a, uint32_t v);
 void io_w64(uint32_t a, uint64_t v);
 void io_w128(uint32_t a, const Q *v);
 
+/* the guest pc of the last call / syscall, for messages (host builds) */
+#ifdef IW_TRACK_PC
+#define IW_SETPC(c, a) ((c)->pc = (a))
+#else
+#define IW_SETPC(c, a) ((void)0)
+#endif
+
 #define RAMOK(a) IW_LIKELY((a) < IW_RAM_SIZE)
 
 static inline uint32_t LB(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)(int8_t)m[a] : (uint32_t)(int32_t)(int8_t)io_r8(a); }
