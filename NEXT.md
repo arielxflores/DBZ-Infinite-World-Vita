@@ -101,6 +101,15 @@ Updated 2026-11-03, build 149.
   every other step (30 a second, the wheels turning evenly) rather than one step apart and then two; back to every
   step once they take under 15.5 ms for 60 drawn steps. Host: +20 ms a picture 60 steps, 29.7 drawn, even; +12 ms
   (17-20 ms a picture measured) the same; +6 ms (10 ms) 60 drawn of 60.
+- Build 156, the GS thread's uploads (stage select r152a: the GS thread 88% busy, 287 ms/s in uploads, 3060 a second;
+  character select 142 ms/s): each upload marks every block it covers with its id and owner (rect_blocks), the owner
+  change looked up in the uploads' table block by block (block_owner: pend_of of the old owner, 4096 entries), the
+  block's number through Gs_BlockPtr. Stage select uploads 600x450 8-bit pictures several times a picture (1100
+  blocks each; host IW_UPLOAD_COUNT=lo-hi with IW_WATCH_TASK=2d9270: the uploads by kind and way, here all tokens
+  known). Now the block numbers are worked out in the loop and a run of blocks taken from the same upload is counted
+  down at once (the same counts as block by block); the texture identity's walk (each texture a draw state reads)
+  works its block numbers out the same way. IW_RB_FAST=0: as before; IW_RB_CHECK=1 (PC): both ways compared, none
+  different through the menus, character select, stage select and a fight.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host

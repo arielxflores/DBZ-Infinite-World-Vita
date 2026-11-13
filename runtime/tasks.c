@@ -471,6 +471,14 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     g_cur_task = target;
     if (target == 0x2be530u)   /* (character select's "# MODEL #") */
         s_md_scene_step = g_task_steps;
+#ifndef PLATFORM_VITA
+    {   /* (tests) IW_WATCH_TASK=hex: the last step that task ran (gs_core.c's upload count by scene) */
+        static uint32_t watch = 1;
+        if (watch == 1) watch = getenv("IW_WATCH_TASK") ? (uint32_t)strtoul(getenv("IW_WATCH_TASK"), NULL, 16) : 0;
+        extern volatile uint32_t g_watch_task_step;
+        if (watch && target == watch) g_watch_task_step = g_task_steps;
+    }
+#endif
     /* The pause's picture: the step after Start (Battle_PauseLeave_ 0x209370 makes the task) the frame copy task
        (Gs_DrawFrameCopyQuadTimed_, priority 0, its countdown at +0x30 run out) draws the last picture, still in the
        draw buffer (070), into the buffer after it (0e0), which the pause menu then shows behind itself

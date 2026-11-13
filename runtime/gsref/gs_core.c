@@ -1317,6 +1317,16 @@ static void pend_need_rect(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t y
     pend_need_pages(first, last - first + 1);
 }
 
+/* (rect_blocks' runs) k blocks the upload old owned are another's now (as k block_owner calls' first half) */
+static inline void block_owner_drop(uint32_t old, uint32_t k) {
+    Pend *o = pend_of(old);
+    if (o && o->owned) {
+        o->owned = o->owned > k ? o->owned - k : 0;
+        if (!o->owned)
+            o->pending = 0;   /* covered completely by later uploads: never written */
+    }
+}
+static int s_rb_fast = 1, s_rb_check;
 /* a block changes hands: the upload that owned it owns one fewer */
 static inline void block_owner(uint32_t blk, uint32_t seq) {
     uint32_t old = sBlockWriter[blk];
@@ -1425,6 +1435,83 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
     if (w == 0 || h == 0) return 0;
     const uint8_t *base = (const uint8_t *)sVram;
     uint64_t f = 0, last = 0;
+    if (fold && s_rb_fast) {   /* (folding: Gs_TextureIdentity, each texture a draw state reads; the block numbers here) */
+        uint32_t bw1 = bw ? bw : 1;
+        for (uint32_t y = y0 & ~(bhpx - 1); y < y0 + h; y += bhpx) {
+            uint32_t rowbase;
+            if (psm == 0x13) rowbase = bp + ((y >> 1) & ~0x1Fu) * (bw1 >> 1);
+            else if (psm == 0x14) rowbase = bp + ((y >> 2) & ~0x1Fu) * (bw1 >> 1);
+            else rowbase = bp + (y & ~0x1Fu) * bw1;
+            for (uint32_t x = x0 & ~(bwpx - 1); x < x0 + w; x += bwpx) {
+                uint32_t bn;
+                if (psm == 0x13) bn = rowbase + ((x >> 2) & ~0x1Fu) + kBlock32[(y >> 4) & 3][(x >> 4) & 7];
+                else if (psm == 0x14) bn = rowbase + ((x >> 2) & ~0x1Fu) + kBlock16[(y >> 4) & 7][(x >> 5) & 3];
+                else bn = rowbase + ((x >> 1) & ~0x1Fu) + kBlock32[(y >> 3) & 3][(x >> 3) & 7];
+                uint64_t id = sBlockId[bn & 0x3FFF];
+                if (!id) { gGsIdFailX = x; gGsIdFailY = y; gGsIdFailBlk = bn & 0x3FFF; return 0; }
+                if (id != last) { f = (f ^ id) * 0x9E3779B97F4A7C15ull; last = id; }
+            }
+        }
+        *fold = f;
+#ifndef PLATFORM_VITA
+        if (s_rb_check) {   /* (PC: the old walk's answer) */
+            uint64_t f2 = 0;
+            s_rb_fast = 0;
+            int r2 = rect_blocks(bp, bw, psm, x0, y0, w, h, seq, mark, &f2);
+            s_rb_fast = 1;
+            if (r2 != 1 || f2 != f) {
+                extern void rt_log(const char *fmt, ...);
+                rt_log("rect_blocks fold check: %d %016llx against %016llx (bp %04x bw %u psm %02x %ux%u)", r2,
+                       (unsigned long long)f2, (unsigned long long)f, bp, bw, psm, w, h);
+            }
+        }
+#endif
+        return 1;
+    }
+    if (!fold && s_rb_fast) {
+        /* (marking, the GS thread's every upload: the block numbers worked out here, a run of blocks that change
+           hands from the same upload counted down at once; 600x450 8-bit pictures, 1100 blocks each, came several
+           times a picture in stage select, each block's owner looked up in the uploads' table. IW_RB_FAST=0: as
+           before; IW_RB_CHECK=1 (PC): the block numbers compared) */
+        Pend *n = pend_of(seq);
+        uint32_t nk = 0, run_old = 0, run_k = 0, bw1 = bw ? bw : 1;
+        for (uint32_t y = y0 & ~(bhpx - 1); y < y0 + h; y += bhpx) {
+            uint32_t rowbase;
+            if (psm == 0x13) rowbase = bp + ((y >> 1) & ~0x1Fu) * (bw1 >> 1);
+            else if (psm == 0x14) rowbase = bp + ((y >> 2) & ~0x1Fu) * (bw1 >> 1);
+            else rowbase = bp + (y & ~0x1Fu) * bw1;
+            for (uint32_t x = x0 & ~(bwpx - 1); x < x0 + w; x += bwpx) {
+                uint32_t bn;
+                if (psm == 0x13) bn = rowbase + ((x >> 2) & ~0x1Fu) + kBlock32[(y >> 4) & 3][(x >> 4) & 7];
+                else if (psm == 0x14) bn = rowbase + ((x >> 2) & ~0x1Fu) + kBlock16[(y >> 4) & 7][(x >> 5) & 3];
+                else bn = rowbase + ((x >> 1) & ~0x1Fu) + kBlock32[(y >> 3) & 3][(x >> 3) & 7];
+                uint32_t blk = bn & 0x3FFF;
+#ifndef PLATFORM_VITA
+                if (s_rb_check && blk != ((uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF)) {
+                    extern void rt_log(const char *fmt, ...);
+                    rt_log("rect_blocks check: block %04x against %04x (bp %04x bw %u psm %02x at %u,%u)", blk,
+                           (uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF, bp, bw, psm, x, y);
+                }
+#endif
+                uint64_t id = mark + (uint64_t)((blk - bp) & 0x3FFF) * 0x9E3779B97F4A7C15ull;
+                uint32_t old = sBlockWriter[blk];
+                if (old != seq) {
+                    if (old != run_old) {
+                        if (run_k) block_owner_drop(run_old, run_k);
+                        run_old = old;
+                        run_k = 0;
+                    }
+                    run_k++;
+                    nk++;
+                    sBlockWriter[blk] = seq;
+                }
+                sBlockId[blk] = id ? id : 1;
+            }
+        }
+        if (run_k) block_owner_drop(run_old, run_k);
+        if (n) n->owned += nk;
+        return 1;
+    }
     for (uint32_t y = y0 & ~(bhpx - 1); y < y0 + h; y += bhpx)
         for (uint32_t x = x0 & ~(bwpx - 1); x < x0 + w; x += bwpx) {
             uint32_t blk = (uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF;
@@ -1459,6 +1546,14 @@ static int rect_unknown(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uin
 /* an upload went into GS memory (or into the pool: pend): its blocks are now its (hash 0: not known). 1: tracked */
 static int upload_record(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t hash,
                          const Pend *pend) {
+    static int rb_init;
+    if (!rb_init) {
+        rb_init = 1;
+        s_rb_fast = !(getenv("IW_RB_FAST") && atoi(getenv("IW_RB_FAST")) == 0);
+#ifndef PLATFORM_VITA
+        s_rb_check = getenv("IW_RB_CHECK") != NULL;
+#endif
+    }
     uint32_t seq = ++sUpSeqN;
     Pend *slot = &sPend[seq % PEND_N];
     if (slot->pending && slot->owned)
@@ -1626,6 +1721,49 @@ void Gs_GifHint(uint64_t th, uint32_t len) {
     sTokHintLen = len;
 }
 
+#ifndef PLATFORM_VITA
+/* IW_UPLOAD_COUNT=lo-hi (PC): the uploads between those GS frames counted by kind and by the way they went (w: written
+   at once, d: deferred, s: the same as before), logged at hi */
+volatile uint32_t g_watch_task_step;
+static void upload_count(uint32_t dbp, uint32_t dbw, uint32_t dpsm, char how, uint32_t len) {
+    static int lo = -1, hi;
+    static struct { uint32_t key, w, h, n; uint64_t bytes; char how; } t[256];
+    static int nt, done;
+    if (lo < 0) {
+        lo = 0; hi = 0;
+        const char *e = getenv("IW_UPLOAD_COUNT");
+        if (e) sscanf(e, "%d-%d", &lo, &hi);
+    }
+    extern volatile uint32_t g_task_steps, g_watch_task_step;
+    static int wf0 = -1;   /* (IW_WATCH_TASK set: lo-hi count the frames from that task's first step instead) */
+    static int watch = -1;
+    if (watch < 0) watch = getenv("IW_WATCH_TASK") != NULL;
+    int ended = 0;
+    if (watch) {
+        if (!g_watch_task_step) return;
+        if (g_task_steps - g_watch_task_step > 1u) { if (wf0 < 0 || !nt) return; ended = 1; }
+        if (wf0 < 0) wf0 = (int)sFrame;
+    } else wf0 = 0;
+    if (!hi || done || (!ended && (int)sFrame - wf0 < lo)) return;
+    if (ended || (int)sFrame - wf0 >= hi) {
+        rt_log("upload count: GS frames %d-%d", wf0 + lo, (int)sFrame);
+        done = 1;
+        for (int i = 0; i < nt; i++)
+            rt_log("upload count: dbp %03x dbw %u psm %02x %ux%u %c: %u (%llu KB)%s", t[i].key >> 14, (t[i].key >> 8) & 63, t[i].key & 63,
+                   t[i].w, t[i].h, t[i].how, t[i].n, (unsigned long long)(t[i].bytes >> 10), GsGpu_TargetAt(t[i].key >> 14) ? " (a target there)" : "");
+        return;
+    }
+    uint32_t key = dbp << 14 | dbw << 8 | dpsm;
+    int i;
+    for (i = 0; i < nt; i++)
+        if (t[i].key == key && t[i].w == gs.tw && t[i].h == gs.th && t[i].how == how) break;
+    if (i == nt && nt < 256) { nt++; t[i].key = key; t[i].w = gs.tw; t[i].h = gs.th; t[i].how = how; }
+    if (i < 256) { t[i].n++; t[i].bytes += len; }
+}
+#define UPCOUNT(how) upload_count(dbp, dbw, dpsm, how, sStageLen)
+#else
+#define UPCOUNT(how) ((void)0)
+#endif
 static void transfer_finish(void) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
     uint64_t hint_h = sTokHintLen == sStageLen ? sTokHintH : 0;   /* (the draw thread's hash of these bytes) */
@@ -1648,6 +1786,7 @@ static void transfer_finish(void) {
         /* partial, or a picture into a render target / display buffer (the GPU's copy takes it): written as it comes
            (palette textures uploaded where a target also lives are only ever read as textures) */
         pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
+        UPCOUNT(sStageLen < sStageTotal ? 'p' : 't');
         transfer_write(sStage, sStageLen);
         gGsUploadsWritten++;
         upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, 0, NULL);
@@ -1723,6 +1862,7 @@ static void transfer_finish(void) {
            frame again at every vertical blank, 896 pieces of 16x16) */
         gs.tpos = gs.tw * gs.th;
         gGsUploadsSkipped++;
+        UPCOUNT('s');
         stage_release();
         return;
     }
@@ -1757,6 +1897,7 @@ static void transfer_finish(void) {
                 tok_put(hint_h, sStageLen, off, h);
             gs.tpos = gs.tw * gs.th;
             gGsUploadsDeferred++;
+            UPCOUNT(shared ? 'D' : 'd');
             /* the pages changed (as transfer_write's end) */
             uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (gs.ty * rowbytes) / 8192;
             uint32_t last = dbp / 32 + ((gs.ty + gs.th) * rowbytes + 8191) / 8192;
@@ -1769,6 +1910,7 @@ static void transfer_finish(void) {
         /* not tracked after all: written now (upload_record already made its pages unknown) */
     }
     pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
+    UPCOUNT('w');
     transfer_write(sStage, sStageLen);
     gGsUploadsWritten++;
     upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, NULL);
@@ -1788,6 +1930,9 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
     if (same_as_before(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h)) {
         gs.tpos = gs.tw * gs.th;
         gGsUploadsSkipped++;
+#ifndef PLATFORM_VITA
+        upload_count(dbp, dbw, dpsm, 'S', len);
+#endif
         return 1;
     }
     Pend pe;
@@ -1799,6 +1944,9 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
         shared_track(sUpSeqN);
         gGsUploadsShared++;
         gGsUploadsDeferred++;
+#ifndef PLATFORM_VITA
+        upload_count(dbp, dbw, dpsm, 'K', len);
+#endif
         uint32_t rowbytes = (dbw ? dbw : 1) * 64 * bits / 8, first = dbp / 32 + (gs.ty * rowbytes) / 8192;
         uint32_t last = dbp / 32 + ((gs.ty + gs.th) * rowbytes + 8191) / 8192;
         for (uint32_t i = first; i <= last; i++)
@@ -1807,6 +1955,9 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
         gGsUploadSeq++;
     } else {   /* (not tracked: written now, from the pool) */
         pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
+#ifndef PLATFORM_VITA
+        upload_count(dbp, dbw, dpsm, 'W', len);
+#endif
         transfer_write(sPool + (off % POOL_BYTES), len);
         gGsUploadsWritten++;
         upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h, NULL);
