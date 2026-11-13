@@ -81,7 +81,8 @@ Updated 2026-11-11, build 173.
 
 ## Build 173 (2026-11-11): the HUD out of undrawn steps, batches read where they lie, the queue send native
 
-All PC-checked only (the Vita still busy). Rounds r173a-g in tools/vita/queue (copies in iw-results/queue-ready;
+iw-vita-173c.vpk (md5 4e885323), iw-vita-173p.vpk (IW_PLAY, md5 eff112a0), APP_VER 01.73, the PGO profile retaken on
+173's sources (no stale-profile warnings). All PC-checked only (the Vita still busy). Rounds r173a-g in tools/vita/queue (copies in iw-results/queue-ready;
 r172* superseded): a IW_AB=vdsrc, b IW_AB=dsend, c IW_AB=hvco (each IW_GPU_PROF=120), d a plain fight (the
 baseline), e character / stage select, f / g psp2prof on the draw (0x2) / game (0x4) threads.
 
