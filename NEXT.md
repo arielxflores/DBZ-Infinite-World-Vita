@@ -1,77 +1,72 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-28, build 70 (builds 68-70 not yet run on the Vita).
+Updated 2026-10-28, build 85.
 
-## Measured on the Vita (builds 63-67)
+## How a fight's picture goes (r73a's timeline, IW_TRACE_AT; tools/prof/timeline.py)
 
-- Title screen: build 63 ran at 21 pictures/s, with choppy music. Build 65 runs at 40 drawn / 48 game pictures/s and
-  the music is whole (upload tokens: 72 MB/s of repeated pictures no longer copied). It is now GPU-bound: one
-  ~16-24 ms list, of which target 070 (the layers) is 10-23 ms, at 960x583. Baked sprite boxes cut the layers'
-  GPU time by ~20% (r66b). Half precision saves ~5% (r65c).
-- The New Game / Load Game menu ran at 17.5 pictures/s before the upload tokens (r69z, a pre-65 build: 3 MB of
-  uploads a picture); not measured since.
-- Fights (attract demo): ~15 game / ~13-14 drawn pictures/s in every build so far. The game's logic takes one step
-  per picture, so the fight itself runs slowly, not just choppily. The draw thread (VIF + VU1 + GS staging, core 1)
-  needs ~42 ms of work per drawn picture. In by-reference mode (IW_DMA_COPY=2, the default) the game waits for each
-  VIF1 transfer: s_libdma_sync_timeout spins on D1_CHCR STR before every Dma_StartSend (~2000-3000 transfers/s).
-- The draw thread in a fight (r66a, which ran build 65's binary: profile it with iw-vita-65.elf), share of its core:
-  the fast path's vertex loops (vh_*) 24.5%, memcpy 13% (VitaSDK's memcpy is sceClibMemcpy, in SceLibKernel; mostly
-  the unpacks' V4-32 copies into VU memory, ~34 MB/s), waiting for the game (ring_next) 11.6%, vif 10.9% (a third of
-  it in the read-ahead loops: IW_AB=vifpf tells), gs_stage_reserve 6.6%, GsVu1_Call 5.2%, rec_match + bytes_equal
-  4%, hash_blocks 1.9%, hv_tag_ok 1.8%, gpu_arena_direct 1.7% (a barrier per batch: gone in build 70).
-- The GS thread (core 3) is ~54% busy in a fight: ~37 ms a drawn picture. The profiles sampled cores 0-2 only
-  (profile core 3 too: prof ... 0xf), but its "where" samples (r67a) say: homogeneous blocks 20% (GsGpu_HV: the
-  vertices transposed into the arena, ~1.9 MB a picture written to vitaGL's VGL_MEM_RAM, which is uncached
-  USER_RW_UNCACHE memory: ~130 MB/s), draw states 12%, GIF 10%, textures 3%, uploads 2%, waiting ~50%. A cached
-  arena would need a cache write-back the user side does not have (no sceKernelDcache* in user mode;
-  sceKernelSyncVMDomain only for JIT blocks), so: fewer, aligned, whole-line stores into it instead (hv_from_soa
-  writes 16 + 16 + 4 bytes a vertex, unaligned), if the profile confirms it.
-- IW_HV_DIRECT=1 (the draw thread writing vertices into GPU memory) was slower (r64h/l: 12 and 10 against 13-15).
-- Copy mode (1) made the game thread copy 3.5 MB per picture at ~200 MB/s: the game ran at 17.5/s and its thread was
-  75% busy. The fight's VIF1 data is ~85% inline (CNT) and ~15% REF, so the hybrid mode (4/5) is not worth having.
-- GS queue prefetch A/B (r67a): no clear difference.
+- The game's main thread (0x1425f0) sleeps till each vertical blank (woken by CRI's vsync thread, 0x157fc8) and goes on
+  only after its vertical blank handler (0x142800) has flipped, which it does at the first blank where the game's
+  DMA queue (0x4ac8c0, its handlers 0x13ba90 / 0x13bc50 kick the next transfer at each one's end) is empty. The flip
+  interval is 1 blank in fights too ("flip:" in the perf report): the PS2 aims at 60, and the fight's logic takes one
+  step a picture (the few reads of the frame time at gp-0x7610 are not the fight's), so a fight at 15-20 pictures a
+  second runs at a quarter to a third of its speed.
+- Per picture: the game's thread 16-24 ms (its logic before the first transfer ~10 ms, during which the draw thread
+  waits), the draw thread 36-50 ms of work from ~10 ms on, then the wait for the next blank: 3 or 4 blanks a picture.
+  ~100 VIF1 transfers a picture, one after another through the game's DMA handler; half by reference.
+- The draw thread is the bottleneck. Its memory: a fight's VIF data is ~3.5 MB a picture (2.7 MB of it the skinned
+  vertices hle_skin writes, at 0x1e6xxxx-0x1ebxxxx one after another, the packets at 0x7cxxxx).
+
+## What helped (A/B in one run unless said)
+
+- The unpacks reading their data ahead (IW_UNPACK_PLD, 256 bytes; build 83, r83a: a fight drew 16.1 pictures a
+  second against 11.9 without, +35%; unpacks 9.4 ms a drawn picture against 17). The startup benchmark (r83a): the
+  unpack copy from memory the caches do not have 98 MB/s, read ahead 256 bytes 267 (512: 280); from the L2 451, read
+  ahead 744. The draw thread waited for each line in turn; the L2 prefetcher thread does not get far enough ahead.
+  Build 84 adds the VIF stream read ahead at each command and the next queue entry's first lines (IW_AB=upld covers
+  all three).
+
+- The GS queue 128 KB (r75b: +10% drawn against 512 KB; r75c: 64 KB worse than 128).
+- dtail: a transfer's last 16 KB of references copied and its end signalled before the draw thread works them
+  (r74a: +4%).
+- l2pf: a thread on the game's core, below its threads, reads the VIF data the draw queue points at into the L2
+  ahead of the draw thread (r75ab: +11% drawn). On by default (IW_L2PF=0: off).
+- The draw thread's own VIF read-ahead off (r75d: +5% with l2pf on).
+- The skinning prefetching its inputs and outputs (chain(): 21% of the game thread in r68a, 14% in r75a).
+
+## What did not
+
+- The VU worker with copies (build 84, IW_VU_WORKER=2: r84a): each job carries its own copy of the batch's
+  quadwords (a host run poisoned what vl_ stores into VU memory after each batch: nothing read it later; the copy
+  check, 250000 batches, all the same as from VU memory), so nothing waits on VU memory. But on core 0 above the
+  render thread it slept whenever render had a list (a third of the batches woke it: system calls), and the GS
+  thread waited for every block it had not done: a fight drew 7-8 pictures a second with it, 15-16 without. Off
+  again; IW_VU_CORE / IW_VU_PRIO / IW_VU_SPIN to try other places (build 85).
+
+- The copier (IW_DMA_COPY=6/7), even with a 1 MB draw queue (r74e): the game runs ahead but the draw thread is slower
+  per picture and the game's thread busier (memory bandwidth): drawn 11.6 against 15.3.
+- Ending transfers at once (IW_DMA_EARLY): the game rewrites a quarter of the RET-tagged data (its packets) right
+  after; garbage data hung a VU program (r73c, and the PC).
+- IW_ARENA_CACHED: an 18 MB block of its own leaves no memory for the draw thread's stack (fatal at start).
+- The caches for the fast path itself: IW_VU_WARM (r75e2) 5.1 us a batch as it comes, 5.0 again at once.
+- -Os for the fast path: bigger code.
+
+## Queued / to look at
+
+- r76a: IW_L2PF_SEQ_KB=32 (read on along the skinned vertices' stream past the last reference), IW_AB=l2seq.
+- r78a/b/c: build 78 (one fast-path body for whole and last groups; VIF read-ahead off): warm probe, baseline,
+  profile.
+- IW_VGL_CACHED=1 (r72c): the GS thread ~10% less busy, no glitch seen in its captures; not the bottleneck.
+- The picture skip in heavy fights skips every other picture (r75b: game 19, drawn 10): a policy question.
+- Per batch (~3300 a picture) the draw thread spends ~12 us, the fast path's function ~3 of it: VIF commands, the
+  unpacks' copies, GsVu1_Call, staging. Program uploads ~300 a picture (rec_match, bytes_equal, the copies).
 
 ## Tools
 
-- tools/prof/iwprof_report.py: the sample's pc is the instruction to run next; build 70's script no longer takes 4 or
-  8 off it (that put a function's first samples into the one before it: render_thread, plat_audio_open ... on the
-  draw thread). Use the ELF of the build that ran: the capture's iw.elf data size says which (65: 0xaa57b4).
-- The VU harness (tools/vu/harness.sh, qemu-arm) links again; "hfprun N check" compares four at a time with one at
-  a time (vertex by vertex: the last group's lanes past a batch's end are left as they come), "hfprun N vs" the fast
-  paths with the compiled programs (33 of 450 differ by a rounding of x / y / z in both builds 69 and 70).
-- Regenerating the native loops: VUSPLIT=4 python3 tools/vu/vunative.py SLUS_218.42 gen-usa/vu1_native.c (3-4 min;
-  gen-usa is not in git, the generators are).
-
-## Build 70's changes to the fast path (r66a: the one at a time tail was 60% of vh_19b3e9d3_160's samples, the four
-## at a time loop 20%)
-
-- A batch's last vertices (fewer than four, 388 of 494 batches in the harness's dump) go through the four at a time
-  loop once more, their VU memory stores masked (soa_st4s_n), the lanes past them read from what lies beyond and
-  written only into the vertex block's last group. IW_AB=tail: one at a time every other period (VUSOA_TAIL=0 when
-  generating: not at all).
-- The tag check inline on the integer side (hv_tag_okm), not through a call with the vector on the stack.
-- The one at a time path's stores from the NEON registers (hv_puts).
-
-## To test when the Vita is free (queue files in iw-results/queue, r68*.hold)
-
-1. IW_DMA_COPY=7: alternates mode 2 and mode 6 (the copier thread on core 0) each perf period. fightstats.py groups
-   the periods. Expect the game's pictures/s to rise with the copier (and the picture skip to keep the game's
-   pace). With a profile of all four cores. On the PC (2 cores, so no faster) the copier took the game's waits for
-   the draw thread from ~390 ms/s to ~4 ms/s once its big references (all DIRECT pictures, 46-270 KB) went into its
-   pool; the game's thread then waits for the frames ahead instead, which the picture skip now sees. The EE's idle
-   time is its threads asleep till the vertical blank ("ee idle:"): the game's frame loop checks at each blank
-   whether its drawing is done.
-2. Shader cache (build 68): the first run writes ux0:data/iw/shaders/*.bin; the second must look the same and start
-   without "made in 500 ms" stalls.
-3. IW_DMA_COPY=6 with IW_VU_WORKER=2 (the VU worker on and off by turns, now that the game no longer waits for
-   the draw thread), and IW_DQ_AHEAD=1 with 6.
-4. IW_AB=vifpf; IW_AB=tokens; IW_AB=tail (the fast path's last vertices four at a time or one at a time).
-5. The "ee idle:" line (build 70): what the game's thread waits for when it is idle (the thread, its wait, the guest
-   address that called, and what woke it). The fight's EE is idle ~79% while only ~5% of it is waiting for the
-   draw thread's transfers.
-
-## Ideas not done
-
-- Per-target render scale for 2D-only targets: the title's layers at 1x would be ~2.3x cheaper on the GPU.
-- Zero-copy unpacks: vh_* reading their input from the VIF data instead of VU memory (needs vunative.py changes).
-- psp2prof stack snapshots (stack=BYTES in the request), if the Wi-Fi build supports them: callers of SceLibKernel time.
+- tools/prof/timeline.py log [--strip MS] [--from MS]: per-picture timeline from IW_TRACE_AT windows.
+- tools/prof/iwprof_report.py, scratchpad thrprof.py / pcs.py: per-thread function shares, hot pcs (use the ELF of
+  the build that ran).
+- The host reaches the attract fight in ~130 s with IW_GPU_NULL=1 (no rendering) and IW_DMA_COPY=2.
+- The VU harness: OUT=name REUSE=1 NORUN=1 bash tools/vu/harness.sh; qemu-arm build/vuharness/name
+  scratchpad/h31/vudump.bin hfprun 2000 check|vs.
+- Regenerating the native loops: VUSPLIT=4 python3 tools/vu/vunative.py SLUS_218.42 gen-usa/vu1_native.c (3 min;
+  gen-usa is not in git: gen-usa/bak76 has build 76's).

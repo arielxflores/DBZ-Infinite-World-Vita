@@ -25,6 +25,8 @@ int rt_log_once(const char *key, const char *fmt, ...);
 #include "vu1_state.h"
 #include "hv_block.h"
 VuJob *vu_wk_slot(void);
+uint8_t *vu_wk_inbuf(uint32_t bytes);
+int vu_wk_copies(void);
 void vu_wk_publish(void);
 void vu_wk_drain(void);
 void vu_wk_conflict(uint32_t lo, uint32_t len);
@@ -71,6 +73,48 @@ static inline __attribute__((always_inline)) void qcopy(uint8_t *d, const uint8_
 }
 #else
 static inline void qcopy(uint8_t *d, const uint8_t *s, uint32_t nq) { memcpy(d, s, nq * 16); }
+#endif
+/* the same for the unpacks, the source read ahead (IW_UNPACK_PLD bytes, 256; 0 off; IW_AB=upld off every other
+   period): the VIF data comes from main memory (or the L2) and the copy waited for each line in turn, a fifth of the
+   draw thread in a fight (r80b: unpack_body 22.6%, nearly all of it its loop's loads); the read-ahead runs on past
+   the unpack's own data into what follows it in the VIF stream (the next command and its data) */
+static uint32_t s_upld = 0xFFFFFFFFu;
+static inline uint32_t upld(void) {
+    extern volatile uint32_t g_ab_mask;
+    if (__builtin_expect(s_upld == 0xFFFFFFFFu, 0)) {
+        const char *e = getenv("IW_UNPACK_PLD");
+        s_upld = e ? (uint32_t)atoi(e) & ~31u : 256u;
+        rt_log("VU1: the unpacks read their data %u bytes ahead (IW_UNPACK_PLD)", s_upld);
+    }
+    return (g_ab_mask & 512u) ? 0 : s_upld;
+}
+static inline __attribute__((always_inline)) void qcopy_pf(uint8_t *d, const uint8_t *s, uint32_t nq, uint32_t pf) {
+    if (!pf) {
+        qcopy(d, s, nq);
+        return;
+    }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    __builtin_prefetch(s + pf - 32);
+    for (; nq >= 4; nq -= 4, d += 64, s += 64) {
+        __builtin_prefetch(s + pf);
+        __builtin_prefetch(s + pf + 32);
+        uint32x4_t a = vld1q_u32((const uint32_t *)s), b = vld1q_u32((const uint32_t *)(s + 16));
+        uint32x4_t c = vld1q_u32((const uint32_t *)(s + 32)), e = vld1q_u32((const uint32_t *)(s + 48));
+        vst1q_u32((uint32_t *)d, a);
+        vst1q_u32((uint32_t *)(d + 16), b);
+        vst1q_u32((uint32_t *)(d + 32), c);
+        vst1q_u32((uint32_t *)(d + 48), e);
+    }
+    if (nq)
+        __builtin_prefetch(s + pf);
+    for (; nq; nq--, d += 16, s += 16)
+        vst1q_u32((uint32_t *)d, vld1q_u32((const uint32_t *)s));
+#else
+    qcopy(d, s, nq);
+#endif
+}
+#ifndef PLATFORM_VITA
+static void poison_scan_k(const uint8_t *p, uint32_t len);   /* (IW_VU_POISON, below) */
 #endif
 
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
@@ -447,13 +491,14 @@ int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t 
         return 1;   /* (the question only: can it) */
     uint32_t base = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0);
     const uint8_t *src = (const uint8_t *)data;
+    uint32_t pf = upld();
     if (cl == wl) {
         uint32_t a = base + first;
         while (n) {
             uint32_t at = a & 0x3FF, run = 0x400 - at;
             if (run > n)
                 run = n;
-            qcopy(&vu.mem[at * 16], src, run);
+            qcopy_pf(&vu.mem[at * 16], src, run, pf);
             src += run * 16;
             a += run;
             n -= run;
@@ -461,6 +506,8 @@ int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t 
     } else {
         uint32_t cyc = first % wl, a = base + first / wl * cl + cyc;
         for (; n; n--, src += 16) {
+            if (pf && !((uintptr_t)src & 31))
+                __builtin_prefetch(src + pf);
             qcopy(&vu.mem[(a & 0x3FF) * 16], src, 1);
             a++;
             if (++cyc == wl) {
@@ -537,9 +584,13 @@ static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t
        same result as the general loop below, one tight loop per format. */
     if (!masked && vu.mode == 0 && cl > wl && vn != 0 && vl != 3) {
         /* the same with a skipping write (CL > WL: WL vectors written, CL - WL left as they are, again and again) */
-        uint32_t comps = vn + 1, a = addr, cy = 0;
+        uint32_t comps = vn + 1, a = addr, cy = 0, pf = upld();
+        if (pf)
+            __builtin_prefetch(src + pf - 32);
         for (k = 0; k < n; k++) {
             uint8_t *dst = &vu.mem[(a & 0x3FF) * 16];
+            if (pf && !(k & 1))
+                __builtin_prefetch(src + pf);
             if (vn == 3 && vl == 0) {
                 memcpy(dst, src, 16);
                 src += 16;
@@ -573,12 +624,13 @@ static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t
     if (!masked && vu.mode == 0 && cl == wl && !(vn == 3 && vl == 3) && vn != 0 && vl != 3) {
         uint32_t comps = vn + 1;
         if (vn == 3 && vl == 0) { /* four words per vector, which is all the game's models and effects send: a copy */
+            uint32_t pf = upld();
             for (k = 0; k < n; k++) {
                 uint32_t at = (addr + k) & 0x3FF, run = 0x400 - at;
                 if (run > n - k) {
                     run = n - k;
                 }
-                qcopy(&vu.mem[at * 16], src + k * 16, run);
+                qcopy_pf(&vu.mem[at * 16], src + k * 16, run, pf);
                 k += run - 1;
             }
             return;
@@ -733,6 +785,33 @@ static void kick_body(uint32_t addr) {
         if (first < len) {
             qcopy(d + first, &vu.mem[0], (len - first) / 16);
         }
+#ifndef PLATFORM_VITA
+        {
+            extern int g_vu_poison;
+            extern uint64_t g_poison_kick_hits, g_poison_kick_nans, g_poison_kick_words;
+            if (g_vu_poison > 0) {
+                /* (the packets' data words: tags and A+D addresses are not floats) */
+                uint32_t o = 0;
+                while (o + 16 <= len) {
+                    uint64_t lo, hi;
+                    memcpy(&lo, d + o, 8);
+                    memcpy(&hi, d + o + 8, 8);
+                    uint32_t nloop = lo & 0x7FFF, flg = (lo >> 58) & 3, nreg = (lo >> 60) & 15;
+                    if (!nreg) nreg = 16;
+                    uint32_t qw = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+                    uint32_t bytes = qw * 16 > len - o - 16 ? len - o - 16 : qw * 16;
+                    if (flg == 0) {
+                        for (uint32_t b = 0; b < bytes; b += 16) {
+                            uint32_t ri = (b / 16) % nreg, reg = (uint32_t)(hi >> (4 * ri)) & 15;
+                            poison_scan_k(d + o + 16 + b, reg == 14 ? 8 : 16);
+                        }
+                    }
+                    g_poison_kick_words += bytes / 4;
+                    o += 16 + bytes;
+                }
+            }
+        }
+#endif
         if (g_gs_split) {
             gs_stage_commit();
         } else {
@@ -1274,6 +1353,80 @@ int g_hfp_skinned;   /* (IW_HFP_STATS, PC: an unpack since the last batch had da
 int gpu_arena_direct(void);
 void *gpu_arena_take(uint32_t n, uint32_t *base, uint32_t *end);
 void gpu_hv_from_soa(void *dst, const uint8_t *data, uint32_t n, uint32_t soff);
+#ifndef PLATFORM_VITA
+/* IW_VU_POISON=1 (PC, a test for the VU worker's private copies): each fast-path batch run as vk_ then vl_, and the
+   VU memory vl_ wrote over (its vertices' own stores into VU memory) filled with 0x7FBADBAD afterwards; kicks and
+   the fast path's vertex blocks counted for that word and for NaNs. Nothing reading those stores later: nothing
+   found beyond what the same run finds without the poison (IW_VU_POISON=2: the scan alone) */
+int g_vu_poison = -1;
+uint64_t g_poison_q, g_poison_batches, g_poison_kick_hits, g_poison_kick_nans, g_poison_hv_hits, g_poison_hv_nans, g_poison_kick_words;
+static void poison_scan(const uint8_t *p, uint32_t len, uint64_t *hits, uint64_t *nans) {
+    for (uint32_t i = 0; i + 4 <= len; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        if (w == 0x7FBADBADu || w == 0x7FFADBADu)
+            (*hits)++;
+        else if ((w & 0x7F800000u) == 0x7F800000u && (w & 0x7FFFFFu))
+            (*nans)++;
+    }
+}
+static void poison_scan_k(const uint8_t *p, uint32_t len) { poison_scan(p, len, &g_poison_kick_hits, &g_poison_kick_nans); }
+/* (a fast-path block's real vertices only: the four at a time layout's lanes past n hold whatever lay beyond) */
+static void poison_scan_hv(const uint8_t *data, uint32_t n, uint32_t flags, uint64_t *hits, uint64_t *nans) {
+    for (uint32_t v = 0; v < n; v++) {
+        uint32_t w[9];
+        hv_vertex(data, flags, v, w);
+        poison_scan((const uint8_t *)w, 36, hits, nans);
+    }
+}
+static uint32_t poison_run(const VuNativeProg *np, uint8_t *out) {
+    static VuState st;
+    static uint8_t m1[0x4000];
+    memcpy(&st, &vu, sizeof vu);
+    VuJob jj;
+    uint32_t rk = np->kfn(&jj);
+    if (rk == 0 || rk == 0xFFFFFFFFu) {
+        memcpy(&vu, &st, sizeof vu);
+        return np->hfn(out);
+    }
+    memcpy(m1, vu.mem, sizeof m1);
+    {   /* (the batch's own quadwords that hold the poison as it starts, for the log below) */
+        char where[256];
+        int wl = 0, cnt = 0;
+        for (uint32_t q = 0; q < jj.lend + 12 && jj.top + q < 1024; q++) {
+            int lanes = 0;
+            for (int l = 0; l < 4; l++) {
+                uint32_t wv;
+                memcpy(&wv, &vu.mem[(jj.top + q) * 16 + 4 * l], 4);
+                if (wv == 0x7FBADBADu) lanes |= 1 << l;
+            }
+            if (lanes) {
+                cnt++;
+                if (wl < 200) wl += snprintf(where + wl, sizeof where - wl, " %u:%x", q, lanes);
+            }
+        }
+        where[wl] = 0;
+        jj.loop(&jj, out);
+        uint64_t h0 = 0, n0 = 0;
+        poison_scan_hv(out, jj.n, hv_flags(rk), &h0, &n0);
+        if (h0) {
+            char key[96];
+            snprintf(key, sizeof key, "poison_%016llx_%u", (unsigned long long)np->hash, np->entry);
+            rt_log_once(key, "VU1 poison: %016llx entry %u: %llu poisoned words in its vertices (n %u, top %u, lend %u); its quadwords poisoned as it began (from top: lanes): %d:%s",
+                        (unsigned long long)np->hash, np->entry, (unsigned long long)h0, jj.n, jj.top, jj.lend, cnt, where);
+        }
+    }
+    if (g_vu_poison == 1)
+        for (uint32_t q = 0; q < 1024; q++)
+            if (memcmp(&vu.mem[q * 16], &m1[q * 16], 16)) {
+                static const uint32_t pat[4] = {0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu, 0x7FBADBADu};
+                memcpy(&vu.mem[q * 16], pat, 16);
+                g_poison_q++;
+            }
+    g_poison_batches++;
+    return rk;
+}
+#endif
 static int hfp_call(const VuNativeProg *np) {
     uint32_t top = vu.top & 0x3FF, n;
     memcpy(&n, &vu.mem[top * 16 + 4], 4);
@@ -1352,13 +1505,25 @@ static int hfp_call(const VuNativeProg *np) {
                 sWarmN++;
                 sWarmVerts += n;
             }
-        } else
+        } else {
+#ifndef PLATFORM_VITA
+            if (g_vu_poison < 0)
+                g_vu_poison = getenv("IW_VU_POISON") ? atoi(getenv("IW_VU_POISON")) : 0;
+            if (g_vu_poison > 0 && np->kfn)
+                r = poison_run(np, d + 48);
+            else
+#endif
             r = np->hfn(d + 48);
+        }
         g_draw_where = DRW_VU;
         if (!r)
             return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
         flags = hv_flags(r);
         data = hv_bytes(n, flags);
+#ifndef PLATFORM_VITA
+        if (g_vu_poison > 0)
+            poison_scan_hv(d + 48, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
+#endif
     }
     uint32_t ka = (top + np->hkick) & 0x3FF;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
@@ -1475,14 +1640,75 @@ static int hfp_post(const VuNativeProg *np) {
         return -1;
     if (r == 0xFFFFFFFFu)
         return 0;
+    {   /* (the worker's own copy of the batch's quadwords: vl_ reads and writes those, VU memory goes on without it;
+           lend + 16: the four at a time loop's lanes past the batch's end read up to 2 vertices' worth on) */
+        uint32_t q = j->lend + 16, have = 1024u - j->top;
+        uint8_t *buf = vu_wk_inbuf(q * 16);
+        if (buf) {
+            qcopy(buf, &vu.mem[j->top * 16], q <= have ? q : have);
+            if (q > have)
+                memset(buf + have * 16, 0, (q - have) * 16);
+#ifndef PLATFORM_VITA
+            {   /* IW_VU_COPY_CHECK=1 (PC): the vertices from the copy against those from VU memory itself */
+                static int cc = -1;
+                if (cc < 0) cc = getenv("IW_VU_COPY_CHECK") != NULL;
+                if (cc) {
+                    static uint8_t sbuf[(1024 + 16) * 16], smem[0x4000], oa[96 * 36 + 1024], ob[96 * 36 + 1024];
+                    static unsigned ncc, nbad;
+                    memcpy(sbuf, buf, q * 16);
+                    memcpy(smem, vu.mem, sizeof smem);
+                    memset(oa, 0, sizeof oa);
+                    memset(ob, 0, sizeof ob);
+                    j->mem = sbuf;
+                    j->loop(j, oa);
+                    j->mem = vu.mem + 16u * j->top;
+                    j->loop(j, ob);
+                    memcpy(vu.mem, smem, sizeof smem);
+                    uint32_t fl = hv_flags(r);
+                    int bad = 0;
+                    for (uint32_t v = 0; v < j->n && !bad; v++) {
+                        uint32_t wa[9], wb[9];
+                        hv_vertex(oa, fl, v, wa);
+                        hv_vertex(ob, fl, v, wb);
+                        bad = memcmp(wa, wb, 36) != 0;
+                    }
+                    ncc++;
+                    if (bad) {
+                        nbad++;
+                        char key[64];
+                        snprintf(key, sizeof key, "copychk_%016llx_%u", (unsigned long long)np->hash, np->entry);
+                        rt_log_once(key, "VU1 copy check: %016llx entry %u: the vertices from the copy differ (n %u, top %u, lend %u)",
+                                    (unsigned long long)np->hash, np->entry, j->n, j->top, j->lend);
+                    }
+                    if (ncc % 50000 == 0)
+                        rt_log("VU1 copy check: %u batches, %u differed", ncc, nbad);
+                }
+            }
+#endif
+            j->mem = buf;
+        }
+    }
     uint32_t top = j->top, n = j->n, flags = hv_flags(r), data = hv_bytes(n, flags);
     uint32_t ka = (top + np->hkick) & 0x3FF;
+    /* (IW_HV_DIRECT: the records' room in the GPU arena kept here, filled by the worker; the block carries their
+       ADC bits and place, as hfp_call's) */
+    uint32_t abase = 0, aend = 0, bflags = flags;
+    j->hret = r;
+    j->adst = gpu_arena_direct() ? gpu_arena_take(n, &abase, &aend) : NULL;
+    if (j->adst) {
+        data = 32;
+        bflags = (flags & (HV_CULL | HV_STU)) | HV_ARENA;
+    }
     uint8_t *d = gs_stage_reserve(48 + data);
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
     memcpy(d + 16, &vu.mem[ka * 16], 16);   /* (the tag: vk_ stored it) */
-    uint32_t hdr[4] = {n, data / 16, flags, 0};   /* (0: not yet; the worker sets it) */
+    uint32_t hdr[4] = {n, data / 16, bflags, 0};   /* (0: not yet; the worker sets it) */
     memcpy(d + 32, hdr, 16);
+    if (j->adst) {
+        uint32_t loc[4] = {abase, aend, 0, 0};
+        memcpy(d + 64, loc, 16);
+    }
     j->out = d + 48;
     j->ready = (uint32_t *)(d + 44);
     gs_stage_commit_bytes(48 + data);
@@ -1595,7 +1821,7 @@ static int nat_call(uint32_t pc) {
     static unsigned hfp_took[256];
 #endif
     if (np->hfn && hfp_on()) {
-        int p = np->kfn && !gpu_arena_direct() ? hfp_post(np) : 0;
+        int p = np->kfn && (!gpu_arena_direct() || vu_wk_copies()) ? hfp_post(np) : 0;
         if (p > 0) {
             sNatCalls++;
 #ifndef PLATFORM_VITA
@@ -1839,9 +2065,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static int ab_bit = -1;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
-        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq"};
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf"};
         ab_bit = 0;
-        for (int k = 0; e && k < 8; k++)
+        for (int k = 0; e && k < 11; k++)
             if (!strcmp(e, names[k])) ab_bit = 1 << k;
     }
     uint32_t ab_was = g_ab_mask;

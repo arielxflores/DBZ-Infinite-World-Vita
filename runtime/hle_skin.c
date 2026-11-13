@@ -127,19 +127,34 @@ static inline void skin_mark(uint32_t a) {
 #else
 #define skin_mark(a) ((void)0)
 #endif
+/* (where a vertex goes is read from its input this many vertices ahead and asked for, for writing: one vertex ahead
+   was ~100 ns before the store, a third of the time main memory takes; IW_SKIN_PF, 4; IW_AB=skinpf: 1 ahead) */
+static int s_skin_pf = -1;
 static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
     uint32_t t1 = LW(m, a3 + 4), t2 = LW(m, a3 + 8), t4 = LW(m, a3 + 12), t5 = LW(m, a3 + 16);
     g_skin_verts += t1 + t4;
     g_skin_groups++;
     VV base = VMULB(M->c[3], VF0, 3);   /* mulaw acc, vf31, vf00 */
-    /* (prefetching: the inputs a few vertices on, and where the next vertex goes, for writing: the vertices are a
+    if (__builtin_expect(s_skin_pf < 0, 0)) {
+        const char *e = getenv("IW_SKIN_PF");
+        s_skin_pf = e ? atoi(e) : 4;
+        if (s_skin_pf < 1) s_skin_pf = 1;
+        if (s_skin_pf > 7) s_skin_pf = 7;
+    }
+    extern volatile uint32_t g_ab_mask;
+    uint32_t pfd = (g_ab_mask & 1024u) ? 1u : (uint32_t)s_skin_pf;
+    /* (prefetching: the inputs a few vertices on, and where the vertices pfd on go, for writing: the vertices are a
        fifth of the game thread's fight, which starts each picture alone, the draw thread waiting for its packets) */
+    if (pfd > 1)   /* (the first ones' places, before the loop asks for those pfd on) */
+        for (uint32_t k = 1; k < pfd && k < t1; k++)
+            __builtin_prefetch(m + ((LW(m, t2 + 32 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)), 1);
     for (; t1; t1--, t2 += 32) {
-        if (t1 > 1) {
-            uint32_t na = (LW(m, t2 + 44) | UNC) & (IW_RAM_SIZE - 1u);
+        if (t1 > pfd) {
+            uint32_t na = (LW(m, t2 + 32 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
             __builtin_prefetch(m + na, 1);
             __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
-        }
+        } else if (t1 > 1)
+            __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
         VV p = ld(m, t2), n = ld(m, t2 + 16);
         uint32_t at = LW(m, t2 + 12) | UNC;
         VV a = VMADDB(base, M->c[0], p, 0);
@@ -152,12 +167,16 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
         st(m, at + 16, on);
         skin_mark(at);
     }
+    if (pfd > 1)
+        for (uint32_t k = 1; k < pfd && k < t4; k++)
+            __builtin_prefetch(m + ((LW(m, t5 + 16 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)), 1);
     for (; t4; t4--, t5 += 16) {
-        if (t4 > 1) {
-            uint32_t na = (LW(m, t5 + 28) | UNC) & (IW_RAM_SIZE - 1u);
+        if (t4 > pfd) {
+            uint32_t na = (LW(m, t5 + 16 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
             __builtin_prefetch(m + na, 1);
             __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
-        }
+        } else if (t4 > 1)
+            __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
         VV p = ld(m, t5);
         uint32_t at = LW(m, t5 + 12) | UNC;
         VV a = VMADDB(base, M->c[0], p, 0);

@@ -203,9 +203,11 @@ static void dma_kick_body(int ch) {
                 uint32_t w[4];
                 memcpy(w, tp + 8, 8);
                 w[2] = w[3] = 0;
-                if (ch == 1)
-                    vif1_transfer(w, 0);   /* 0: only the two words of the tag */
-                else
+                int gs_vif1_tte(const uint32_t *w);
+                if (ch == 1) {
+                    if (!gs_vif1_tte(w))   /* (kept to go with the data's reference: one queue entry for both) */
+                        vif1_transfer(w, 0);   /* 0: only the two words of the tag */
+                } else
                     vif0_transfer(w, 0);
             }
             uint32_t data_addr = 0, next = tadr;

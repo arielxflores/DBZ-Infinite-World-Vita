@@ -569,6 +569,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             w('    if (%d + %d * n < %s) return 0xFFFFFFFFu;' % (c, nn, lend))
     w('    if (%d + 1 + %d * n < %s || %d + 1 + %d * n + 16 > 1024u - top) return 0xFFFFFFFFu;' % (kc, nreg, lend, kc, nreg))
     w('    j->top = top; j->n = n; j->span = span; j->lend = %s; j->loop = %s;' % (lend, lname))
+    w('    j->mem = gVu1.mem + 16u * top;')   # (where vl_ reads and writes the batch's quadwords: the VU worker's own copy instead)
     for idx, nm in enumerate(order):
         if nm.startswith('M') or nm.startswith('V') or nm == 'ACC':
             w('    STQ((uint8_t *)j->r[%d], %s);' % (idx, nm if nm.startswith('M') else 'R_' + nm))
@@ -592,15 +593,24 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             w('    float R_%s; memcpy(&R_%s, j->r[%d], 4);' % (nm, nm, idx))
         else:
             w('    uint32_t R_%s; memcpy(&R_%s, j->r[%d], 4);' % (nm, nm, idx))
-    if soa:
-        w('    uint8_t *const vb = gVu1.mem + 16u * top;')
-        w('    (void)vb;')
-    loops(w)
+    # (the batch's quadwords through j->mem: VU memory itself, or the VU worker's copy of them; every address the
+    # vertices read or write is top + something below lend + ext, which vk_ made sure of)
+    w('    uint8_t *const vb = j->mem;')
+    w('    (void)vb; (void)top;')
+    LB = []
+    loops(LB.append)
+    for l in LB:
+        l2 = l.replace('VUMEM(top + ', 'VBQ(')
+        if 'VUMEM(' in l2 or 'gVu1.mem' in l2:
+            return name, L, layout, None   # (no worker split: its vertices read VU memory beyond the batch's)
+        w(l2)
     w('    return 1;')
     w('}')
     return name, L, layout, (kname, K, lname, LL)
 
 PRELUDE = r"""
+/* (vl_: quadword x of the batch, from top, in j->mem: VU memory or the VU worker's copy) */
+#define VBQ(x) (vb + 16u * (uint32_t)(x))
 /* ---- the homogeneous fast path (tools/vu/vuhfp.py): one vertex as the GS thread takes it (36 bytes: x y z w
    before the division, s t q, r g b a, fog) ---- */
 int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout);   /* gs_vu1.c */

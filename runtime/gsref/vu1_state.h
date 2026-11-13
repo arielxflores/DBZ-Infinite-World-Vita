@@ -109,7 +109,11 @@ typedef struct VuJob {
     uint32_t (*loop)(const struct VuJob *j, uint8_t *out);
     uint8_t *out;                       /* where the vertices go (the block's room in the GS thread's stream) */
     uint32_t *ready;                    /* set to 1 when they are there (the block's header) */
-    uint32_t pad;
+    uint8_t *mem;                       /* the batch's quadwords from top: VU memory itself (vk_ sets it), or the VU
+                                           worker's copy of them (lend + 16 quadwords) */
+    uint8_t *adst;                      /* (IW_HV_DIRECT) the vertices' records in the GPU arena: vl_ into the
+                                           worker's own buffer, then into these; the block (out) gets their ADC bits */
+    uint32_t hret;                      /* what vk_ returned (the layout's flags) */
     float r[32][4] __attribute__((aligned(16)));   /* the registers and constants the vertices read */
 } VuJob;
 

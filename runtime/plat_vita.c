@@ -1,3 +1,4 @@
+#include <stdarg.h>
 /*
  * Platform layer for the PS Vita: kernel threads and lightweight mutexes / condition variables, the log file
  * and a text screen (VitaSDK's debugScreen) while there is no picture yet, the buttons, the data folder.
@@ -67,6 +68,9 @@ static int core3_ok(void) {
 }
 
 static int role_mask(const char *name) {
+    /* (IW_GS_CORE0=1, for profiles: psp2prof samples cores 0-2 only, so the GS thread moved to the render thread's) */
+    if (!strcmp(name, "gs") && getenv("IW_GS_CORE0"))
+        return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier"))
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
@@ -113,6 +117,8 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     /* (the VU worker above the render thread on their core: render mostly waits for the GPU, and a batch the
        worker has started holds up the GS thread until it is done) */
     int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") ? 150 : !strcmp(name, "l2pf") ? 190 : 160;
+    if (!strcmp(name, "vu") && getenv("IW_VU_PRIO"))   /* (tests: the VU worker's priority, 64-191) */
+        prio = atoi(getenv("IW_VU_PRIO"));
     t->id = sceKernelCreateThread(name, thread_entry, prio, (stack_kb < 256 ? 256 : stack_kb) * 1024, 0, affinity, NULL);
     if (t->id < 0)
         rt_fatal("cannot create thread %s (%08x)", name, t->id);
@@ -361,7 +367,17 @@ void plat_gl_present(int w, int h) {
     }
 }
 
-static char s_startup[1024];
+static char s_startup[4096];
+/* a line for the log now and again after the run's first line (plat_startup_report) */
+static void startup_log(const char *fmt, ...) {
+    char line[640];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    rt_log("%s", line);
+    snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "%s\n", line);
+}
 
 /* ---- plat_copy: the DMA engine for the bigger copies, if it copies right (cache lines around the ends included:
    the queues' entries sit next to each other) and is faster than memcpy at that size, both measured here ---- */
@@ -470,6 +486,66 @@ void plat_startup_report(void) {
     }
 }
 
+/* the unpacks' copy, measured (the draw thread's VIF data into VU memory: a fifth of its time in a fight): 512 KB
+   from memory the caches do not have (written long before, as the game's packets are) into a 16 KB buffer, without
+   and with the source read ahead by 64..512 bytes; then 256 KB the L2 has (read just before, the first-level cache
+   emptied of it) without and with a read-ahead of 256; MB/s */
+static void __attribute__((noinline)) bench_copy(uint8_t *d, const uint8_t *s, uint32_t n, uint32_t pf) {
+    for (uint32_t o = 0; o < n; o += 64) {
+        if (pf) {
+            __builtin_prefetch(s + o + pf);
+            __builtin_prefetch(s + o + pf + 32);
+        }
+        uint32x4_t a = vld1q_u32((const uint32_t *)(s + o)), b = vld1q_u32((const uint32_t *)(s + o + 16));
+        uint32x4_t c = vld1q_u32((const uint32_t *)(s + o + 32)), e = vld1q_u32((const uint32_t *)(s + o + 48));
+        uint8_t *q = d + (o & 16383);
+        vst1q_u32((uint32_t *)q, a);
+        vst1q_u32((uint32_t *)(q + 16), b);
+        vst1q_u32((uint32_t *)(q + 32), c);
+        vst1q_u32((uint32_t *)(q + 48), e);
+    }
+}
+static volatile uint32_t s_bench_sink;
+static void bench_touch(const uint8_t *p, uint32_t n) {
+    uint32_t s = 0;
+    for (uint32_t o = 0; o < n; o += 32)
+        s += p[o];
+    s_bench_sink += s;
+}
+static void copy_bench(void) {
+    uint8_t *src = memalign(64, 7 << 20), *dst = memalign(64, 16 << 10), *ev = memalign(64, 128 << 10);
+    if (!src || !dst || !ev) {
+        free(src); free(dst); free(ev);
+        return;
+    }
+    memset(src, 3, 7 << 20);
+    memset(ev, 1, 128 << 10);
+    static const uint32_t dist[] = {0, 64, 128, 256, 512};
+    double cold[5], warm[2];
+    uint32_t off = 0;
+    for (int v = 0; v < 5; v++) {
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        bench_copy(dst, src + off, 512 << 10, dist[v]);
+        uint64_t t1 = sceKernelGetProcessTimeWide();
+        cold[v] = 0.5 / ((double)(t1 - t0) / 1e6 + 1e-9);
+        off += 512 << 10;
+    }
+    for (int v = 0; v < 2; v++) {
+        const uint8_t *w = src + (5 << 20) + (uint32_t)v * (256 << 10);
+        bench_touch(w, 256 << 10);
+        bench_touch(ev, 128 << 10);   /* (the first-level cache's 32 KB filled with something else) */
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        bench_copy(dst, w, 256 << 10, v ? 256 : 0);
+        uint64_t t1 = sceKernelGetProcessTimeWide();
+        warm[v] = 0.25 / ((double)(t1 - t0) / 1e6 + 1e-9);
+    }
+    startup_log("Vita: the unpacks' copy, MB/s: from memory not cached %.0f, read ahead 64 %.0f, 128 %.0f, 256 %.0f, 512 %.0f; from the L2 %.0f, read ahead 256 %.0f",
+                cold[0], cold[1], cold[2], cold[3], cold[4], warm[0], warm[1]);
+    free(src);
+    free(dst);
+    free(ev);
+}
+
 void plat_init(void) {
     setenv("BT3_GS", "gpu", 0);   /* the GPU back end draws (runtime/gpu/gs_gles.c on vitaGL) */
     sceIoMkdir("ux0:data/iw", 0777);
@@ -563,8 +639,8 @@ void plat_init(void) {
             SceUInt32 l0 = sceKernelGetProcessTimeLow(), l1 = l0;
             for (int k = 0; k < 10000; k++)
                 l1 = sceKernelGetProcessTimeLow();
-            rt_log("Vita: the clock costs %.2f us a read (sceKernelGetProcessTimeWide), %.2f (Low)", (double)(c1 - c0) / 10000.0,
-                   (double)(l1 - l0) / 10000.0);
+            startup_log("Vita: the clock costs %.2f us a read (sceKernelGetProcessTimeWide), %.2f (Low)", (double)(c1 - c0) / 10000.0,
+                        (double)(l1 - l0) / 10000.0);
         }
         free(a);
         free(b);
@@ -625,13 +701,14 @@ void plat_init(void) {
             volatile float keep = vgetq_lane_f32(acc, 0) + vb[1024];
             (void)keep;
             double ns_v = (double)(t7 - t6) * 1000.0 / (4000.0 * 64 * 4);
-            rt_log("Vita: 256 KB in the L2: written %.0f MB/s (%.0f with a prefetch ahead), read %.0f MB/s; uncached memory: written %.0f MB/s, read %.0f MB/s; a vertex transform %.1f ns (%.0f cycles at 444 MHz)",
+            startup_log("Vita: 256 KB in the L2: written %.0f MB/s (%.0f with a prefetch ahead), read %.0f MB/s; uncached memory: written %.0f MB/s, read %.0f MB/s; a vertex transform %.1f ns (%.0f cycles at 444 MHz)",
                    4.0 / ((double)(t1 - t0) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6), 4.0 / ((double)(t3 - t2) / 1e6),
                    4.0 / ((double)(t4 - t3) / 1e6), 1.0 / ((double)(t5 - t4) / 1e6 + 1e-9), ns_v, ns_v * 0.444);
         }
         free(r);
         if (ub >= 0) sceKernelFreeMemBlock(ub);
     }
+    copy_bench();
     plat_copy_init();
 }
 

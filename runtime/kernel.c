@@ -1771,10 +1771,13 @@ static void where_report(void) {
             w[i] = (double)(g_wk_wait_us[i] - w0[i]) / 1000.0;
             w0[i] = g_wk_wait_us[i];
         }
-        rt_log("vu worker thread, sampled: at work %.0f%% (%u batches, %u of them woke it; the draw thread waited for it "
+        extern volatile uint64_t g_wk_busy_us;
+        static uint64_t b0;
+        rt_log("vu worker thread, sampled: at work %.0f%% (%u batches, %.0f ms in them, %u of them woke it; the draw thread waited for it "
                "%.0f ms: ring full %.0f, unpacks over its memory %.0f, other VU work %.0f)",
-               s_vuw[1] * 100.0 / (s_vuw[0] + s_vuw[1]), g_wk_jobs - j0, g_wk_wakes - k0, w[0] + w[1] + w[2], w[0], w[1],
-               w[2]);
+               s_vuw[1] * 100.0 / (s_vuw[0] + s_vuw[1]), g_wk_jobs - j0, (double)(g_wk_busy_us - b0) / 1000.0, g_wk_wakes - k0,
+               w[0] + w[1] + w[2], w[0], w[1], w[2]);
+        b0 = g_wk_busy_us;
         j0 = g_wk_jobs;
         k0 = g_wk_wakes;
     }

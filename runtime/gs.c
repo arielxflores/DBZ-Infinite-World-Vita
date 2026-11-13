@@ -129,6 +129,8 @@ typedef struct Ring {
     PlatCond *data, *space;
     uint32_t head RING_LINE;       /* the writer's: bytes written, counting on (positions modulo size) */
     uint32_t pos, need;            /* the writer's reservation */
+    uint32_t whead;                /* the writer's own: bytes written, published or not (ring_commit_lazy) */
+    uint32_t lazy;                 /* entries written and not yet published */
     uint32_t frames_in;
     uint32_t tail_seen;            /* the writer's last look at tail (it only grows: room known without reading it) */
     uint32_t tail RING_LINE;       /* the reader's: bytes read, counting on */
@@ -156,6 +158,11 @@ volatile uint64_t g_gs_wait_room_us, g_gs_wait_frames_us, g_gs_drain_us;   /* (t
 volatile uint64_t g_draw_wait_gs_us;   /* the draw thread waiting for the GS thread (its queue's room or frames) */
 static struct Ring s_gq;
 volatile uint32_t g_gs_readbacks;
+static void ring_publish(Ring *r, uint32_t head);
+static inline void ring_flush_lazy(Ring *r) {   /* (the writer: what it wrote and has not published, to the reader) */
+    if (r->lazy)
+        ring_publish(r, r->whead);
+}
 static void ring_wait_tail(Ring *r, uint32_t upto) {
     /* (the tail's cache line is the reader's: reading it at every reservation, thousands a frame, cost a miss each) */
     if (upto - r->tail_seen <= r->size)
@@ -163,6 +170,7 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
     r->tail_seen = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
     if (upto - r->tail_seen <= r->size)
         return;
+    ring_flush_lazy(r);   /* (the reader cannot make room out of entries it has not been given) */
     uint64_t t0 = rt_now_us();
     while (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) > r->size) {
         plat_mutex_lock(r->m);
@@ -182,6 +190,7 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
 static void ring_wait_frames(Ring *r, uint32_t frames) {
     if (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) < frames)
         return;
+    ring_flush_lazy(r);
     uint64_t t0 = rt_now_us();
     while (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) >= frames) {
         plat_mutex_lock(r->m);
@@ -199,12 +208,15 @@ static void ring_wait_frames(Ring *r, uint32_t frames) {
         g_draw_wait_gs_us += rt_now_us() - t0;
 }
 static void ring_drain(Ring *r) {
+    ring_flush_lazy(r);
     uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
     ring_wait_tail(r, h + r->size);   /* (tail == head) */
 }
 volatile uint32_t g_ring_wakes[4];   /* readers woken: the draw thread (by the game), the GS thread (by the draw
                                         thread); writers woken: the game, the draw thread (the where report) */
 static void ring_publish(Ring *r, uint32_t head) {
+    r->whead = head;
+    r->lazy = 0;
     __atomic_store_n(&r->head, head, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&r->sleeping, __ATOMIC_SEQ_CST)) {
         g_ring_wakes[r->game_writes ? 0 : 1]++;
@@ -216,7 +228,7 @@ static void ring_publish(Ring *r, uint32_t head) {
 /* the writer: room for an entry of `bytes`, filled by the caller, then ring_commit */
 static uint8_t *ring_reserve(Ring *r, uint32_t kind, uint32_t bytes) {
     uint32_t need = 16 + ((bytes + 15) & ~15u);
-    uint32_t head = r->head, pos = RPOS(r, head);
+    uint32_t head = r->whead, pos = RPOS(r, head);
     if (pos + need > r->size) {   /* not enough room before the end: skip to the start */
         ring_wait_tail(r, head + (r->size - pos));
         QHead *w = (QHead *)(r->buf + pos);
@@ -236,6 +248,13 @@ static uint8_t *ring_reserve(Ring *r, uint32_t kind, uint32_t bytes) {
     return (uint8_t *)(h + 1);
 }
 static void ring_commit(Ring *r) { ring_publish(r, r->pos + r->need); }
+/* the same, published with the next ones (every 8, or at the next ring_commit, wait or flush): a publish is a
+   barrier and a look at whether the reader sleeps, and a fight's transfers are ~55 references each */
+static void ring_commit_lazy(Ring *r) {
+    r->whead = r->pos + r->need;
+    if (++r->lazy >= 8)
+        ring_publish(r, r->whead);
+}
 /* the reader: the next entry (waiting for one) */
 static Ring s_dq;
 static int s_dq_tr_wait;   /* (the timeline: the draw thread's wait for the game marked once) */
@@ -336,7 +355,10 @@ int gs_dma_report_toggle(int toggle) {
 static uint32_t s_dma_outstanding[3];
 volatile uint64_t g_dma_zc_bytes;
 void dma_end_signal(int ch, int str_off);
-typedef struct DmaRef { uint32_t off, bytes, sum, pad; } DmaRef;
+/* (pad: the tag's id, and bit 8: tte holds the two VIF codes of the DMA tag before the data (TTE), worked first) */
+typedef struct DmaRef { uint32_t off, bytes, sum, pad; uint32_t tte[2], x[2]; } DmaRef;
+static uint32_t s_tte[2];
+static int s_tte_pend;                    /* (the game's thread) a tag's VIF codes waiting for its data's reference */
 int g_dma_tag_id = -1;
 static uint64_t s_chk_bytes[8][2];   /* IW_DMA_CHECK: bytes by tag id, unchanged / changed */
 static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
@@ -386,9 +408,11 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
             rt_log("DMA check: changed / all by tag:%s", b);
         }
     }
-    if (kind == Q_VIF1REF)
+    if (kind == Q_VIF1REF) {
+        if (r->pad & 0x100)
+            GsRef_Vif1(r->tte, 2);
         GsRef_Vif1((const uint32_t *)p, r->bytes / 4);
-    else
+    } else
         GsRef_Gif(p, r->bytes / 16);
 }
 
@@ -451,23 +475,32 @@ static int dtail_on(void) {
     }
     return s_dtail_kb > 0 && !s_cq_on && !(g_ab_mask & 64);
 }
+static uint32_t s_dtail_scan;           /* (the plan: entries looked at so far, from where, and their references) */
+static int s_dtail_scanning, s_dtail_nref;
+static uint32_t s_dtail_refpos[DTAIL_N * 8], s_dtail_refbytes[DTAIL_N * 8];
 static void dtail_plan(uint32_t t) {   /* (the draw thread at a reference: the transfer's end published yet?) */
-    static uint32_t rpos[DTAIL_N * 8], rbytes[DTAIL_N * 8];
-    int n = 0;
+    if (!s_dtail_scanning) {   /* (a new transfer: from here; else on from where the last look stopped) */
+        s_dtail_scanning = 1;
+        s_dtail_scan = t;
+        s_dtail_nref = 0;
+    }
     uint32_t head = __atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE);
-    for (uint32_t pos = t; pos != head;) {
+    int n = s_dtail_nref;
+    uint32_t pos = s_dtail_scan;
+    while (pos != head) {
         const QHead *h = (const QHead *)(s_dq.buf + RPOS(&s_dq, pos));
         if (h->kind == Q_WRAP) {
             pos += s_dq.size - RPOS(&s_dq, pos);
             continue;
         }
         if (h->kind == Q_DMADONE) {
+            s_dtail_scanning = 0;
             if (*(const uint32_t *)(h + 1) != 1)
                 return;
             uint32_t lim = (uint32_t)s_dtail_kb << 10, sum = 0;
             int k = n;
-            while (k > 0 && n - k < DTAIL_N && sum + ((rbytes[k - 1] + 15) & ~15u) <= lim) {
-                sum += (rbytes[k - 1] + 15) & ~15u;
+            while (k > 0 && n - k < DTAIL_N && sum + ((s_dtail_refbytes[k - 1] + 15) & ~15u) <= lim) {
+                sum += (s_dtail_refbytes[k - 1] + 15) & ~15u;
                 k--;
             }
             s_dtail_done = pos;
@@ -476,19 +509,24 @@ static void dtail_plan(uint32_t t) {   /* (the draw thread at a reference: the t
                 g_dtail_plain++;
                 return;
             }
-            s_dtail_split = rpos[k];
+            /* (the tail's first reference not before the one at hand: the draw thread is there already) */
+            s_dtail_split = (int32_t)(s_dtail_refpos[k] - t) >= 0 ? s_dtail_refpos[k] : t;
             s_dtail_state = 1;
             return;
         }
         if (h->kind == Q_VIF1REF) {
-            if (n >= DTAIL_N * 8)
+            if (n >= DTAIL_N * 8) {
+                s_dtail_scanning = 0;   /* (too many: looked at again from the next reference) */
                 return;
-            rpos[n] = pos;
-            rbytes[n] = ((const DmaRef *)(h + 1))->bytes;
+            }
+            s_dtail_refpos[n] = pos;
+            s_dtail_refbytes[n] = ((const DmaRef *)(h + 1))->bytes;
             n++;
         }
         pos += 16 + ((h->bytes + 15) & ~15u);
     }
+    s_dtail_scan = pos;
+    s_dtail_nref = n;
 }
 static void dtail_copy_and_end(uint32_t t) {   /* (at the tail's first reference) */
     uint32_t off = 0;
@@ -518,6 +556,8 @@ static void dtail_copy_and_end(uint32_t t) {   /* (at the tail's first reference
 /* the entry at ring position t: worked here (1) or by ref_process (0) */
 static int dtail_entry(const QHead *h, uint32_t t) {
     if (s_dtail_state == 0) {
+        if (h->kind == Q_DMADONE || (s_dtail_scanning && (int32_t)(s_dtail_scan - t) < 0))
+            s_dtail_scanning = 0;   /* (a transfer ended unplanned, or the look fell behind: start again) */
         if (h->kind != Q_VIF1REF || !dtail_on())
             return 0;
         dtail_plan(t);
@@ -529,6 +569,8 @@ static int dtail_entry(const QHead *h, uint32_t t) {
             const DmaRef *r = (const DmaRef *)(h + 1);
             tr_ev('r', (uint8_t)Q_VIF1REF, r->bytes);
             tr_ev('R', 1, r->off);
+            if (r->pad & 0x100)
+                GsRef_Vif1(r->tte, 2);
             GsRef_Vif1((const uint32_t *)(s_dtail_buf + s_dtail_roff[s_dtail_i]), r->bytes / 4);
             s_dtail_i++;
             return 1;
@@ -543,12 +585,35 @@ static int dtail_entry(const QHead *h, uint32_t t) {
     return 0;
 }
 
+/* (the next entry's data, when it is queued already: its first lines asked for while this one is worked; the
+   unpacks read ahead within a reference, but each reference's first lines came from memory a line at a time.
+   IW_AB=upld: not) */
+static inline void dq_peek_prefetch(const QHead *h) {
+    if (g_ab_mask & 512u)
+        return;
+    uint32_t nx = s_dq.tail + 16 + ((h->bytes + 15) & ~15u);
+    if ((int32_t)(__atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE) - nx) <= 0 || RPOS(&s_dq, nx) + 16 + sizeof(DmaRef) > s_dq.size)
+        return;
+    const QHead *n = (const QHead *)(s_dq.buf + RPOS(&s_dq, nx));
+    if (n->kind == Q_VIF1REF) {
+        DmaRef r;
+        memcpy(&r, n + 1, sizeof r);
+        if (r.off < IW_RAM_SIZE - 256) {
+            const uint8_t *p = g_ram + r.off;
+            __builtin_prefetch(p);
+            __builtin_prefetch(p + 32);
+            __builtin_prefetch(p + 64);
+            __builtin_prefetch(p + 96);
+        }
+    }
+}
 static void draw_thread(void *arg) {
     (void)arg;
     for (;;) {
         g_draw_where = DRW_IDLE_;
         const QHead *h = ring_next(&s_dq);
         g_draw_where = DRW_VIF_;
+        dq_peek_prefetch(h);
         static unsigned n;
         int timed = (n++ & 15) == 0;   /* (one entry in 16 timed: thousands a frame, and the clock is a system call) */
         uint64_t t0 = timed ? rt_now_us() : 0;
@@ -755,6 +820,10 @@ static void dq_size_frame(void) {
     dq_resize(g_dq_small_turn && s_dq_small ? s_dq_small : s_dq_full);
 }
 static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
+    if (s_tte_pend) {   /* (a tag's VIF codes no reference took: before anything else, as they came) */
+        s_tte_pend = 0;
+        enqueue(Q_VIF1, s_tte, 8);
+    }
     int was = g_perf_where;
     Ring *wq = WQ;
     if (s_open) {
@@ -816,6 +885,8 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     plat_copy(d, data, bytes);
     if (kind == Q_VIF1)
         s_open = (QHead *)d - 1;   /* kept open for the runs that follow */
+    else if (kind == Q_VIF1REF || kind == Q_GIFREF)
+        ring_commit_lazy(wq);
     else
         ring_commit(wq);
     g_perf_where = was;
@@ -874,10 +945,32 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
         if (!(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4) || bytes < (uint32_t)hmin)
             return 0;
     }
-    DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7};
+    DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7, {0, 0}, {0, 0}};
+    if (s_tte_pend && kind == Q_VIF1REF) {
+        r.pad |= 0x100;
+        r.tte[0] = s_tte[0];
+        r.tte[1] = s_tte[1];
+        s_tte_pend = 0;
+    }
     enqueue(kind, &r, sizeof r);
     s_dma_refs++;
     g_dma_zc_bytes += bytes;
+    return 1;
+}
+/* hw.c's chain walk: a tag's two VIF codes (TTE) for the draw thread: kept to go with the reference to the tag's
+   data, one queue entry for both (1), or not (0: the caller hands them on as before) */
+int gs_vif1_tte(const uint32_t *w) {
+    if (!s_ref || !g_gs_threaded || s_dma_zc <= 0 || s_dma_ch != 1 || s_cq_on || s_dma_hyb)
+        return 0;
+    if (s_tte_pend) {   /* (two tags without data between: the first one's codes as they were) */
+        s_tte_pend = 0;
+        enqueue(Q_VIF1, s_tte, 8);
+    }
+    ref_frame_check();
+    s_ref_drawn = 1;
+    s_tte[0] = w[0];
+    s_tte[1] = w[1];
+    s_tte_pend = 1;
     return 1;
 }
 int gs_ref_vif1(const uint32_t *w, uint32_t n) {
@@ -941,6 +1034,10 @@ void gs_dma_begin(int ch) {
     tr_ev('K', (uint8_t)ch, 0);
 }
 int gs_dma_end(int ch) {
+    if (s_tte_pend) {
+        s_tte_pend = 0;
+        enqueue(Q_VIF1, s_tte, 8);
+    }
     s_dma_ch = -1;
     tr_ev('E', (uint8_t)ch, (uint32_t)s_dma_refs);
     if (g_gs_threaded)
@@ -1486,24 +1583,37 @@ static void gs_thread(void *arg) {
    thread leaves mostly idle: it waits for the GPU). The draw thread works each batch's checks, registers and closing
    stores out at once (gs_vu1.c's hfp_post, the generated vk_ functions), keeps the batch's room in the GS thread's
    stream and goes on with the VIF data; the worker fills the room (vl_) and marks the block ready, which the GS
-   thread waits for when it gets there. VU memory the vertices read or write is not unpacked into until they are
-   done (vu_wk_conflict); anything else that runs VU code or reads its memory waits for all of them (vu_wk_drain).
-   IW_VU_WORKER=0: off (the draw thread does it all, as before). ---- */
+   thread waits for when it gets there. IW_VU_WORKER=0: off (the draw thread does it all, as before); 2: on and off
+   by perf report period.
+   Each job carries its own copy of the batch's quadwords (j->mem: lend + 16 of them, from VU memory just after vk_,
+   where the first-level cache has them), so the worker never touches VU memory and the draw thread never waits for
+   it but for room: nothing that writes VU memory waits for a batch on the worker, nothing drains it (build 84;
+   IW_VU_WORKER_COPY=0: the worker on VU memory itself as before, unpacks over a job's quadwords waiting for it).
+   What vl_ stores into the batch's own quadwords stays in the copy: a host run that filled those stores with a
+   NaN pattern after each batch (IW_VU_POISON=1) found it in no later kick and in no later batch's vertices (only in
+   the four at a time loop's lanes past a batch's end, which read what lies beyond and are not drawn). ---- */
 #include "vu1_state.h"
-#define WK_N 8
+#define WK_N 64
+#define WK_IN (256u << 10)                       /* the jobs' copies: a ring (a fight's batch: ~1 KB) */
 static VuJob s_wk[WK_N];
+static uint32_t s_wk_beg[WK_N];                  /* each job's place in the ring as it took it (counting on) */
+static uint8_t *s_wk_in;
+static uint32_t s_wk_in_head;                    /* the draw thread's: ring bytes handed out (counting on) */
 static volatile uint32_t s_wk_head, s_wk_tail;   /* jobs posted / done, counting on */
 static volatile int s_wk_sleeping;
 static PlatMutex *s_wk_mx;
 static PlatCond *s_wk_cv;
-static int s_wk_on = -1;
-int g_vu_wk_mode = 1;   /* IW_VU_WORKER: 0 off (the Vita's default), 1 on (the PC's), 2 on and off by perf report period */
+static int s_wk_on = -1, s_wk_copy;
+static int s_wk_core, s_wk_spin = 3000, s_wk_rp = 1;   /* (IW_VU_CORE: the worker's core, 0 render's (the default), 2 the game's,
+                                             3 the GS thread's; IW_VU_SPIN: yields before it sleeps) */
+int g_vu_wk_mode = 1;   /* IW_VU_WORKER: 0 off, 1 on, 2 on and off by perf report period */
 volatile int g_vu_wk_active = 1;
 volatile uint8_t g_vu_where;                    /* the worker: 1 at work (the profiler thread samples it) */
 volatile uint32_t g_wk_jobs;
 volatile uint64_t g_wk_wait_us[3];               /* the draw thread waiting for the worker: ring full, an unpack
                                                     over a job's memory, other VU work (vu_wk_drain) */
 volatile uint32_t g_wk_wakes;                    /* jobs posted to a sleeping worker */
+volatile uint64_t g_wk_busy_us;                  /* the worker at work (one job in 16 timed) */
 static inline void cpu_relax(void) {
 #if defined(__arm__)
     __asm__ volatile("yield");
@@ -1511,6 +1621,37 @@ static inline void cpu_relax(void) {
     __asm__ volatile("pause");
 #endif
 }
+/* a job: its vertices into its block in the GS thread's stream, or (IW_HV_DIRECT) into the GPU arena as records,
+   their ADC bits into the block (what gs_vu1.c's hfp_call does on the draw thread, here off it) */
+#include "hv_block.h"
+void gpu_hv_from_soa(void *dst, const uint8_t *data, uint32_t n, uint32_t soff);
+static void wk_run(VuJob *j) {
+    if (!j->adst) {
+        j->loop(j, j->out);
+        return;
+    }
+    static uint8_t sc[(96 + 6) / 4 * 144 + 64] __attribute__((aligned(64)));
+    j->loop(j, sc);
+    uint32_t n = j->n, flags = hv_flags(j->hret);
+    uint8_t bits[16] = {0};
+    if (flags & HV_SOA) {
+        uint32_t soff = (flags >> 3) & 3u;
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t slot = k + soff;
+            if (sc[144u * (slot >> 2) + 128u + 4u * (slot & 3u) + 1u])
+                bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+        }
+        gpu_hv_from_soa(j->adst, sc, n, soff);
+    } else {
+        for (uint32_t k = 0; k < n; k++)
+            if (sc[36u * k + 33u])
+                bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+        memcpy(j->adst, sc, 36u * n);
+    }
+    memcpy(j->out, bits, 16);
+}
+static int wk_on(void);
+int vu_wk_copies(void) { return wk_on() > 0 && s_wk_copy; }
 static void vu_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -1522,7 +1663,7 @@ static void vu_worker(void *arg) {
                worker, has a list to draw: it gets the core between batches then) */
             extern int GsGpu_RenderPending(void);
             for (int spin = 0; __atomic_load_n(&s_wk_head, __ATOMIC_ACQUIRE) == t;) {
-                if (++spin < 3000 && !((spin & 63) == 1 && GsGpu_RenderPending())) { cpu_relax(); continue; }
+                if (++spin < s_wk_spin && !(s_wk_rp && (spin & 63) == 1 && GsGpu_RenderPending())) { cpu_relax(); continue; }
                 plat_mutex_lock(s_wk_mx);
                 __atomic_store_n(&s_wk_sleeping, 1, __ATOMIC_SEQ_CST);
                 if (__atomic_load_n(&s_wk_head, __ATOMIC_SEQ_CST) == t)
@@ -1534,7 +1675,12 @@ static void vu_worker(void *arg) {
         }
         g_vu_where = 1;
         VuJob *j = &s_wk[t % WK_N];
-        j->loop(j, j->out);
+        if (!(t & 15)) {
+            uint64_t t0 = rt_now_us();
+            wk_run(j);
+            g_wk_busy_us += (rt_now_us() - t0) * 16;
+        } else
+            wk_run(j);
         __atomic_store_n(j->ready, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&s_wk_tail, t + 1, __ATOMIC_RELEASE);
         g_wk_jobs++;
@@ -1544,21 +1690,43 @@ static int wk_on(void) {
     if (s_wk_on < 0) {
         const char *e = getenv("IW_VU_WORKER");
 #ifdef PLATFORM_VITA
-        /* (off: test 47 alternated it, and fights drew 12-15 pictures a second without it, 8-10 with it. Each
-           batch's split costs the draw thread more than the vertices it hands over (14 us a batch against 8.5),
-           and half the batches had to wake the worker, a system call each) */
+        /* (off: r84a, with copies, by turns: a fight drew 7-8 pictures a second with it against 15-16 without: on
+           core 0 above the render thread it went to sleep whenever render had a list, a third of the batches woke
+           it, and the GS thread waited for each block it had not done; IW_VU_CORE / IW_VU_PRIO / IW_VU_SPIN to try
+           other places. Without copies (build 47): off, fights drew 12-15 pictures a second
+           without it, 8-10 with it: each batch's split cost the draw thread more than the vertices it handed over
+           (14 us a batch against 8.5), the unpacks waited for the batches two before, and half the batches had to
+           wake the worker, a system call each) */
         g_vu_wk_mode = e ? atoi(e) : 0;
 #else
         g_vu_wk_mode = e ? atoi(e) : 1;
 #endif
+        e = getenv("IW_VU_WORKER_COPY");
+        s_wk_copy = e ? atoi(e) != 0 : 1;
         s_wk_on = g_gs_split && g_vu_wk_mode != 0 && !getenv("IW_VU_NATIVE_CHECK");
+        if (s_wk_on && s_wk_copy) {
+            s_wk_in = malloc(WK_IN + 64);
+            if (!s_wk_in)
+                s_wk_copy = 0;
+            else
+                s_wk_in = (uint8_t *)(((uintptr_t)s_wk_in + 63) & ~(uintptr_t)63);
+        }
         if (s_wk_on) {
             s_wk_mx = plat_mutex_create();
             s_wk_cv = plat_cond_create();
-            plat_thread_create("vu", vu_worker, NULL, 256, 0);
+            e = getenv("IW_VU_CORE");
+            s_wk_core = e ? atoi(e) & 3 : 0;
+            e = getenv("IW_VU_SPIN");
+            if (e) s_wk_spin = atoi(e);
+            /* (below the render thread (IW_VU_PRIO over 160) render takes the core when it has a list: the worker
+               need not go to sleep for it) */
+            e = getenv("IW_VU_PRIO");
+            s_wk_rp = !(e && atoi(e) > 160) && s_wk_core == 0;
+            plat_thread_create("vu", vu_worker, NULL, 256, getenv("IW_VU_CORE") ? s_wk_core + 1 : 0);
         }
-        rt_log("VU1: the fast path's vertices %s", !s_wk_on ? "on the draw thread" : g_vu_wk_mode == 2 ?
-               "on a worker thread (core 0) and on the draw thread by turns (IW_VU_WORKER=2)" : "on a worker thread (core 0)");
+        rt_log("VU1: the fast path's vertices %s%s", !s_wk_on ? "on the draw thread" : g_vu_wk_mode == 2 ?
+               "on a worker thread (core 0) and on the draw thread by turns (IW_VU_WORKER=2)" : "on a worker thread (core 0)",
+               s_wk_on ? (s_wk_copy ? ", each batch's quadwords copied for it" : ", on VU memory itself (IW_VU_WORKER_COPY=0)") : "");
     }
     return s_wk_on;
 }
@@ -1580,6 +1748,27 @@ VuJob *vu_wk_slot(void) {
     wk_wait_tail(s_wk_head - WK_N + 1, 0);
     return &s_wk[s_wk_head % WK_N];
 }
+/* (copies) room for the job in the slot just taken: bytes of the ring, once the jobs that had them are done; NULL
+   without copies */
+uint8_t *vu_wk_inbuf(uint32_t bytes) {
+    if (!s_wk_copy)
+        return NULL;
+    uint32_t h = s_wk_head, beg = s_wk_in_head, pos = beg % WK_IN;
+    if (pos + bytes > WK_IN) {   /* (a copy does not wrap: the rest of the ring left out) */
+        s_wk_in_head += WK_IN - pos;
+        pos = 0;
+    }
+    s_wk_beg[h % WK_N] = beg;
+    /* (the oldest job not done holds the ring from its place on) */
+    for (;;) {
+        uint32_t t = __atomic_load_n(&s_wk_tail, __ATOMIC_ACQUIRE);
+        if (t == h || s_wk_in_head + bytes - s_wk_beg[t % WK_N] <= WK_IN)
+            break;
+        wk_wait_tail(t + 1, 0);
+    }
+    s_wk_in_head += bytes;
+    return s_wk_in + pos;
+}
 /* the slot filled: to the worker */
 void vu_wk_publish(void) {
     __atomic_store_n(&s_wk_head, s_wk_head + 1, __ATOMIC_SEQ_CST);
@@ -1590,15 +1779,15 @@ void vu_wk_publish(void) {
         plat_mutex_unlock(s_wk_mx);
     }
 }
-/* until every job is done */
+/* until every job is done (with copies: nothing to wait for, the jobs touch no VU memory) */
 void vu_wk_drain(void) {
-    if (s_wk_on > 0)
+    if (s_wk_on > 0 && !s_wk_copy)
         wk_wait_tail(s_wk_head, 2);
 }
 /* VU memory [lo, lo + len) (quadwords, wrapping at 1024) about to be written: the jobs that read or write it done */
-int vu_wk_active(void) { return s_wk_on > 0; }
+int vu_wk_active(void) { return s_wk_on > 0 && !s_wk_copy; }
 void vu_wk_conflict(uint32_t lo, uint32_t len) {
-    if (s_wk_on <= 0)
+    if (s_wk_on <= 0 || s_wk_copy)
         return;
     uint32_t h = s_wk_head;
     if (len >= 1024) { wk_wait_tail(h, 1); return; }
@@ -1687,6 +1876,16 @@ static void pic_start(void) {
     }
     if (!s_pic_on || !g_gs_threaded)
         return;
+    if (g_ab_mask & 256) {   /* (IW_AB=picskip: off every other period) */
+        if (s_pic_skipping) {
+            gs_stage_skip(0);
+            gVuSkipFrame = 0;
+            g_vu_skip_unpack = 0;
+            s_pic_skipping = 0;
+        }
+        g_pic_drawn++;
+        return;
+    }
     uint64_t w = __atomic_load_n(&g_ee_wait_pipe_us, __ATOMIC_RELAXED) + __atomic_load_n(&g_gs_wait_us, __ATOMIC_RELAXED);
     uint64_t waited = w - s_pic_w0;
     s_pic_w0 = w;
@@ -1718,6 +1917,7 @@ static void pic_start(void) {
 #else
 void gs_dma_begin(int ch) { (void)ch; }
 int gs_dma_end(int ch) { (void)ch; return 0; }
+int gs_vif1_tte(const uint32_t *w) { (void)w; return 0; }
 int gs_ref_vif1(const uint32_t *w, uint32_t n) { (void)w; (void)n; return 0; }
 static void gs_drain(void) {}
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }

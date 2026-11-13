@@ -2324,6 +2324,10 @@ static void vif(const uint32_t *w, uint32_t count) {
             }
             continue;
         }
+        /* (the stream read ahead as the commands are: the unpacks read their data ahead too, but a run of commands
+           without data, or a reference's first lines, came from memory a line at a time; IW_AB=upld: off) */
+        if (!(g_ab_mask & 512u))
+            __builtin_prefetch((const uint8_t *)&w[i] + 256);
         code = w[i++];
         cmd = (code >> 24) & 0x7F;
         num = (code >> 16) & 0xFF;
