@@ -225,6 +225,25 @@ void plat_init(void) {
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
+    {
+        /* the memory system, measured once (the draw queue copies a few MB a frame): memcpy of 4 MB, 8 times */
+        uint8_t *a = malloc(4 << 20), *b = malloc(4 << 20);
+        if (a && b) {
+            memset(a, 1, 4 << 20);
+            memset(b, 2, 4 << 20);
+            uint64_t t0 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 8; k++)
+                memcpy((k & 1) ? a : b, (k & 1) ? b : a, 4 << 20);
+            uint64_t t1 = sceKernelGetProcessTimeWide();
+            volatile uint32_t sum = 0;
+            for (int k = 0; k < (4 << 20); k += 64)
+                sum += a[k];
+            uint64_t t2 = sceKernelGetProcessTimeWide();
+            rt_log("Vita: memcpy %.0f MB/s, reading %.0f MB/s", 32.0 / ((double)(t1 - t0) / 1e6), 4.0 * 64 / 64 / ((double)(t2 - t1) / 1e6 + 1e-9));
+        }
+        free(a);
+        free(b);
+    }
     /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */
     SceUID fd = sceIoOpen("ux0:data/iw/env.txt", SCE_O_RDONLY, 0);
     if (fd >= 0) {

@@ -300,16 +300,45 @@ static void draw_thread(void *arg) {
     (void)arg;
     for (;;) {
         const QHead *h = ring_next(&s_dq);
-        uint64_t t0 = rt_now_us();
+        static unsigned n;
+        int timed = (n++ & 15) == 0;   /* (one entry in 16 timed: thousands a frame, and the clock is a system call) */
+        uint64_t t0 = timed ? rt_now_us() : 0;
         ref_process(h->kind, (const uint8_t *)(h + 1), h->bytes);
-        g_perf_draw_us += rt_now_us() - t0;
+        if (timed)
+            g_perf_draw_us += (rt_now_us() - t0) * 16;
         ring_done(&s_dq, h, h->kind == Q_FRAME);
     }
 }
 
 /* queue work for the draw thread: a copy of the data, so the game may reuse its memory at once */
+/* VIF1 data runs are gathered into one entry (up to 64 KB) until something else is queued or the game's DMA
+   transfer ends: one entry per transfer instead of one per DMA tag (thousands a frame, each costing both sides
+   their atomics) */
+static QHead *s_open;          /* the entry being filled (not yet published) */
+#define OPEN_MAX (64u << 10)
+static void dq_flush(void) {
+    if (!s_open)
+        return;
+    s_dq.need = 16 + ((s_open->bytes + 15) & ~15u);
+    s_open = NULL;
+    ring_commit(&s_dq);
+}
 static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     int was = g_perf_where;
+    if (s_open) {
+        uint32_t pos = s_dq.pos % s_dq.size, have = s_open->bytes;
+        if (kind == Q_VIF1 && have + bytes <= OPEN_MAX && pos + 16 + have + bytes <= s_dq.size) {
+            g_perf_where = PERF_GPUWAIT;
+            ring_wait_tail(&s_dq, s_dq.pos + 16 + have + bytes + 16);
+            g_perf_where = PERF_GS;
+            memcpy((uint8_t *)(s_open + 1) + have, data, bytes);
+            s_open->bytes = have + bytes;
+            g_perf_queued_bytes += bytes;
+            g_perf_where = was;
+            return;
+        }
+        dq_flush();
+    }
     g_perf_where = PERF_GPUWAIT;
     if (kind == Q_FRAME) {
         ring_wait_frames(&s_dq, FRAMES_AHEAD);
@@ -320,7 +349,10 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     g_perf_queued_bytes += bytes;
     ((QHead *)d - 1)->frame = g_frame_count;
     memcpy(d, data, bytes);
-    ring_commit(&s_dq);
+    if (kind == Q_VIF1)
+        s_open = (QHead *)d - 1;   /* kept open for the runs that follow */
+    else
+        ring_commit(&s_dq);
     g_perf_where = was;
 }
 
@@ -328,6 +360,7 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
 static void gs_drain(void) {
     if (!g_gs_threaded)
         return;
+    dq_flush();
     int was = g_perf_where;
     g_perf_where = PERF_GPUWAIT;
     ring_drain(&s_dq);
@@ -393,6 +426,8 @@ void gs_dma_begin(int ch) {
 }
 int gs_dma_end(int ch) {
     s_dma_ch = -1;
+    if (g_gs_threaded)
+        dq_flush();   /* the transfer's data to the draw thread now */
     if (s_dma_refs == 0 || s_dma_early)
         return 0;
     __atomic_add_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST);
