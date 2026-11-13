@@ -84,6 +84,17 @@ Updated 2026-11-03, build 149.
   has not read yet of the last one (gs_dq_shadow, which waits for the one before). The picture skip is off there.
   Host, the draw thread made 20 ms slower a drawn picture (IW_TEST_DRAW_MS=20 IW_TEST_DRAW_ALL=1, GPU_NULL): 30 steps
   a second (every other blank) against 44 with all drawn (51 with the picture skip, 25.5 drawn). Pictures the same.
+- Build 155, character select decimated (tasks.c, IW_MENU_DEC=1 default, IW_AB=mdec): in step (154) the game still
+  waited for the draw thread a picture ahead, so the game's steps were the draw thread's pictures and everything in
+  character select (the wheels turning, the cursor, the models' animation: all by the step) ran at that rate. Now
+  the game steps at its own pace and a step is drawn when the draw thread is through the last drawn picture, or
+  past the one before it and IW_MENU_FRAC thousandths (500) into the last (one picture ahead, its rest in the
+  mirror); otherwise its transfers are dropped (as an undrawn fight step's), at most IW_MENU_RUN (4) in a row. After
+  a dropped step nothing new references main memory, so the mirror's stretch stands (no second copy). Host, the draw
+  thread 20 ms slower a picture spread over its entries (IW_TEST_DRAW_MS=20 IW_TEST_DRAW_ALL=1
+  IW_TEST_DRAW_SPREAD=1, new: all at the picture's end made the mirror's wait for the entry being worked as long as
+  the whole sleep): in step 30 steps a second, 31 drawn; decimated 59-60 steps, 32 drawn. Pictures the same as
+  without (the cursor going down the wheel, the models and bust-ups loaded as it goes), the flow on to the fight.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host

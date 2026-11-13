@@ -29,7 +29,8 @@ volatile uint32_t g_dec_drawn, g_dec_undrawn;
 volatile uint32_t g_md_dropped, g_md_drawn;   /* (the perf report) character select's steps dropped / drawn */
 int g_menu_async;                             /* (gs.c) character select's transfers ending at once */
 volatile uint32_t g_ma_steps;                 /* (the perf report) its steps so */
-static uint32_t s_md_scene_step;              /* the last step its "# MODEL #" task ran */
+static uint32_t s_md_scene_step;
+static int s_ma_drop;                         /* character select's step decimated: its transfers dropped */              /* the last step its "# MODEL #" task ran */
 static int s_dec_on = -1, s_dec_max = 5, s_step_draw = 1, s_dec_run, s_dec_async = 1, s_dec_waited;
 void gs_dec_frame_end(void);
 void gs_dec_hybrid(int on);
@@ -328,10 +329,37 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 int ma = ma_on && !active && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 256u);
                 if (ma_was && !ma)
                     gs_dq_wait(gs_dq_mark());   /* (the draw thread done with what it referenced: the game writes as it likes again) */
+                /* Its steps' pictures decimated (as a fight's: IW_MENU_DEC=1, the default; IW_AB=mdec: not every
+                   other period): the game steps at its own pace (its wheels and cursor move by the step), a step
+                   drawn when the draw thread is through the last drawn picture, or past the one before it and
+                   IW_MENU_FRAC thousandths (500) into the last (one picture ahead, its rest in the mirror), else
+                   its transfers dropped (the screen keeps the last picture), at most IW_MENU_RUN (4) in a row.
+                   Without it (in step), the game waited for the draw thread a picture ahead: 30 steps a second on
+                   the host with the draw thread made 20 ms slower a picture, everything at half speed. */
+                static int mdec_on = -1, mfrac = -1, mrun_max = -1, m_prev_draw = 1, m_run;
+                static uint32_t m_mark, m_mark0, m_start, m_start_next;
+                if (mdec_on < 0) {
+                    mdec_on = getenv("IW_MENU_DEC") ? atoi(getenv("IW_MENU_DEC")) : 1;
+                    mfrac = getenv("IW_MENU_FRAC") ? atoi(getenv("IW_MENU_FRAC")) : 500;
+                    mrun_max = getenv("IW_MENU_RUN") ? atoi(getenv("IW_MENU_RUN")) : 4;
+                }
+                s_ma_drop = 0;
                 if (ma) {
                     uint32_t mk = gs_dq_mark();
-                    if (!gs_dq_reached(mk) && !gs_dq_shadow(mk))
+                    if (!ma_was) { m_mark0 = m_mark = m_start = m_start_next = mk; m_prev_draw = 1; m_run = 0; }
+                    else if (m_prev_draw) { m_mark0 = m_mark; m_mark = mk; m_start = m_start_next; }
+                    /* (a drawn step's picture not done: what the draw thread has still to read of it into the mirror;
+                       after a dropped step nothing new references main memory, the mirror's stretch stands) */
+                    if (m_prev_draw && !gs_dq_reached(mk) && !gs_dq_shadow(mk))
                         gs_dq_wait(mk);
+                    if (mdec_on > 0 && !(g_ab_mask2 & 512u) && m_run < mrun_max) {
+                        int reached = gs_dq_reached(m_mark) ||
+                                      (mfrac < 1000 && gs_dq_reached(m_mark0) && gs_dq_progress(m_start, m_mark) >= mfrac);
+                        s_ma_drop = !reached;
+                    }
+                    m_prev_draw = !s_ma_drop;
+                    m_run = s_ma_drop ? m_run + 1 : 0;
+                    if (!s_ma_drop) m_start_next = mk;   /* (this step's picture begins here) */
                     g_ma_steps++;
                 }
                 ma_was = ma;
@@ -392,6 +420,11 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             g_dec_drop = active && !draw;
             s_dec_waited = !async;
             if (active) { if (draw) g_dec_drawn++; else g_dec_undrawn++; }
+            if (g_menu_async) {   /* (character select decimated, above) */
+                g_dec_drop = s_ma_drop;
+                if (s_ma_drop) g_md_dropped++;
+                else g_md_drawn++;
+            }
             /* Character select (its "# MODEL #" task seen last step): a step that begins with the draw thread not done
                with the last one's picture has its transfers dropped (ended at once, as an undrawn fight step's: hw.c,
                their FINISH / SIGNAL still signalled). Its tasks all run (they mix the logic and the drawing), the
@@ -406,7 +439,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 if (md_on < 0) md_on = getenv("IW_MENU_DROP") ? atoi(getenv("IW_MENU_DROP")) : 0;   /* (2, tests: every other step; off by
                                                                                           default: r152a, 42.6 steps a second against 38.4, but 17 pictures drawn against 20.5) */
                 extern volatile uint32_t g_ab_mask2;
-                int scene = md_on && !active && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 128u);
+                int scene = md_on && !active && !g_menu_async && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 128u);
                 if (scene) {
                     uint32_t mk = gs_dq_mark();
                     if (md_prev_drawn) md_mark = mk;   /* (the draw thread is done with the last step's once past here) */

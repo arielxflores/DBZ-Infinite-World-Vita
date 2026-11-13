@@ -639,8 +639,35 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
         }
     }
 }
+#ifndef PLATFORM_VITA
+/* (tests) IW_TEST_DRAW_MS=n with IW_TEST_DRAW_SPREAD=1: the n ms spread over a drawn picture's entries (by the last
+   picture's count, slept in pieces of 250 us or more), not all at its end: the mirror's wait for the entry being
+   worked (gs_dq_shadow) is then as short as the Vita's */
+static int s_tdr_spread = -1, s_tdr_ms;
+static uint32_t s_tdr_n, s_tdr_last_n = 1000;
+static uint64_t s_tdr_debt_ns;
+static void test_draw_spread(void) {
+    if (s_tdr_spread < 0) {
+        s_tdr_spread = getenv("IW_TEST_DRAW_SPREAD") != NULL;
+        s_tdr_ms = getenv("IW_TEST_DRAW_MS") ? atoi(getenv("IW_TEST_DRAW_MS")) : 0;
+    }
+    if (!s_tdr_spread || !s_tdr_ms) return;
+    s_tdr_n++;
+    s_tdr_debt_ns += (uint64_t)s_tdr_ms * 1000000u / s_tdr_last_n;
+    if (s_tdr_debt_ns >= 250000u) {
+        struct timespec ts = {0, (long)s_tdr_debt_ns};
+        uint64_t t0 = rt_now_us();
+        nanosleep(&ts, NULL);
+        uint64_t slept = (rt_now_us() - t0) * 1000u;
+        s_tdr_debt_ns = slept >= s_tdr_debt_ns ? 0 : s_tdr_debt_ns - slept;
+    }
+}
+#endif
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     tr_ev('r', (uint8_t)kind, kind == Q_VIF1REF || kind == Q_GIFREF ? ((const DmaRef *)p)->bytes : bytes);
+#ifndef PLATFORM_VITA
+    if (s_tdr_spread != 0 && kind != Q_FRAME && !gVuSkipFrame) test_draw_spread();
+#endif
     if (kind == Q_VIF1REF) tr_ev('R', 0, ((const DmaRef *)p)->off);
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
@@ -674,9 +701,15 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         }
         extern int g_in_fight;
         if (dms > 0 && (g_in_fight || dall) && g_perf_vu1_calls - vc0 > 200) {
-            struct timespec ts = {0, (long)dms * 1000000L};
-            nanosleep(&ts, NULL);
-        }
+            if (s_tdr_spread > 0) {
+                s_tdr_last_n = s_tdr_n > 50 ? s_tdr_n : 50;
+                s_tdr_n = 0;
+            } else {
+                struct timespec ts = {0, (long)dms * 1000000L};
+                nanosleep(&ts, NULL);
+            }
+        } else if (s_tdr_spread > 0)
+            s_tdr_n = 0;
         vc0 = g_perf_vu1_calls;
     }
 #endif
