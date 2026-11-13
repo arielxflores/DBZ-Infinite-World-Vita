@@ -286,6 +286,133 @@ class Emitter:
         return '(%s + %s)' % (R(i.rs), imm32(i.imm))
 
     # -- the body of one instruction (not control flow) -----------------------------------------------------
+    # -- sign-extended 32-bit values ---------------------------------------------------------------------------
+    # Most values the game computes are 32-bit ones, sign-extended to the 64-bit registers (high word = copies of
+    # bit 31). Where both operands are known to be such values, compares need only the low words (a 64-bit compare
+    # is three ARM instructions, a 32-bit one is one). sx_after(i, sx): the registers known sign-extended after i.
+    SX_ALU = {'addiu', 'addi', 'addu', 'add', 'subu', 'sub', 'sll', 'srl', 'sra', 'sllv', 'srlv', 'srav', 'lui',
+              'andi', 'slti', 'sltiu', 'slt', 'sltu'}
+
+    def sx_after(self, i, sx):
+        o, k = i.op, i.kind
+        w = regs_of(i)[1]
+        gw = {x for x in w if 0 < x < 32}
+        if not gw:
+            return sx
+        keep = False
+        if k == 'alu':
+            if o in self.SX_ALU or (o in ('mult', 'multu')):
+                keep = True
+            elif o in ('ori', 'xori'):
+                keep = i.rs == 0 or i.rs in sx
+            elif o in ('and', 'or', 'xor', 'nor', 'daddu', 'dadd'):
+                if o in ('daddu', 'dadd'):
+                    keep = (i.rt == 0 and (i.rs == 0 or i.rs in sx)) or (i.rs == 0 and (i.rt == 0 or i.rt in sx))
+                else:
+                    keep = (i.rs == 0 or i.rs in sx) and (i.rt == 0 or i.rt in sx)
+            elif o in ('dsra', 'dsra32'):
+                keep = (i.sa + (32 if o == 'dsra32' else 0)) >= 32
+            elif o in ('dsrl', 'dsrl32'):
+                keep = (i.sa + (32 if o == 'dsrl32' else 0)) > 32
+            elif o in ('movz', 'movn'):
+                keep = i.rd in sx and (i.rs == 0 or i.rs in sx)
+            elif o in ('mfsa',):
+                keep = True
+        elif k == 'load':
+            keep = o in ('lb', 'lbu', 'lh', 'lhu', 'lw', 'lwl')
+        elif k == 'cop0':
+            keep = o == 'mfc0'
+        if keep:
+            return (sx - gw) | gw
+        return sx - gw
+
+    def sx_flow(self, fn, insns=None, nodes=None, succ=None):
+        """(registers known sign-extended at each node, v0 / v1 sign-extended at every return)"""
+        if insns is None:
+            insns, nodes, succ = self.cfg(fn)[:3]
+        start, end = fn.start, fn.end
+        sx_in = {a: None for a in nodes}
+        if nodes:
+            sx_in[nodes[0]] = frozenset()
+        work = collections.deque([nodes[0]] if nodes else [])
+        noncs = frozenset(x for x in range(1, 32) if x not in CS)
+        ret_sx = getattr(self, 'ret_sx', {})
+        outs = {}
+        while work:
+            a = work.popleft()
+            i = insns[a]
+            sx0 = sx_in[a]
+            sx1 = self.sx_after(i, sx0)
+            ds = insns.get(a + 4) if has_delay_slot(i) else None
+            sx2 = self.sx_after(ds, sx1) if ds is not None and not has_delay_slot(ds) else sx1
+            if i.kind in ('call', 'jalr', 'syscall'):
+                t = i.target if i.kind == 'call' else None
+                cr = self.call_regs(t) if t is not None else None
+                sx2 = sx2 - (noncs if cr is None else cr[1])
+                if t is not None and t not in self.hle:
+                    sx2 = sx2 - self.sout.get(t, frozenset())
+                    sx2 = sx2 | (ret_sx.get(t, frozenset()) & {2, 3})
+            outs[a] = sx2
+            sxnot = sx1 if (i.kind == 'branch' and i.likely) else sx2
+            for t in succ.get(a, []):
+                if t not in sx_in:
+                    continue
+                v = sx2 if (i.kind != 'branch' or t == i.branch_target) else sxnot
+                old_ = sx_in[t]
+                new_ = v if old_ is None else (old_ & v)
+                if new_ != old_:
+                    sx_in[t] = new_
+                    work.append(t)
+        for a in nodes:
+            if sx_in[a] is None:
+                sx_in[a] = frozenset()
+        # what the function returns: v0 / v1 sign-extended at every way out (jr ra; jumps to other functions
+        # return what those return; anything else: not known)
+        ret = {2, 3}
+        for a in nodes:
+            i = insns[a]
+            if a not in outs:
+                continue
+            k = i.kind
+            if k == 'jr':
+                if i.rs == 31:
+                    ret &= outs[a]
+                else:
+                    ret = set()
+            elif k == 'jump' and not (start <= i.target < end):
+                ret &= ret_sx.get(i.target, frozenset()) if i.target not in self.hle else set()
+            elif k == 'branch' and not (start <= i.branch_target < end) and not i.link:
+                ret &= ret_sx.get(i.branch_target, frozenset()) if i.branch_target not in self.hle else set()
+            elif k == 'cop0' and i.op == 'eret':
+                ret = set()
+        if nodes:
+            li = insns[nodes[-1]]
+            if li.kind not in ('jump', 'jr') and li.op != 'eret':
+                nxt = nodes[-1] + (8 if has_delay_slot(li) else 4)
+                ret &= ret_sx.get(nxt, frozenset())
+        return sx_in, frozenset(ret)
+
+    def analyze_ret_sx(self):
+        """functions whose v0 / v1 are sign-extended 32-bit values whenever they return (to a fixpoint: a call to
+        one keeps the caller's knowledge of v0 / v1)"""
+        self.ret_sx = {}
+        rounds = 0
+        changed = True
+        while changed and rounds < 20:
+            changed = False
+            rounds += 1
+            for a0, fn in self.funcs.items():
+                r = self.sx_flow(fn)[1]
+                if r != self.ret_sx.get(a0, frozenset()):
+                    self.ret_sx[a0] = r
+                    changed = True
+        self.stats['sx: functions returning a sign-extended v0'] = sum(1 for v in self.ret_sx.values() if 2 in v)
+        self.stats['sx: rounds'] = rounds
+
+    def isx(self, r):
+        """register r holds a sign-extended 32-bit value here"""
+        return r == 0 or r in self.cur_sx
+
     def insn(self, i, out, fn):
         o, k = i.op, i.kind
         rs, rt, rd, sa = i.rs, i.rt, i.rd, i.sa
@@ -302,10 +429,16 @@ class Emitter:
                 self.set64(rt, '%s + (uint64_t)(int64_t)%d' % (V64(rs), i.imm), out)
             elif o == 'slti':
                 if rt:
-                    e('r%d = (int64_t)%s < (int64_t)%d; h%d = 0;' % (rt, V64(rs), i.imm, rt))
+                    if self.isx(rs):
+                        e('r%d = (int32_t)%s < %d; h%d = 0;' % (rt, R(rs), i.imm, rt))
+                    else:
+                        e('r%d = (int64_t)%s < (int64_t)%d; h%d = 0;' % (rt, V64(rs), i.imm, rt))
             elif o == 'sltiu':
                 if rt:
-                    e('r%d = %s < (uint64_t)(int64_t)%d; h%d = 0;' % (rt, V64(rs), i.imm, rt))
+                    if self.isx(rs):
+                        e('r%d = %s < %s; h%d = 0;' % (rt, R(rs), imm32(i.imm & 0xFFFFFFFF), rt))
+                    else:
+                        e('r%d = %s < (uint64_t)(int64_t)%d; h%d = 0;' % (rt, V64(rs), i.imm, rt))
             elif o == 'andi':
                 if rt:
                     e('r%d = %s & 0x%xu; h%d = 0;' % (rt, R(rs), i.uimm, rt))
@@ -345,10 +478,16 @@ class Emitter:
                     e('r%d = ~(%s | %s); h%d = ~(%s | %s);' % (rd, R(rs), R(rt), rd, H(rs), H(rt)))
             elif o == 'slt':
                 if rd:
-                    e('r%d = (int64_t)%s < (int64_t)%s; h%d = 0;' % (rd, V64(rs), V64(rt), rd))
+                    if self.isx(rs) and self.isx(rt):
+                        e('r%d = (int32_t)%s < (int32_t)%s; h%d = 0;' % (rd, R(rs), R(rt), rd))
+                    else:
+                        e('r%d = (int64_t)%s < (int64_t)%s; h%d = 0;' % (rd, V64(rs), V64(rt), rd))
             elif o == 'sltu':
                 if rd:
-                    e('r%d = %s < %s; h%d = 0;' % (rd, V64(rs), V64(rt), rd))
+                    if self.isx(rs) and self.isx(rt):
+                        e('r%d = %s < %s; h%d = 0;' % (rd, R(rs), R(rt), rd))
+                    else:
+                        e('r%d = %s < %s; h%d = 0;' % (rd, V64(rs), V64(rt), rd))
             elif o == 'sll':
                 self.set32(rd, '%s << %d' % (R(rt), sa), out)
             elif o == 'srl':
@@ -405,7 +544,10 @@ class Emitter:
                 self.set64(rd, '(uint64_t)((int64_t)%s >> (%s & 63))' % (V64(rt), R(rs)), out)
             elif o in ('movz', 'movn'):
                 if rd:
-                    cond = '(%s | %s) %s 0' % (R(rt), H(rt), '==' if o == 'movz' else '!=')
+                    if self.isx(rt):
+                        cond = '%s %s 0' % (R(rt), '==' if o == 'movz' else '!=')
+                    else:
+                        cond = '(%s | %s) %s 0' % (R(rt), H(rt), '==' if o == 'movz' else '!=')
                     e('if (%s) { r%d = %s; h%d = %s; }' % (cond, rd, R(rs), rd, H(rs)))
             elif o in ('mult', 'multu'):
                 if o == 'mult':
@@ -1049,6 +1191,109 @@ class Emitter:
         self.stats['cs: functions changing saved registers'] = sum(1 for v in sout.values() if v)
         self.stats['cs: rounds'] = rounds
 
+    # -- what a function reads and writes of the caller-saved registers ----------------------------------------
+    # rin[f]: caller-saved GPRs f (or a function it calls or jumps to) may read before writing them; rw[f]: those it
+    # may write. A call stores only the dirty registers in rin | rw of the callee and reads back only rw: the rest
+    # stay in the caller's C locals. Calls the analysis cannot follow (jalr, syscalls, the HLE functions, jumps
+    # through tables out of the function) count as reading and writing them all.
+    def analyze_rw(self):
+        NC = frozenset(x for x in range(1, 32) if x not in CS)
+        local = {}
+        for a0, fn in self.funcs.items():
+            insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn)
+            start, end = fn.start, fn.end
+            din = {a: None for a in nodes}
+            if nodes:
+                din[nodes[0]] = frozenset()
+            work = collections.deque(nodes[:1])
+            while work:
+                a = work.popleft()
+                i = insns[a]
+                base = set(din[a]) | regs_of(i)[1]
+                d = set(base)
+                if has_delay_slot(i) and (a + 4) in insns:
+                    d |= regs_of(insns[a + 4])[1]
+                d = frozenset(d & NC)
+                dnot = frozenset(base & NC) if (i.kind == 'branch' and i.likely) else d
+                for t in succ.get(a, []):
+                    if t not in din:
+                        continue
+                    dd = d if (i.kind != 'branch' or t == i.branch_target) else dnot
+                    old = din[t]
+                    new = dd if old is None else (old & dd)
+                    if new != old:
+                        din[t] = new
+                        work.append(t)
+            rin, rw, calls, unknown = set(), set(), [], False
+            for a in nodes:
+                i = insns[a]
+                d = din[a] if din[a] is not None else frozenset()
+                r, w = regs_of(i)
+                rin |= (r & NC) - d
+                rw |= w & NC
+                ds = insns.get(a + 4) if has_delay_slot(i) else None
+                dd = d | (w & NC)
+                if ds is not None and not has_delay_slot(ds):
+                    rds, wds = regs_of(ds)
+                    rin |= (rds & NC) - dd
+                    rw |= wds & NC
+                    dd = dd | (wds & NC)
+                k = i.kind
+                t = None
+                if k == 'call' or (k == 'branch' and i.link):
+                    t = i.branch_target if k == 'branch' else i.target
+                elif k == 'jump' and not (start <= i.target < end):
+                    t = i.target
+                elif k == 'branch' and not (start <= i.branch_target < end):
+                    t = i.branch_target
+                elif k in ('jalr', 'syscall') or (k == 'cop0' and i.op == 'eret'):
+                    unknown = True
+                elif k == 'jr' and i.rs != 31:
+                    if a in unknown_jr or a not in jtab or any(not (start <= x < end) for x in jtab[a]):
+                        unknown = True
+                if t is not None:
+                    if t in self.hle or t not in self.funcs:
+                        unknown = True
+                    else:
+                        calls.append((t, frozenset(dd)))
+            if nodes:
+                li = insns[nodes[-1]]
+                if li.kind not in ('jump', 'jr') and li.op != 'eret':
+                    nxt = nodes[-1] + (8 if has_delay_slot(li) else 4)
+                    if nxt in self.funcs:
+                        calls.append((nxt, frozenset()))
+                    else:
+                        unknown = True
+            if unknown:
+                rin, rw = set(NC), set(NC)
+            local[a0] = (rin, rw, calls)
+        R = {a: set(v[0]) for a, v in local.items()}
+        W = {a: set(v[1]) for a, v in local.items()}
+        changed, rounds = True, 0
+        while changed:
+            changed = False
+            rounds += 1
+            for a, (rin, rw, calls) in local.items():
+                for t, d in calls:
+                    add = R[t] - d
+                    if not add <= R[a]:
+                        R[a] |= add
+                        changed = True
+                    if not W[t] <= W[a]:
+                        W[a] |= W[t]
+                        changed = True
+        self.rin = {a: frozenset(v) for a, v in R.items()}
+        self.rw = {a: frozenset(v) for a, v in W.items()}
+        self.stats['rw: functions touching fewer than all caller-saved registers'] = sum(1 for a in W if len(W[a] | R[a]) < len(NC))
+        self.stats['rw: rounds'] = rounds
+
+    def call_regs(self, t):
+        """(caller-saved registers a call to t must store when dirty, those it reads back) or None: all"""
+        rw = getattr(self, 'rw', None)
+        if rw is None or t in self.hle or t not in self.entries or t not in rw:
+            return None
+        return self.rin[t] | rw[t], rw[t]
+
     def function(self, fn, out):
         start, end = fn.start, fn.end
         insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn, record=True)
@@ -1080,11 +1325,16 @@ class Emitter:
             i = insns[a]
             d = set(dirty_in[a])
             if i.kind in ('call', 'jalr', 'syscall'):
-                # stored before the call and read back after, except the callee-saved ones (see analyze_cs)
+                # stored before the call and read back after, except the callee-saved ones (see analyze_cs) and the
+                # caller-saved ones the callee does not touch (analyze_rw)
                 d = d | written(i)
                 if has_delay_slot(i) and (a + 4) in insns:
                     d |= written(insns[a + 4])
-                d &= CS
+                cr = self.call_regs(i.target) if i.kind == 'call' else None
+                if cr is None:
+                    d &= CS
+                else:
+                    d = {x for x in d if x in CS or (0 < x < 32 and x not in cr[0])}
             else:
                 d |= written(i)
                 if has_delay_slot(i) and (a + 4) in insns:
@@ -1099,6 +1349,9 @@ class Emitter:
                 if new != old:
                     dirty_in[s] = new
                     work.append(s)
+        sx_in = self.sx_flow(fn, insns, nodes, succ)[0]
+        self.cur_sx = frozenset()
+
         # unreachable nodes (no path from the start): assume everything dirty
         alld = frozenset(set(gprs) | {FBASE + f for f in fprs} | ({LO, HI} if uses_lohi else set()) |
                          ({FACC} if uses_facc else set()) | ({FCOND} if uses_fcond else set()))
@@ -1123,9 +1376,9 @@ class Emitter:
                     parts.append('c->fcond = fcond;')
             return ' '.join(parts)
 
-        def reload(extra=frozenset()):
+        def reload(extra=frozenset(), only=None):
             parts = ['r%d = c->r[%d].w[0]; h%d = c->r[%d].w[1];' % (x, x, x, x) for x in gprs
-                     if x not in CS or x in extra]
+                     if (x not in CS and (only is None or x in only)) or x in extra]
             parts += ['f%d = c->f[%d];' % (x, x) for x in fprs]
             if uses_lohi:
                 parts.append('lo = c->lo.w[0]; loh = c->lo.w[1]; hi = c->hi.w[0]; hih = c->hi.w[1];')
@@ -1144,13 +1397,15 @@ class Emitter:
 
         def call_store(t, regs):
             """what to store before calling guest function t"""
-            st = {x for x in regs if x not in CS}
+            cr = self.call_regs(t)
+            st = {x for x in regs if x not in CS and (cr is None or not (0 < x < 32) or x in cr[0])}
             if t not in self.hle and t in self.entries:
                 st |= set(self.sin.get(t, ())) & gset
             return st
 
         def call_reload(t):
-            return reload(self.sout.get(t, frozenset()) if t not in self.hle else frozenset())
+            cr = self.call_regs(t)
+            return reload(self.sout.get(t, frozenset()) if t not in self.hle else frozenset(), None if cr is None else cr[1])
 
         def call_target(t):
             """C expression calling guest address t"""
@@ -1196,7 +1451,9 @@ class Emitter:
                 if has_delay_slot(ds):
                     ds_lines.append('/* branch in delay slot at %08x */' % ds.pc)
                 else:
+                    self.cur_sx = self.sx_after(i, sx_in[a])
                     body(ds, ds_lines)
+            self.cur_sx = sx_in[a]
             k = i.kind
             dsw = written(ds) if ds is not None else set()
             if k == 'branch':
@@ -1331,9 +1588,12 @@ class Emitter:
     def branch_cond(self, i):
         o = i.op
         rs, rt = i.rs, i.rt
+        both = self.isx(rs) and self.isx(rt)
         if o in ('beq', 'beql'):
             if rs == rt:
                 return '1'
+            if both:
+                return '%s == %s' % (R(rs), R(rt))
             if rt == 0:
                 return '(%s | %s) == 0' % (R(rs), H(rs))
             if rs == 0:
@@ -1342,15 +1602,25 @@ class Emitter:
         if o in ('bne', 'bnel'):
             if rs == rt:
                 return '0'
+            if both:
+                return '%s != %s' % (R(rs), R(rt))
             if rt == 0:
                 return '(%s | %s) != 0' % (R(rs), H(rs))
             if rs == 0:
                 return '(%s | %s) != 0' % (R(rt), H(rt))
             return '(%s != %s || %s != %s)' % (R(rs), R(rt), H(rs), H(rt))
         if o in ('blez', 'blezl'):
+            if self.isx(rs):
+                return '(int32_t)%s <= 0' % R(rs)
             return '(int64_t)%s <= 0' % V64(rs)
         if o in ('bgtz', 'bgtzl'):
+            if self.isx(rs):
+                return '(int32_t)%s > 0' % R(rs)
             return '(int64_t)%s > 0' % V64(rs)
+        if self.isx(rs) and o in ('bltz', 'bltzl', 'bltzal', 'bltzall'):
+            return '(int32_t)%s < 0' % R(rs)
+        if self.isx(rs) and o in ('bgez', 'bgezl', 'bgezal', 'bgezall'):
+            return '(int32_t)%s >= 0' % R(rs)
         if o in ('bltz', 'bltzl', 'bltzal', 'bltzall'):
             return '(int32_t)%s < 0' % H(rs)
         if o in ('bgez', 'bgezl', 'bgezal', 'bgezall'):
@@ -1605,6 +1875,8 @@ def main():
     pending = added
     em = Emitter(prog, funcs, hle, entries)
     em.analyze_cs()
+    em.analyze_rw()
+    em.analyze_ret_sx()
     os.makedirs(outdir, exist_ok=True)
     allf = sorted(funcs)
     # files by fixed address ranges, so that a change only rewrites the files it touches

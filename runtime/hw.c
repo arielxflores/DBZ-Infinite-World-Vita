@@ -410,6 +410,10 @@ void hw_init(void) {
 
 /* ------------------------------------------------------------------------------------------------ slow paths */
 
+/* main memory through its uncached mirrors (0x20000000 / 0x30000000: the game writes its DMA packets at
+   0x30000000, millions of times a second in a fight): checked first, in two instructions */
+#define UCAB(a) (((a) & 0xEFFFFFFFu) ^ 0x20000000u)
+
 static uint8_t *mirror(uint32_t a) {
     uint32_t seg = a >> 28;
     if (seg == 2 || seg == 3 || seg == 8 || seg == 9 || seg == 0xA || seg == 0xB) {
@@ -437,6 +441,7 @@ static void bad(const char *what, uint32_t a) {
 }
 
 uint32_t io_r8(uint32_t a) {
+    if (UCAB(a) < IW_RAM_SIZE) return g_ram[UCAB(a)];
     uint8_t *p = mirror(a);
     if (p) return *p;
     if ((a & 0xFF000000u) == 0x10000000u) return (hw_read32(a & ~3u) >> ((a & 3) * 8)) & 0xFF;
@@ -445,6 +450,7 @@ uint32_t io_r8(uint32_t a) {
 }
 
 uint32_t io_r16(uint32_t a) {
+    if (UCAB(a) < IW_RAM_SIZE) { uint16_t v; memcpy(&v, g_ram + UCAB(a), 2); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint16_t v; memcpy(&v, p, 2); return v; }
     if ((a & 0xFF000000u) == 0x10000000u) return (hw_read32(a & ~3u) >> ((a & 2) * 8)) & 0xFFFF;
@@ -453,6 +459,7 @@ uint32_t io_r16(uint32_t a) {
 }
 
 uint32_t io_r32(uint32_t a) {
+    if (UCAB(a) < IW_RAM_SIZE) { uint32_t v; memcpy(&v, g_ram + UCAB(a), 4); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint32_t v; memcpy(&v, p, 4); return v; }
     if ((a & 0xFF000000u) == 0x10000000u) return hw_read32(a);
@@ -463,6 +470,7 @@ uint32_t io_r32(uint32_t a) {
 }
 
 uint64_t io_r64(uint32_t a) {
+    if (UCAB(a) < IW_RAM_SIZE) { uint64_t v; memcpy(&v, g_ram + UCAB(a), 8); return v; }
     uint8_t *p = mirror(a);
     if (p) { uint64_t v; memcpy(&v, p, 8); return v; }
     if ((a & 0xFF000000u) == 0x10000000u) return hw_read64(a);
@@ -472,6 +480,7 @@ uint64_t io_r64(uint32_t a) {
 }
 
 void io_r128(uint32_t a, Q *out) {
+    if (UCAB(a) < IW_RAM_SIZE) { memcpy(out, g_ram + UCAB(a), 16); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(out, p, 16); return; }
     if ((a & 0xFFFF0000u) == 0x10000000u) { hw_read128(a & ~15u, out); return; }
@@ -480,6 +489,7 @@ void io_r128(uint32_t a, Q *out) {
 }
 
 void io_w8(uint32_t a, uint32_t v) {
+    if (UCAB(a) < IW_RAM_SIZE) { g_ram[UCAB(a)] = (uint8_t)v; return; }
     uint8_t *p = mirror(a);
     if (p) { *p = (uint8_t)v; return; }
     if ((a & 0xFF000000u) == 0x10000000u) {
@@ -491,6 +501,7 @@ void io_w8(uint32_t a, uint32_t v) {
 }
 
 void io_w16(uint32_t a, uint32_t v) {
+    if (UCAB(a) < IW_RAM_SIZE) { uint16_t h = (uint16_t)v; memcpy(g_ram + UCAB(a), &h, 2); return; }
     uint8_t *p = mirror(a);
     if (p) { uint16_t h = (uint16_t)v; memcpy(p, &h, 2); return; }
     if ((a & 0xFF000000u) == 0x10000000u) {
@@ -502,6 +513,7 @@ void io_w16(uint32_t a, uint32_t v) {
 }
 
 void io_w32(uint32_t a, uint32_t v) {
+    if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), &v, 4); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, &v, 4); return; }
     if ((a & 0xFF000000u) == 0x10000000u) { hw_write32(a, v); return; }
@@ -518,6 +530,7 @@ void io_w32(uint32_t a, uint32_t v) {
 }
 
 void io_w64(uint32_t a, uint64_t v) {
+    if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), &v, 8); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, &v, 8); return; }
     if ((a & 0xFF000000u) == 0x10000000u) { hw_write64(a, v); return; }
@@ -526,6 +539,7 @@ void io_w64(uint32_t a, uint64_t v) {
 }
 
 void io_w128(uint32_t a, const Q *v) {
+    if (UCAB(a) < IW_RAM_SIZE) { memcpy(g_ram + UCAB(a), v, 16); return; }
     uint8_t *p = mirror(a);
     if (p) { memcpy(p, v, 16); return; }
     if ((a & 0xFF000000u) == 0x10000000u) { hw_write128(a, v); return; }

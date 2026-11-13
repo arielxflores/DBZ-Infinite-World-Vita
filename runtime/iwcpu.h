@@ -82,74 +82,28 @@ void io_w128(uint32_t a, const Q *v);
 #endif
 
 #define RAMOK(a) IW_LIKELY((a) < IW_RAM_SIZE)
-/* main memory through its uncached mirrors (0x20000000, and 0x30000000 "accelerated": the game writes its DMA
-   packets there, millions of times a second in a fight): the offset, < IW_RAM_SIZE when it is one */
-#define UCAB(a) (((a) & 0xEFFFFFFFu) ^ 0x20000000u)
-#define UCOK(u) IW_LIKELY((u) < IW_RAM_SIZE)
+/* (anything else goes to the io_* functions, runtime/hw.c; those look at the uncached RAM mirrors first) */
 
-static inline uint32_t LB(uint8_t *m, uint32_t a) {
-    if (RAMOK(a)) return (uint32_t)(int32_t)(int8_t)m[a];
-    uint32_t u = UCAB(a);
-    return UCOK(u) ? (uint32_t)(int32_t)(int8_t)m[u] : (uint32_t)(int32_t)(int8_t)io_r8(a);
-}
-static inline uint32_t LBU(uint8_t *m, uint32_t a) {
-    if (RAMOK(a)) return m[a];
-    uint32_t u = UCAB(a);
-    return UCOK(u) ? m[u] : (io_r8(a) & 0xFF);
-}
-static inline uint32_t LH(uint8_t *m, uint32_t a) {
-    if (RAMOK(a)) return (uint32_t)(int32_t)*(int16_t *)(m + a);
-    uint32_t u = UCAB(a);
-    return UCOK(u) ? (uint32_t)(int32_t)*(int16_t *)(m + u) : (uint32_t)(int32_t)(int16_t)io_r16(a);
-}
-static inline uint32_t LHU(uint8_t *m, uint32_t a) {
-    if (RAMOK(a)) return *(uint16_t *)(m + a);
-    uint32_t u = UCAB(a);
-    return UCOK(u) ? *(uint16_t *)(m + u) : (io_r16(a) & 0xFFFF);
-}
-static inline uint32_t LW(uint8_t *m, uint32_t a) {
-    if (RAMOK(a)) return *(uint32_t *)(m + a);
-    uint32_t u = UCAB(a);
-    return UCOK(u) ? *(uint32_t *)(m + u) : io_r32(a);
-}
+static inline uint32_t LB(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)(int8_t)m[a] : (uint32_t)(int32_t)(int8_t)io_r8(a); }
+static inline uint32_t LBU(uint8_t *m, uint32_t a) { return RAMOK(a) ? m[a] : (io_r8(a) & 0xFF); }
+static inline uint32_t LH(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)*(int16_t *)(m + a) : (uint32_t)(int32_t)(int16_t)io_r16(a); }
+static inline uint32_t LHU(uint8_t *m, uint32_t a) { return RAMOK(a) ? *(uint16_t *)(m + a) : (io_r16(a) & 0xFFFF); }
+static inline uint32_t LW(uint8_t *m, uint32_t a) { return RAMOK(a) ? *(uint32_t *)(m + a) : io_r32(a); }
 static inline uint64_t LD(uint8_t *m, uint32_t a) {
-    uint64_t v;
-    if (RAMOK(a)) { memcpy(&v, m + a, 8); return v; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) { memcpy(&v, m + u, 8); return v; }
+    if (RAMOK(a)) { uint64_t v; memcpy(&v, m + a, 8); return v; }
     return io_r64(a);
 }
 static inline void LQ(uint8_t *m, uint32_t a, Q *out) {
     a &= ~15u;
-    if (RAMOK(a)) { memcpy(out, m + a, 16); return; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) memcpy(out, m + u, 16); else io_r128(a, out);
+    if (RAMOK(a)) memcpy(out, m + a, 16); else io_r128(a, out);
 }
-static inline void SB(uint8_t *m, uint32_t a, uint32_t v) {
-    if (RAMOK(a)) { m[a] = (uint8_t)v; return; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) m[u] = (uint8_t)v; else io_w8(a, v);
-}
-static inline void SH(uint8_t *m, uint32_t a, uint32_t v) {
-    if (RAMOK(a)) { *(uint16_t *)(m + a) = (uint16_t)v; return; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) *(uint16_t *)(m + u) = (uint16_t)v; else io_w16(a, v);
-}
-static inline void SW(uint8_t *m, uint32_t a, uint32_t v) {
-    if (RAMOK(a)) { *(uint32_t *)(m + a) = v; return; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) *(uint32_t *)(m + u) = v; else io_w32(a, v);
-}
-static inline void SD(uint8_t *m, uint32_t a, uint64_t v) {
-    if (RAMOK(a)) { memcpy(m + a, &v, 8); return; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) memcpy(m + u, &v, 8); else io_w64(a, v);
-}
+static inline void SB(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) m[a] = (uint8_t)v; else io_w8(a, v); }
+static inline void SH(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint16_t *)(m + a) = (uint16_t)v; else io_w16(a, v); }
+static inline void SW(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint32_t *)(m + a) = v; else io_w32(a, v); }
+static inline void SD(uint8_t *m, uint32_t a, uint64_t v) { if (RAMOK(a)) memcpy(m + a, &v, 8); else io_w64(a, v); }
 static inline void SQ(uint8_t *m, uint32_t a, const Q *v) {
     a &= ~15u;
-    if (RAMOK(a)) { memcpy(m + a, v, 16); return; }
-    uint32_t u = UCAB(a);
-    if (UCOK(u)) memcpy(m + u, v, 16); else io_w128(a, v);
+    if (RAMOK(a)) memcpy(m + a, v, 16); else io_w128(a, v);
 }
 /* the same for addresses known to be in main memory (stack, small data) */
 #define LWr(m, a) (*(uint32_t *)((m) + (a)))
