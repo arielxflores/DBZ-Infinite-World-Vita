@@ -140,11 +140,14 @@ static int rect_gpu(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t
 /* What a fast read back of GPU pages gives: zeros, or for a whole picture (32-bit, 256 x 224 or more: the stage intro's
    cross fade reads the 070 buffer back every step, then writes it in again under the new shot's picture) the words
    FB_MARKER, which the GPU back end knows when they come back (gs_gles.c GsGpu_Transfer: the picture as the GPU had it
-   when the read was set up, GsGpu_ReadBack's copy, put back in instead). IW_FB_FEEDBACK=0: zeros. */
+   when the read was set up, GsGpu_ReadBack's copy, put back in instead) with IW_FB_FEEDBACK=1. Zeros by default
+   (build 173): the reader is the game's blur (Battle_FinishBlurEffectUpdate_ 0x1ddea0), the last picture under each
+   new one, tuned for 60 pictures a second; at the Vita's ~20 each picture's trail is three steps' motion: the user saw
+   the intros "muddy, underwater" with it (173p), sharp before. The zeros come back as a fill (cheap since 169). */
 #define FB_MARKER 0x7a5b3c01u
 static void rb_fill(uint8_t *dst, uint32_t bytes, uint64_t bitbltbuf, uint64_t trxreg) {
     static int on = -1;
-    if (on < 0) on = !(getenv("IW_FB_FEEDBACK") && atoi(getenv("IW_FB_FEEDBACK")) == 0);
+    if (on < 0) on = getenv("IW_FB_FEEDBACK") && atoi(getenv("IW_FB_FEEDBACK")) != 0;   /* (off by default: build 173) */
     uint32_t psm = (uint32_t)(bitbltbuf >> 24) & 0x3F, w = (uint32_t)trxreg & 0xFFF, h = (uint32_t)(trxreg >> 32) & 0xFFF;
     if (on && psm == 0 && w >= 256 && h >= 224 && !(bytes & 3)) {
         uint32_t m = FB_MARKER;

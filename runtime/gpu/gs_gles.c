@@ -1934,7 +1934,7 @@ static volatile int s_snap_ok;   /* (a copy has been asked for: the marker's wor
 void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     (void)sbw;
     static int on = -1;
-    if (on < 0) on = !(getenv("IW_FB_FEEDBACK") && atoi(getenv("IW_FB_FEEDBACK")) == 0);
+    if (on < 0) on = getenv("IW_FB_FEEDBACK") && atoi(getenv("IW_FB_FEEDBACK")) != 0;   /* (off by default: build 173) */
     if (!s_ready || !on || spsm != 0 || w < 256 || h < 224)
         return;
     for (int i = 0; i < TARGETS; i++) {

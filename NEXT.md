@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-11, build 173.
+Updated 2026-11-11, build 174.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,26 @@ Updated 2026-11-11, build 173.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 174 (2026-11-11): what the user saw playing 173p
+
+iw-vita-174c.vpk (md5 ca8e3b69), iw-vita-174p.vpk (IW_PLAY, md5 2256d7d7), APP_VER 01.74, PGO profile 173's. Rounds
+r174a-g = r173a-g on 174c (r173 superseded).
+
+- The intros "muddy, like underwater" (173p; the user: worse than the choppiness before): build 169's frame feedback
+  (IW_FB_FEEDBACK) gave the game's blur (Battle_FinishBlurEffectUpdate_ 0x1ddea0: the last picture read back and
+  written under each new one) its last picture. Tuned for 60 pictures a second; at the Vita's ~20 each picture's
+  trail is three steps' motion (host captures of the Plains intro: the windmill blades trail with it, sharp
+  without). Off by default now (IW_FB_FEEDBACK=1: on); the read back's zeros come back as a fill (cheap since 169),
+  so the intro's hiccups stay gone.
+- The Options' Vita picture rounder (tools/replace/vitapad.py: the body's corner radius 66 of the 69 a capsule would
+  have; the PS / SELECT / START buttons moved in to stay inside).
+- Still open: character select's slowdowns (r167c with the menu decimation on: ~57 steps/s, ~28 pictures/s, the draw
+  thread 19-36 ms a picture: the game keeps its pace, the pictures are half; the draw thread is the limit, 173's
+  in-place batches help it) and a flicker of the clouds at character select's bottom middle and stage select's bottom
+  left, which the host does not show (nor with the draw thread 25 ms slower, nor with pictures skipped by force;
+  not shader precision: vitaGL defines mediump away; not texture updates in place: vitaGL moves a texture in use).
+  The runner's captures are seconds apart: a video from the user, or a burst of frames on the Vita, to see it.
 
 ## Build 173 (2026-11-11): the HUD out of undrawn steps, batches read where they lie, the queue send native
 
