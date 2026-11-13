@@ -1,14 +1,16 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-04, build 164.
+Updated 2026-11-04, build 166.
 
 ## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
 
-Builds 155-163 are in iw-results (iw-vita-155..163.vpk, 160c / 162c / 163c the clang PGO ThinLTO builds), none tested
-on the Vita yet. Queue files for 163 in the scratchpad (queue163/, copy to iw-results/queue in order): r163a 163c's fight
-(r146e's Plains sequence, 360 s, IW_AB=gssig), r163b 163's (gcc) the same with IW_AB=vlazy: gcc against clang PGO by
-their drawn a second (r152a: 19-21); r163c 163c character select (r158a's sequence, IW_AB=mdec); r163d / r163e 163c's
-fight with psp2prof on core 1 (the draw thread) / core 2 (the game thread), "prof 170 20 0x2" / "0x4" (never 0xF).
+Builds 155-166 are in iw-results (iw-vita-155..166.vpk; 160c / 162c / 163c / 165c / 166c the clang PGO ThinLTO
+builds), none tested on the Vita yet. Queue files for 166 ready in iw-results/queue-ready/ (the runner does not look
+there; move them into iw-results/queue once the Vita is free; copies in tools/vita/queue/), in order: r166a 166c's fight (r146e's Plains sequence, 360 s, IW_AB=gssig), r166b 166's (gcc) the same with IW_AB=vcall:
+gcc against clang PGO by their drawn a second (r152a: 19-21); r166c 166c character select (r158a's sequence,
+IW_AB=mdec); r166d / r166e 166c's fight with psp2prof on core 1 (the draw thread) / core 2 (the game thread), "prof 170
+20 0x2" / "0x4" (never 0xF). iw-vita-166.vpk md5 1be0e2da, 166c 7b87678b (PGO profile of 166's sources). If 166c
+misbehaves where 166 does not, the clang build is the suspect (never run on the Vita before).
 Then look at the per-function profile of the draw thread: per batch (~15.8 us in r152a: loops 5, VIF commands 3.2,
 unpacks 2.4, uploads 1.4) the next step depends on where the VIF commands' and loops' time goes.
 Older queue (superseded by queue162 unless a 159 result is wanted): queue159/: r159a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
@@ -104,6 +106,22 @@ profile host with them out (IW_PGO_GEN), and take the profile again.
   read-ahead's size read once. Host: ~3180 a batch (cg165, before the memo change). IW_MIX_LOG=n (PC): n mixed
   entries' segments in a fight. Host fight pictures as before, the checks (IW_GS_SIG_CHECK, IW_VU_SIG_CHECK,
   IW_VU_UPCACHE_CHECK, IW_UPMEMO_CHECK) clean. iw-vita-164.vpk md5 b928f4e6.
+- Build 165: a batch continuation (MSCNT) whose program has a fast-path loop goes from GsVu1_Call straight to
+  hfp_call when nothing asks otherwise (no dump / call log, natives and the fast path on, the match up to date, the
+  worker off, not the one call in 64 that is timed; IW_AB=vcall: the long way by turns); a V4-32 unpack to consecutive
+  quadwords copies at once from GsVu1_Unpack (unpack_body's own case, its format checks skipped); the upload memo's
+  live entries kept together when one is forgotten (a fight's few from the game's image looked at, not the menus' 64
+  slots: the cover bits alone did not do it, the image's uploads in a fight share micro memory's stretches). Host
+  callgrind: ~3080 instructions a fast-path batch (cg166) against ~3370 in 163 (cg163), before the compaction; the
+  checks clean (IW_UPMEMO_CHECK, IW_VU_SIG_CHECK, IW_VU_UPCACHE_CHECK, IW_GS_SIG_CHECK), fight pictures as before.
+- Build 166: DMA tags without data whose two VIF codes are NOPs (MIX data of 8 bytes, references' TTE pairs of zeros)
+  passed over by the draw thread when the VIF waits for nothing (GsRef_Vif1Idle): the effects' kind of object (its
+  program, 28 + 11 quadwords of constants, a DIRECT of GS registers and one strip, IW_MIX_LOG) has ~4 a time, each a
+  trip through vif before; an UNPACK V4-32's word count without the call (the last STCYCL's WL > CL kept, s_vif_wlgt).
+  Host callgrind ~2910 instructions a fast-path batch (cg168) against ~3370 in 163: the characters' strips come inside
+  big references (2-20 KB of hle_skin's output with their own UNPACK / MSCNT codes between the strips, TTE NOPs), so
+  the per-strip work is vif's decode inside one stream: a "strip at once" path keyed on the tags' codes never matched
+  and was taken out again.
 - Host A/B (scratchpad abshots.sh): menus the same to the pixel; fights with the decimation on diverge between runs
   (the AI: which steps are drawn changes what the game's random numbers are used for), so the picture check is with
   IW_DECIMATE=0 (ab162d).
