@@ -208,9 +208,15 @@ extern const int gVu1RecWordsCount __attribute__((weak));
 static const uint32_t *sRecWords[256];       /* by gVu1Rec index */
 static uint8_t sRecIs[256];                 /* in micro memory as of the last match */
 static uint32_t sDirtyLo = 0, sDirtyHi = 0x4000;   /* micro memory uploaded since the last match (bytes) */
+static uint16_t sRecS[256], sRecE[256];   /* (gVu1Rec[].start / .end, 0xFFFF past micro memory: the match's loop
+                                              reads these 1 KB, not the 24-byte entries, cache misses each, r108a) */
 static void rec_match(void) {
     static int init;
     if (!init) {
+        for (int i = 0; i < gVu1RecCount && i < 256; i++) {
+            sRecS[i] = (uint16_t)(gVu1Rec[i].start < 0xFFFF ? gVu1Rec[i].start : 0xFFFF);
+            sRecE[i] = (uint16_t)(gVu1Rec[i].end < 0xFFFF ? gVu1Rec[i].end : 0xFFFF);
+        }
         init = 1;
         if (&gVu1RecWordsCount != NULL && gVu1RecWords != NULL)
             for (int i = 0; i < gVu1RecCount && i < 256; i++)
@@ -222,13 +228,12 @@ static void rec_match(void) {
     /* only the programs overlapping what was uploaded can have changed; those with their words are compared word
        for word (most differ in the first few), the others hashed */
     int i = 0;
-    while (i < gVu1RecCount) {
-        uint32_t start = gVu1Rec[i].start, pos = start;
+    int nrec = gVu1RecCount < 256 ? gVu1RecCount : 256;
+    while (i < nrec) {
+        uint32_t start = sRecS[i], pos = start;
         uint64_t h = 1469598103934665603ull;
-        for (; i < gVu1RecCount && gVu1Rec[i].start == start; i++) {
-            uint32_t end = gVu1Rec[i].end;
-            if (i >= 256)
-                continue;
+        for (; i < nrec && sRecS[i] == start; i++) {
+            uint32_t end = sRecE[i];
             if (end <= sDirtyLo || start >= sDirtyHi)
                 continue;   /* (as it was) */
             if (end > sizeof(vu.micro)) {
@@ -495,10 +500,17 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         }
     }
 #endif
+    /* (the piece last uploaded at this place: when this one comes from elsewhere in main memory, or is another length, the
+       game's A B A B at one address, it is not compared, only copied: comparing read it twice, most of it for nothing,
+       r108a) */
+    static uint32_t sUpLast[0x800];
+    uint32_t upkey = in_ram ? (off ^ (count << 22) ^ 1u) : 0u, *upl = &sUpLast[(lo >> 3) & 0x7FF];
+    int differs = upkey && *upl != upkey;
+    *upl = upkey;
     if (known) {
         sUploadsSame++;
         sUploadsMemo++;
-    } else if (sCmpBytes[0] += count * 4, (addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4)) {
+    } else if (!differs && (sCmpBytes[0] += count * 4, (addr * 8) + count * 4 <= sizeof(vu.micro) && bytes_equal(&vu.micro[addr * 8], words, count * 4))) {
         sUploadsSame++;
     } else {
         sRecDirty = 1;

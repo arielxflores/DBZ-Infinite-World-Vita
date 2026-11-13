@@ -102,6 +102,13 @@ void io_w128(uint32_t a, const Q *v);
 #define RAMOK(a) IW_LIKELY((a) < IW_RAM_SIZE)
 /* (anything else goes to the io_* functions, runtime/hw.c; those look at the uncached RAM mirrors first) */
 
+/* a constant four-lane shuffle, GCC's or clang's builtin */
+#ifdef __clang__
+#define IW_SHUF4(v, a, b, c, d) __builtin_shufflevector((v), (v), a, b, c, d)
+#else
+typedef int32_t IW_SHUFM_ __attribute__((vector_size(16)));
+#define IW_SHUF4(v, a, b, c, d) __builtin_shuffle((v), (IW_SHUFM_){a, b, c, d})
+#endif
 IW_INLINE uint32_t LB(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)(int8_t)m[a] : (uint32_t)(int32_t)(int8_t)io_r8(a); }
 IW_INLINE uint32_t LBU(uint8_t *m, uint32_t a) { return RAMOK(a) ? m[a] : (io_r8(a) & 0xFF); }
 IW_INLINE uint32_t LH(uint8_t *m, uint32_t a) { return RAMOK(a) ? (uint32_t)(int32_t)*(int16_t *)(m + a) : (uint32_t)(int32_t)(int16_t)io_r16(a); }
@@ -132,8 +139,16 @@ IW_INLINE void LQ(uint8_t *m, uint32_t a, Q *out) {
 #endif
 IW_INLINE void SB(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) m[a] = (uint8_t)v; else io_w8(a, v); }
 IW_INLINE void SH(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint16_t *)(m + a) = (uint16_t)v; else io_w16(a, v); }
+/* sw / sd: the packet builders (0x132c18, 0x1327f0, 0x141c90: the GS registers of each draw) write their packets word by
+   word through the uncached mirror too, each store a call to io_w32 (host fight: ~5% of the game thread with the
+   calls' cost to their callers) */
+#ifndef IW_NO_UNC_INLINE
+IW_INLINE void SW(uint8_t *m, uint32_t a, uint32_t v) { IW_MAPW(u, a, io_w32(a, v)); *(uint32_t *)(m + u) = v; }
+IW_INLINE void SD(uint8_t *m, uint32_t a, uint64_t v) { IW_MAPW(u, a, io_w64(a, v)); memcpy(m + u, &v, 8); }
+#else
 IW_INLINE void SW(uint8_t *m, uint32_t a, uint32_t v) { if (RAMOK(a)) *(uint32_t *)(m + a) = v; else io_w32(a, v); }
 IW_INLINE void SD(uint8_t *m, uint32_t a, uint64_t v) { if (RAMOK(a)) memcpy(m + a, &v, 8); else io_w64(a, v); }
+#endif
 /* sq: the game's DMA packets go out through the uncached mirror (0x30000000), hundreds of thousands of quadwords a
    second in a fight: mapped here, not in a call (to GCC a call may also have changed every VF register in c) */
 #if defined(IW_NEON)
@@ -240,21 +255,21 @@ typedef uint32x4_t VM;
 #define VMAX(a, b) VOP2_("vmax.f32", (a), (b))
 #define VMIN(a, b) VOP2_("vmin.f32", (a), (b))
 #define VABS(a) ({ VV r_; __asm__("vabs.f32 %q0, %q1" : "=w"(r_) : "w"(a)); r_; })
-#define VMR32(a) __builtin_shuffle((a), (VM){1, 2, 3, 0})
+#define VMR32(a) IW_SHUF4((a), 1, 2, 3, 0)
 #define VSEL(m, a, b) ({ VM m_ = (m); __asm__("vbsl %q0, %q1, %q2" : "+w"(m_) : "w"(a), "w"(b)); (VV)m_; })
 #define VMASK(x, y, z, w) ((VM){(x) ? ~0u : 0u, (y) ? ~0u : 0u, (z) ? ~0u : 0u, (w) ? ~0u : 0u})
 #define VITOF0(a) ({ VV r_; __asm__("vcvt.f32.s32 %q0, %q1" : "=w"(r_) : "w"(a)); r_; })
 #define VITOF(a, n) ({ VV r_; __asm__("vcvt.f32.s32 %q0, %q1, #" #n : "=w"(r_) : "w"(a)); r_; })
 #define VFTOI0(a) ({ VV r_; __asm__("vcvt.s32.f32 %q0, %q1" : "=w"(r_) : "w"(a)); r_; })
 #define VFTOI(a, n) ({ VV r_; __asm__("vcvt.s32.f32 %q0, %q1, #" #n : "=w"(r_) : "w"(a)); r_; })
-#define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
+#define VSH(a, x, y, z, w) IW_SHUF4((a), x, y, z, w)
 #define VLANE(v, n) vgetq_lane_f32((v), (n))
 #else
 typedef float VV __attribute__((vector_size(16)));
 typedef uint32_t VM __attribute__((vector_size(16)));
 IW_INLINE VV VLD(const void *p) { VV v; memcpy(&v, p, 16); return v; }
 IW_INLINE void VST(void *p, VV v) { memcpy(p, &v, 16); }
-#define VBC(b, n) __builtin_shuffle((b), (VM){n, n, n, n})
+#define VBC(b, n) IW_SHUF4((b), n, n, n, n)
 #define VSPL(x) ((VV){(x), (x), (x), (x)})
 #define VADD(a, b) ((a) + (b))
 #define VSUB(a, b) ((a) - (b))
@@ -270,7 +285,7 @@ IW_INLINE void VST(void *p, VV v) { memcpy(p, &v, 16); }
 IW_INLINE VV VMAX(VV a, VV b) { VM m = (VM)(a > b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
 IW_INLINE VV VMIN(VV a, VV b) { VM m = (VM)(a < b); return (VV)(((VM)a & m) | ((VM)b & ~m)); }
 IW_INLINE VV VABS(VV a) { return (VV)((VM)a & 0x7FFFFFFFu); }
-#define VMR32(a) __builtin_shuffle((a), (VM){1, 2, 3, 0})
+#define VMR32(a) IW_SHUF4((a), 1, 2, 3, 0)
 #define VSEL(m, a, b) ((VV)(((VM)(a) & (m)) | ((VM)(b) & ~(m))))
 #define VMASK(x, y, z, w) ((VM){(x) ? ~0u : 0u, (y) ? ~0u : 0u, (z) ? ~0u : 0u, (w) ? ~0u : 0u})
 typedef int32_t VI_ __attribute__((vector_size(16)));
@@ -284,7 +299,7 @@ IW_INLINE VV VFTOI_(VV a, float k) {
 }
 #define VFTOI0(a) VFTOI_((a), 1.0f)
 #define VFTOI(a, n) VFTOI_((a), (float)(1 << (n)))
-#define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
+#define VSH(a, x, y, z, w) IW_SHUF4((a), x, y, z, w)
 #define VLANE(v, n) ((v)[n])
 #endif
 

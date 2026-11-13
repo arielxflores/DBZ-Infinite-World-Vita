@@ -2764,9 +2764,9 @@ static void pace_before_swap(uint64_t nominal) {
     static int on = -1, dmax, decay;
     if (on < 0) {
         on = getenv("IW_PACE") ? atoi(getenv("IW_PACE")) != 0 : 0;
-        /* IW_PACE_MAX_MS (90): the delay at most (a picture later than that goes up at once, out of step);
+        /* IW_PACE_MAX_MS (120): the delay at most (a picture later than that goes up at once, out of step);
            IW_PACE_DECAY_US (300): the delay lessened by this at each picture on time */
-        dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 90) * 1000;
+        dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 120) * 1000;
         decay = getenv("IW_PACE_DECAY_US") ? atoi(getenv("IW_PACE_DECAY_US")) : 300;
     }
     extern volatile uint32_t g_ab_mask;
@@ -2813,6 +2813,7 @@ static void pace_before_swap(uint64_t nominal) {
                     now = rt_now_us();
                 }
                 g_pace_waited_us += (uint32_t)(now - w0);
+                tr_ev('p', 0, (uint32_t)(now - w0));
             }
             if (g_pace_d_us > (uint64_t)decay + 8000)
                 g_pace_d_us -= (uint64_t)decay;
@@ -3298,8 +3299,10 @@ void GsGpu_FrameEnd(void) {
     if (s_qn >= maxq) {   /* (the next list to fill must be drawn already) */
         g_gs_where = GSW_LIST;
         uint64_t w0 = rt_now_us();
+        tr_ev('X', 0, 0);   /* (the timeline: the GS thread waiting for the render thread) */
         while (s_qn >= maxq)
             plat_cond_timedwait_us(s_cv, s_mx, 100000);
+        tr_ev('x', 0, 0);
         g_gs_wait_render_us += rt_now_us() - w0;
     }
     if (!g_gs_threaded)

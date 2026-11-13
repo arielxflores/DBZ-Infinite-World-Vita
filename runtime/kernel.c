@@ -920,11 +920,15 @@ static void perf_report_fn(void) {
         static uint32_t rb1;
         extern volatile uint64_t g_draw_wait_gs_us, g_gs_wait_render_us;
         static uint64_t dw0, gw0;
-        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room, %.1f readbacks/s (%.1f ms/s draining) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
+        extern volatile uint32_t g_dq_grows, g_dq_resizes;
+        static uint32_t dg0, dz0;
+        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room (the draw queue grown for a big entry %.1f/s, resized %.1f/s), %.1f readbacks/s (%.1f ms/s draining) | draw thread waiting for the GS thread %.1f ms/s | GS thread waiting for the render thread %.1f ms/s",
                (double)(g_gs_wait_frames_us - wf0) / 1000.0 / s, (double)(g_gs_wait_room_us - wr0) / 1000.0 / s,
+               (g_dq_grows - dg0) / s, (g_dq_resizes - dz0) / s,
                (g_gs_readbacks - rb1) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s,
                (double)(g_draw_wait_gs_us - dw0) / 1000.0 / s, (double)(g_gs_wait_render_us - gw0) / 1000.0 / s);
         wf0 = g_gs_wait_frames_us; wr0 = g_gs_wait_room_us; dr1 = g_gs_drain_us; rb1 = g_gs_readbacks;
+        dg0 = g_dq_grows; dz0 = g_dq_resizes;
         dw0 = g_draw_wait_gs_us; gw0 = g_gs_wait_render_us;
     }
     {

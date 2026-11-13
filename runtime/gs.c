@@ -197,6 +197,7 @@ static inline void ring_flush_lazy(Ring *r) {   /* (the writer: what it wrote an
     if (r->lazy)
         ring_publish(r, r->whead);
 }
+static Ring s_dq, s_gq;   /* (the draw queue and the GS queue: below) */
 static void ring_wait_tail(Ring *r, uint32_t upto) {
     /* (the tail's cache line is the reader's: reading it at every reservation, thousands a frame, cost a miss each) */
     if (upto - r->tail_seen <= r->size)
@@ -206,6 +207,8 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
         return;
     ring_flush_lazy(r);   /* (the reader cannot make room out of entries it has not been given) */
     uint64_t t0 = rt_now_us();
+    uint8_t rid = r == &s_dq ? 0 : r == &s_gq ? 1 : 2;
+    tr_ev('Q', rid, upto - r->tail_seen - r->size);   /* (the timeline: a writer waiting for room, how much it lacks) */
     while (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) > r->size) {
         plat_mutex_lock(r->m);
         __atomic_fetch_add(&r->waiters, 1, __ATOMIC_SEQ_CST);
@@ -214,6 +217,7 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
         __atomic_fetch_sub(&r->waiters, 1, __ATOMIC_SEQ_CST);
         plat_mutex_unlock(r->m);
     }
+    tr_ev('q', rid, 0);
     if (r->game_writes) {
         uint64_t dt = rt_now_us() - t0;
         __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
@@ -226,6 +230,8 @@ static void ring_wait_frames(Ring *r, uint32_t frames) {
         return;
     ring_flush_lazy(r);
     uint64_t t0 = rt_now_us();
+    uint8_t rid = r == &s_dq ? 8 : r == &s_gq ? 9 : 10;
+    tr_ev('Q', rid, frames);   /* (the timeline: a writer waiting for frames to go: 8 + the ring) */
     while (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) >= frames) {
         plat_mutex_lock(r->m);
         __atomic_fetch_add(&r->waiters, 1, __ATOMIC_SEQ_CST);
@@ -234,6 +240,7 @@ static void ring_wait_frames(Ring *r, uint32_t frames) {
         __atomic_fetch_sub(&r->waiters, 1, __ATOMIC_SEQ_CST);
         plat_mutex_unlock(r->m);
     }
+    tr_ev('q', rid, 0);
     if (r->game_writes) {
         uint64_t dt = rt_now_us() - t0;
         __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
@@ -938,6 +945,8 @@ int gs_dq_report_toggle(void) {   /* the size in the period that ended (KB); the
         g_dq_small_turn = !g_dq_small_turn;
     return was;
 }
+static int s_dq_big_left;   /* (frames the whole queue is kept for after a big entry) */
+volatile uint32_t g_dq_grows, g_dq_resizes;   /* (the perf report: the small queue grown for a big entry; resizes, each a drain) */
 static void dq_resize(uint32_t want) {   /* (the game's thread, nothing open: the queue emptied first) */
     if (want == s_dq.size)
         return;
@@ -946,6 +955,8 @@ static void dq_resize(uint32_t want) {   /* (the game's thread, nothing open: th
     ring_drain(&s_dq);
     g_perf_where = was;
     __atomic_store_n(&s_dq.size, want, __ATOMIC_SEQ_CST);   /* (the reader is waiting: it reads it after the next head) */
+    tr_ev('Z', 0, want >> 10);
+    g_dq_resizes++;
 }
 static void dq_size_frame(void) {
     if (s_dq_ab < 0) {
@@ -974,6 +985,14 @@ static void dq_size_frame(void) {
             rt_log("draw queue: %u KB, and %u KB by turns (IW_DQ_AB=1, IW_DQ_KB2)", s_dq_small >> 10, s_dq_full >> 10);
         else
             rt_log("draw queue: %u KB", (s_dq_small ? s_dq_small : s_dq_full) >> 10);
+    }
+    /* (a big entry in the last 300 frames: the whole queue kept. Back to the small one at each frame, a scene that
+       sends one every frame (a fight's finish) drained the queue twice a frame, the game and the draw thread taking
+       turns: 28 steps a second, r108a) */
+    if (s_dq_big_left > 0) {
+        s_dq_big_left--;
+        dq_resize(s_dq_full);
+        return;
     }
     dq_resize(g_dq_small_turn && s_dq_small ? s_dq_small : s_dq_full);
 }
@@ -1034,8 +1053,16 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
         if (!s_cq_on && s_dma_mode != 7)
             dq_size_frame();
     }
-    if (!s_cq_on && 16 + bytes + 32 > s_dq.size)
+    if (!s_cq_on && 16 + bytes + 32 > s_dq.size) {
+        s_dq_big_left = 300;
+        if (s_dq.size != s_dq_full) {
+            g_dq_grows++;
+            rt_log_once(kind == Q_GIF ? "dqgrow_gif" : kind == Q_VIF1 ? "dqgrow_vif" : "dqgrow_other",
+                        "draw queue: an entry of %u KB (kind %u) bigger than its %u KB: the whole queue till the frame ends (draining it first)",
+                        bytes >> 10, kind, s_dq.size >> 10);
+        }
         dq_resize(s_dq_full);   /* (an entry bigger than the small ring: the whole ring until the next frame) */
+    }
     uint8_t *d = ring_reserve(wq, kind, bytes);
     g_perf_where = PERF_GS;
     g_perf_queued_bytes += bytes;
@@ -1168,6 +1195,7 @@ int gs_dq_shadow(uint32_t mark) {
         return 1;
     int was = g_perf_where;
     g_perf_where = PERF_GS;
+    tr_ev('M', 0, 0);
     uint32_t pos = __atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE), copied = 0;
     for (uint32_t q = pos; (int32_t)(mark - q) > 0;) {
         const QHead *h = (const QHead *)(s_dq.buf + RPOS(&s_dq, q));
@@ -1219,6 +1247,7 @@ int gs_dq_shadow(uint32_t mark) {
         }
     }
     g_perf_where = was;
+    tr_ev('m', 0, copied >> 10);
     g_sh_bytes += copied;
     g_sh_count++;
 #ifndef PLATFORM_VITA
@@ -1347,8 +1376,15 @@ static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for 
     dq_flush();
     int was = g_perf_where;
     g_perf_where = PERF_GPUWAIT;
-    if (!s_cq_on && 16 + need + 32 > s_dq.size)
+    if (!s_cq_on && 16 + need + 32 > s_dq.size) {
+        s_dq_big_left = 300;
+        if (s_dq.size != s_dq_full) {
+            g_dq_grows++;
+            rt_log_once("dqgrow_mix", "draw queue: a mixed entry's piece of %u KB bigger than its %u KB: the whole queue till the frame ends (draining it first)",
+                        need >> 10, s_dq.size >> 10);
+        }
         dq_resize(s_dq_full);   /* (as enqueue: an entry bigger than the small ring) */
+    }
     uint8_t *d = ring_reserve(wq, Q_VIF1MIX, need);   /* (room for this piece, contiguous; the entry grows from 0) */
     g_perf_where = was;
     QHead *h = (QHead *)d - 1;
