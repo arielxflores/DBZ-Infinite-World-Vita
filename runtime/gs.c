@@ -114,6 +114,7 @@ typedef struct Ring {
     uint32_t head, tail;           /* bytes written / read, counting on (positions modulo size) */
     uint32_t pos, need;            /* the writer's reservation */
     uint32_t frames_in, frames_out;
+    int game_writes;              /* the game's thread writes it: its waits count as being held back (frame skip) */
     int sleeping, waiters;
     PlatMutex *m;
     PlatCond *data, *space;
@@ -129,7 +130,11 @@ static void ring_init(Ring *r, uint32_t size) {
 }
 /* (writer or anyone else) until the reader got to `upto` bytes in, or for frames: until fewer than `frames` of
    the frame ends written are not done */
+volatile uint64_t g_gs_wait_us;   /* time the game's thread waited for room in the draw / GS queues */
 static void ring_wait_tail(Ring *r, uint32_t upto) {
+    if (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) <= r->size)
+        return;
+    uint64_t t0 = rt_now_us();
     while (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) > r->size) {
         plat_mutex_lock(r->m);
         __atomic_fetch_add(&r->waiters, 1, __ATOMIC_SEQ_CST);
@@ -138,8 +143,13 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
         __atomic_fetch_sub(&r->waiters, 1, __ATOMIC_SEQ_CST);
         plat_mutex_unlock(r->m);
     }
+    if (r->game_writes)
+        __atomic_fetch_add(&g_gs_wait_us, rt_now_us() - t0, __ATOMIC_RELAXED);
 }
 static void ring_wait_frames(Ring *r, uint32_t frames) {
+    if (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) < frames)
+        return;
+    uint64_t t0 = rt_now_us();
     while (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) >= frames) {
         plat_mutex_lock(r->m);
         __atomic_fetch_add(&r->waiters, 1, __ATOMIC_SEQ_CST);
@@ -148,6 +158,8 @@ static void ring_wait_frames(Ring *r, uint32_t frames) {
         __atomic_fetch_sub(&r->waiters, 1, __ATOMIC_SEQ_CST);
         plat_mutex_unlock(r->m);
     }
+    if (r->game_writes)
+        __atomic_fetch_add(&g_gs_wait_us, rt_now_us() - t0, __ATOMIC_RELAXED);
 }
 static void ring_drain(Ring *r) {
     uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
@@ -530,8 +542,16 @@ static void frame_skip_decide(void) {
         if (max > 0)
             rt_log("GS: frame skip on, at most %d frames in a row", max);
     }
-    int behind = s_dq.frames_in - __atomic_load_n(&s_dq.frames_out, __ATOMIC_ACQUIRE) >= 2 ||
-                 (g_gs_split && s_gq.frames_in - __atomic_load_n(&s_gq.frames_out, __ATOMIC_ACQUIRE) >= 2);
+    /* behind: the game had to wait for the draw / GS threads during the last frame (its queues full for longer
+       than a moment). A full queue alone is not it: with the picture shown at the display's vertical blank the
+       queues are often full while keeping up, and skipping then cost a frame in six (50 pictures a second) */
+    static uint64_t waited0;
+    uint64_t waited = __atomic_load_n(&g_gs_wait_us, __ATOMIC_RELAXED);
+    static int wait_limit = -1;
+    if (wait_limit < 0)
+        wait_limit = getenv("IW_SKIP_WAIT_US") ? atoi(getenv("IW_SKIP_WAIT_US")) : 2000;
+    int behind = waited - waited0 > (uint64_t)wait_limit;
+    waited0 = waited;
     int skip = max > 0 && g_gs_threaded && behind && run < max;
     run = skip ? run + 1 : 0;
     if (skip != gVuSkipFrame)
@@ -557,6 +577,7 @@ void gs_init(void) {
         rt_log("GS: reference renderer on%s", g_gs_threaded ? ", on the draw thread" : "");
         if (g_gs_threaded) {
             ring_init(&s_dq, 16u << 20);
+            s_dq.game_writes = 1;
             plat_thread_create("draw", draw_thread, NULL, 512, 0);
             const char *sp = getenv("IW_GS_SPLIT");
             g_gs_split = !(sp && atoi(sp) == 0);

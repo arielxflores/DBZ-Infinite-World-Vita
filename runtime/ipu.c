@@ -47,6 +47,7 @@ static uint32_t s_n_cmd[16], s_n_in, s_n_out, s_n_starve, s_n_poll, s_n_dma3, s_
 static int s_idct_ref;   /* IW_IPU_IDCT_REF=1 */
 static int s_inline_ok = 1;   /* IW_IPU_THREAD=1: every command on the decoder thread (as before) */
 static uint32_t s_n_inline;
+static uint64_t s_inline_us;   /* time in the commands run at once (estimated from one in 16) */
 
 static struct { int active, chain, end; uint32_t chcr, madr, qwc, tadr; } d3;
 static struct { int active; uint32_t chcr, madr, qwc; } d4;
@@ -900,9 +901,10 @@ int ipu_report(char *buf, int n) {
     for (int i = 0; i < 10; i++)
         if (s_n_cmd[i])
             k += snprintf(buf + k, n - k, " %s %u", nm[i], s_n_cmd[i]);
-    k += snprintf(buf + k, n - k, " | %u at once | in %u qw, out %u qw, DMA starts %u/%u, starved %u, guest waits %u, busy %u",
-                  s_n_inline, s_n_in, s_n_out, s_n_dma3, s_n_dma4, s_n_starve, s_n_poll, s_busy);
+    k += snprintf(buf + k, n - k, " | %u at once (%llu ms) | in %u qw, out %u qw, DMA starts %u/%u, starved %u, guest waits %u, busy %u",
+                  s_n_inline, (unsigned long long)(s_inline_us / 1000), s_n_in, s_n_out, s_n_dma3, s_n_dma4, s_n_starve, s_n_poll, s_busy);
     s_n_inline = 0;
+    s_inline_us = 0;
     memset(s_n_cmd, 0, sizeof s_n_cmd);
     s_n_in = s_n_out = s_n_starve = s_n_poll = s_n_dma3 = s_n_dma4 = 0;
     return k;
@@ -1048,10 +1050,13 @@ void ipu_write32(uint32_t a, uint32_t v) {
             s_data = 0;
         if (!was_busy && s_inline_ok) {
             Snap sn;
+            uint64_t t0 = (s_n_inline & 15) == 0 ? rt_now_us() : 0;   /* (one in 16 timed) */
             snap_take(&sn);
             s_inline = 1;
             if (!setjmp(s_inline_jb)) {
                 run_command(v);
+                if (t0)
+                    s_inline_us += (rt_now_us() - t0) * 16;
                 s_inline = 0;
                 s_busy = 0;
                 s_starved = 0;

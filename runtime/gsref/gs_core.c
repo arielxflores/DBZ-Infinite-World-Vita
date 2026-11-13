@@ -1333,10 +1333,38 @@ uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
     return id ? id : 2;
 }
 
+/* this upload (bytes hash h) is what the blocks it covers already hold: they all still belong to one earlier upload
+   of the same place, size and bytes */
+static int same_as_before(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                          uint64_t hash) {
+    uint32_t bwpx, bhpx, psm = dpsm;
+    if (dpsm == 0x00) { bwpx = 8; bhpx = 8; }
+    else if (dpsm == 0x13) { bwpx = 16; bhpx = 16; }
+    else if (dpsm == 0x14) { bwpx = 32; bhpx = 16; }
+    else return 0;
+    if (w == 0 || h == 0) return 0;
+    const uint8_t *base = (const uint8_t *)sVram;
+    uint32_t blk0 = (uint32_t)((Gs_BlockPtr(dbp, dbw, psm, x0, y0) - base) >> 8) & 0x3FFF;
+    uint32_t seq = sBlockWriter[blk0];
+    if (!seq) return 0;
+    const UpRec *r = &sUpLog[seq % UPLOG];
+    if (r->seq != seq || r->hash != hash || r->dbp != dbp || r->dbw != dbw || r->dpsm != dpsm || r->x != x0 ||
+        r->y != y0 || r->w != w || r->h != h)
+        return 0;
+    for (uint32_t y = y0 & ~(bhpx - 1); y < y0 + h; y += bhpx)
+        for (uint32_t x = x0 & ~(bwpx - 1); x < x0 + w; x += bwpx)
+            if (sBlockWriter[(uint32_t)((Gs_BlockPtr(dbp, dbw, psm, x, y) - base) >> 8) & 0x3FFF] != seq)
+                return 0;
+    return 1;
+}
+
 static void transfer_finish(void) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
     uint32_t bits = (uint32_t)Gs_PsmBits(dpsm);
-    if (getenv("IW_UPLOAD_LOG")) {   /* (debugging: each kind of upload once) */
+    static int uplog = -1;
+    if (uplog < 0)
+        uplog = getenv("IW_UPLOAD_LOG") != NULL;
+    if (uplog) {   /* (debugging: each kind of upload once) */
         char key[64];
         snprintf(key, sizeof key, "up%x/%x/%x/%ux%u+%u+%u", dbp, dbw, dpsm, gs.tw, gs.th, gs.tx, gs.ty);
         extern int rt_log_once(const char *key, const char *fmt, ...);
@@ -1356,6 +1384,13 @@ static void transfer_finish(void) {
     }
     uint64_t h = bytes_hash(sStage, sStageLen);
     if (!h) h = 1;
+    if (same_as_before(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, h)) {
+        /* the same bytes as the upload that still owns every block there: nothing changes (a movie sends its
+           frame again at every vertical blank, 896 pieces of 16x16) */
+        gs.tpos = gs.tw * gs.th;
+        gGsUploadsSkipped++;
+        return;
+    }
     Pend pe;
     uint32_t off;
     static int defer = -1;

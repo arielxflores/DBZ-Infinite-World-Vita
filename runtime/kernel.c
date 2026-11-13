@@ -250,6 +250,21 @@ static int alarm_due(void) {
     return 0;
 }
 
+/* for the log ("irq:" line): interrupts delivered by INTC line and DMA channel, and safe points that took them */
+static uint32_t s_n_intc[15], s_n_dmac[16], s_n_safe;
+int kernel_irq_report(char *buf, int n) {
+    int k = snprintf(buf, n, "irq:");
+    for (int i = 0; i < 15; i++)
+        if (s_n_intc[i]) k += snprintf(buf + k, n - k, " intc%d %u", i, s_n_intc[i]);
+    for (int i = 0; i < 16; i++)
+        if (s_n_dmac[i]) k += snprintf(buf + k, n - k, " dmac%d %u", i, s_n_dmac[i]);
+    k += snprintf(buf + k, n - k, " | safe points taken %u | mask %04x", s_n_safe, g_intc_mask);
+    memset(s_n_intc, 0, sizeof s_n_intc);
+    memset(s_n_dmac, 0, sizeof s_n_dmac);
+    s_n_safe = 0;
+    return k;
+}
+
 /* With K held: run everything pending. */
 static void deliver_locked(void) {
     if (s_in_irq || !s_int_enabled)
@@ -264,11 +279,15 @@ static void deliver_locked(void) {
         s_irq_bits &= ~intc;
         s_dmac_bits = 0;
         for (int line = 0; line < 15; line++)
-            if (intc & (1u << line))
+            if (intc & (1u << line)) {
+                s_n_intc[line]++;
                 run_handlers_locked(0, line);
+            }
         for (int ch = 0; ch < 16; ch++)
-            if (dmac & (1u << ch))
+            if (dmac & (1u << ch)) {
+                s_n_dmac[ch]++;
                 run_handlers_locked(1, ch);
+            }
         if (alarms)
             run_alarms_locked();
         run_cbs_locked();
@@ -283,6 +302,7 @@ void iw_irq(CPU *c, uint8_t *m) {
     (void)m;
     if (s_in_irq)
         return;
+    s_n_safe++;
     plat_mutex_lock(K);
     deliver_locked();
     reschedule(cur_id());
@@ -449,6 +469,9 @@ static void perf_sample(void) {
         if (ipu_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
         if (cri_report(tb, sizeof tb) > 0)
+            rt_log("%s", tb);
+        int kernel_irq_report(char *buf, int n);
+        if (kernel_irq_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
     }
     de0 = gGsUploadsDeferred;

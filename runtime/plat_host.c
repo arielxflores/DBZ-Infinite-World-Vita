@@ -163,15 +163,20 @@ int iw_main(int argc, char **argv);
 #include <signal.h>
 #include <sys/time.h>
 #include <ucontext.h>
+#include <sys/syscall.h>
 extern char __executable_start;
 #define PROF_N (1 << 20)
 static uintptr_t s_prof[PROF_N];
+static int s_prof_tid[PROF_N];
 static volatile int s_prof_n, s_prof_on;
 static void prof_sig(int sig, siginfo_t *si, void *uc) {
     (void)sig; (void)si;
     if (!s_prof_on) return;
     int i = __atomic_fetch_add(&s_prof_n, 1, __ATOMIC_RELAXED);
-    if (i < PROF_N) s_prof[i] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP] - (uintptr_t)&__executable_start;
+    if (i < PROF_N) {
+        s_prof[i] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP] - (uintptr_t)&__executable_start;
+        s_prof_tid[i] = (int)syscall(SYS_gettid);
+    }
 }
 static void *prof_thread(void *arg) {
     (void)arg;
@@ -192,7 +197,13 @@ static void *prof_thread(void *arg) {
     snprintf(p, sizeof p, "%s/prof.txt", s_data);
     FILE *f = fopen(p, "w");
     int n = s_prof_n < PROF_N ? s_prof_n : PROF_N;
-    for (int i = 0; f && i < n; i++) fprintf(f, "%lx\n", (unsigned long)s_prof[i]);
+    for (int i = 0; f && i < n; i++) {
+        char comm[32] = "?", path[64];
+        snprintf(path, sizeof path, "/proc/self/task/%d/comm", s_prof_tid[i]);
+        FILE *cf = fopen(path, "r");
+        if (cf) { if (fgets(comm, sizeof comm, cf)) comm[strcspn(comm, "\n")] = 0; fclose(cf); }
+        fprintf(f, "%lx %s\n", (unsigned long)s_prof[i], comm);
+    }
     if (f) fclose(f);
     snprintf(p, sizeof p, "%s/prof_maps.txt", s_data);
     f = fopen(p, "w");
