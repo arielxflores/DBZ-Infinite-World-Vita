@@ -3,7 +3,7 @@ GEN := gen-usa
 RT := runtime
 GEN_SRC := $(wildcard $(GEN)/code_*.c) $(GEN)/table.c
 RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)/mmi.c $(RT)/vu0.c \
-             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/audio.c $(RT)/ipu.c
+             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c
 
 HOST_DIR := build/host
 HOST_CC := gcc

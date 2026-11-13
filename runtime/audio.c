@@ -18,6 +18,7 @@ static void audio_thread(void *arg) {
     for (;;) {
         memset(acc, 0, sizeof acc);
         cri_mix(acc, GRAIN);
+        ams_mix(acc, GRAIN);
         for (int i = 0; i < GRAIN * 2; i++) {
             int32_t v = acc[i];
             out[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);

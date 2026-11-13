@@ -6,7 +6,7 @@
  *   IOP heap       a 2 MB stand-in for IOP memory
  *   CD / DVD       the cdvdfsv RPC servers (0x80000592-0x8000059c), on the disc image
  *   files          sceOpen / sceRead ... (cdrom0:, rom0:, host0:)
- *   sound          libsd remote and the game's own sound server: accepted, silent for now
+ *   sound          the game's own sound server (ams.c), CRI ADX (cri.c)
  */
 #include <ctype.h>
 #include <stdlib.h>
@@ -307,59 +307,20 @@ static int cdvd_server(uint32_t server, uint32_t fno, uint8_t *send, uint32_t ss
     return ok;
 }
 
-/* ------------------------------------------------------------------------------------------------ sound and others: silent for now */
-
-/* The game's own sound driver (AMSOUND.IRX with Sony's MODHSYN / MODSESQ under it), server 0x11: sound banks
-   and streamed data are uploaded by SIF DMA into IOP memory the driver names, then registered; commands
-   (function 3, 64 bytes) play the effects. Not played yet: the upload hand-shakes are answered so that the
-   game's loader (0x13e7c0) moves on, and the traffic is logged. */
-#define AMS_BANK 0x010000u      /* below the stand-in IOP heap */
-#define AMS_STREAM0 0x1E0000u
-#define AMS_STREAM1 0x1E8000u
-static int amsound_server(uint32_t fno, const uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize) {
-    static int32_t status = -1;
-    static uint32_t total, got;
-    uint32_t a[16] = {0}, ret[4] = {0};
-    if (send)
-        memcpy(a, send, ssize < sizeof a ? ssize : sizeof a);
-    switch (fno) {
-    case 1: rt_log("AMSOUND: init"); break;
-    case 3: {
-        char key[32];
-        snprintf(key, sizeof key, "ams3_%x", a[0]);
-        rt_log_once(key, "AMSOUND: command %08x %08x %08x %08x %08x %08x %08x %08x", a[0], a[1], a[2], a[3], a[4], a[5],
-                    a[6], a[7]);
-        break;
-    }
-    case 4: case 0x11:   /* upload a bank: {?, size, EE source, -} -> IOP address */
-        ret[0] = AMS_BANK;
-        rt_log("AMSOUND: bank upload (function %x): %08x, %u bytes from %08x", fno, a[0], a[1], a[2]);
-        break;
-    case 5: case 0x12: rt_log("AMSOUND: bank registered (function %x): %08x %08x %08x %08x", fno, a[0], a[1], a[2], a[3]); break;
-    case 0x17:   /* upload in two parts, the second streamed through two buffers */
-        ret[0] = AMS_BANK;
-        ret[1] = AMS_STREAM0;
-        ret[2] = AMS_STREAM1;
-        rt_log("AMSOUND: streamed upload: %08x, %u + %u bytes from %08x / %08x", a[0], a[1], a[2], a[3], a[4]);
-        break;
-    case 0x18: total = a[2]; got = total < 0x8000 ? total : 0x8000; status = got >= total ? -1 : 0; break;
-    case 0x1a: got += a[1]; status = got >= total ? -1 : (int32_t)a[0]; break;
-    case 0x19: ret[0] = (uint32_t)status; break;
-    default: {
-        char key[32];
-        snprintf(key, sizeof key, "ams%x", fno);
-        rt_log_once(key, "AMSOUND: function %x (%08x %08x %08x %08x)", fno, a[0], a[1], a[2], a[3]);
-        break;
-    }
-    }
-    if (recv && rsize)
-        memcpy(recv, ret, rsize < sizeof ret ? rsize : sizeof ret);
-    return 1;
-}
+/* ------------------------------------------------------------------------------------------------ sound */
 
 static int sound_server(uint32_t server, uint32_t fno, uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize) {
-    if (server == 0x11)
-        return amsound_server(fno, send, ssize, recv, rsize);
+    if (server == 0x11) {   /* the game's own sound driver (ams.c) */
+        static int all = -1;
+        if (all < 0) all = getenv("IW_AMS_LOG") != NULL;
+        if (all) {   /* IW_AMS_LOG=1: every call */
+            uint32_t a[8] = {0};
+            if (send) memcpy(a, send, ssize < sizeof a ? ssize : sizeof a);
+            rt_log("AMS %x (%u/%u): %08x %08x %08x %08x %08x %08x %08x %08x", fno, ssize, rsize, a[0], a[1], a[2], a[3], a[4],
+                   a[5], a[6], a[7]);
+        }
+        return ams_rpc(fno, send, ssize, recv, rsize);
+    }
     if (server == 0x90000200)
         return cri_rpc(fno, send, ssize, recv, rsize);   /* CRI ADX (cri.c) */
     (void)fno;

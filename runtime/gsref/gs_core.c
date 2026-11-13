@@ -788,6 +788,24 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick, uint32_t f) {
                     (unsigned)((gs.tex0[ctx] >> 14) & 0x3F), cp, (unsigned)((gs.tex0[ctx] >> 55) & 1), (unsigned)((gs.tex0[ctx] >> 56) & 31),
                     (unsigned)((gs.tex0[ctx] >> 34) & 1), (unsigned)((gs.tex0[ctx] >> 35) & 3), (unsigned long long)gs.texa, tx,
                     vram_rw(cb, 1, cp, 0, 0, 0, 0), vram_rw(cb, 1, cp, 1, 0, 0, 0), vram_rw(cb, 1, cp, 2, 0, 0, 0), vram_rw(cb, 1, cp, 3, 0, 0, 0));
+            /* BT3_GS_TEXDUMP=1: each sprite's texture as decoded (CLUT applied) to tex_<tbp>_<cbp>.pam (RGBA) */
+            if (type == 6 && getenv("BT3_GS_TEXDUMP") != NULL) {
+                char name[64];
+                uint32_t tw = 1u << ((gs.tex0[ctx] >> 26) & 15), th = 1u << ((gs.tex0[ctx] >> 30) & 15), u, v;
+                snprintf(name, sizeof name, "tex_%04x_%04x.pam", (unsigned)(gs.tex0[ctx] & 0x3FFF), cb);
+                if (tw > 512) tw = 512;
+                if (th > 512) th = 512;
+                FILE *tf = fopen(name, "wb");
+                if (tf) {
+                    fprintf(tf, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", tw, th);
+                    for (v = 0; v < th; v++)
+                        for (u = 0; u < tw; u++) {
+                            uint32_t c = texel(ctx, (int)u, (int)v);
+                            fwrite(&c, 4, 1, tf);
+                        }
+                    fclose(tf);
+                }
+            }
         }
     }
     /* BT3_GS_ZDUMP=<frame>: when that frame first draws through the depth tint's table (CLUT 0x3E64), write the

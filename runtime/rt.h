@@ -99,6 +99,8 @@ uint8_t *iop_ram(void);                                        /* the stand-in I
 int cri_rpc(uint32_t fno, const uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize);
 void cri_sif_dma(uint32_t dst, uint32_t size);
 void cri_mix(int32_t *acc, int frames);
+int ams_rpc(uint32_t fno, const uint8_t *send, uint32_t ssize, uint8_t *recv, uint32_t rsize);
+void ams_mix(int32_t *acc, int frames);
 /* sound output (audio.c): a thread mixing the sources at 48 kHz */
 void audio_init(void);
 
