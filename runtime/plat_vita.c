@@ -1091,6 +1091,15 @@ uint32_t plat_pad_buttons(void) {
             for (unsigned i = 0; i < t.reportNum && i < 6; i++)
                 b |= t.report[i].x < 960 ? 0x0001u : 0x0002u;   /* (the rear pad: x 0..1919) */
     }
+    {   /* Dragon Mission's third-person fields (pad.c pad_dm_field): L / R and the rear pad trade places, the field's
+           L2 / R2 on the shoulder buttons, its L1 / R1 on the rear pad's halves. IW_DM_SHOULDERS=0 (env.txt): not */
+        static int on = -1;
+        if (on < 0)
+            on = !(getenv("IW_DM_SHOULDERS") && atoi(getenv("IW_DM_SHOULDERS")) == 0);
+        extern int pad_dm_field(void);
+        if (on && (b & 0xFu) && pad_dm_field())
+            b = (b & ~0xFu) | ((b & 0xCu) >> 2) | ((b & 0x3u) << 2);
+    }
     /* hold START + SELECT: quit */
     if ((v & SCE_CTRL_START) && (v & SCE_CTRL_SELECT) && (v & SCE_CTRL_LTRIGGER)) {
         rt_log("quit (START + SELECT + L)");

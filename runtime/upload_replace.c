@@ -1,18 +1,24 @@
 /* Pictures of the game's changed as they are uploaded to GS memory (gs_core.c's transfer_finish): the game's
-   messages are pictures, and its memory-card ones name the "memory card (PS2)" (the warning at start-up too), the
-   controller one the "DUALSHOCK(R)2": tools/replace/messages.py found where those words are in each picture and
-   wrote upload_replace_data.h (by the hash of the game's upload: rows, the columns to take out, how far to move
-   the line after to centre it again). Done here to the game's own bytes: its own lettering, closed up; nothing of
-   the game's is part of the port. IW_NO_REPLACE=1: the pictures as they were. */
+   messages are pictures, and its memory-card ones name the "memory card (PS2)" (the warning at start-up too, and the
+   Options' Save / Load help lines), its slot, a controller to unplug and the console's reset, the controller one the
+   "DUALSHOCK(R)2": tools/replace/messages.py found where those words are in each picture and wrote
+   upload_replace_data.h (by the hash of the game's upload: rows, the columns to take out, how far to move the line
+   after to centre it again). Done here to the game's own bytes: its own lettering, closed up; nothing of the game's
+   is part of the port. IW_NO_REPLACE=1: the pictures as they were. */
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
 
+/* a cut: rows y0..y1, columns x0..x1 out (the rest closed up, bg after), then the rows moved right by shift; shift
+   REP_ERASE: those rows and columns cleared to bg; REP_COPY: they are copied to the next cut's y0, x0 (its shift
+   REP_COPY_TO); x0 -1: the rows moved down shift rows (those they leave bg) */
 typedef struct { int16_t y0, y1, x0, x1, shift; } RepCut;
+#define REP_ERASE (-32768)
+#define REP_COPY (-32767)
+#define REP_COPY_TO (-32766)
 typedef struct { uint64_t hash; uint32_t len; uint16_t w, h; uint8_t bg; uint64_t new_hash; uint8_t ncuts; const RepCut *cuts; } Rep;
 #include "upload_replace_data.h"
-#include "upload_replace_data2.h"   /* (tools/replace/help_ps2.py: the Options' Save / Load help lines) */
-/* pictures with rows painted over (tools/replace/labels.py: our own lettering, in the picture's palette indices) */
+/* pictures with rows painted over (tools/replace/paints.py: our own drawing, in the picture's palette indices) */
 typedef struct { uint64_t hash; uint32_t len; uint64_t new_hash; uint16_t w, y0, rows; const uint8_t *pix; } Paint;
 #include "upload_replace_paint.h"
 /* 8-bit pictures drawn over whole (tools/replace/vitapad.py: the Options' controller picture as a PS Vita) */
@@ -173,9 +179,8 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         *new_hash = r->new_hash;
         return pbuf;
     }
-    for (unsigned t = 0; t < 2; t++)
-    for (unsigned i = 0; (t ? k_rep2 : k_rep)[i].len; i++) {
-        const Rep *r = &(t ? k_rep2 : k_rep)[i];
+    for (unsigned i = 0; k_rep[i].len; i++) {
+        const Rep *r = &k_rep[i];
         if (r->hash != h || r->len != len || r->w > 1024)
             continue;
         static uint8_t *buf;
@@ -192,6 +197,36 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         for (unsigned c = 0; c < r->ncuts; c++) {
             const RepCut *k = &r->cuts[c];
             int w = r->w;
+            if (k->shift == REP_ERASE) {   /* (rows y0..y1, columns x0..x1 cleared) */
+                for (int y = k->y0; y < k->y1 && y < r->h; y++)
+                    for (int x = k->x0; x < k->x1 && x < w; x++)
+                        px_set(buf, (uint32_t)y * (uint32_t)w + (uint32_t)x, r->bg);
+                continue;
+            }
+            if (k->shift == REP_COPY) {    /* (rows y0..y1, columns x0..x1 copied to the next cut's y0, x0) */
+                if (c + 1 >= r->ncuts || r->cuts[c + 1].shift != REP_COPY_TO)
+                    return NULL;
+                const RepCut *d = &r->cuts[++c];
+                for (int y = k->y0; y < k->y1; y++)
+                    for (int x = k->x0; x < k->x1; x++) {
+                        int ty = d->y0 + y - k->y0, tx = d->x0 + x - k->x0;
+                        if (y < r->h && x < w && ty < r->h && tx < w)
+                            px_set(buf, (uint32_t)ty * (uint32_t)w + (uint32_t)tx,
+                                   px_get(buf, (uint32_t)y * (uint32_t)w + (uint32_t)x));
+                    }
+                continue;
+            }
+            if (k->x0 < 0) {               /* (rows y0..y1 moved down shift rows, those they leave cleared) */
+                for (int y = k->y1 - 1; y >= k->y0; y--)
+                    if (y + k->shift < r->h)
+                        for (int x = 0; x < w; x++)
+                            px_set(buf, (uint32_t)(y + k->shift) * (uint32_t)w + (uint32_t)x,
+                                   px_get(buf, (uint32_t)y * (uint32_t)w + (uint32_t)x));
+                for (int y = k->y0; y < k->y0 + k->shift && y < r->h; y++)
+                    for (int x = 0; x < w; x++)
+                        px_set(buf, (uint32_t)y * (uint32_t)w + (uint32_t)x, r->bg);
+                continue;
+            }
             for (int y = k->y0; y < k->y1 && y < r->h; y++) {
                 uint32_t base = (uint32_t)y * (uint32_t)w;
                 int n = 0;

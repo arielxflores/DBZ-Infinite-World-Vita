@@ -958,7 +958,11 @@ static void bad(const char *what, uint32_t a) {
     char key[40];
     snprintf(key, sizeof key, "%s%08x", what, a & ~0xFu);
     CPU *c = kernel_current();
+#ifdef IW_FNPROF
+    rt_log_once(key, "%s at unmapped address %08x (pc near %08x, in %08x)", what, a, c ? c->pc : 0, c ? c->fn : 0);
+#else
     rt_log_once(key, "%s at unmapped address %08x (pc near %08x)", what, a, c ? c->pc : 0);
+#endif
 }
 
 uint32_t io_r8(uint32_t a) {

@@ -40,6 +40,10 @@ for key in range(64):
         continue
     d = '#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n' % (tex, tfx, tcc, fog, ate)
     jobs.append(('var %02x' % key, False, d + cstr('k_fs_var')))
+    if tex and not fog:   # (the 2D box variants in half precision, sharp or not, and the colour-times-alpha one)
+        for box, sharp in ((1, 0), (1, 1), (2, 0), (3, 0)):
+            jobs.append(('var %02x b%d%s' % (key, box, 's' if sharp else ''), False,
+                         d + '#define BOX %d\n#define HALF 1\n#define SHARP %d\n#define PREMUL %d\n#define MIPB %d\n#define MIPBIAS -1.00\n' % (box, sharp, box == 2, box == 2) + cstr('k_fs_var')))
 for name, vertex, glsl in jobs:
         cg = to_cg(glsl, vertex)
         with tempfile.NamedTemporaryFile('w', suffix='.cg', delete=False) as f:

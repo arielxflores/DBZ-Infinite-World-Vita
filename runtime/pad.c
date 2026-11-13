@@ -20,6 +20,39 @@ HLE(hle_scePadPortOpen) {
 }
 HLE(hle_scePadPortClose) { (void)m; set_ret(c, 1); }
 
+/* Dragon Mission's third-person fields: the field's task "[MSNF] MAIN" on the game's list (tasks.c) and no fight's
+   "[BTL] MAIN" (by their names: the tasks' functions change with their states). There the Vita's shoulder buttons
+   and its rear touch pad trade places (plat_vita.c plat_pad_buttons): the field's L2 / R2 on L / R. */
+static int task_named(const char *nm, const char *s) {
+    size_t l = strlen(s);
+    return !strncmp(nm, s, l) && (nm[l] == 0 || nm[l] == ' ');
+}
+int pad_dm_field(void) {
+    int field = 0;
+    uint32_t n;
+    memcpy(&n, g_ram + 0x4acd58u, 4);
+    for (int k = 0; k < 256 && n && (n & 0x1FFFFFFu) != 0x4acd70u; k++) {
+        const char *nm = (const char *)g_ram + (n & 0x1FFFFFFu);
+        if (task_named(nm, "[BTL] MAIN")) {
+            field = 0;
+            break;
+        }
+        if (task_named(nm, "[MSNF] MAIN"))
+            field = 1;
+        memcpy(&n, g_ram + ((n + 0x28u) & 0x1FFFFFFu), 4);
+    }
+#ifndef PLATFORM_VITA
+    static int last = -1;
+    if (field != last && getenv("IW_PAD_LOG")) {
+        extern volatile uint32_t g_task_steps;
+        rt_log("pad: step %u: %s", g_task_steps,
+               field ? "Dragon Mission's field (the Vita's L / R and rear pad trade places)" : "not a Dragon Mission field");
+    }
+    last = field;
+#endif
+    return field;
+}
+
 /* scePadGetState: 6 = stable, 0 = disconnected */
 HLE(hle_scePadGetState) { (void)m; set_ret(c, (A0 == 0 && A1 == 0) ? 6 : 0); }
 HLE(hle_scePadGetReqState) { (void)m; set_ret(c, 0); }
@@ -36,6 +69,10 @@ HLE(hle_scePadRead) {
         return;
     }
     uint32_t b = plat_pad_buttons();   /* active high, PS2 bit order */
+#ifndef PLATFORM_VITA
+    if (getenv("IW_PAD_LOG"))
+        pad_dm_field();   /* (logs the Dragon Mission field coming and going) */
+#endif
     uint8_t d[32];
     memset(d, 0, sizeof d);
     d[0] = 0;

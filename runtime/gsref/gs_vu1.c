@@ -349,6 +349,11 @@ static void lz_pool_write(uint32_t p0, uint32_t p1) {
     }
     sLzN = n;
 }
+static uint64_t sCmpBytes[4];   /* (the perf report) bytes compared: uploads against micro memory, programs' words in
+                                   the match (wholly inside the run, partly), hashed in the match */
+static unsigned sMemoHits, sMemoMiss;   /* (the report's "matches from memory": the signature memo's, below) */
+static uint64_t sUpSig;
+static uint64_t sWarmCold, sWarmWarm, sWarmN, sWarmVerts;   /* (IW_VU_WARM) */
 static uint16_t sRecS[256], sRecE[256];   /* (gVu1Rec[].start / .end, 0xFFFF past micro memory: the match's loop
                                               reads these 1 KB, not the 24-byte entries, cache misses each, r108a) */
 static void rec_match(void) {
@@ -366,9 +371,38 @@ static void rec_match(void) {
                         gVu1RecWords[j].count * 4 == gVu1Rec[i].end - gVu1Rec[i].start)
                         sRecWords[i] = gVu1RecWords[j].words;
     }
+    /* micro memory in a state seen before (its stretches' signature, span_sig): the match's result remembered */
+    extern volatile uint32_t g_ab_mask;
+    if (sSigOn < 0)
+        sSigOn = !(getenv("IW_VU_SIG") && atoi(getenv("IW_VU_SIG")) == 0);
+    int sig_slot = -1;
+    uint64_t msig = 0;
+    int i = 0;
+    if (sSigOn && !(g_ab_mask & (1u << 22)) && sSpanN > 0 && !sSpanUnknown) {   /* (IW_AB=vsig: off by turns) */
+        msig = span_sig();
+        int h = (int)((msig ^ (msig >> 32)) & (SIGM_N - 1));
+        if (sSigMemo[h].sig == msig) {
+#ifdef IW_PC_DEBUG
+            static int chk = -1;
+            if (chk < 0) chk = getenv("IW_VU_SIG_CHECK") != NULL;
+            if (!chk)
+#endif
+            {
+                sSigHits++;
+                sMemoHits++;
+                int nrec_ = gVu1RecCount < 256 ? gVu1RecCount : 256;
+                for (int k = 0; k < nrec_; k++)
+                    sRecIs[k] = (uint8_t)((sSigMemo[h].is[k >> 6] >> (k & 63)) & 1);
+                goto matched;
+            }
+        }
+        sig_slot = h;
+        sSigMiss++;
+    } else
+        sSigNone++;
+    sMemoMiss++;
     /* only the programs overlapping what was uploaded can have changed; those with their words are compared word
        for word (most differ in the first few), the others hashed */
-    int i = 0;
     int nrec = gVu1RecCount < 256 ? gVu1RecCount : 256;
     while (i < nrec) {
         uint32_t start = sRecS[i], pos = start;
@@ -3021,7 +3055,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static uint32_t ab_bit2;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
-        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync", "dearly", "dshadow", "dmix"};
+        static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync", "dearly", "dshadow", "dmix", "dqpf", "dpoll", "pace", "dgap", "l2dd", "vsig", "upc", "rbrect", "rbfast", "dfrac", "dahead", "skinpar", "vbdmac", "adxm", "mixpf"};
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);

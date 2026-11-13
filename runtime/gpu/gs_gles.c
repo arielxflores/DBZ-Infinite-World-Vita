@@ -348,6 +348,7 @@ typedef struct Slot {
     int patched;             /* tex_patch.c knows it (decoded again when its setting changes) */
     int vita;                /* the Options' Vita picture (upload_replace.c): drawn moved, pad_shift */
     uint16_t pw, ph;         /* the picture uploaded into it whole, from its corner (0: not known): put_box's edges */
+    uint8_t relief;          /* a line of text cut by the picture's edge: moved a texel right, soft edges added (text_relief) */
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
@@ -395,6 +396,47 @@ static void tex_patch_check(void) {
         gen = g;
     }
 }
+/* The game's help lines (the speech bubbles' text: 4-bit pictures of dark lettering on nothing, lines 26 rows apart)
+   were made with the text measured to the pixel: a letter at the start or end of the widest line stands on the
+   picture's edge with its outer stroke cut off (its anti-aliasing and the curve outside: the "c" of "configuration",
+   the "s" of the main menu's "settings"); at the PS2's resolution and blur it does not show, drawn sharp three or
+   four times bigger it is cut flat. Such a picture is moved a texel right in its decoded texture (there is room: the
+   texture is the next power of two) with a column either side made from its edge columns at 0.4 of their alpha, the
+   stroke's edge as the anti-aliasing would have drawn it; sprite_whole draws the picture out to those columns. Only
+   whole pictures uploaded from the texture's corner, all their colours dark, three quarters or more clear, and
+   lettering touching the left or right edge. IW_TEXT_RELIEF=0: not. */
+static int text_relief(uint32_t *px, uint32_t tw, uint32_t th, uint32_t pw, uint32_t ph, int bits) {
+    static int on = -1;
+    if (on < 0)
+        on = !(getenv("IW_TEXT_RELIEF") && atoi(getenv("IW_TEXT_RELIEF")) == 0);
+    if (!on || bits != 4 || !pw || !ph || pw + 2 > tw || ph > th || ph % 26u || pw < 32)
+        return 0;
+    uint32_t clear = 0, edge = 0;
+    for (uint32_t y = 0; y < ph; y++) {
+        const uint32_t *r = px + (size_t)y * tw;
+        for (uint32_t x = 0; x < pw; x++) {
+            uint32_t c = r[x], a = c >> 24;
+            if (!a) { clear++; continue; }
+            if ((c & 0xFF) > 48 || ((c >> 8) & 0xFF) > 48 || ((c >> 16) & 0xFF) > 48)
+                return 0;   /* (not dark lettering) */
+        }
+        edge |= (r[0] >> 24) >= 0x40 || (r[pw - 1] >> 24) >= 0x40;
+    }
+    if (!edge || clear * 4 < pw * ph * 3)
+        return 0;
+    for (uint32_t y = 0; y < ph; y++) {
+        uint32_t *r = px + (size_t)y * tw;
+        memmove(r + 1, r, pw * 4);
+        uint32_t l = r[1], rr = r[pw];
+        r[0] = (l & 0xFFFFFF) | ((uint32_t)((l >> 24) * 2 / 5) << 24);
+        r[pw + 1] = (rr & 0xFFFFFF) | ((uint32_t)((rr >> 24) * 2 / 5) << 24);
+    }
+    static unsigned n;
+    if (n++ < 20)
+        rt_log("GPU: a help line's picture (%ux%u) cut at its edge: moved a texel right, its edges softened", pw, ph);
+    return 1;
+}
+
 static int s_mip_hint;   /* (the state being looked up is a homogeneous (3D) draw's: its texture, if new, mipmapped) */
 static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
@@ -505,6 +547,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     o->y = cbp;
     o->pixels = malloc((size_t)tw * th * 4);
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
+    s->relief = (uint8_t)text_relief(o->pixels, tw, th, s->pw, s->ph, bits);
     {   /* (tex_patch.c: the stick prompt as a Square button) */
         extern int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th);
         s->patched = tex_patch_decoded(o->pixels, tw, th);
@@ -1528,12 +1571,14 @@ static void sprite_whole(V *q, const DrawCtx *dc, const GsVertex *a, const GsVer
         return;
     float hs = (s1 > s0 ? 0.5f : -0.5f) / tw, ht = (t1 > t0 ? 0.5f : -0.5f) / th;   /* (half a texel, outward) */
     float kx = (x1 - x0) / (s1 - s0), ky = (y1 - y0) / (t1 - t0);
-    float nx0 = x0 - hs * kx, nx1 = x1 + hs * kx, ny0 = y0 - ht * ky, ny1 = y1 + ht * ky;
-    float b4[4] = {0.5f / tw, 0.5f / th, ((float)sl->pw - 0.5f) / tw, ((float)sl->ph - 0.5f) / th};
+    float rx = sl->relief ? 3.0f : 1.0f;   /* (text_relief: the picture a texel right, a soft column either side) */
+    float ds = sl->relief ? 1.0f / tw : 0.0f;
+    float nx0 = x0 - hs * rx * kx, nx1 = x1 + hs * rx * kx, ny0 = y0 - ht * ky, ny1 = y1 + ht * ky;
+    float b4[4] = {0.5f / tw, 0.5f / th, ((float)sl->pw - 0.5f) / tw + 2.0f * ds, ((float)sl->ph - 0.5f) / th};
     for (int j = 0; j < 6; j++) {
         int ax = q[j].x == x0, ay = q[j].y == y0;
         q[j].x = ax ? nx0 : nx1;
-        q[j].s = ax ? s0 - hs : s1 + hs;
+        q[j].s = (ax ? s0 - hs * rx : s1 + hs * rx) + ds;
         q[j].y = ay ? ny0 : ny1;
         q[j].t = ay ? t0 - ht : t1 + ht;
         memcpy(q[j].box, b4, sizeof b4);
@@ -2866,7 +2911,7 @@ typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
 enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, PV_BOX1 = 64, PV_BOX2 = 128, PV_BOX3 = 192, PV_FIX = 256, PV_PREMUL = 512, PV_SHARP = 1024, NPV = 2048 };
 static int s_fs_half = -1, s_fs_box = -1;   /* IW_FS_HALF=1: colours in half precision; IW_FS_BOX=0: no box variants */
 static Prog s_uber, s_var[NPV];
-static Prog *s_cur;
+static Prog *s_curp;
 volatile uint32_t g_rt_prog_switches;
 static GLuint program(const char *vs, const char *fs, int blit);
 static void prog_setup(Prog *P, GLuint p) {
@@ -2880,7 +2925,7 @@ static void prog_setup(Prog *P, GLuint p) {
     if (P->loc[U_TEX] != -1)
         glUniform1i(P->loc[U_TEX], 0);
     memset(P->u, 0xFF, sizeof P->u);
-    s_cur = NULL;
+    s_curp = NULL;
 }
 /* The 3D draws' textures read from mipmaps a level sharper than the GPU would pick (a LOD bias of -1, IW_MIP_BIAS):
    the textures were made to be seen with no mipmaps, and with the GPU's own choice the far cliffs, mountains and
