@@ -1555,7 +1555,7 @@ static void vif(const uint32_t *w, uint32_t count) {
                 break; /* misaligned run: drop it */
             }
             sStat[2] += qwc;
-            Gs_Gif((const uint8_t *)&w[i], qwc);
+            gs_stage_gif((const uint8_t *)&w[i], qwc);
             i += qwc * 4;
             direct -= qwc;
             continue;
@@ -2146,7 +2146,7 @@ void GsRef_Vif1(const uint32_t *w, uint32_t count) {
 void GsRef_Gif(const uint8_t *p, uint32_t qwc) {
     if (!gs_on())
         return;
-    Gs_Gif(p, qwc);
+    gs_stage_gif(p, qwc);
 }
 /* the picture on screen: the frame buffer DISPFB points at, as RGBA, w x h (from the display registers) */
 extern uint32_t gs_priv_read32(uint32_t a);
@@ -2176,8 +2176,14 @@ static void show_display(void) {
     plat_present_picture(sShow, w, h);
 }
 
-/* the end of a displayed frame (the runtime calls it at the vertical blank when something was drawn) */
+/* the end of a displayed frame (the runtime calls it at the vertical blank when something was drawn): the VU1's
+   part here, the GS's (GsRef_FrameEndGs) after the GS has had all of the frame (gs.c: on the GS thread) */
 void GsRef_FrameEnd(void) {
+    if (!gs_on())
+        return;
+    GsVu1_FrameEnd();
+}
+void GsRef_FrameEndGs(void) {
     static unsigned n;
     if (!gs_on())
         return;
@@ -2187,7 +2193,6 @@ void GsRef_FrameEnd(void) {
         show_display();
     memset(sPix, 0, sizeof(sPix));
     memset(sStat, 0, sizeof(sStat));
-    GsVu1_FrameEnd();
     screenshot();
 }
 int GsRef_On(void) { return gs_on(); }

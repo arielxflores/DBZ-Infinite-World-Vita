@@ -9,6 +9,8 @@
 
 static uint64_t s_priv[0x2000 / 8];
 static uint64_t s_disp[0x100 / 8];   /* the display registers as they were when the frame being finished was queued */
+static uint64_t s_disp_gs[0x100 / 8];   /* the same, for the GS thread (when the GS work is split off the draw thread) */
+int g_gs_split;                         /* the GS (GIF packets -> GPU lists) runs on its own thread after the VU1 */
 static uint32_t s_csr;
 static int s_field;
 static uint64_t s_gif_qw, s_gif_packets, s_prims;
@@ -31,7 +33,7 @@ uint32_t gs_disp_read32(uint32_t a) {
     a &= 0x1FFF;
     if (!g_gs_threaded || a >= 0x100)
         return gs_priv_read32(a);
-    uint64_t v = s_disp[a >> 3];
+    uint64_t v = g_gs_split ? s_disp_gs[a >> 3] : s_disp[a >> 3];
     return (a & 4) ? (uint32_t)(v >> 32) : (uint32_t)v;
 }
 
@@ -59,11 +61,13 @@ void gs_csr_event(uint32_t bits) {
 }
 
 static void gs_drain(void);
+void gs_stage_drain(void);
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes);
 /* GS -> EE: the pixels of the current local -> host transfer (VIF1 FIFO reads, DMA channel 1 towards memory) */
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF
     gs_drain();   /* the GS must have done everything queued before */
+    gs_stage_drain();
     uint32_t n = GsRef_ReadImage(dst, bytes);
 #else
     uint32_t n = 0;
@@ -111,11 +115,12 @@ static PlatMutex *s_qm;
 static PlatCond *s_qdata, *s_qspace;
 #define FRAMES_AHEAD 2                     /* frames the game may queue ahead of the draw thread */
 
+static void gs_stage_frame(void);
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
     case Q_GIF: GsRef_Gif(p, bytes / 16); break;
-    case Q_FRAME: memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); break;
+    case Q_FRAME: memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(); break;
     }
 }
 
@@ -204,8 +209,6 @@ static void ref_submit(uint32_t kind, const void *data, uint32_t bytes) {
     }
     int was = g_perf_where;
     g_perf_where = PERF_GS;
-    if (kind == Q_FRAME)
-        memcpy(s_disp, data, sizeof s_disp);
     ref_process(kind, (const uint8_t *)data, bytes);
     g_perf_where = was;
 }
@@ -232,6 +235,156 @@ int gs_ref_vif1(const uint32_t *w, uint32_t n) { (void)w; (void)n; return 0; }
 static void gs_drain(void) {}
 #endif
 
+#ifdef IW_GSREF
+/* ---- the GS thread: the draw thread runs the VIF and the VU1 programs and hands what they send the GS (GIF
+   packets) on through this ring; the GS thread turns them into the GPU's list. One writer, one reader, no lock
+   on the way unless one side has to wait. ---- */
+void Gs_Gif(const uint8_t *p, uint32_t qwc);
+void GsRef_FrameEndGs(void);
+enum { G_WRAP, G_GIF, G_FRAME };
+#define GQ_BYTES (8u << 20)
+static uint8_t *s_gq;
+static uint32_t s_gq_head, s_gq_tail;     /* bytes written / read, counting on */
+static uint32_t s_gq_pos, s_gq_need;      /* the writer's reservation */
+static int s_gq_sleeping, s_gq_waiters;
+static uint32_t s_gq_frames_in, s_gq_frames_out;   /* frame ends queued / done: the draw thread stays at most two
+                                                        frames ahead of the GS thread */
+static PlatMutex *s_gqm;
+static PlatCond *s_gq_data, *s_gq_space;
+volatile uint64_t g_perf_gs_us;
+
+static void gq_wait_space(uint32_t upto) {
+    while (upto - __atomic_load_n(&s_gq_tail, __ATOMIC_ACQUIRE) > GQ_BYTES) {
+        plat_mutex_lock(s_gqm);
+        __atomic_fetch_add(&s_gq_waiters, 1, __ATOMIC_SEQ_CST);
+        if (upto - __atomic_load_n(&s_gq_tail, __ATOMIC_SEQ_CST) > GQ_BYTES)
+            plat_cond_timedwait_us(s_gq_space, s_gqm, 2000);
+        __atomic_fetch_sub(&s_gq_waiters, 1, __ATOMIC_SEQ_CST);
+        plat_mutex_unlock(s_gqm);
+    }
+}
+
+static void gq_publish(uint32_t head) {
+    __atomic_store_n(&s_gq_head, head, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_gq_sleeping, __ATOMIC_SEQ_CST)) {
+        plat_mutex_lock(s_gqm);
+        plat_cond_signal(s_gq_data);
+        plat_mutex_unlock(s_gqm);
+    }
+}
+
+/* room for `bytes` of a packet in the ring (filled by the caller, then gs_stage_commit) */
+uint8_t *gs_stage_reserve(uint32_t bytes) {
+    uint32_t need = 16 + ((bytes + 15) & ~15u);
+    uint32_t head = s_gq_head, pos = head % GQ_BYTES;
+    if (pos + need > GQ_BYTES) {   /* not enough room before the end: skip to the start */
+        gq_wait_space(head + (GQ_BYTES - pos));
+        QHead *w = (QHead *)(s_gq + pos);
+        w->kind = G_WRAP;
+        w->bytes = 0;
+        head += GQ_BYTES - pos;
+        gq_publish(head);
+        pos = 0;
+    }
+    gq_wait_space(head + need);
+    QHead *h = (QHead *)(s_gq + pos);
+    h->kind = G_GIF;
+    h->bytes = bytes;
+    s_gq_pos = head;
+    s_gq_need = need;
+    return (uint8_t *)(h + 1);
+}
+void gs_stage_commit(void) { gq_publish(s_gq_pos + s_gq_need); }
+
+/* GIF packets for the GS: to the GS thread, or straight to the GS */
+void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
+    if (!g_gs_split) {
+        Gs_Gif(p, qwc);
+        return;
+    }
+    memcpy(gs_stage_reserve(qwc * 16), p, qwc * 16);
+    gs_stage_commit();
+}
+
+/* the GS's part of a frame's end (the picture to the GPU), with the display registers as they were */
+static void gs_stage_frame(void) {
+    if (!g_gs_split) {
+        GsRef_FrameEndGs();
+        return;
+    }
+    while (s_gq_frames_in - __atomic_load_n(&s_gq_frames_out, __ATOMIC_SEQ_CST) >= 2) {
+        plat_mutex_lock(s_gqm);
+        __atomic_fetch_add(&s_gq_waiters, 1, __ATOMIC_SEQ_CST);
+        if (s_gq_frames_in - __atomic_load_n(&s_gq_frames_out, __ATOMIC_SEQ_CST) >= 2)
+            plat_cond_timedwait_us(s_gq_space, s_gqm, 2000);
+        __atomic_fetch_sub(&s_gq_waiters, 1, __ATOMIC_SEQ_CST);
+        plat_mutex_unlock(s_gqm);
+    }
+    s_gq_frames_in++;
+    uint8_t *d = gs_stage_reserve(sizeof s_disp);
+    ((QHead *)d - 1)->kind = G_FRAME;
+    memcpy(d, s_disp, sizeof s_disp);
+    gs_stage_commit();
+}
+
+/* (the game's thread, before reading what the GS made: the draw thread is drained already) */
+void gs_stage_drain(void) {
+    if (!g_gs_split)
+        return;
+    while (__atomic_load_n(&s_gq_tail, __ATOMIC_ACQUIRE) != __atomic_load_n(&s_gq_head, __ATOMIC_ACQUIRE)) {
+        plat_mutex_lock(s_gqm);
+        __atomic_fetch_add(&s_gq_waiters, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&s_gq_tail, __ATOMIC_SEQ_CST) != __atomic_load_n(&s_gq_head, __ATOMIC_SEQ_CST))
+            plat_cond_timedwait_us(s_gq_space, s_gqm, 2000);
+        __atomic_fetch_sub(&s_gq_waiters, 1, __ATOMIC_SEQ_CST);
+        plat_mutex_unlock(s_gqm);
+    }
+}
+
+static void gs_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        uint32_t t = s_gq_tail;
+        if (__atomic_load_n(&s_gq_head, __ATOMIC_ACQUIRE) == t) {
+            plat_mutex_lock(s_gqm);
+            __atomic_store_n(&s_gq_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&s_gq_head, __ATOMIC_SEQ_CST) == t)
+                plat_cond_timedwait_us(s_gq_data, s_gqm, 5000);
+            __atomic_store_n(&s_gq_sleeping, 0, __ATOMIC_SEQ_CST);
+            plat_mutex_unlock(s_gqm);
+            continue;
+        }
+        uint32_t pos = t % GQ_BYTES, adv;
+        const QHead *h = (const QHead *)(s_gq + pos);
+        if (h->kind == G_WRAP) {
+            adv = GQ_BYTES - pos;
+        } else {
+            static unsigned n;
+            int timed = (n++ & 15) == 0 || h->kind != G_GIF;   /* (packets: one in 16 timed) */
+            uint64_t t0 = timed ? rt_now_us() : 0;
+            if (h->kind == G_GIF) {
+                Gs_Gif((const uint8_t *)(h + 1), h->bytes / 16);
+            } else {
+                memcpy(s_disp_gs, h + 1, sizeof s_disp_gs);
+                GsRef_FrameEndGs();
+                __atomic_fetch_add(&s_gq_frames_out, 1, __ATOMIC_SEQ_CST);
+            }
+            if (timed)
+                g_perf_gs_us += (rt_now_us() - t0) * (h->kind == G_GIF ? 16 : 1);
+            adv = 16 + ((h->bytes + 15) & ~15u);
+        }
+        __atomic_store_n(&s_gq_tail, t + adv, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&s_gq_waiters, __ATOMIC_SEQ_CST)) {
+            plat_mutex_lock(s_gqm);
+            plat_cond_broadcast(s_gq_space);
+            plat_mutex_unlock(s_gqm);
+        }
+    }
+}
+#else
+void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }
+#endif
+
 void gs_init(void) {
 #ifdef IW_GSREF
     s_ref = GsRef_On();
@@ -245,6 +398,16 @@ void gs_init(void) {
             s_qdata = plat_cond_create();
             s_qspace = plat_cond_create();
             plat_thread_create("draw", draw_thread, NULL, 512, 0);
+            const char *sp = getenv("IW_GS_SPLIT");
+            g_gs_split = !(sp && atoi(sp) == 0);
+            if (g_gs_split) {
+                s_gq = plat_alloc_ram(GQ_BYTES);
+                s_gqm = plat_mutex_create();
+                s_gq_data = plat_cond_create();
+                s_gq_space = plat_cond_create();
+                plat_thread_create("gs", gs_thread, NULL, 512, 0);
+                rt_log("GS: the GS on a thread of its own, after the VU1's (draw) thread");
+            }
         }
     }
 #endif

@@ -58,7 +58,7 @@ static int role_mask(const char *name) {
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;
-    if (!strcmp(name, "audio") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen"))
+    if (!strcmp(name, "audio") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs"))
         return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
 }

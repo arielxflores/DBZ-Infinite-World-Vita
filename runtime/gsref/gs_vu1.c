@@ -102,6 +102,33 @@ static int rec_call(uint32_t pc) {
         const VuRecProg *p = &gVu1Rec[sRecValid[k]];
         if (pc * 8 >= p->start && pc * 8 < p->end) {
 #ifndef PLATFORM_VITA
+            {
+                /* IW_VU_REC_DUMP=file: a sample of the calls (pc and the whole state before) for tools/vu/vuharness.c,
+                   which runs them through the compiled code built for the Vita's CPU (under qemu) */
+                static FILE *df;
+                static int dn = -1;
+                static unsigned dc, skip;
+                if (dn < 0) {
+                    const char *d = getenv("IW_VU_REC_DUMP");
+                    skip = getenv("IW_VU_REC_DUMP_FRAME") ? (unsigned)atoi(getenv("IW_VU_REC_DUMP_FRAME")) : 0;
+                    df = d ? fopen(d, "wb") : NULL;
+                    dn = 0;
+                    if (df) {
+                        uint32_t sz = sizeof vu;
+                        fwrite(&sz, 4, 1, df);
+                    }
+                }
+                extern uint32_t g_frame_count;
+                if (df && g_frame_count >= skip && dc++ % 53 == 0) {
+                    fwrite(&pc, 4, 1, df);
+                    fwrite(&vu, sizeof vu, 1, df);
+                    if (++dn == 2000) {
+                        fclose(df);
+                        df = NULL;
+                        rt_log("VU1: 2000 calls written for the harness");
+                    }
+                }
+            }
             static int check = -1;
             if (check < 0) {
                 check = getenv("IW_VU_CHECK") != NULL;
@@ -338,15 +365,20 @@ void GsVu1_Kick(uint32_t addr) {
     if (sKickMute) {
         return;
     }
-    uint32_t a = (addr & 0x3FF) * 16, len = 0;
+    uint32_t a0 = (addr & 0x3FF) * 16, a = a0, len = 0;
+    extern volatile uint64_t g_perf_kick_us;
+    uint64_t rt_now_us(void);
+    static unsigned ks;
+    int timed = (ks++ & 15) == 0;   /* (one in 16 timed: reading the clock is not free on the Vita) */
+    uint64_t k0 = timed ? rt_now_us() : 0;
 
     sStatKicks++;
-    /* the packet may wrap around the end of VU memory; hand the GIF interpreter one tag at a time until EOP */
+    /* the packet may wrap around the end of VU memory: its length first (tags up to EOP), then a copy for the GS
+       (into the GS thread's ring when there is one) */
     for (;;) {
-        uint64_t lo, hi;
+        uint64_t lo;
         uint32_t nloop, flg, nreg, qw;
         memcpy(&lo, &vu.mem[a & 0x3FFF], 8);
-        memcpy(&hi, &vu.mem[(a + 8) & 0x3FFF], 8);
         nloop = lo & 0x7FFF;
         flg = (lo >> 58) & 3;
         nreg = (lo >> 60) & 15;
@@ -355,14 +387,27 @@ void GsVu1_Kick(uint32_t addr) {
         if (len + qw * 16 > sizeof(buf)) {
             break;
         }
-        for (; qw != 0; qw--, a += 16, len += 16) {
-            memcpy(&buf[len], &vu.mem[a & 0x3FFF], 16);
-        }
+        len += qw * 16;
+        a += qw * 16;
         if ((lo >> 15) & 1) {
             break;
         }
     }
-    Gs_Gif(buf, len / 16);
+    if (len) {
+        uint8_t *d = g_gs_split ? gs_stage_reserve(len) : buf;
+        uint32_t first = (a0 & 0x3FFF) + len <= 0x4000 ? len : 0x4000 - (a0 & 0x3FFF);
+        memcpy(d, &vu.mem[a0 & 0x3FFF], first);
+        if (first < len) {
+            memcpy(d + first, &vu.mem[0], len - first);
+        }
+        if (g_gs_split) {
+            gs_stage_commit();
+        } else {
+            Gs_Gif(buf, len / 16);
+        }
+    }
+    if (timed)
+        g_perf_kick_us += (rt_now_us() - k0) * 16;
 }
 
 #define DEST(n) ((dest >> (3 - (n))) & 1) /* field order in the instruction: x y z w */
@@ -960,14 +1005,17 @@ void GsVu1_Call(int addr) {
         int was = g_perf_where;
         if (!g_gs_threaded)
             g_perf_where = 2;   /* PERF_VU1 */
-        uint64_t t0 = rt_now_us();
+        extern volatile uint32_t g_perf_vu1_calls;
+        int timed = (g_perf_vu1_calls++ & 15) == 0;   /* (one in 16 timed) */
+        uint64_t t0 = timed ? rt_now_us() : 0;
         int r = rec_call(addr < 0 ? vu.pc : (uint32_t)addr);
         if (r == 0) {
             run(addr < 0 ? vu.pc : (uint32_t)addr);
         } else if (r & 0x10000) {
             run((uint32_t)r & 0x7FF);
         }
-        g_perf_vu1_us += rt_now_us() - t0;
+        if (timed)
+            g_perf_vu1_us += (rt_now_us() - t0) * 16;
         if (!g_gs_threaded)
             g_perf_where = was;
     }

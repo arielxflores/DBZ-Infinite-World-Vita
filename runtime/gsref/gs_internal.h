@@ -79,6 +79,10 @@ void GsGpu_FrameEnd(void);
    nothing of them is to be seen or heard. The frame's list is still walked, because it also carries the texture
    uploads and vertex programs that later frames count on, but no draw is recorded, nothing is shown, and no
    sound starts. (gs/state.c) */
+void gs_stage_gif(const uint8_t *p, uint32_t qwc);   /* gs.c: GIF data to the GS (its thread) */
+uint8_t *gs_stage_reserve(uint32_t bytes);
+void gs_stage_commit(void);
+extern int g_gs_split;
 extern int gPortResim;
 /* The frame being computed is not shown because the machine is behind (gs_draw.c: frame skipping). Its drawing
    is left out the way a re-run frame's is; the game itself (and its sound) go on as always. */
