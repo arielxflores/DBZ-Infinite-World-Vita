@@ -22,6 +22,9 @@
 #include "../gsref/hv_block.h"
 #include "../movie.h"
 #include "../trace.h"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 /* The full-screen movies on the 16:9 screen (wide.c): their 4:3 pictures stretched to the width, all of them shown
    (default), or IW_MOVIE_CROP percent of their height cut off (top and bottom halves) and the rest stretched less:
@@ -2385,9 +2388,6 @@ static const char *k_vs =
     "void main() {\n"
     "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
     "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
-#ifdef PLATFORM_VITA
-static int s_mip_wait;   /* (mipmaps made by the transfer engine not yet waited for: see the upload op) */
-#endif
     "  gl_PointSize = 1.0;\n"
     "  vec3 tc = vec3(a_tc.x * u_tscale.x, a_tc.y * u_tscale.y + a_tc.z * u_tscale.z, a_tc.z);\n"
     "  v_tc = u_hv > 1.5 ? tc : tc * w;\n"
@@ -3885,6 +3885,9 @@ static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the aren
             glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * sizeof(HV)), (GLsizeiptr)(L->op[i].count * sizeof(HV)),
                             &s_arena[L->op[i].first]);
 }
+#endif
+#ifdef PLATFORM_VITA
+static int s_mip_wait;   /* (mipmaps made by the transfer engine not yet waited for: see the upload op) */
 #endif
 static void draw_list(List *L) {
     s_rframe++;
