@@ -225,6 +225,24 @@ void plat_init(void) {
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
+    /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */
+    SceUID fd = sceIoOpen("ux0:data/iw/env.txt", SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+        char buf[2048];
+        int n = sceIoRead(fd, buf, sizeof buf - 1);
+        sceIoClose(fd);
+        if (n > 0) {
+            buf[n] = 0;
+            for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+                char *eq = strchr(line, '=');
+                if (line[0] == '#' || !eq)
+                    continue;
+                *eq = 0;
+                setenv(line, eq + 1, 1);
+                rt_log("env.txt: %s=%s", line, eq + 1);
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ buttons (SCE_PAD constants, pressed = 1) */
