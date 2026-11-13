@@ -271,7 +271,9 @@ static void run_handlers_locked(int kind, int cause) {
         s_irq_cpu.r[29].w[0] = s_irq_stack_top;
         s_irq_cpu.r[29].w[1] = 0;
         plat_mutex_unlock(K);
+        EEW_PUSH(EEW_GUEST);
         guest_call(&s_irq_cpu, h->func, 3, args);
+        EEW_POP();
         plat_mutex_lock(K);
     }
 }
@@ -473,11 +475,14 @@ void iw_irq(CPU *c, uint8_t *m) {
     if (s_in_irq)
         return;
     s_n_safe++;
+    EEW_PUSH(EEW_IRQ);
     plat_mutex_lock(K);
     deliver_locked();
     reschedule(cur_id());
     plat_mutex_unlock(K);
+    EEW_POP();
 }
+volatile uint8_t g_ee_where;
 
 void kernel_raise_intc(int line) {
     plat_mutex_lock(K);
@@ -1347,7 +1352,13 @@ static void osd_config(uint32_t addr) {
 }
 
 volatile uint32_t g_syscalls[128];   /* (the perf report: the game's system calls by number) */
+static void iw_syscall_body(CPU *c, uint8_t *m, uint32_t pc);
 void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
+    EEW_PUSH(EEW_SYSCALL);
+    iw_syscall_body(c, m, pc);
+    EEW_POP();
+}
+static void iw_syscall_body(CPU *c, uint8_t *m, uint32_t pc) {
     (void)m;
     int32_t n = (int32_t)c->r[3].w[0];
     int num = n < 0 ? -n : n;
@@ -2012,7 +2023,7 @@ static void fnprof_report(uint32_t total, uint32_t other) {
 }
 /* where the GS and draw threads were at each sample (gs_internal.h's GSW_* / DRW_*), reported with the game's */
 extern volatile uint8_t g_gs_where, g_draw_where, g_vu_where;
-static uint32_t s_gsw[16], s_drw[16], s_vuw[2];
+static uint32_t s_gsw[16], s_drw[16], s_vuw[2], s_eew[EEW_N];
 static void where_report(void) {
     static const char *gn[] = {"waiting", "GIF", "homogeneous blocks", "packed vertices", "draw states", "textures",
                                "uploads", "deferred uploads written", "waiting for the render thread",
@@ -2022,6 +2033,20 @@ static void where_report(void) {
                                "programs recognised", "GIF kicks", "VIF commands", "transfer tails copied",
                                "GS queue handed on", "fast path set up", "fast path handed on"};
     char buf[600];
+    {   /* the game's threads in the port's own code */
+        static const char *en[EEW_N] = {"guest code", "DMA kicks", "their copies", "their waits for room", "waking the draw thread",
+                                        "the reads back's scan", "interrupts", "system calls", "skinning", "the mirror"};
+        uint32_t sum = 0;
+        for (int i = 0; i < EEW_N; i++) sum += s_eew[i];
+        if (sum) {
+            int o = snprintf(buf, sizeof buf, "ee thread, sampled:");
+            for (int i = 0; i < EEW_N; i++)
+                if (s_eew[i]) o += snprintf(buf + o, sizeof buf - o, " %s %.1f%%,", en[i], s_eew[i] * 100.0 / sum);
+            if (o > 0 && buf[o - 1] == ',') buf[o - 1] = 0;
+            rt_log("%s", buf);
+        }
+        memset(s_eew, 0, sizeof s_eew);
+    }
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;
         int n = t ? 16 : 10;   /* (the draw thread's DRW_N, all of them) */
@@ -2078,6 +2103,7 @@ static void fnprof_thread(void *arg) {
         total++;
         s_gsw[g_gs_where & 15]++;
         s_drw[g_draw_where & 15]++;
+        if (s_current) s_eew[g_ee_where < EEW_N ? g_ee_where : 0]++;
         s_vuw[g_vu_where & 1]++;
         int cur = s_current;
 #ifdef IW_FNPROF

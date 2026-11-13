@@ -56,6 +56,12 @@ extern int g_gs_threaded;
 void kernel_idle_wait_us(uint32_t us);
 extern uint32_t g_frame_count;
 
+/* where the game's thread is in the port's own code (kernel.c's sampler: the "ee thread, sampled" line) */
+enum { EEW_GUEST, EEW_DMA, EEW_COPY, EEW_QWAIT, EEW_PUBLISH, EEW_SCAN, EEW_IRQ, EEW_SYSCALL, EEW_SKIN, EEW_MIRROR, EEW_N };
+extern volatile uint8_t g_ee_where;
+#define EEW_PUSH(w) uint8_t eew_save_ = g_ee_where; g_ee_where = (uint8_t)(w)
+#define EEW_POP() (g_ee_where = eew_save_)
+
 /* ------------------------------------------------------------------ hardware */
 /* (hw.c / gs.c: the fast reads back) the last GS -> EE transfer setting the game's transfers carried */
 typedef struct { uint64_t bitbltbuf, trxpos, trxreg; uint32_t left, active, seq; } RbTrx;

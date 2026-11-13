@@ -116,6 +116,7 @@ static void dma_kick_body(int ch);
 volatile uint64_t g_dma_kick_us[10];   /* (the perf report: the game's thread's time in its DMA kicks, by channel) */
 volatile uint32_t g_dma_kicks[10];
 void dma_kick(int ch) {
+    EEW_PUSH(EEW_DMA);
     /* (one kick in 8 timed: the clock is a system call, 0.7 us, and a fight kicks ~2500 a second) */
     static unsigned n;
     int timed = (n++ & 7) == 0;
@@ -156,6 +157,7 @@ void dma_kick(int ch) {
             g_dma_kick_us[ch] += (rt_now_us() - t0) * 8;
         g_dma_kicks[ch]++;
     }
+    EEW_POP();
 }
 /* (tasks.c) the decimation's undrawn step and the flip after it: their VIF1 / GIF transfers (the fade's, the
    effects' and the title's overlays: system tasks that draw every step; the flip's copy of the picture into the
@@ -400,7 +402,9 @@ static inline void live_scan(int ch, const uint8_t *p, uint32_t bytes) {
     }
     if (ch == 1)
         s_live_left -= bytes;
+    EEW_PUSH(EEW_SCAN);
     uint32_t ev = ch == 2 ? live_gif(&s_lgif, p, bytes) : live_vif(&s_lvif, p, bytes);
+    EEW_POP();
     if (ev & 2) {
         __atomic_fetch_add(&g_finish_early, 1, __ATOMIC_ACQ_REL);
         g_finish_early_n++;

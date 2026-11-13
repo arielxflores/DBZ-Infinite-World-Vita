@@ -236,6 +236,8 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
     if (upto - r->tail_seen <= r->size)
         return;
     ring_flush_lazy(r);   /* (the reader cannot make room out of entries it has not been given) */
+    uint8_t eew_save_ = g_ee_where;
+    if (r->game_writes) g_ee_where = EEW_QWAIT;
     uint64_t t0 = rt_now_us();
     uint8_t rid = r == &s_dq ? 0 : r == &s_gq ? 1 : 2;
     tr_ev('Q', rid, upto - r->tail_seen - r->size);   /* (the timeline: a writer waiting for room, how much it lacks) */
@@ -252,6 +254,7 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
         uint64_t dt = rt_now_us() - t0;
         __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_gs_wait_room_us, dt, __ATOMIC_RELAXED);
+        g_ee_where = eew_save_;
     } else if (r == &s_gq)
         g_draw_wait_gs_us += rt_now_us() - t0;
 }
@@ -291,9 +294,12 @@ static void ring_publish(Ring *r, uint32_t head) {
     __atomic_store_n(&r->head, head, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&r->sleeping, __ATOMIC_SEQ_CST)) {
         g_ring_wakes[r->game_writes ? 0 : 1]++;
+        uint8_t eew_save_ = g_ee_where;
+        if (r->game_writes) g_ee_where = EEW_PUBLISH;
         plat_mutex_lock(r->m);
         plat_cond_signal(r->data);
         plat_mutex_unlock(r->m);
+        if (r->game_writes) g_ee_where = eew_save_;
     }
 }
 /* the writer: room for an entry of `bytes`, filled by the caller, then ring_commit */
@@ -1201,7 +1207,14 @@ static int s_sh_hist_on = -1;
 #else
 #define SH_HIST(off, n) ((void)0)
 #endif
+static int gs_dq_shadow_body(uint32_t mark);
 int gs_dq_shadow(uint32_t mark) {
+    EEW_PUSH(EEW_MIRROR);
+    int r = gs_dq_shadow_body(mark);
+    EEW_POP();
+    return r;
+}
+static int gs_dq_shadow_body(uint32_t mark) {
     if (!s_ref || !g_gs_threaded || gs_dq_reached(mark))
         return 1;
     static int on = -1;
@@ -1464,7 +1477,11 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
             memset(q + MIXSEG_DATA_HDR, 0, 8);
             memcpy(q + MIXSEG_DATA_HDR + 8, tte, 8);
         }
-        plat_copy(q + MIXSEG_DATA_HDR + lead, p, bytes);
+        {
+            EEW_PUSH(EEW_COPY);
+            plat_copy(q + MIXSEG_DATA_HDR + lead, p, bytes);
+            EEW_POP();
+        }
         if (pad > bytes) memset(q + MIXSEG_DATA_HDR + lead + bytes, 0, pad - bytes);
         h->bytes += MIXSEG_DATA_HDR + lead + pad;
         g_perf_queued_bytes += bytes;

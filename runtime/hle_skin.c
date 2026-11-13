@@ -505,7 +505,9 @@ void hle_skin_tree(CPU *restrict c, uint8_t *restrict m) {
     }
 #endif
     uint64_t t0 = rt_now_us();
+    EEW_PUSH(EEW_SKIN);
     native(c, m);
+    EEW_POP();
     g_skin_us += rt_now_us() - t0;
     g_skin_calls++;
     IW_FN_LEAVE(c);
