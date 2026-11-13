@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 evening, build 125.
+Updated 2026-10-29 evening, build 126.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,17 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Build 126: the game runs ahead of the decimation's clock
+
+- IW_DEC_AHEAD=K (2): a step done before its time gets its blank at once while the game is fewer than K steps ahead
+  (before: only when the next step could be drawn at once, IW_DEC_EARLY). The time the game's thread idled waiting
+  for the clock (r123b Plains: 2.4 ms an undrawn step, 3.2 a drawn one, 23-26% of the thread) goes to its next
+  steps; a step it is ahead for draws as soon as the draw thread is ready. Bound: 60 x 8.9 + D x 18.5 = 1000, D ~25
+  if all of that idle was the clock (r126a's trace tells). The pace holds a picture ready before its step's time.
+  "flip: ... n/s the game ahead of the clock". IW_AB=dahead.
+- Queued (held for the shared Vita): r126a Plains IW_AB=dahead + traces at 150/210/270 s; r126b Mountains
+  IW_AB=rbfast with IW_DMA_SLOW_US=8000; r126c Plains IW_AB=dfrac.
 
 ## Builds 123-125 (2026-10-29 evening): the heavy stages' stalls were the game's reads back
 
