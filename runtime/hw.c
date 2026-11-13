@@ -106,6 +106,10 @@ void dma_kick(int ch) {
     int tte = (chcr >> 6) & 1;
     if (s_dma_depth > 4)
         return;
+    if (ch == 3 || ch == 4) {   /* the IPU's channels: the IPU moves the data as it goes (ipu.c) */
+        ipu_dma_start(ch, chcr, REG(base + D_MADR), REG(base + D_QWC), REG(base + D_TADR));
+        return;
+    }
     s_dma_depth++;
     if (ch == 8) {   /* from scratchpad: normal mode */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
@@ -219,6 +223,16 @@ void dma_kick(int ch) {
     kernel_raise_dmac(ch);
 }
 
+/* a channel's transfer ended outside dma_kick (the IPU's): STR off, D_STAT, the interrupts */
+void dma_done(int ch) {
+    uint32_t base = s_dma_base[ch];
+    REG(base + D_CHCR) &= ~0x100u;
+    uint32_t stat = __atomic_or_fetch(&REG(0x1000E010), 1u << ch, __ATOMIC_SEQ_CST);
+    if (stat & (1u << (ch + 16)))
+        kernel_raise_intc(1);
+    kernel_raise_dmac(ch);
+}
+
 /* ------------------------------------------------------------------------------------------------ register access */
 
 uint32_t hw_read32(uint32_t a) {
@@ -230,6 +244,13 @@ uint32_t hw_read32(uint32_t a) {
         if (reg == 0)
             return timer_count(n);
         return REG(a);
+    }
+    if ((a & 0xFFFFFFC0u) == 0x10002000u)   /* IPU registers */
+        return (a & 4) ? (uint32_t)(ipu_read64(a & ~7u) >> 32) : (uint32_t)ipu_read64(a);
+    if ((a & 0xFFFFF800u) == 0x1000B000u) {   /* DMA channels 3 and 4: the IPU keeps them */
+        uint32_t v;
+        if (ipu_dma_reg((a & 0x400) ? 4 : 3, a & 0xF0, &v))
+            return v;
     }
     switch (a) {
     case 0x1000F000: return g_intc_stat;
@@ -257,6 +278,11 @@ void hw_write32(uint32_t a, uint32_t v) {
         timer_write((a >> 11) & 3, a & 0x7F0, v);
         return;
     }
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) {   /* IPU registers */
+        if (!(a & 4))
+            ipu_write32(a, v);
+        return;
+    }
     switch (a) {
     case 0x1000F000: g_intc_stat &= ~v; return;
     case 0x1000F010: g_intc_mask ^= v; return;
@@ -278,6 +304,8 @@ void hw_write32(uint32_t a, uint32_t v) {
                 if (s_dma_base[ch] == a) {
                     if (v & 0x100)
                         dma_kick(ch);
+                    else if (ch == 3 || ch == 4)
+                        ipu_dma_stop(ch);
                     break;
                 }
         }
@@ -291,7 +319,11 @@ void hw_write32(uint32_t a, uint32_t v) {
     REG(a) = v;
 }
 
-uint64_t hw_read64(uint32_t a) { return hw_read32(a) | ((uint64_t)hw_read32(a + 4) << 32); }
+uint64_t hw_read64(uint32_t a) {
+    if (((a & 0x1000FFFF) | 0x10000000) >> 6 == 0x10002000u >> 6)
+        return ipu_read64((a & 0xFFFF) | 0x10000000);
+    return hw_read32(a) | ((uint64_t)hw_read32(a + 4) << 32);
+}
 
 void hw_write64(uint32_t a, uint64_t v) {
     hw_write32(a, (uint32_t)v);
@@ -313,7 +345,20 @@ void hw_write128(uint32_t a, const Q *v) {
         vif0_transfer(v->w, 1);
         return;
     }
+    if (a == 0x10007010) {
+        ipu_fifo_write(v);
+        return;
+    }
     hw_write64(a, v->d[0]);
+}
+
+void hw_read128(uint32_t a, Q *out) {
+    if (a == 0x10007000) {
+        ipu_fifo_read(out);
+        return;
+    }
+    out->d[0] = hw_read64(a);
+    out->d[1] = hw_read64(a + 8);
 }
 
 void hw_init(void) {
@@ -387,6 +432,7 @@ uint64_t io_r64(uint32_t a) {
 void io_r128(uint32_t a, Q *out) {
     uint8_t *p = mirror(a);
     if (p) { memcpy(out, p, 16); return; }
+    if ((a & 0xFFFF0000u) == 0x10000000u) { hw_read128(a & ~15u, out); return; }
     out->d[0] = io_r64(a);
     out->d[1] = io_r64(a + 8);
 }

@@ -66,6 +66,17 @@ void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path);
 void gs_vblank(void);
 void gs_set_crt(int interlace, int mode, int field);
 
+/* IPU (ipu.c) */
+void ipu_init(void);
+uint64_t ipu_read64(uint32_t a);
+void ipu_write32(uint32_t a, uint32_t v);
+void ipu_fifo_write(const Q *q);
+void ipu_fifo_read(Q *q);
+void ipu_dma_start(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr);
+int ipu_dma_reg(int ch, uint32_t reg, uint32_t *v);
+void ipu_dma_stop(int ch);
+void hw_read128(uint32_t a, Q *out);
+
 /* VIF (vif.c) */
 uint32_t vif1_transfer(const uint32_t *data, uint32_t qwc);
 uint32_t vif0_transfer(const uint32_t *data, uint32_t qwc);

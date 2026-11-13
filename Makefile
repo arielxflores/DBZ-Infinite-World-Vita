@@ -3,7 +3,7 @@ GEN := gen-usa
 RT := runtime
 GEN_SRC := $(wildcard $(GEN)/code_*.c) $(GEN)/table.c
 RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)/mmi.c $(RT)/vu0.c \
-             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/audio.c
+             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/audio.c $(RT)/ipu.c
 
 HOST_DIR := build/host
 HOST_CC := gcc
@@ -22,6 +22,7 @@ $(HOST_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h
 	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
 
 VITA_DIR := build/vita
+VITASDK ?= /root/vita/sdk
 VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
                -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections

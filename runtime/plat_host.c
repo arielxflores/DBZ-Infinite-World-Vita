@@ -93,7 +93,14 @@ void plat_present_picture(const uint32_t *rgba, int w, int h) {
     static int every = -1, count;
     if (every < 0)
         every = getenv("IW_SHOW") ? atoi(getenv("IW_SHOW")) : 0;
-    if (every <= 0 || count++ % every)
+    static int latest = -1;
+    if (latest < 0)
+        latest = getenv("IW_SHOT_LATEST") != NULL;
+    int dump = every > 0 && count % every == 0;
+    count++;
+    if (latest && count % 10 == 0)
+        dump = 2;
+    if (!dump)
         return;
     char name[64];
     snprintf(name, sizeof name, "shots/show_%05u.ppm", g_frame_count);
@@ -106,10 +113,74 @@ void plat_present_picture(const uint32_t *rgba, int w, int h) {
     fclose(f);
 }
 uint32_t plat_pad_buttons(void) {
-    /* IW_PAD_AUTO=1: press START now and then (to get through title screens unattended) */
-    static int autopress = -1;
-    if (autopress < 0)
+    /* IW_PAD_SCRIPT="1500=start,1700=cross+down,...": buttons held for 8 frames from the given frame (vblank count);
+       IW_PAD_AUTO=1: press START now and then (to get through title screens unattended) */
+    static int autopress = -1, nscript;
+    static struct { uint32_t frame, bits; } script[256];
+    if (autopress < 0) {
         autopress = getenv("IW_PAD_AUTO") != NULL;
+        const char *sc = getenv("IW_PAD_SCRIPT");
+        while (sc && *sc && nscript < 256) {
+            uint32_t f = (uint32_t)strtoul(sc, (char **)&sc, 10), bits = 0;
+            if (*sc == '=')
+                sc++;
+            for (;;) {
+                static const struct { const char *n; uint32_t b; } names[] = {
+                    {"start", 0x0800}, {"select", 0x0100}, {"up", 0x1000}, {"right", 0x2000}, {"down", 0x4000},
+                    {"left", 0x8000}, {"l2", 0x1}, {"r2", 0x2}, {"l1", 0x4}, {"r1", 0x8}, {"triangle", 0x10},
+                    {"circle", 0x20}, {"cross", 0x40}, {"square", 0x80}};
+                size_t len = strcspn(sc, "+,");
+                for (size_t k = 0; k < sizeof names / sizeof names[0]; k++)
+                    if (strlen(names[k].n) == len && !strncmp(sc, names[k].n, len))
+                        bits |= names[k].b;
+                sc += len;
+                if (*sc != '+')
+                    break;
+                sc++;
+            }
+            script[nscript].frame = f;
+            script[nscript++].bits = bits;
+            if (*sc == ',')
+                sc++;
+        }
+    }
+    for (int i = 0; i < nscript; i++)
+        if (g_frame_count >= script[i].frame && g_frame_count < script[i].frame + 8)
+            return script[i].bits;
+    /* IW_PAD_CMD=<file>: lines appended to it ("cross", "down+cross", "start 20") press buttons from now on,
+       for the given number of frames (8 by default): for driving a running test by hand */
+    static const char *cmdfile;
+    static long cmdpos;
+    static uint32_t held_bits, held_until, next_poll;
+    if (!cmdfile)
+        cmdfile = getenv("IW_PAD_CMD") ? getenv("IW_PAD_CMD") : "";
+    if (*cmdfile && g_frame_count >= next_poll && g_frame_count >= held_until) {
+        next_poll = g_frame_count + 4;
+        FILE *cf = fopen(cmdfile, "r");
+        if (cf) {
+            fseek(cf, cmdpos, SEEK_SET);
+            char line[128];
+            if (fgets(line, sizeof line, cf) && strchr(line, '\n')) {
+                cmdpos = ftell(cf);
+                uint32_t bits = 0, frames = 8;
+                char *sp = strchr(line, ' ');
+                if (sp)
+                    frames = (uint32_t)atoi(sp + 1);
+                static const struct { const char *n; uint32_t b; } names[] = {
+                    {"start", 0x0800}, {"select", 0x0100}, {"up", 0x1000}, {"right", 0x2000}, {"down", 0x4000},
+                    {"left", 0x8000}, {"l2", 0x1}, {"r2", 0x2}, {"l1", 0x4}, {"r1", 0x8}, {"triangle", 0x10},
+                    {"circle", 0x20}, {"cross", 0x40}, {"square", 0x80}};
+                for (size_t k = 0; k < sizeof names / sizeof names[0]; k++)
+                    if (strstr(line, names[k].n))
+                        bits |= names[k].b;
+                held_bits = bits;
+                held_until = g_frame_count + frames;
+            }
+            fclose(cf);
+        }
+    }
+    if (g_frame_count < held_until)
+        return held_bits;
     if (autopress && ((g_frame_count / 25) % 8) == 0)
         return 0x0800;   /* START (SCE_PADstart) */
     return 0;
@@ -170,12 +241,22 @@ void plat_gl_present(int w, int h) {
     static int every = -1, count;
     if (every < 0)
         every = getenv("IW_SHOW") ? atoi(getenv("IW_SHOW")) : 0;
-    if (every <= 0 || count++ % every)
+    static int latest = -1;
+    if (latest < 0)
+        latest = getenv("IW_SHOT_LATEST") != NULL;
+    int dump = every > 0 && count % every == 0;
+    count++;
+    if (latest && count % 10 == 0)
+        dump = 2;
+    if (!dump)
         return;
     uint8_t *px = malloc((size_t)w * h * 4);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
     char name[64];
-    snprintf(name, sizeof name, "shots/gpu_%05u.ppm", g_frame_count);
+    if (dump == 2)
+        snprintf(name, sizeof name, "shots/latest.tmp");
+    else
+        snprintf(name, sizeof name, "shots/gpu_%05u.ppm", g_frame_count);
     FILE *f = fopen(name, "wb");
     if (f) {
         fprintf(f, "P6\n%d %d\n255\n", w, h);
@@ -183,6 +264,8 @@ void plat_gl_present(int w, int h) {
             for (int x = 0; x < w; x++)
                 fwrite(px + ((size_t)y * w + x) * 4, 1, 3, f);
         fclose(f);
+        if (dump == 2)
+            rename("shots/latest.tmp", "shots/latest.ppm");
     }
     free(px);
 }

@@ -304,6 +304,7 @@ int iw_main(int argc, char **argv) {
             rt_fatal("this is not the executable the code was recompiled from (word at %08x)", check[i][0]);
 
     hw_init();
+    ipu_init();
     gs_init();
     iop_init();
 #ifndef PLATFORM_VITA
