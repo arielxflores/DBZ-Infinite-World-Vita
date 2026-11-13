@@ -2304,13 +2304,10 @@ static void vif_body(const uint32_t *w, uint32_t count) {
     static uint32_t carry[4], carry_n;         /* (the words of a vector a piece ended in the middle of) */
     uint32_t i = 0;
     if (s_vif_pf < 0)
-    {   /* (the Vita: off, the L2 prefetcher thread reads the data ahead instead: r75d drew 5% more with these off) */
+    {   /* (on: r146g, the Vita with the L2 prefetcher thread off since build 117, drew 24.8 a second with it against 22.8
+           without, the unpacks ~25% faster; it had been off while that thread read the data ahead, r75d) */
         const char *e = getenv("IW_VIF_PREFETCH");
-#ifdef PLATFORM_VITA
-        s_vif_pf = e ? atoi(e) != 0 : 0;
-#else
         s_vif_pf = e ? atoi(e) != 0 : 1;
-#endif
     }
 
     while (i < count) {
