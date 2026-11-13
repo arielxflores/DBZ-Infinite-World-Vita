@@ -505,9 +505,14 @@ static void perf_sample(void) {
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
     {   /* the decoded textures kept (gs_gles.c's tex_budget) */
         extern volatile uint32_t g_tex_mb, g_tex_freed;
-        static uint32_t tf0;
-        rt_log("textures: %u MB decoded in the slots, %.1f/s given up (IW_TEX_MB)", g_tex_mb, (g_tex_freed - tf0) / s);
+        extern volatile uint32_t g_arena_waits, g_arena_wait_us, g_arena_lists_off;
+        static uint32_t tf0, aw0, au0, ao0;
+        rt_log("textures: %u MB decoded in the slots, %.1f/s given up (IW_TEX_MB) | vertex arena: %.1f waits/s for the GPU, %.1f ms/s, %.1f lists/s too big for it",
+               g_tex_mb, (g_tex_freed - tf0) / s, (g_arena_waits - aw0) / s, (g_arena_wait_us - au0) / 1000.0 / s, (g_arena_lists_off - ao0) / s);
+        ao0 = g_arena_lists_off;
         tf0 = g_tex_freed;
+        aw0 = g_arena_waits;
+        au0 = g_arena_wait_us;
     }
     {   /* the characters' skinning (hle_skin.c) against the vertices drawn: how much of the VU1 work is theirs */
         extern volatile uint32_t g_skin_verts, g_skin_groups;

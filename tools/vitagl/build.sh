@@ -5,7 +5,8 @@
 # in several scenes lost its depth test against what it had drawn before, so the game's later draws in that frame
 # failed it); vglFramebufferValidRegion(fb, w, h): a framebuffer's scenes cover only its first w columns and h rows
 # (the GPU neither draws nor loads and stores the tiles beyond); vglFramebufferDepthMode(fb, load, store): whether its
-# depth is loaded and stored at its scenes (off for a scene that neither tests nor writes it); with HAVE_SHADER_CACHE, a shader that does not
+# depth is loaded and stored at its scenes (off for a scene that neither tests nor writes it); vglEndOpenScene(): the
+# scene open ended without another begun (the render thread, idle, for the vertex arena); with HAVE_SHADER_CACHE, a shader that does not
 # compile is not cached. (The cache itself stays off: in
 # the shader-pair mode a vertex shader taken from it is not translated, and the fragment shader compiled next pairs
 # its varyings with whichever vertex shader was translated last.)
