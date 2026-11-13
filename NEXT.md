@@ -1,6 +1,16 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-03, build 149.
+Updated 2026-11-04, build 158.
+
+## Next on the Vita (once the user says it is free; NOT before: they are copying files to it)
+
+Builds 155-158 are in iw-results (iw-vita-155..158.vpk), not tested on the Vita. Queue files ready in the scratchpad
+(queue158/): r158a character select with the cursor going round (r152a's pad sequence), IW_AB=mdec (decimated / in
+step by turns); r158b the same with psp2prof on core 1 (the draw thread, "prof 85 20 0x2"); r158c on core 3 (the GS
+thread, 0x8). Never cores 0xF. Then a fight round (Plains, 360 s) against r146e-r152a's 19-21 drawn a second (the draw
+state key: the GS thread's "draw states" were 24-26% of it there), IW_AB=vifnext. Look at: character select's steps a
+second (60?), drawn, "for an even pace", the draw thread's ms a picture, the mirror's copies; stage select; the fights'
+music underruns (cri line); the pause; stage select's stars; the eyes; the boot picture / LiveArea.
 
 ## Builds 149+ (2026-11-03): select screens, stage intro, Square mashing
 
