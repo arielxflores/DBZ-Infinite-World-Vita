@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 night, build 135.
+Updated 2026-10-29 night, build 136.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -62,8 +62,15 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   handed on, queue entries opened).
 - Build 135: the draw thread reads a mixed entry's referenced pieces ahead (3 segments on, 256 bytes each;
   IW_MIX_PF / IW_MIX_PF_BYTES, IW_AB=mixpf): each batch's data came from main memory as its first VIF code was read.
-- Held: r135a Plains IW_AB=adxm, r135b Plains IW_AB=dfrac with IW_DEC_SHADOW_FRAC2=750 (less mirror copying, more
-  waiting), r135c Plains IW_AB=mixpf.
+- r135a Plains IW_AB=adxm: drawn 21.5 / 20.9 (+3%): the system calls ~20000/s -> ~1200/s in its periods, but most
+  of their time had been the guest thread switches the lock / unlock causes (ChangeThreadPriority's reschedule; a
+  switch is a host thread handed the baton), which stay. The ee thread line's system calls by number (both kinds of
+  period mixed): 29 ~50%, 32 (SleepThread, the switch's latency) ~28%, 30 ~13%.
+- r135b Plains IW_AB=dfrac, FRAC2 750: 500 drawn 23.6, 750 22.2 (busy then holds most undrawn steps): 500 stays
+  (250 was worse too).
+- r135c Plains IW_AB=mixpf: drawn 21.6 / 20.5, the draw thread 33.3 / 36.1 ms a picture: on.
+- Build 136: the alarms' clock (a system call) not read while no alarm is set (deliver_locked looked twice an
+  interrupt); the lock measures now with the startup lines (they were lost before the log opened).
 
 ## r130a-c (build 130) and build 131 (2026-10-29 evening)
 
