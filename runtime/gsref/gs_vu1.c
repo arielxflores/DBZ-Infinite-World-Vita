@@ -1156,7 +1156,9 @@ static int hfp_call(const VuNativeProg *np) {
     /* (room for either layout: hv_block.h) */
     uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
     uint8_t *d = gs_stage_reserve(48 + (room > room4 ? room : room4));
+    g_draw_where = DRW_HFP;
     uint32_t r = np->hfn(d + 48);
+    g_draw_where = DRW_VU;
     if (!r)
         return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
     uint32_t flags = hv_flags(r), data = hv_bytes(n, flags);
@@ -1388,7 +1390,9 @@ static int nat_call(uint32_t pc) {
         }
     }
     vu_wk_drain();
+    g_draw_where = DRW_VUFN;
     uint32_t r = np->fn();
+    g_draw_where = DRW_VU;
 #ifndef PLATFORM_VITA
     {   /* IW_VU_NATIVE_STATS: which batch entries fall back how often */
         static int st = -1;
@@ -1560,7 +1564,9 @@ void GsVu1_Call(int addr) {
             return;
         }
         vu_wk_drain();
+        g_draw_where = DRW_VUFN;
         int r = rec_call(addr < 0 ? vu.pc : (uint32_t)addr);
+        g_draw_where = DRW_VU;
         if (r == 0) {
             run(addr < 0 ? vu.pc : (uint32_t)addr);
         } else if (r & 0x10000) {
@@ -1598,6 +1604,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
     period++;
     /* (with the fast path on and off by turns too: the DMA way changes every other period, the four combinations) */
     int dma_was = gs_dma_report_toggle(sHfpMode != 2 || !(period & 1));
+    int gs_gq_report_toggle(void);
+    int gq_was = gs_gq_report_toggle();
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     if (sSoaMode == 2)
         g_vu_soa = !g_vu_soa;
@@ -1629,9 +1637,9 @@ int GsVu1_Report(char *buf, int n, double secs) {
     if (!total)
         return 0;
     static unsigned up0, us0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
                        unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs, hpc / secs, wk_was ? "" : " (off this period)",
-                       dma_was ? "by reference" : "copied", (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
+                       dma_was ? "by reference" : "copied", gq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
     up0 = sUploads; us0 = sUploadsSame;
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;

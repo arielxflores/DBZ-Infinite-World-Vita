@@ -1407,12 +1407,12 @@ static void where_report(void) {
     static const char *gn[] = {"waiting", "GIF", "homogeneous blocks", "packed vertices", "draw states", "textures",
                                "uploads", "deferred uploads written", "waiting for the render thread",
                                "waiting for the VU worker"};
-    static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 programs", "program uploads", "GIF copies",
-                               "waiting for the GS thread"};
+    static const char *dn[] = {"waiting", "VIF", "unpacks", "VU1 calls (the rest)", "program uploads", "GIF copies",
+                               "waiting for the GS thread", "VU1 fast-path loops", "VU1 programs (compiled)"};
     char buf[600];
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;
-        int n = t ? 7 : 10;
+        int n = t ? 9 : 10;
         for (int i = 0; i < 16; i++) sum += c[i];
         if (!sum) continue;
         int o = snprintf(buf, sizeof buf, "%s thread, sampled:", t ? "draw" : "gs");
@@ -1440,6 +1440,18 @@ static void where_report(void) {
         k0 = g_wk_wakes;
     }
     s_vuw[0] = s_vuw[1] = 0;
+    {   /* the threads woken through their queues (system calls each) */
+        extern volatile uint32_t g_ring_wakes[4];
+        static uint32_t k0[4];
+        static uint64_t t0;
+        uint64_t now = rt_now_us();
+        double s = t0 ? (double)(now - t0) / 1e6 : 0.0;
+        if (s > 0)
+            rt_log("wakes/s: the draw thread %.0f (by the game), the GS thread %.0f (by the draw thread); waits for room ended: the game %.0f, the draw thread %.0f",
+                   (g_ring_wakes[0] - k0[0]) / s, (g_ring_wakes[1] - k0[1]) / s, (g_ring_wakes[2] - k0[2]) / s, (g_ring_wakes[3] - k0[3]) / s);
+        for (int i = 0; i < 4; i++) k0[i] = g_ring_wakes[i];
+        t0 = now;
+    }
 }
 static void fnprof_thread(void *arg) {
     (void)arg;

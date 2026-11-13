@@ -182,9 +182,12 @@ static void ring_drain(Ring *r) {
     uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
     ring_wait_tail(r, h + r->size);   /* (tail == head) */
 }
+volatile uint32_t g_ring_wakes[4];   /* readers woken: the draw thread (by the game), the GS thread (by the draw
+                                        thread); writers woken: the game, the draw thread (the where report) */
 static void ring_publish(Ring *r, uint32_t head) {
     __atomic_store_n(&r->head, head, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&r->sleeping, __ATOMIC_SEQ_CST)) {
+        g_ring_wakes[r->game_writes ? 0 : 1]++;
         plat_mutex_lock(r->m);
         plat_cond_signal(r->data);
         plat_mutex_unlock(r->m);
@@ -247,6 +250,7 @@ static void ring_done(Ring *r, const QHead *h, int frame) {
         __atomic_fetch_add(&r->frames_out, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&r->tail, r->tail + 16 + ((h->bytes + 15) & ~15u), __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&r->waiters, __ATOMIC_SEQ_CST)) {
+        g_ring_wakes[r->game_writes ? 2 : 3]++;
         plat_mutex_lock(r->m);
         plat_cond_broadcast(r->space);
         plat_mutex_unlock(r->m);
@@ -522,6 +526,28 @@ static void gq_flush(void) {
     ring_commit(&s_gq);
 }
 
+/* The GS queue's memory is written a cache line at a time by the VU1 programs' vertices and packets: each line
+   the cores do not have is read from memory first (they do not prefetch), so the lines ahead of the writer are
+   asked for (for writing) a kilobyte ahead. IW_GQ_PREFETCH=0: not. */
+#if defined(__arm__)
+#define PREFETCH_W(p) __asm__ volatile("pldw [%0]" ::"r"(p))
+#else
+#define PREFETCH_W(p) __builtin_prefetch((p), 1)
+#endif
+static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines are asked for up to */
+static int s_gq_pfon = -1;
+static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */
+    if (s_gq_pfon < 0)
+        s_gq_pfon = !(getenv("IW_GQ_PREFETCH") && atoi(getenv("IW_GQ_PREFETCH")) == 0);
+    if (!s_gq_pfon)
+        return;
+    uint32_t want = at + 1024;
+    if ((int32_t)(s_gq_pf - at) < 0 || (int32_t)(s_gq_pf - want) > 4096)
+        s_gq_pf = at & ~31u;
+    for (; (int32_t)(want - s_gq_pf) > 0; s_gq_pf += 32)
+        PREFETCH_W(s_gq.buf + s_gq_pf % s_gq.size);
+}
+
 /* room for `bytes` of a packet (filled by the caller, then gs_stage_commit) */
 uint8_t *gs_stage_reserve(uint32_t bytes) {
     if (s_gopen) {
@@ -532,6 +558,7 @@ uint8_t *gs_stage_reserve(uint32_t bytes) {
             ring_wait_tail(&s_gq, s_gq.pos + 16 + have + bytes + 16);
             g_draw_where = w;
             s_gpend = bytes;
+            gq_prefetch(s_gq.pos + 16 + have + bytes);
             return (uint8_t *)(s_gopen + 1) + have;
         }
         gq_flush();
@@ -543,7 +570,50 @@ uint8_t *gs_stage_reserve(uint32_t bytes) {
     s_gopen = (QHead *)d - 1;
     s_gopen->bytes = 0;
     s_gpend = bytes;
+    gq_prefetch(s_gq.pos + 16 + bytes);
     return d;
+}
+
+/* The GS queue's size: 8 MB, or IW_GQ_KB (a power of two) so that what the draw thread writes is still in the 2 MB
+   second-level cache when the GS thread reads it; IW_GQ_AB=1 (the Vita's default for now, with 1024): the one and
+   the other by turns, each perf report period (the queue emptied at a frame's end to change). */
+static uint32_t s_gq_full, s_gq_small;
+static int s_gq_ab = -1;
+volatile int g_gq_small_turn;
+int gs_gq_report_toggle(void) {   /* the size in the period that ended (KB); the other one next if by turns */
+    int was = (int)(s_gq.size >> 10);
+    if (s_gq_ab > 0)
+        g_gq_small_turn = !g_gq_small_turn;
+    return was;
+}
+static void gq_size_frame(void) {   /* (the draw thread, at a frame's end, nothing open) */
+    if (s_gq_ab < 0) {
+        s_gq_full = s_gq.size;
+        const char *e = getenv("IW_GQ_KB"), *ab = getenv("IW_GQ_AB");
+#ifdef PLATFORM_VITA
+        uint32_t kb = e ? (uint32_t)atoi(e) : 1024;
+        s_gq_ab = ab ? atoi(ab) : 1;
+#else
+        uint32_t kb = e ? (uint32_t)atoi(e) : 0;
+        s_gq_ab = ab ? atoi(ab) : 0;
+#endif
+        while (kb & (kb - 1)) kb &= kb - 1;   /* (a power of two) */
+        s_gq_small = kb >= 256 && (kb << 10) < s_gq_full ? kb << 10 : 0;
+        if (!s_gq_small)
+            s_gq_ab = 0;
+        g_gq_small_turn = s_gq_small != 0;
+        rt_log("GS queue: %u KB%s", (s_gq_small ? s_gq_small : s_gq_full) >> 10,
+               s_gq_ab ? ", and 8 MB by turns (IW_GQ_AB=1)" : "");
+    }
+    uint32_t want = g_gq_small_turn && s_gq_small ? s_gq_small : s_gq_full;
+    if (want != s_gq.size) {
+        uint8_t w = g_draw_where;
+        g_draw_where = DRW_WAIT_;
+        ring_drain(&s_gq);
+        g_draw_where = w;
+        __atomic_store_n(&s_gq.size, want, __ATOMIC_SEQ_CST);   /* (the reader is waiting: it reads it after the next head) */
+        s_gq_pf = s_gq.head;
+    }
 }
 void gs_stage_commit_bytes(uint32_t bytes);
 void gs_stage_commit(void) {
@@ -587,6 +657,7 @@ static void gs_stage_frame(int skipped) {
     g_draw_where = DRW_WAIT_;
     ring_wait_frames(&s_gq, 2);
     g_draw_where = w;
+    gq_size_frame();
     s_gq.frames_in++;
     uint8_t *d = ring_reserve(&s_gq, G_FRAME, sizeof s_disp);
     ((QHead *)d - 1)->pad = (uint32_t)skipped;

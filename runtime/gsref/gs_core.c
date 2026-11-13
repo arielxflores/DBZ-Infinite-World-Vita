@@ -1987,10 +1987,24 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
    A command's data may continue in the next run (the command word often sits in the DMA tag, its data behind):
    DIRECT data is passed on as it comes, the data of the other commands is collected first. */
 void GsRef_Vif1(const uint32_t *w, uint32_t count);
+/* The VIF data is the game's (written by its thread a frame's work earlier: out of the caches by now), read in
+   order, and the Vita's cores do not prefetch: each 32-byte line was waited for in turn by the unpacks' copies.
+   The lines a batch's data takes are asked for when its VU program is started (the program works out of the
+   caches meanwhile) and when an unpack begins. IW_VIF_PREFETCH=0: not. */
+static int s_vif_pf = -1;
+static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, uint32_t bytes) {
+    const uint8_t *p = (const uint8_t *)&w[i], *e = (const uint8_t *)&w[count];
+    if (p + bytes < e)
+        e = p + bytes;
+    for (p = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)31); p < e; p += 32)
+        __builtin_prefetch(p);
+}
 static void vif(const uint32_t *w, uint32_t count) {
     static uint32_t direct;                    /* quadwords of GIF data still to come */
     static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
     uint32_t i = 0;
+    if (s_vif_pf < 0)
+        s_vif_pf = !(getenv("IW_VIF_PREFETCH") && atoi(getenv("IW_VIF_PREFETCH")) == 0);
 
     while (i < count) {
         uint32_t code, cmd, num, imm;
@@ -2011,6 +2025,8 @@ static void vif(const uint32_t *w, uint32_t count) {
                first was a fifth of all the copying of a frame; the vertex data is copied again by the unpack.) */
             const uint32_t *b = &w[i];
             uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
+            if (s_vif_pf && need > 8)
+                vif_prefetch(w, i, count, need * 4 < 1024 ? need * 4 : 1024);
             if (c == 0x20) { GsVu1_SetMask(b[0]); }
             else if (c == 0x30) { GsVu1_SetRow(b); }
             else if (c == 0x31) { GsVu1_SetCol(b); }
@@ -2055,8 +2071,12 @@ static void vif(const uint32_t *w, uint32_t count) {
         case 0x03: GsVu1_SetBase(imm); break;
         case 0x04: GsVu1_SetItop(imm); break;
         case 0x05: GsVu1_SetMode(imm); break;
-        case 0x14: case 0x15: g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_VIF; break;
-        case 0x17: g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_VIF; break;
+        case 0x14: case 0x15:
+            if (s_vif_pf) vif_prefetch(w, i, count, 1024);   /* (the next batch's data, while this one's program runs) */
+            g_draw_where = DRW_VU; GsVu1_Call((int)imm); g_draw_where = DRW_VIF; break;
+        case 0x17:
+            if (s_vif_pf) vif_prefetch(w, i, count, 1024);
+            g_draw_where = DRW_VU; GsVu1_Call(-1); g_draw_where = DRW_VIF; break;
         case 0x20: need = 1; break;
         case 0x30: case 0x31: need = 4; break;
         case 0x4A: need = (num ? num : 256) * 2; break;
