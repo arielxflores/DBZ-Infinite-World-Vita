@@ -2889,6 +2889,29 @@ static void render_thread(void *arg) {
     glGenBuffers(1, &s_ibo);
     glGenBuffers(1, &s_hvbo);
 #ifdef PLATFORM_VITA
+    {   /* the CPU's writes into each kind of GPU memory, measured once (the arena's choice): 512 KB, 64 bytes a step */
+        static const struct { int kind; const char *name; } kinds[] = {{VGL_MEM_RAM, "main uncached"}, {VGL_MEM_VRAM, "CDRAM"}};
+        char line[256];
+        int k = snprintf(line, sizeof line, "GPU: the CPU writes");
+        for (unsigned t = 0; t < sizeof kinds / sizeof kinds[0]; t++) {
+            uint8_t *m = (uint8_t *)vglAlloc(512 << 10, kinds[t].kind);
+            if (!m)
+                continue;
+            uint64_t t0 = rt_now_us();
+            float32x4_t v = vdupq_n_f32(1.0f);
+            for (int rep = 0; rep < 4; rep++)
+                for (uint32_t o = 0; o < (512u << 10); o += 64) {
+                    vst1q_f32((float *)(m + o), v);
+                    vst1q_f32((float *)(m + o + 16), v);
+                    vst1q_f32((float *)(m + o + 32), v);
+                    vst1q_f32((float *)(m + o + 48), v);
+                }
+            uint64_t dt = rt_now_us() - t0;
+            k += snprintf(line + k, sizeof line - k, " %s %.0f MB/s", kinds[t].name, 2.0 / ((double)dt / 1e6 + 1e-9));
+            vglFree(m);
+        }
+        rt_log("%s", line);
+    }
     {   /* the GPU arena (arena_reserve): GPU memory the homogeneous vertices are written to and drawn from */
         const char *e = getenv("IW_ARENA");
         if (!(e && atoi(e) == 0)) {
@@ -2911,6 +2934,12 @@ static void render_thread(void *arg) {
                     sceKernelFreeMemBlock(blk);
                 rt_log("GPU: vertex arena in cached memory (IW_ARENA_CACHED): %s (block %08x, map %08x)", a ? "yes" : "no",
                        (unsigned)blk, (unsigned)mr);
+            }
+            /* IW_ARENA_VRAM=1 (a test): in the GPU's own memory (CDRAM) instead of main memory, both uncached for the CPU:
+               the GS thread's writes go another way, the GPU's reads its fastest */
+            if (!a && getenv("IW_ARENA_VRAM") && atoi(getenv("IW_ARENA_VRAM")) != 0) {
+                a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_VRAM);
+                rt_log("GPU: vertex arena in the GPU's memory (IW_ARENA_VRAM): %s", a ? "yes" : "no (main memory)");
             }
             if (!a)
                 a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_RAM);

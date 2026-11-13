@@ -54,6 +54,25 @@ static int bytes_equal(const void *a, const void *b, uint32_t n) {
 static int bytes_equal(const void *a, const void *b, uint32_t n) { return memcmp(a, b, n) == 0; }
 #endif
 
+/* quadwords copied inline (the unpacks into VU memory, the kicks out of it: some 10000 copies a picture of a few
+   hundred bytes each, through the library's memcpy a call and its size checks each) */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+static inline __attribute__((always_inline)) void qcopy(uint8_t *d, const uint8_t *s, uint32_t nq) {
+    for (; nq >= 4; nq -= 4, d += 64, s += 64) {
+        uint32x4_t a = vld1q_u32((const uint32_t *)s), b = vld1q_u32((const uint32_t *)(s + 16));
+        uint32x4_t c = vld1q_u32((const uint32_t *)(s + 32)), e = vld1q_u32((const uint32_t *)(s + 48));
+        vst1q_u32((uint32_t *)d, a);
+        vst1q_u32((uint32_t *)(d + 16), b);
+        vst1q_u32((uint32_t *)(d + 32), c);
+        vst1q_u32((uint32_t *)(d + 48), e);
+    }
+    for (; nq; nq--, d += 16, s += 16)
+        vst1q_u32((uint32_t *)d, vld1q_u32((const uint32_t *)s));
+}
+#else
+static inline void qcopy(uint8_t *d, const uint8_t *s, uint32_t nq) { memcpy(d, s, nq * 16); }
+#endif
+
 /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
 void GsVu1_StateKeep(int restore) {
     static unsigned char *kept;
@@ -434,7 +453,7 @@ int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t 
             uint32_t at = a & 0x3FF, run = 0x400 - at;
             if (run > n)
                 run = n;
-            memcpy(&vu.mem[at * 16], src, run * 16);
+            qcopy(&vu.mem[at * 16], src, run);
             src += run * 16;
             a += run;
             n -= run;
@@ -442,7 +461,7 @@ int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t 
     } else {
         uint32_t cyc = first % wl, a = base + first / wl * cl + cyc;
         for (; n; n--, src += 16) {
-            memcpy(&vu.mem[(a & 0x3FF) * 16], src, 16);
+            qcopy(&vu.mem[(a & 0x3FF) * 16], src, 1);
             a++;
             if (++cyc == wl) {
                 a += cl - wl;
@@ -559,7 +578,7 @@ static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t
                 if (run > n - k) {
                     run = n - k;
                 }
-                memcpy(&vu.mem[at * 16], src + k * 16, run * 16);
+                qcopy(&vu.mem[at * 16], src + k * 16, run);
                 k += run - 1;
             }
             return;
@@ -710,9 +729,9 @@ static void kick_body(uint32_t addr) {
     if (len) {
         uint8_t *d = g_gs_split ? gs_stage_reserve(len) : buf;
         uint32_t first = (a0 & 0x3FFF) + len <= 0x4000 ? len : 0x4000 - (a0 & 0x3FFF);
-        memcpy(d, &vu.mem[a0 & 0x3FFF], first);
+        qcopy(d, &vu.mem[a0 & 0x3FFF], first / 16);
         if (first < len) {
-            memcpy(d + first, &vu.mem[0], len - first);
+            qcopy(d + first, &vu.mem[0], (len - first) / 16);
         }
         if (g_gs_split) {
             gs_stage_commit();
