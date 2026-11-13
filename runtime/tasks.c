@@ -41,6 +41,8 @@ static int s_dec_shadow = -1;
 static uint32_t s_gap_hist[8], s_why_busy, s_why_behind, s_lat_n;   /* (the report's) */
 static uint64_t s_lat_us, s_dec_t_drawn;
 static int s_dec_reached_seen = 1;
+static uint64_t s_st_t0, s_st_tend, s_st_len[2], s_st_work[2];   /* (step timing: undrawn [0], drawn [1]) */
+static uint32_t s_st_n[2];
 static volatile int s_dec_async_now;
 static int s_dec_prev_draw;
 extern volatile uint32_t g_ab_mask;
@@ -259,6 +261,17 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             (void)g0;
         }
 #endif
+        {   /* (the decimation's report: each step's length and its tasks' part, drawn and undrawn apart) */
+            uint64_t now = rt_now_us();
+            if (s_st_t0 && g_dec_active) {
+                int k = s_step_draw ? 1 : 0;
+                s_st_len[k] += now - s_st_t0;
+                s_st_work[k] += s_st_tend - s_st_t0;
+                s_st_n[k]++;
+            }
+            s_st_t0 = now;
+            s_st_tend = now;
+        }
         g_task_steps++;
         s_timing = s_on && !(g_task_steps & 7);
         {   /* the decimation's choice for this step */
@@ -349,12 +362,16 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
 #endif
     if (!s_timing) {
         f(c, m);
+        if (g_dec_active && gw(m, node + 0x28u) == 0x4acd70u)
+            s_st_tend = rt_now_us();   /* (the step's last task done) */
         return;
     }
     uint64_t t0 = rt_now_us();
     uint32_t prio = gw(m, node + 0x18u);
     f(c, m);
     uint64_t dt = rt_now_us() - t0;
+    if (g_dec_active && gw(m, node + 0x28u) == 0x4acd70u)
+        s_st_tend = t0 + dt;
     TaskStat *t = ts_get(target);
     if (t) {
         t->calls++; t->us += dt; t->prio = prio;
@@ -403,6 +420,12 @@ void tasks_report(double secs) {
                g_sh_count - shc0 ? (g_sh_bytes - shb0) / 1024.0 / (g_sh_count - shc0) : 0.0);
         shb0 = g_sh_bytes;
         shc0 = g_sh_count;
+        rt_log("decimation: steps drawn %.1f ms long, %.1f of it the tasks; undrawn %.1f ms, %.1f the tasks",
+               s_st_n[1] ? s_st_len[1] / 1000.0 / s_st_n[1] : 0.0, s_st_n[1] ? s_st_work[1] / 1000.0 / s_st_n[1] : 0.0,
+               s_st_n[0] ? s_st_len[0] / 1000.0 / s_st_n[0] : 0.0, s_st_n[0] ? s_st_work[0] / 1000.0 / s_st_n[0] : 0.0);
+        memset(s_st_len, 0, sizeof s_st_len);
+        memset(s_st_work, 0, sizeof s_st_work);
+        memset(s_st_n, 0, sizeof s_st_n);
         memset(s_gap_hist, 0, sizeof s_gap_hist);
         s_why_busy = s_why_behind = s_lat_n = 0;
         s_lat_us = 0;

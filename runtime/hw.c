@@ -164,6 +164,10 @@ static void dma_kick_body(int ch) {
     int gs_dma_end(int ch);
     if ((ch == 1 || ch == 2) && !drop)
         gs_dma_begin(ch);
+    /* (a decimated fight's VIF1 chain: each tag's codes and data to gs.c's mixed queue entry, IW_DMA_MIX) */
+    int gs_vif1_mix_on(void);
+    void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes);
+    int mix = ch == 1 && !drop && (chcr & 1) && gs_vif1_mix_on();
     if (ch == 8) {   /* from scratchpad: normal mode */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
         uint32_t madr = REG(base + D_MADR);
@@ -190,7 +194,9 @@ static void dma_kick_body(int ch) {
         const uint8_t *p = dma_ptr(madr, qwc);
         if (ch == 3 || ch == 5) {
             rt_log_once("dmafrom", "DMA from channel %d (normal) not handled", ch);
-        } else if (p && !drop)
+        } else if (p && mix)
+            gs_vif1_mix_tag(NULL, p, qwc * 16);
+        else if (p && !drop)
             dma_to(ch, p, qwc);
         REG(base + D_MADR) = madr + qwc * 16;
         REG(base + D_QWC) = 0;
@@ -203,7 +209,9 @@ static void dma_kick_body(int ch) {
         /* a QWC left from before the chain started (refe ...): send it first */
         if (qwc && !drop) {
             const uint8_t *p = dma_ptr(madr, qwc);
-            if (p)
+            if (p && mix)
+                gs_vif1_mix_tag(NULL, p, qwc * 16);
+            else if (p)
                 dma_to(ch, p, qwc);
         }
         int guard = 0;
@@ -223,13 +231,19 @@ static void dma_kick_body(int ch) {
             uint32_t id = (uint32_t)(tag >> 28) & 7;
             uint32_t addr = (uint32_t)(tag >> 32);
             int irq = (tag >> 31) & 1;
+            uint32_t mtte[2];
+            int has_mtte = 0;
             if (tte && (ch == 0 || ch == 1) && !drop) {
                 /* the tag's upper 64 bits go to the VIF as two VIF codes */
                 uint32_t w[4];
                 memcpy(w, tp + 8, 8);
                 w[2] = w[3] = 0;
                 int gs_vif1_tte(const uint32_t *w);
-                if (ch == 1) {
+                if (mix) {
+                    mtte[0] = w[0];
+                    mtte[1] = w[1];
+                    has_mtte = 1;
+                } else if (ch == 1) {
                     if (!gs_vif1_tte(w))   /* (kept to go with the data's reference: one queue entry for both) */
                         vif1_transfer(w, 0);   /* 0: only the two words of the tag */
                 } else
@@ -271,11 +285,16 @@ static void dma_kick_body(int ch) {
                     extern int g_dma_tag_id;
                     g_dma_tag_id = (int)id;
                 }
-                if (p)
+                if (p && mix) {
+                    gs_vif1_mix_tag(has_mtte ? mtte : NULL, p, tqwc * 16);
+                    has_mtte = 0;
+                } else if (p)
                     dma_to(ch, p, tqwc);
                 else
                     rt_log_once("dmabad", "DMA %d: bad data address %08x", ch, data_addr);
             }
+            if (has_mtte)   /* (codes without data) */
+                gs_vif1_mix_tag(mtte, NULL, 0);
             tadr = next;
             if (end || (irq && (chcr & 0x80)))
                 break;

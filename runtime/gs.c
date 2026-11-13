@@ -343,7 +343,12 @@ static void ring_done(Ring *r, const QHead *h, int frame) {
 /* ---- the draw thread: the game's thread queues the GS work (copies of the VIF1 / GIF data, frame ends) and
    goes on; the draw thread runs the VIF and the VU1 programs, and hands the GS's packets to the GS thread.
    Cores (plat_vita.c, after Grarak's MH3 port): render 0, draw 1, the game 2, the GS and the rest 3. ---- */
-enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE, Q_VIF1POOL };
+enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE, Q_VIF1POOL, Q_VIF1MIX };
+/* (Q_VIF1MIX: a DMA chain's VIF1 data in one entry, piece by piece as the tags give it (gs_vif1_mix_tag): MixSeg
+   headers, each followed by its data when copied (MIX_DATA) or naming where it lies (MIX_REF), 16-byte aligned) */
+enum { MIX_DATA = 1, MIX_REF = 2 };
+typedef struct MixSeg { uint32_t type, bytes, off, flags; uint32_t tte[2], sum, pad; } MixSeg;   /* (flags 1: tte) */
+#define MIXSEG_DATA_HDR 16u   /* (a MIX_DATA's header: the first 16 bytes of a MixSeg) */
 /* (Q_VIF1POOL: VIF1 data the copier copied into its pool, the copy's place and end: IW_DMA_COPY=6) */
 typedef struct CqPool { const uint8_t *p; uint32_t bytes, end; } CqPool;
 static volatile uint32_t s_cpool_tail;   /* the copier's pool: bytes the draw thread is done with, counting on */
@@ -464,6 +469,32 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
         GsRef_Gif(p, r->bytes / 16);
 }
 
+static void mix_process(const uint8_t *p, uint32_t bytes) {
+    const uint8_t *q = p, *end = p + bytes;
+    const uint8_t *base = ref_base();
+    while (q + MIXSEG_DATA_HDR <= end) {
+        const MixSeg *sg = (const MixSeg *)q;
+        if (sg->type == MIX_DATA) {
+            q += MIXSEG_DATA_HDR;
+            GsRef_Vif1((const uint32_t *)q, sg->bytes / 4);
+            q += (sg->bytes + 15) & ~15u;
+        } else {
+            q += sizeof(MixSeg);
+            if (sg->flags & 1)
+                GsRef_Vif1(sg->tte, 2);
+            const uint8_t *d = base + sg->off;
+            if (s_dma_check) {
+                int changed = dma_sum(d, sg->bytes) != sg->sum;
+                s_chk_bytes[3][changed] += sg->bytes;
+                if (changed) {
+                    static unsigned nb;
+                    if (nb++ < 20) rt_log("DMA check: changed (mixed entry): %08x, %u bytes", sg->off, sg->bytes);
+                }
+            }
+            GsRef_Vif1((const uint32_t *)d, sg->bytes / 4);
+        }
+    }
+}
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     tr_ev('r', (uint8_t)kind, kind == Q_VIF1REF || kind == Q_GIFREF ? ((const DmaRef *)p)->bytes : bytes);
     if (kind == Q_VIF1REF) tr_ev('R', 0, ((const DmaRef *)p)->off);
@@ -471,6 +502,7 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
     case Q_GIF: GsRef_Gif(p, bytes / 16); break;
     case Q_VIF1REF: case Q_GIFREF: ref_dma_data(kind, (const DmaRef *)p); break;
+    case Q_VIF1MIX: mix_process(p, bytes); break;
     case Q_VIF1POOL: {
         CqPool q;
         memcpy(&q, p, sizeof q);
@@ -909,7 +941,7 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     Ring *wq = WQ;
     if (s_open) {
         uint32_t pos = RPOS(wq, wq->pos), have = s_open->bytes;
-        if (kind == Q_VIF1 && have + bytes <= OPEN_MAX && pos + 16 + have + bytes <= wq->size) {
+        if (kind == Q_VIF1 && s_open->kind == Q_VIF1 && have + bytes <= OPEN_MAX && pos + 16 + have + bytes <= wq->size) {
             g_perf_where = PERF_GPUWAIT;
             ring_wait_tail(wq, wq->pos + 16 + have + bytes + 16);
             g_perf_where = PERF_GS;
@@ -1097,6 +1129,20 @@ int gs_dq_shadow(uint32_t mark) {
                 qcopy_ahead(s_shadow + r.off, g_ram + r.off, r.bytes);
                 copied += r.bytes;
             }
+        } else if (h->kind == Q_VIF1MIX) {
+            const uint8_t *m = (const uint8_t *)(h + 1), *e = m + h->bytes;
+            while (m + MIXSEG_DATA_HDR <= e) {
+                const MixSeg *sg = (const MixSeg *)m;
+                if (sg->type == MIX_DATA) {
+                    m += MIXSEG_DATA_HDR + ((sg->bytes + 15) & ~15u);
+                    continue;
+                }
+                if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
+                    qcopy_ahead(s_shadow + sg->off, g_ram + sg->off, sg->bytes);
+                    copied += sg->bytes;
+                }
+                m += sizeof(MixSeg);
+            }
         }
         q += 16 + ((h->bytes + 15) & ~15u);
     }
@@ -1195,6 +1241,99 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
     s_dma_refs++;
     g_dma_zc_bytes += bytes;
     return 1;
+}
+/* ---- a decimated fight's VIF1 chains in mixed entries (IW_DMA_MIX=1, the default): hw.c's chain walk hands each
+   tag here (gs_vif1_mix_tag) instead of through vif1_transfer / gs_ref_vif1 / dma_ref / enqueue one entry a tag
+   (~10000 a picture: a third of the drawn step's [PLY] DRAW and SHDW DRAW on the game's thread, and as many entries
+   for the draw thread): the tag's VIF codes and its data, copied (the packet buffer's) or by where it lies, go
+   into one open entry of up to 64 KB. Only while the transfers end at once (gs_dec_hybrid). ---- */
+static int s_mix = -1;
+volatile uint32_t g_mix_entries, g_mix_segs;
+static uint32_t s_mix_pk_lo, s_mix_pk_hi, s_mix_pk_gp;
+int gs_vif1_mix_on(void) {   /* (hw.c, at a VIF1 chain's kick) */
+    if (s_mix < 0) {
+        s_mix = !(getenv("IW_DMA_MIX") && atoi(getenv("IW_DMA_MIX")) == 0);
+        rt_log("DMA: a decimated fight's VIF1 chains %s", s_mix ? "in mixed queue entries (IW_DMA_MIX=0: one a tag)" : "one queue entry a tag (IW_DMA_MIX=0)");
+    }
+    extern int g_dec_active;
+    return s_mix && s_ref && g_gs_threaded && s_dma_hyb && g_dec_active && s_dma_ch == 1 && !s_cq_on && !(g_ab_mask & 65536u);
+}
+static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for need more bytes */
+    Ring *wq = WQ;
+    if (s_open && s_open->kind == Q_VIF1MIX) {
+        uint32_t pos = RPOS(wq, wq->pos), have = s_open->bytes;
+        if (have + need <= OPEN_MAX && pos + 16 + have + need <= wq->size) {
+            int was = g_perf_where;
+            g_perf_where = PERF_GPUWAIT;
+            ring_wait_tail(wq, wq->pos + 16 + have + need + 16);
+            g_perf_where = was;
+            return s_open;
+        }
+    }
+    dq_flush();
+    int was = g_perf_where;
+    g_perf_where = PERF_GPUWAIT;
+    if (!s_cq_on && 16 + need + 32 > s_dq.size)
+        dq_resize(s_dq_full);   /* (as enqueue: an entry bigger than the small ring) */
+    uint8_t *d = ring_reserve(wq, Q_VIF1MIX, need);   /* (room for this piece, contiguous; the entry grows from 0) */
+    g_perf_where = was;
+    QHead *h = (QHead *)d - 1;
+    h->bytes = 0;
+    h->frame = g_frame_count;
+    s_open = h;
+    g_mix_entries++;
+    return h;
+}
+void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
+    s_ref_drawn = 1;
+    if (!bytes) {   /* (a tag without data: its VIF codes alone) */
+        if (tte) {
+            QHead *h = mix_open(MIXSEG_DATA_HDR + 16);
+            uint8_t *q = (uint8_t *)(h + 1) + h->bytes;
+            MixSeg sg = {MIX_DATA, 8, 0, 0, {0, 0}, 0, 0};
+            memcpy(q, &sg, MIXSEG_DATA_HDR);
+            memcpy(q + MIXSEG_DATA_HDR, tte, 8);
+            memset(q + MIXSEG_DATA_HDR + 8, 0, 8);
+            h->bytes += MIXSEG_DATA_HDR + 16;
+        }
+        return;
+    }
+    uint32_t off = (uint32_t)(p - g_ram);
+    int in_ram = p >= g_ram && p + bytes <= g_ram + IW_RAM_SIZE;
+    uint32_t gp = kernel_main_gp();
+    if (gp != s_mix_pk_gp || !s_mix_pk_hi) {   /* (the game's packet buffer, rewritten every step: copied) */
+        s_mix_pk_gp = gp;
+        uint32_t g = gp & (IW_RAM_SIZE - 1u), lo, hi;
+        memcpy(&lo, g_ram + g - 0x77d0, 4);
+        memcpy(&hi, g_ram + g - 0x77cc, 4);
+        s_mix_pk_lo = lo & (IW_RAM_SIZE - 1u);
+        s_mix_pk_hi = hi & (IW_RAM_SIZE - 1u);
+        if (s_mix_pk_hi <= s_mix_pk_lo) s_mix_pk_hi = s_mix_pk_lo = 0;
+    }
+    int copy = !in_ram || bytes < 64 || (off < s_mix_pk_hi && off + bytes > s_mix_pk_lo);
+    g_mix_segs++;
+    if (copy) {
+        uint32_t pad = (bytes + 15) & ~15u;
+        if (tte) {   /* (the codes as their own piece first) */
+            gs_vif1_mix_tag(tte, NULL, 0);
+            tte = NULL;
+        }
+        QHead *h = mix_open(MIXSEG_DATA_HDR + pad);
+        uint8_t *q = (uint8_t *)(h + 1) + h->bytes;
+        MixSeg sg = {MIX_DATA, bytes, 0, 0, {0, 0}, 0, 0};
+        memcpy(q, &sg, MIXSEG_DATA_HDR);
+        plat_copy(q + MIXSEG_DATA_HDR, p, bytes);
+        if (pad > bytes) memset(q + MIXSEG_DATA_HDR + bytes, 0, pad - bytes);
+        h->bytes += MIXSEG_DATA_HDR + pad;
+        g_perf_queued_bytes += bytes;
+    } else {
+        QHead *h = mix_open(sizeof(MixSeg));
+        MixSeg sg = {MIX_REF, bytes, off, tte ? 1u : 0u, {tte ? tte[0] : 0, tte ? tte[1] : 0}, s_dma_check ? dma_sum(p, bytes) : 0, 0};
+        memcpy((uint8_t *)(h + 1) + h->bytes, &sg, sizeof sg);
+        h->bytes += sizeof(MixSeg);
+        g_dma_zc_bytes += bytes;
+        s_dma_refs++;
+    }
 }
 /* hw.c's chain walk: a tag's two VIF codes (TTE) for the draw thread: kept to go with the reference to the tag's
    data, one queue entry for both (1), or not (0: the caller hands them on as before) */
@@ -1396,6 +1535,28 @@ static void l2pf_thread(void *arg) {
                 epos[eh % L2PF_N] = next;
                 ebytes[eh % L2PF_N] = r.bytes;
                 out += r.bytes;
+                eh++;
+            }
+        } else if (kind == Q_VIF1MIX) {   /* (a mixed entry's references, all of them) */
+            const uint8_t *m = (const uint8_t *)(h + 1), *me = m + (bytes <= OPEN_MAX ? bytes : 0);
+            uint32_t sum = 0;
+            while (m + MIXSEG_DATA_HDR <= me) {
+                const MixSeg *sg = (const MixSeg *)m;
+                if (sg->type == MIX_DATA) {
+                    m += MIXSEG_DATA_HDR + ((sg->bytes + 15) & ~15u);
+                    continue;
+                }
+                m += sizeof(MixSeg);
+                if (sg->bytes <= (1u << 20) && sg->off < IW_RAM_SIZE && sg->off + sg->bytes <= IW_RAM_SIZE) {
+                    l2pf_touch(g_ram + sg->off, sg->bytes);
+                    sum += sg->bytes;
+                }
+            }
+            if (sum) {
+                g_l2pf_bytes += sum;
+                epos[eh % L2PF_N] = next;
+                ebytes[eh % L2PF_N] = sum;
+                out += sum;
                 eh++;
             }
         }
