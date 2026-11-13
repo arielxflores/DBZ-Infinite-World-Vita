@@ -69,6 +69,11 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   make vita (nofn), save build/elfs/iw-140.elf, upload as iw-vita-140.vpk (unique staged name, check the md5),
   then queue Plains rounds: r140a IW_AB=gs0, r140b IW_AB=gsswap, r140c IW_AB=gsalone, r140d IW_AB=dmah
   (queue/r123b.env.txt's pad sequence, secs 360). queue/r138b.hold is stale (build 138): leave it.
+- LiveArea (the user's, 2026-10-29 23:40, for all builds from now on): vita/sce_sys from their iw-livearea.vpk
+  (icon0.png; livearea/contents template.xml (style ad0, frame1 at y 60), bg0.png, frame1.png), packed by the
+  Makefile's VPK_ASSETS. Nothing else taken from it (its param.sfo and eboot are another game's). Its startup.png
+  and bg.png were Super Mario Galaxy leftovers (bg.png unused by the template): startup.png (the gate) is made
+  here from their own bg0 + frame1 logo, 280x158.
 - PAUSED here (21:30, the user asked to stop for the usage limit). Build 140's sources are committed but NOT built
   for the Vita yet (iwcpu.h changed: the whole gen-usa rebuilds, ~30 min on this container's 2 cores). Next:
   make vita (nofn), save build/elfs/iw-140.elf, upload as iw-vita-140.vpk (unique staged name, check the md5),

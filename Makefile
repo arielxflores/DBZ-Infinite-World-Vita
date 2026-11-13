@@ -80,8 +80,14 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 VITA_ICON := vita/sce_sys/icon0.png
-VPK_ASSETS := -a $(VITA_ICON)=sce_sys/icon0.png
-$(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON)
+VITA_LA := vita/sce_sys/livearea/contents
+# (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
+VPK_ASSETS := -a $(VITA_ICON)=sce_sys/icon0.png \
+              -a $(VITA_LA)/template.xml=sce_sys/livearea/contents/template.xml \
+              -a $(VITA_LA)/bg0.png=sce_sys/livearea/contents/bg0.png \
+              -a $(VITA_LA)/frame1.png=sce_sys/livearea/contents/frame1.png \
+              -a $(VITA_LA)/startup.png=sce_sys/livearea/contents/startup.png
+$(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*)
 	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -d ATTRIBUTE2=12 "DBZ Infinite World" $(VITA_DIR)/param.sfo
 	$(VITASDK)/bin/vita-pack-vpk -s $(VITA_DIR)/param.sfo -b $(VITA_DIR)/eboot.bin $(VPK_ASSETS) $@
 $(VITA_DIR)/$(GEN)/%.o: $(GEN)/%.c $(RT)/iwcpu.h
