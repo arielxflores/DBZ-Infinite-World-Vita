@@ -64,6 +64,25 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   handler (1.5 a delivery), the reschedule ~0.3 us; ~6000 a second. Build 140: the DMA queue's two DMAC handlers
   (0x13ba90, 0x13bc50) natively (kernel.c hle_dmah, IW_HLE_DMAH=0 / IW_AB=dmah; host IW_DMAH_CHECK=1: 524k
   compared, none differ), and the handler scan only over the slots in use.
+- 2026-11-03 (the Vita away): whole-game instruction profiles on the host with callgrind (build/host-prof: make host
+  HOST_DIR=build/host-prof HOST_CC=clang HOST_EXTRA="-O2 -fno-omit-frame-pointer"; valgrind --tool=callgrind
+  --fair-sched=yes --instr-atstart=no --separate-threads=yes, callgrind_control -i on once the fight runs, -d after
+  ~10 min; IW_VU_WORKER=0 IW_ARENA_HOST=1 to look like the Vita; without --fair-sched the game's DMA wait 0x13b630
+  spins and starves the others). Per fast-path batch: GS thread ~2440 instructions (GsGpu_HV 27%, draw_begin 15%,
+  hv_from_soa + the SoA ADC loop ~29%, Gs_Gif 12%), draw thread ~3400 (vif 17-22%, natives ~25%, gs_stage_gif +
+  memcpy ~10%), audio thread (cri_mix 63%, ams_mix 35%) a third of the GS thread's instructions, and on the Vita it
+  shares core 3 with the GS thread. Normalise per GsGpu_HV call, and only across windows with the same mix
+  (GsGpu_Transfer showed up in some windows at 16%).
+- Build 142: the fast path's vertices one after another (g_hv_aos, hv_put4s / hv_puts write records; the GS thread
+  no longer converts): GS thread -24% instructions a batch, draw thread +2% (IW_HV_AOS_CHECK: 412M vertices the
+  same; IW_HV_AOS=0 / IW_AB=hvaos). The state MRU by hash + index order: no measurable change (kept; the slot memo
+  check clean). IW_HV_DIRECT on top: GS -10% a batch, draw +7%: only if the GS thread stays the limit.
+  [PLY] DRAW inclusive (host, IW_FN_STACK): skinning 24%, DMA kicks 16%, packet builders ~25% (0x132c18, 0x1327f0,
+  0x1324a0, 0x133770, 0x141c90), hair / cloth physics PhysGroup_Update 15% (BoneChain_*), 0x13a1f0 5%.
+- Build 143 = 142 + vitaGL e119b3e. Build 144: 142 + the reads back's scan budget inline, the chain's counters once
+  a chain, sb / sh map the uncached mirror inline (iwcpu.h: gen-usa rebuilt), the dump check, no io counters.
+  Queue (the user's folder was empty): r144a hvaos, r144b gsswap, r144c gs0, r144d gsalone, r144e dmah, r144f
+  IW_HV_DIRECT=1 + hvaos, r145a (144 + new vitaGL) hvaos; Plains, 360 s.
 - 2026-11-03: build 140 built (iw-140.elf, vpk md5 73c43a0f, LiveArea in it). Build 141 = 140's objects linked
   with vitaGL e119b3e (2026-11-02: uniform fast paths, glUseProgram dirty flags, matrix ops, per-FBO MSAA; our patch
   rebased: tools/vitagl/vitagl-iw-e119b3e.patch, the custom_shaders.c part now upstream; built in /root/vitaGL-new
