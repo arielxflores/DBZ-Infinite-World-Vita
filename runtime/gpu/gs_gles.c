@@ -1371,6 +1371,15 @@ static void render_thread(void *arg) {
         present(L);
         g_perf_render_us += rt_now_us() - t0;
         g_perf_lists++;
+        {
+            extern volatile uint32_t g_perf_draws, g_perf_verts, g_perf_states;
+            uint32_t dr = 0;
+            for (uint32_t i = 0; i < L->nop; i++)
+                dr += L->op[i].kind == OP_DRAW;
+            g_perf_draws += dr;
+            g_perf_verts += L->nv;
+            g_perf_states += L->nst;
+        }
         if (L->present && L->has_display)
             g_perf_pictures++;
         for (uint32_t i = 0; i < L->nop; i++)
