@@ -29,7 +29,7 @@ volatile uint32_t g_dec_drawn, g_dec_undrawn;
 volatile uint32_t g_md_dropped, g_md_drawn, g_md_even, g_md_waits;   /* (the perf report) character select's steps dropped / drawn */
 int g_menu_async;                             /* (gs.c) character select's transfers ending at once */
 volatile uint32_t g_ma_steps;                 /* (the perf report) its steps so */
-static uint32_t s_md_scene_step;
+static uint32_t s_md_scene_step, s_ss_scene_step;
 static int s_ma_drop;                         /* character select's step decimated: its transfers dropped */              /* the last step its "# MODEL #" task ran */
 static int s_dec_on = -1, s_dec_max = 5, s_step_draw = 1, s_dec_run, s_dec_async = 1, s_dec_waited;
 void gs_dec_frame_end(void);
@@ -326,7 +326,13 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 static int ma_on = -1, ma_was;
                 if (ma_on < 0) ma_on = getenv("IW_MENU_ASYNC") ? atoi(getenv("IW_MENU_ASYNC")) : 1;
                 extern volatile uint32_t g_ab_mask2;
-                int ma = ma_on && !active && s_md_scene_step && g_task_steps - s_md_scene_step <= 1u && !(g_ab_mask2 & 256u);
+                /* (and stage select, IW_MENU_STAGE=1 default: its wheel's tasks seen last step; r152a: 42 steps a
+                   second there, the GS thread 88% busy with its 600x450 pictures) */
+                static int mstage_on = -1;
+                if (mstage_on < 0) mstage_on = getenv("IW_MENU_STAGE") ? atoi(getenv("IW_MENU_STAGE")) : 1;
+                int scene_cs = s_md_scene_step && g_task_steps - s_md_scene_step <= 1u;
+                int scene_ss = mstage_on > 0 && s_ss_scene_step && g_task_steps - s_ss_scene_step <= 1u;
+                int ma = ma_on && !active && (scene_cs || scene_ss) && !(g_ab_mask2 & 256u);
                 if (ma_was && !ma)
                     gs_dq_wait(gs_dq_mark());   /* (the draw thread done with what it referenced: the game writes as it likes again) */
                 /* Its steps' pictures decimated (as a fight's: IW_MENU_DEC=1, the default; IW_AB=mdec: not every
@@ -484,6 +490,8 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     g_cur_task = target;
     if (target == 0x2be530u)   /* (character select's "# MODEL #") */
         s_md_scene_step = g_task_steps;
+    else if (target == 0x2d9420u || target == 0x2d9270u || target == 0x2d9a80u)   /* (stage select's wheel) */
+        s_ss_scene_step = g_task_steps;
 #ifndef PLATFORM_VITA
     {   /* (tests) IW_WATCH_TASK=hex: the last step that task ran (gs_core.c's upload count by scene) */
         static uint32_t watch = 1;

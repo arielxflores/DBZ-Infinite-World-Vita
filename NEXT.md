@@ -106,6 +106,17 @@ Updated 2026-11-03, build 149.
   (host +20 ms), ~350 KB at 19 ms. When the draw thread is on that picture and its time a picture less its time on it
   so far is under IW_MENU_WAIT_US (3000), the game waits for it instead (gs.c g_draw_pic_start_us; IW_AB=mwait): host
   +12 ms, half the copies become waits, still 59-60 steps a second.
+- Build 157: stage select decimated too (tasks.c: its wheel's tasks 0x2d9420 / 0x2d9270 / 0x2d9a80 seen last step,
+  IW_MENU_STAGE=1 default; host with the slow draw thread: the stage pictures, the ring and the stage intro as
+  without). The mirror leaves pictures' bytes to main memory (gs.c s_imgset, IW_SH_IMG=1 default, 2 counted only, 3
+  PC: the references it copies and the set's stretches near them): the draw thread records each whole run of GIF
+  IMAGE data (tags and bytes, 4 KB or more) that it found where a reference lies; a reference that is such a run (or
+  one after its first quadword: the texture packets' VIF codes) is marked (DmaRef pad 0x200, MixSeg flags 4) and read
+  from main memory instead of being copied. A picture's bytes the game changes meanwhile only come a picture early;
+  the disc's reads forget the stretches they overwrite (cdimage.c). Character select (host, +20 ms): the copies
+  ~1.45 MB -> ~0.58 MB each (0.9 MB of pictures), the game thread's mirror share 17-18% -> 12.7%; stage select's
+  copies were 2.9 MB each. Fights' copies are hardly pictures (skinned vertices). Pictures through character select
+  (the cursor going down the wheel), stage select, the stage intro and the fight as without.
 - Build 156, the GS thread's uploads (stage select r152a: the GS thread 88% busy, 287 ms/s in uploads, 3060 a second;
   character select 142 ms/s): each upload marks every block it covers with its id and owner (rect_blocks), the owner
   change looked up in the uploads' table block by block (block_owner: pend_of of the old owner, 4096 entries), the

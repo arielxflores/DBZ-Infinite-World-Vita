@@ -22,6 +22,13 @@ int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst) {
     g_cd_us += dt;
     if (dt > g_cd_max_us) g_cd_max_us = dt;
     plat_mutex_unlock(s_lock);
+    {   /* (gs.c's mirror: what it took for pictures' bytes there is the disc's new bytes now) */
+        extern uint8_t *g_ram;
+        void gs_imgset_forget(uint32_t off, uint32_t bytes);
+        const uint8_t *d = (const uint8_t *)dst;
+        if (g_ram && d >= g_ram && d < g_ram + IW_RAM_SIZE)
+            gs_imgset_forget((uint32_t)(d - g_ram), count * 2048u);
+    }
     if (!ok) {
         rt_log("disc: read of %u sectors at %u failed", count, lsn);
         return -1;

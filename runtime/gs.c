@@ -513,6 +513,49 @@ static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
    mirror of main memory first (gs_dq_shadow), and the references in that stretch of the draw queue read the mirror,
    so the game need not wait for the draw thread: it draws while the draw thread finishes the picture before. ---- */
 static uint8_t *s_shadow;                  /* the mirror (32 MB, made when first wanted) */
+/* ---- (the mirror's) stretches of main memory the draw thread found to be pictures' bytes alone (GIF IMAGE data and
+   their tags), 4 KB or more, as a whole reference: the game's textures, uploaded again every picture from where
+   they lie. The mirror does not copy such a reference (it marks it to be read from main memory): a picture's bytes
+   the game changes meanwhile (a movie's next frame, another character's picture loaded) only come a picture early,
+   and they are not something the draw thread's walk depends on. Character select's mirror copied ~1.5 MB a time,
+   stage select's 2.9 MB (its 600x450 pictures). IW_SH_IMG=0: copied as before; 2: counted only. ---- */
+#define IMGSET_N 2048
+static volatile uint64_t s_imgset[IMGSET_N];   /* (off << 32 | bytes, 0 empty; written by the draw thread) */
+static int s_sh_img = -1;
+volatile uint64_t g_sh_img_bytes;              /* (the frame line) bytes the mirror left to main memory */
+static inline uint32_t imgset_slot(uint32_t off, uint32_t bytes) {
+    return (uint32_t)(((uint64_t)off * 0x9E3779B97F4A7C15ull ^ bytes) >> 21) & (IMGSET_N - 1);
+}
+static void imgset_put(uint32_t off, uint32_t bytes) {
+    uint64_t key = (uint64_t)off << 32 | bytes;
+    uint32_t k = imgset_slot(off, bytes);
+    for (int j = 0; j < 4; j++, k = (k + 1) & (IMGSET_N - 1)) {
+        uint64_t v = __atomic_load_n(&s_imgset[k], __ATOMIC_RELAXED);
+        if (v == key) return;
+        if (!v || j == 3) { __atomic_store_n(&s_imgset[k], key, __ATOMIC_RELAXED); return; }
+    }
+}
+static int imgset_has1(uint32_t off, uint32_t bytes) {
+    uint64_t key = (uint64_t)off << 32 | bytes;
+    uint32_t k = imgset_slot(off, bytes);
+    for (int j = 0; j < 4; j++, k = (k + 1) & (IMGSET_N - 1))
+        if (__atomic_load_n(&s_imgset[k], __ATOMIC_RELAXED) == key) return 1;
+    return 0;
+}
+/* (the reference as a whole, or after its first quadword: the game's texture packets begin with the VIF codes that
+   send the rest DIRECT, as the picture's bytes do with their GIF tag, all of it lying in its file's data) */
+static int imgset_has(uint32_t off, uint32_t bytes) {
+    return imgset_has1(off, bytes) || (bytes > 16 && imgset_has1(off + 16, bytes - 16));
+}
+/* (a stretch of main memory the game reads new bytes into: not pictures' bytes any more as far as the mirror knows) */
+void gs_imgset_forget(uint32_t off, uint32_t bytes) {
+    for (uint32_t k = 0; k < IMGSET_N; k++) {
+        uint64_t v = __atomic_load_n(&s_imgset[k], __ATOMIC_RELAXED);
+        uint32_t o = (uint32_t)(v >> 32), b = (uint32_t)v;
+        if (v && o < off + bytes && off < o + b)
+            __atomic_store_n(&s_imgset[k], 0, __ATOMIC_RELAXED);
+    }
+}
 static volatile uint32_t s_sh_lo, s_sh_hi; /* the draw queue's stretch whose references read the mirror */
 static uint32_t s_cur_pos;                 /* (the draw thread) the position of the entry being worked */
 volatile uint64_t g_sh_bytes;
@@ -533,7 +576,7 @@ static inline const uint8_t *ref_base(void) {
     return g_ram;
 }
 static void ref_dma_data(uint32_t kind, const DmaRef *r) {
-    const uint8_t *p = ref_base() + r->off;
+    const uint8_t *p = ((r->pad & 0x200u) ? (const uint8_t *)g_ram : ref_base()) + r->off;
     if (s_dma_check) {
         int changed = dma_sum(p, r->bytes) != r->sum;
         s_chk_bytes[r->pad & 7][changed] += r->bytes;
@@ -626,7 +669,7 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
             q += sizeof(MixSeg);
             if (sg->flags & 1)
                 GsRef_Vif1(sg->tte, 2);
-            const uint8_t *d = base + sg->off;
+            const uint8_t *d = ((sg->flags & 4u) ? (const uint8_t *)g_ram : base) + sg->off;
             if (s_dma_check) {
                 int changed = dma_sum(d, sg->bytes) != sg->sum;
                 s_chk_bytes[3][changed] += sg->bytes;
@@ -1380,6 +1423,8 @@ static int gs_dq_shadow_body(uint32_t mark) {
     }
     if (!on)
         return 0;
+    if (s_sh_img < 0)
+        s_sh_img = getenv("IW_SH_IMG") ? atoi(getenv("IW_SH_IMG")) : 1;
     /* (one stretch at a time: the mirror is by address, and the last stretch's picture and this one's point at the
        same places; the draw thread past the last stretch first) */
     gs_dq_wait(__atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE));
@@ -1399,6 +1444,27 @@ static int gs_dq_shadow_body(uint32_t mark) {
             DmaRef r;
             memcpy(&r, h + 1, sizeof r);
             if (r.off < IW_RAM_SIZE && r.bytes <= IW_RAM_SIZE - r.off) {
+                if (s_sh_img > 0 && r.bytes >= 4096 && imgset_has(r.off, r.bytes)) {
+                    g_sh_img_bytes += r.bytes;
+                    if (s_sh_img == 1) {
+                        ((DmaRef *)(h + 1))->pad |= 0x200u;   /* (read from main memory) */
+                        q += 16 + ((h->bytes + 15) & ~15u);
+                        continue;
+                    }
+                }
+#ifndef PLATFORM_VITA
+                if (s_sh_img == 3 && r.bytes >= 4096) {
+                    static unsigned nlog;
+                    if (nlog++ < 40) {
+                        char b[300]; int o = snprintf(b, sizeof b, "mirror ref %08x %u:", r.off, r.bytes);
+                        for (uint32_t k = 0; k < IMGSET_N && o < 280; k++) {
+                            uint64_t v = s_imgset[k]; uint32_t vo = (uint32_t)(v >> 32), vb = (uint32_t)v;
+                            if (v && vo < r.off + r.bytes + 64 && r.off < vo + vb + 64) o += snprintf(b + o, sizeof b - o, " %08x+%u", vo, vb);
+                        }
+                        rt_log("%s", b);
+                    }
+                }
+#endif
                 qcopy_ahead(s_shadow + r.off, g_ram + r.off, r.bytes);
                 copied += r.bytes;
                 SH_HIST(r.off, r.bytes);
@@ -1412,6 +1478,27 @@ static int gs_dq_shadow_body(uint32_t mark) {
                     continue;
                 }
                 if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
+                    if (s_sh_img > 0 && sg->bytes >= 4096 && imgset_has(sg->off, sg->bytes)) {
+                        g_sh_img_bytes += sg->bytes;
+                        if (s_sh_img == 1) {
+                            ((MixSeg *)sg)->flags |= 4u;   /* (read from main memory) */
+                            m += sizeof(MixSeg);
+                            continue;
+                        }
+                    }
+    #ifndef PLATFORM_VITA
+                    if (s_sh_img == 3 && sg->bytes >= 4096) {   /* (PC: what the image set holds near it) */
+                        static unsigned nlog;
+                        if (nlog++ < 40) {
+                            char b[300]; int o = snprintf(b, sizeof b, "mirror seg %08x %u:", sg->off, sg->bytes);
+                            for (uint32_t k = 0; k < IMGSET_N && o < 280; k++) {
+                                uint64_t v = s_imgset[k]; uint32_t vo = (uint32_t)(v >> 32), vb = (uint32_t)v;
+                                if (v && vo < sg->off + sg->bytes + 64 && sg->off < vo + vb + 64) o += snprintf(b + o, sizeof b - o, " %08x+%u", vo, vb);
+                            }
+                            rt_log("%s", b);
+                        }
+                    }
+#endif
                     qcopy_ahead(s_shadow + sg->off, g_ram + sg->off, sg->bytes);
                     copied += sg->bytes;
                     SH_HIST(sg->off, sg->bytes);
@@ -2257,12 +2344,14 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     }
     const uint8_t *run = p;   /* the bytes not sent yet */
     uint32_t q = 0;
+    int img_only = s_sh_img != 0 && qwc >= 256 && (st.left == 0 || st.flg == 2);   /* (the mirror's image set) */
     while (q < qwc) {
         if (st.left == 0) {   /* a tag */
             uint64_t lo;
             memcpy(&lo, p + q * 16, 8);
             uint32_t nloop = (uint32_t)(lo & 0x7FFF), flg = (uint32_t)((lo >> 58) & 3), nreg = (uint32_t)((lo >> 60) & 15);
             if (!nreg) nreg = 16;
+            if (flg != 2) img_only = 0;
             st.flg = flg;
             st.left = st.total = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
             q++;
@@ -2304,6 +2393,11 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     }
     if (p + qwc * 16 > run)
         stage_raw(run, (uint32_t)(p + qwc * 16 - run) / 16);
+    if (img_only) {
+        const uint8_t *b = p >= g_ram && p + qwc * 16 <= g_ram + IW_RAM_SIZE ? g_ram :
+                           s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE ? s_shadow : NULL;
+        if (b) imgset_put((uint32_t)(p - b), qwc * 16);
+    }
 }
 static void stage_raw(const uint8_t *p, uint32_t qwc) {
     /* (in pieces of at most 128 KB, a quarter of the small queue: an upload up to that size is hashed where it lies by
@@ -2747,6 +2841,7 @@ int gs_vif1_tte(const uint32_t *w) { (void)w; return 0; }
 int gs_ref_vif1(const uint32_t *w, uint32_t n) { (void)w; (void)n; return 0; }
 static void gs_drain(void) {}
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }
+void gs_imgset_forget(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
 #endif
 
 void gs_init(void) {
