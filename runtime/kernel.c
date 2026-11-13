@@ -238,8 +238,10 @@ static void reschedule(int self) {
     }
     if (!self)
         return;
+    uint8_t eew = g_ee_where;   /* (the sampler's place is the EE's: this thread's back once it has the EE again) */
     while (s_current != self)
         plat_cond_wait(s_threads[self].cond, K);
+    g_ee_where = eew;
     if (s_threads[self].restart && self != 1)
         longjmp(s_threads[self].jb, 1);
 }
@@ -1310,6 +1312,7 @@ static void thread_host(void *p) {
         c->thread = (uint32_t)id;
         c->vf[0].f[3] = 1.0f;
         plat_mutex_unlock(K);
+        g_ee_where = EEW_GUEST;
         uint32_t a = t->arg;
         LOGV("thread %d starts at %08x (%s) arg %08x prio %d", id, t->entry, guest_fn_name(t->entry), a, t->prio);
         guest_call(c, t->entry, 1, &a);
