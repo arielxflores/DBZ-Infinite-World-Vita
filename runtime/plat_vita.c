@@ -1,7 +1,8 @@
 /*
  * Platform layer for the PS Vita: kernel threads and lightweight mutexes / condition variables, the log file
  * and a text screen (VitaSDK's debugScreen) while there is no picture yet, the buttons, the data folder.
- * Clock: whatever the system runs apps at (no overclock).
+ * Clocks: the ARM cores and the bus as the system runs apps; the GPU at 222 MHz (its highest official clock; the
+ * system default is 111), IW_GPU_MHZ in env.txt to choose another.
  */
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
@@ -292,6 +293,14 @@ void plat_init(void) {
                 setenv(line, eq + 1, 1);
                 rt_log("env.txt: %s=%s", line, eq + 1);
             }
+        }
+    }
+    {   /* the GPU: 222 MHz unless env.txt says otherwise */
+        const char *g = getenv("IW_GPU_MHZ");
+        int mhz = g ? atoi(g) : 222;
+        if (mhz > 0) {
+            int r = scePowerSetGpuClockFrequency(mhz);
+            rt_log("Vita: GPU clock set to %d MHz (%08x): now %d MHz", mhz, (unsigned)r, scePowerGetGpuClockFrequency());
         }
     }
 }
