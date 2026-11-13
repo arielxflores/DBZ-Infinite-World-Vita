@@ -1029,8 +1029,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
-static GLuint s_prog, s_vbo, s_ibo, s_hvbo, s_white, s_black, s_blit_prog;
-static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog, u_xy, u_ofs, u_hv;
+static GLuint s_vbo, s_ibo, s_hvbo, s_white, s_black, s_blit_prog;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
@@ -1100,6 +1099,69 @@ static const char *k_fs =
     "    else keep = a != u_aref;\n"
     "    if (!keep) discard;\n"
     "  }\n"
+    "  float oa = u_fix >= 0.0 ? u_fix : c.a;\n"
+    "  gl_FragColor = vec4(clamp(c.rgb / 255.0, 0.0, 1.0), clamp(oa / 128.0, 0.0, 1.0));\n"
+    "}\n";
+
+/* The same for one combination of texture function, alpha source, fog and alpha test (#defines in front): no branches,
+   and no discard unless the alpha test is on (on the Vita's GPU a shader with a discard makes every draw that uses
+   it a punch-through object, whether it discards or not). The varyings as in the general one (vitaGL pairs them by
+   name). */
+static const char *k_fs_var =
+    "precision mediump float;\n"
+    "varying vec3 v_tc;\n"
+    "varying vec4 v_col;\n"
+    "varying float v_fog;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec3 u_tscale;\n"
+    "uniform float u_atst;\n"
+    "uniform float u_aref;\n"
+    "uniform float u_fix;\n"
+    "uniform vec4 u_fog;\n"
+    "void main() {\n"
+    "  vec4 vc = v_col * 255.0;\n"
+    "  vec4 c = vc;\n"
+    "#if TEX\n"
+    "  vec2 uv = v_tc.xy / v_tc.z;\n"
+    "  vec4 tx = texture2D(u_tex, vec2(uv.x * u_tscale.x, uv.y * u_tscale.y + u_tscale.z)) * 255.0;\n"
+    "#if TFX == 0\n"
+    "  c.rgb = tx.rgb * vc.rgb / 128.0;\n"
+    "#if TCC\n"
+    "  c.a = tx.a * vc.a / 128.0;\n"
+    "#endif\n"
+    "#elif TFX == 1\n"
+    "  c.rgb = tx.rgb;\n"
+    "#if TCC\n"
+    "  c.a = tx.a;\n"
+    "#endif\n"
+    "#elif TFX == 2\n"
+    "  c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a;\n"
+    "#if TCC\n"
+    "  c.a = tx.a + vc.a;\n"
+    "#endif\n"
+    "#else\n"
+    "  c.rgb = tx.rgb * vc.rgb / 128.0 + vc.a;\n"
+    "#if TCC\n"
+    "  c.a = tx.a;\n"
+    "#endif\n"
+    "#endif\n"
+    "#endif\n"
+    "#if FOG\n"
+    "  c.rgb = mix(u_fog.rgb, c.rgb, v_fog);\n"
+    "#endif\n"
+    "#if ATE\n"
+    "  float a = floor(c.a + 0.5);\n"
+    "  bool keep = true;\n"
+    "  if (u_atst < 0.5) keep = false;\n"
+    "  else if (u_atst < 1.5) keep = true;\n"
+    "  else if (u_atst < 2.5) keep = a < u_aref;\n"
+    "  else if (u_atst < 3.5) keep = a <= u_aref;\n"
+    "  else if (u_atst < 4.5) keep = a == u_aref;\n"
+    "  else if (u_atst < 5.5) keep = a >= u_aref;\n"
+    "  else if (u_atst < 6.5) keep = a > u_aref;\n"
+    "  else keep = a != u_aref;\n"
+    "  if (!keep) discard;\n"
+    "#endif\n"
     "  float oa = u_fix >= 0.0 ? u_fix : c.a;\n"
     "  gl_FragColor = vec4(clamp(c.rgb / 255.0, 0.0, 1.0), clamp(oa / 128.0, 0.0, 1.0));\n"
     "}\n";
@@ -1271,29 +1333,91 @@ static struct {
     GLenum beq, bsf, bdf, bsa, bda, dfunc;
     int dmask, cmask;
     GLuint tex;
-    float u[16][4];
 } G;
+
+/* the programs: the general one and the variants (made when first wanted; one that does not build is not tried
+   again and the general one stands in), each with its uniforms' locations and the values last given them */
+enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, NU };
+static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
+                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex"};
+typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
+enum { PV_TEX = 1, PV_TFX = 2, PV_TCC = 8, PV_FOG = 16, PV_ATE = 32, NPV = 64 };
+static Prog s_uber, s_var[NPV];
+static Prog *s_cur;
+volatile uint32_t g_rt_prog_switches;
+static GLuint program(const char *vs, const char *fs, int blit);
+static void prog_setup(Prog *P, GLuint p) {
+    P->p = p;
+    P->st = p ? 1 : -1;
+    if (!p)
+        return;
+    for (int k = 0; k < NU; k++)
+        P->loc[k] = glGetUniformLocation(p, k_unames[k]);
+    glUseProgram(p);
+    if (P->loc[U_TEX] != -1)
+        glUniform1i(P->loc[U_TEX], 0);
+    memset(P->u, 0xFF, sizeof P->u);
+    s_cur = NULL;
+}
+/* the program for a draw state: its variant, or the general one */
+static Prog *prog_for(int key) {
+    static int uber = -1;
+    if (uber < 0) {
+        uber = getenv("IW_GPU_UBER") != NULL;   /* (the general program for everything, to compare) */
+        if (uber) rt_log("GPU: the general fragment program for every draw (IW_GPU_UBER)");
+    }
+    if (uber)
+        return &s_uber;
+    Prog *P = &s_var[key];
+    if (P->st == 0) {
+        static char src[4096];
+        uint64_t t0 = rt_now_us();
+        snprintf(src, sizeof src, "#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n%s",
+                 key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, k_fs_var);
+        prog_setup(P, program(k_vs, src, 0));
+        rt_log("GPU: fragment program variant %02x (texture %d, function %d, alpha %d, fog %d, alpha test %d) %s in %u ms", key,
+               key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0,
+               P->st > 0 ? "made" : "does not build: the general one instead", (unsigned)((rt_now_us() - t0) / 1000));
+    }
+    return P->st > 0 ? P : &s_uber;
+}
+static void use_prog(Prog *P) {
+    if (s_curp != P) {
+        s_curp = P;
+        glUseProgram(P->p);
+        g_rt_prog_switches++;
+    }
+}
 static uint32_t s_slot_param[SLOTS];   /* texture parameters set on each slot's texture (0: unknown) */
 
 static void gc_reset(void) {
     memset(&G, 0xFF, sizeof G);   /* nothing known */
+    s_curp = NULL;
 }
 static void gc_cap(GLenum cap, int *known, int on) {
     if (*known != on) { *known = on; if (on) glEnable(cap); else glDisable(cap); }
 }
-static void gc_u1(int k, GLint loc, float x) {
-    if (G.u[k][0] != x) { G.u[k][0] = x; glUniform1f(loc, x); }
+/* uniforms of the program in use, through its cache (one the program does not have is not set) */
+static void gc_u1(int k, float x) {
+    Prog *P = s_curp;
+    if (P->u[k][0] != x) { P->u[k][0] = x; if (P->loc[k] != -1) glUniform1f(P->loc[k], x); }
 }
-static void gc_u2(int k, GLint loc, float x, float y) {
-    if (G.u[k][0] != x || G.u[k][1] != y) { G.u[k][0] = x; G.u[k][1] = y; glUniform2f(loc, x, y); }
+static void gc_u2(int k, float x, float y) {
+    Prog *P = s_curp;
+    if (P->u[k][0] != x || P->u[k][1] != y) { P->u[k][0] = x; P->u[k][1] = y; if (P->loc[k] != -1) glUniform2f(P->loc[k], x, y); }
 }
-static void gc_u3(int k, GLint loc, float x, float y, float z) {
-    if (G.u[k][0] != x || G.u[k][1] != y || G.u[k][2] != z) { G.u[k][0] = x; G.u[k][1] = y; G.u[k][2] = z; glUniform3f(loc, x, y, z); }
+static void gc_u3(int k, float x, float y, float z) {
+    Prog *P = s_curp;
+    if (P->u[k][0] != x || P->u[k][1] != y || P->u[k][2] != z) {
+        P->u[k][0] = x; P->u[k][1] = y; P->u[k][2] = z;
+        if (P->loc[k] != -1) glUniform3f(P->loc[k], x, y, z);
+    }
 }
-static void gc_u4(int k, GLint loc, float x, float y, float z, float w) {
-    if (G.u[k][0] != x || G.u[k][1] != y || G.u[k][2] != z || G.u[k][3] != w) {
-        G.u[k][0] = x; G.u[k][1] = y; G.u[k][2] = z; G.u[k][3] = w;
-        glUniform4f(loc, x, y, z, w);
+static void gc_u4(int k, float x, float y, float z, float w) {
+    Prog *P = s_curp;
+    if (P->u[k][0] != x || P->u[k][1] != y || P->u[k][2] != z || P->u[k][3] != w) {
+        P->u[k][0] = x; P->u[k][1] = y; P->u[k][2] = z; P->u[k][3] = w;
+        if (P->loc[k] != -1) glUniform4f(P->loc[k], x, y, z, w);
     }
 }
 static void gc_tex(GLuint t) {
@@ -1388,14 +1512,12 @@ static void draw_list(List *L) {
         glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nhv * sizeof(HV)), L->hv, GL_STREAM_DRAW);
     }
-    glUseProgram(s_prog);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
     int cur_fmt = -1;   /* the vertex arrays set up for: 0 the general vertices, 1 the homogeneous ones */
 #define VERTEX_FORMAT(f) do { if (cur_fmt != (f)) { cur_fmt = (f); vertex_format(f); } } while (0)
-    glUniform1i(u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
     RTgt *cur = NULL;
     uint32_t cur_state = ~0u;
@@ -1423,7 +1545,6 @@ static void draw_list(List *L) {
             RTgt *t = rtarget((uint32_t)o->slot, (uint32_t)(s_tgt[target_find((uint32_t)o->slot) >= 0 ? target_find((uint32_t)o->slot) : 0].fbw), 1);
             gc_reset();   /* (a new target sets state of its own) */
             cur_fmt = -1;
-            glUseProgram(s_prog);
             gc_tex(t->tex);
             glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
                             GL_UNSIGNED_BYTE, o->pixels);
@@ -1439,15 +1560,26 @@ static void draw_list(List *L) {
                 if (!cur || t->fbo != cur->fbo) {
                     gc_reset();   /* (a new target may have been made: rtarget sets state of its own) */
                     cur_fmt = -1;
-                    glUseProgram(s_prog);
                 }
                 cur = t;
                 g_rt_switches++;
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
                 glViewport(0, 0, t->w, t->h);
             }
+            /* the fragment program for this state (the alpha test as worked out below: on unless it always passes,
+               or never passes with AFAIL writing) */
+            {
+                int key = 0;
+                if (d->tex != -1)
+                    key = PV_TEX | (d->tfx & 3) * PV_TFX | (d->tcc ? PV_TCC : 0);
+                if (d->fge)
+                    key |= PV_FOG;
+                if (d->ate && d->atst != 1 && !(d->afail != 0 && d->atst == 0))
+                    key |= PV_ATE;
+                use_prog(prog_for(key));
+            }
             /* positions are in target pixels: -1..1 in the vertex shader */
-            gc_u2(9, u_xy, 2.0f / (float)target_width(d->fbw), 2.0f / (float)TGT_H);
+            gc_u2(U_XY, 2.0f / (float)target_width(d->fbw), 2.0f / (float)TGT_H);
             gc_cap(GL_SCISSOR_TEST, &G.scissor_on, 1);
             {
                 GLint sc[4] = {d->sx0, d->sy0, d->sx1 >= d->sx0 ? d->sx1 - d->sx0 + 1 : 0, d->sy1 >= d->sy0 ? d->sy1 - d->sy0 + 1 : 0};
@@ -1484,7 +1616,7 @@ static void draw_list(List *L) {
                 gc_masks(r, g, b, a, z);
             }
             if (d->tex == -1) {
-                gc_u1(0, u_textured, 0.0f);
+                gc_u1(U_TEXTURED, 0.0f);
                 gc_tex(s_white);
             } else {
                 GLuint tex;
@@ -1524,24 +1656,24 @@ static void draw_list(List *L) {
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, d->tex >= 0 ? wrap_mode(d->wrap_t) : GL_CLAMP_TO_EDGE);
                     if (param) *param = want;
                 }
-                gc_u1(0, u_textured, 1.0f);
-                gc_u3(1, u_tscale, su, sv, ov);
+                gc_u1(U_TEXTURED, 1.0f);
+                gc_u3(U_TSCALE, su, sv, ov);
             }
-            gc_u1(2, u_tfx, (float)d->tfx);
-            gc_u1(3, u_tcc, (float)d->tcc);
-            gc_u1(4, u_ate, (float)ate_eff);
-            gc_u1(5, u_atst, (float)atst_eff);
-            gc_u1(6, u_aref, (float)d->aref);
-            gc_u1(7, u_fix, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
-            gc_u4(8, u_fog, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
+            gc_u1(U_TFX, (float)d->tfx);
+            gc_u1(U_TCC, (float)d->tcc);
+            gc_u1(U_ATE, (float)ate_eff);
+            gc_u1(U_ATST, (float)atst_eff);
+            gc_u1(U_AREF, (float)d->aref);
+            gc_u1(U_FIX, (d->abe && d->bc == 2) ? (float)d->fix : -1.0f);
+            gc_u4(U_FOG, (float)d->fog_r, (float)d->fog_g, (float)d->fog_b, (float)d->fge);
         }
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
         VERTEX_FORMAT(o->hv);
         if (o->hv)
-            gc_u3(10, u_ofs, o->xo, o->yo, o->zs);
+            gc_u3(U_OFS, o->xo, o->yo, o->zs);
         else
-            gc_u3(10, u_ofs, 0.0f, 0.0f, 2.0f);
-        gc_u1(11, u_hv, o->hv ? (o->stu ? 2.0f : 1.0f) : 0.0f);
+            gc_u3(U_OFS, 0.0f, 0.0f, 2.0f);
+        gc_u1(U_HV, o->hv ? (o->stu ? 2.0f : 1.0f) : 0.0f);
         gc_cap(GL_CULL_FACE, &G.cull_on, o->hv && o->cull);
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
@@ -1560,14 +1692,16 @@ static void draw_list(List *L) {
                     if (v->y < y0) y0 = v->y;
                     if (v->y > y1) y1 = v->y;
                 }
-                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices, x %.0f-%.0f y %.0f-%.0f (%.0f px) abe %u tfx %u",
-                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx);
+                const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
+                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u tfx %u st0 %.4f %.4f %.4f rgba %u %u %u %u",
+                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx,
+                       v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a);
             }
         }
         if (two_pass) {
             /* the pixels that failed: the opposite test, the writes AFAIL allows */
             static const uint8_t inv[8] = {1, 0, 5, 6, 7, 2, 3, 4};
-            gc_u1(5, u_atst, (float)inv[d->atst & 7]);
+            gc_u1(U_ATST, (float)inv[d->atst & 7]);
             if (two_pass == 1) gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, !d->mask_a, GL_FALSE);
             else if (two_pass == 2) gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE, !d->zmsk);
             else gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, GL_FALSE, GL_FALSE);
@@ -1600,7 +1734,9 @@ static void blit(GLuint tex, float x0, float x1, float y0, float y1, float u0, f
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
+volatile uint32_t g_present_frame;   /* the list frame of the picture being shown (plat_gl_present's screen log) */
 static void present(List *L) {
+    g_present_frame = L->frame;
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -1625,6 +1761,7 @@ static void present(List *L) {
         float v0 = (float)L->disp_dby / (float)t->h, v1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
         float h = (float)L->disp_h / 512.0f * 2.0f - 1.0f;
         blit(t->tex, -1, 1, -1, h, u0, u1, v0, v1);
+        t->param = 0;   /* (blit set its filtering: draw_list sets its own again) */
         s_shown_ok = 1;
         s_shown_h = L->disp_h;
     }
@@ -1649,27 +1786,19 @@ static void render_thread(void *arg) {
     }
     plat_gl_screen(&s_screen_w, &s_screen_h);
     rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
-    s_prog = program(k_vs, k_fs, 0);
+    prog_setup(&s_uber, program(k_vs, k_fs, 0));
     s_blit_prog = program(k_blit_vs, k_blit_fs, 1);
-    int no_shaders = !s_prog || !s_blit_prog;
+    int no_shaders = !s_uber.p || !s_blit_prog;
     if (no_shaders)
         rt_log("GPU: no shaders: the game runs on without a picture (the log still measures it)");
     if (!no_shaders) {   /* (vitaGL crashes looking up uniforms in program 0) */
-    u_tex = glGetUniformLocation(s_prog, "u_tex");
-    u_tfx = glGetUniformLocation(s_prog, "u_tfx");
-    u_tcc = glGetUniformLocation(s_prog, "u_tcc");
-    u_textured = glGetUniformLocation(s_prog, "u_textured");
-    u_ate = glGetUniformLocation(s_prog, "u_ate");
-    u_atst = glGetUniformLocation(s_prog, "u_atst");
-    u_aref = glGetUniformLocation(s_prog, "u_aref");
-    u_tscale = glGetUniformLocation(s_prog, "u_tscale");
-    u_fix = glGetUniformLocation(s_prog, "u_fix");
-    u_fog = glGetUniformLocation(s_prog, "u_fog");
-    u_xy = glGetUniformLocation(s_prog, "u_xy");
-    u_ofs = glGetUniformLocation(s_prog, "u_ofs");
-    u_hv = glGetUniformLocation(s_prog, "u_hv");
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
+    /* the variants most draws use, made now rather than at their first draw (each takes the shader compiler a while) */
+    static const uint8_t common[] = {0, PV_TEX | PV_TCC, PV_TEX | PV_TCC | PV_ATE, PV_TEX | 1 * PV_TFX, PV_TEX,
+                                     PV_TEX | PV_TCC | PV_FOG, PV_TEX | PV_TCC | PV_FOG | PV_ATE, PV_ATE};
+    for (unsigned i = 0; i < sizeof common; i++)
+        prog_for(common[i]);
     }
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);

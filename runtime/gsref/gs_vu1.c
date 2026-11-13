@@ -1119,7 +1119,7 @@ static int hfp_on(void) {
     if (g_vu_hfp < 0) {
         const char *e = getenv("IW_VU_HFP");
 #ifdef PLATFORM_VITA
-        sHfpMode = e ? atoi(e) : 2;   /* (for now: on and off by turns, compared on the device) */
+        sHfpMode = e ? atoi(e) : 1;   /* (on: 11-15 pictures/s in a demo fight against 8-9 off, build 43) */
 #else
         sHfpMode = e ? atoi(e) : 1;
 #endif

@@ -1,0 +1,449 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index e5b3d82..9c733f2 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -657,12 +657,14 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ #endif
+ 	shark_clear_output();
+ #ifdef HAVE_SHADER_CACHE
+-	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+-	size_t sz;
+-	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+-	sceIoWrite(f, buf, sz);
+-	sceIoClose(f);
+-	vgl_free(buf);
++	if (s->prog) { // (IW port) a shader that did not compile is not cached
++		SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++		size_t sz;
++		void *buf = serialize_shader(NULL, &sz, s, save_bindings);
++		sceIoWrite(f, buf, sz);
++		sceIoClose(f);
++		vgl_free(buf);
++	}
+ #endif
+ }
+ 
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 15e59ea..c35bbbc 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -214,6 +214,21 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
+ 			ids[j++] = (GLuint)&framebuffers[i];
+ 			framebuffers[i].active = GL_TRUE;
+ 			framebuffers[i].depthbuffer_state = DEPTHBUFFER_MISSING;
++			framebuffers[i].keep_depth = GL_FALSE;
++			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].valid_w = framebuffers[i].valid_h = 0;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
++			framebuffers[i].depth_load = framebuffers[i].depth_store = GL_TRUE;
+ 			framebuffers[i].depthbuffer_ptr = NULL;
+ 			framebuffers[i].target = NULL;
+ 			framebuffers[i].tex = NULL;
+@@ -375,6 +390,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ 	case GL_DEPTH_ATTACHMENT:
+ 	case GL_STENCIL_ATTACHMENT:
+ 		fb->depthbuffer_state = (rb && ((renderbuffer *)rb)->wants_stencil) ? DEPTHBUFFER_WANTS_STENCIL : DEPTHBUFFER_MISSING;
++		fb->keep_depth = rb ? GL_TRUE : GL_FALSE;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+@@ -407,6 +423,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+ 	case GL_DEPTH_ATTACHMENT:
+ 	case GL_STENCIL_ATTACHMENT:
+ 		fb->depthbuffer_state = (rb && ((renderbuffer *)rb)->wants_stencil) ? DEPTHBUFFER_WANTS_STENCIL : DEPTHBUFFER_MISSING;
++		fb->keep_depth = rb ? GL_TRUE : GL_FALSE;
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+diff --git a/source/gxm.c b/source/gxm.c
+index 7bcce62..ec504aa 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -566,14 +566,219 @@ void start_shader_patcher(void) {
+ #endif
+ }
+ 
++// (IW port) scenes counted, and with vglProfileScenes the GPU's time for each (the CPU waits for it at its end:
++// for a sample now and then, not for every frame)
++static GLboolean vgl_prof;
++static framebuffer *vgl_scene_fb;
++static int vgl_prof_n;
++static struct { GLuint fb; uint32_t us; } vgl_prof_log[128];
++uint32_t vgl_scene_count;
++void vglProfileScenes(GLboolean on) {
++	vgl_prof = on;
++	if (on)
++		vgl_prof_n = 0;
++}
++int vglProfileRead(GLuint *fbs, uint32_t *us, int max) {
++	int n = vgl_prof_n < max ? vgl_prof_n : max;
++	for (int i = 0; i < n; i++) {
++		fbs[i] = vgl_prof_log[i].fb;
++		us[i] = vgl_prof_log[i].us;
++	}
++	vgl_prof_n = 0;
++	return n;
++}
++
++// (IW port) scenes counted, and with vglProfileScenes the GPU's time for each (the CPU waits for it at its end:
++// for a sample now and then, not for every frame)
++static GLboolean vgl_prof;
++static framebuffer *vgl_scene_fb;
++static int vgl_prof_n;
++static struct { GLuint fb; uint32_t us; } vgl_prof_log[128];
++uint32_t vgl_scene_count;
++void vglProfileScenes(GLboolean on) {
++	vgl_prof = on;
++	if (on)
++		vgl_prof_n = 0;
++}
++int vglProfileRead(GLuint *fbs, uint32_t *us, int max) {
++	int n = vgl_prof_n < max ? vgl_prof_n : max;
++	for (int i = 0; i < n; i++) {
++		fbs[i] = vgl_prof_log[i].fb;
++		us[i] = vgl_prof_log[i].us;
++	}
++	vgl_prof_n = 0;
++	return n;
++}
++
++// (IW port) scenes counted, and with vglProfileScenes the GPU's time for each (the CPU waits for it at its end:
++// for a sample now and then, not for every frame)
++static GLboolean vgl_prof;
++static framebuffer *vgl_scene_fb;
++static int vgl_prof_n;
++static struct { GLuint fb; uint32_t us; } vgl_prof_log[128];
++uint32_t vgl_scene_count;
++void vglProfileScenes(GLboolean on) {
++	vgl_prof = on;
++	if (on)
++		vgl_prof_n = 0;
++}
++int vglProfileRead(GLuint *fbs, uint32_t *us, int max) {
++	int n = vgl_prof_n < max ? vgl_prof_n : max;
++	for (int i = 0; i < n; i++) {
++		fbs[i] = vgl_prof_log[i].fb;
++		us[i] = vgl_prof_log[i].us;
++	}
++	vgl_prof_n = 0;
++	return n;
++}
++
++// (IW port) scenes counted, and with vglProfileScenes the GPU's time for each (the CPU waits for it at its end:
++// for a sample now and then, not for every frame)
++static GLboolean vgl_prof;
++static framebuffer *vgl_scene_fb;
++static int vgl_prof_n;
++static struct { GLuint fb; uint32_t us; } vgl_prof_log[128];
++uint32_t vgl_scene_count;
++void vglProfileScenes(GLboolean on) {
++	vgl_prof = on;
++	if (on)
++		vgl_prof_n = 0;
++}
++int vglProfileRead(GLuint *fbs, uint32_t *us, int max) {
++	int n = vgl_prof_n < max ? vgl_prof_n : max;
++	for (int i = 0; i < n; i++) {
++		fbs[i] = vgl_prof_log[i].fb;
++		us[i] = vgl_prof_log[i].us;
++	}
++	vgl_prof_n = 0;
++	return n;
++}
++
+ static inline __attribute__((always_inline)) void scene_end(void) {
+ 	// Ends current gxm scene
+ 	query_fence.value++;
+ 	sceGxmEndScene(gxm_context, NULL, &query_fence);
++	vgl_scene_count++;
++	if (vgl_prof) {
++		uint32_t t0 = sceKernelGetProcessTimeLow();
++		sceGxmFinish(gxm_context);
++		if (vgl_prof_n < 128) {
++			vgl_prof_log[vgl_prof_n].fb = (GLuint)vgl_scene_fb;
++			vgl_prof_log[vgl_prof_n].us = sceKernelGetProcessTimeLow() - t0;
++			vgl_prof_n++;
++		}
++	}
++	vgl_scene_count++;
++	if (vgl_prof) {
++		uint32_t t0 = sceKernelGetProcessTimeLow();
++		sceGxmFinish(gxm_context);
++		if (vgl_prof_n < 128) {
++			vgl_prof_log[vgl_prof_n].fb = (GLuint)vgl_scene_fb;
++			vgl_prof_log[vgl_prof_n].us = sceKernelGetProcessTimeLow() - t0;
++			vgl_prof_n++;
++		}
++	}
++	vgl_scene_count++;
++	if (vgl_prof) {
++		uint32_t t0 = sceKernelGetProcessTimeLow();
++		sceGxmFinish(gxm_context);
++		if (vgl_prof_n < 128) {
++			vgl_prof_log[vgl_prof_n].fb = (GLuint)vgl_scene_fb;
++			vgl_prof_log[vgl_prof_n].us = sceKernelGetProcessTimeLow() - t0;
++			vgl_prof_n++;
++		}
++	}
++	vgl_scene_count++;
++	if (vgl_prof) {
++		uint32_t t0 = sceKernelGetProcessTimeLow();
++		sceGxmFinish(gxm_context);
++		if (vgl_prof_n < 128) {
++			vgl_prof_log[vgl_prof_n].fb = (GLuint)vgl_scene_fb;
++			vgl_prof_log[vgl_prof_n].us = sceKernelGetProcessTimeLow() - t0;
++			vgl_prof_n++;
++		}
++	}
+ 	if (system_app_mode && vsync_interval)
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
++// (IW port) a framebuffer's scenes can cover only its first rows and columns (vglFramebufferValidRegion): the tiles
++// outside are neither drawn nor loaded and stored, their memory left as it is
++static SceGxmValidRegion fb_region;
++static const SceGxmValidRegion *fb_valid_region(framebuffer *fb) {
++	if (!fb->valid_w || !fb->valid_h)
++		return NULL;
++	fb_region.xMax = (fb->valid_w < fb->width ? fb->valid_w : fb->width) - 1;
++	fb_region.yMax = (fb->valid_h < fb->height ? fb->valid_h : fb->height) - 1;
++	return &fb_region;
++}
++void vglFramebufferValidRegion(GLuint fb, GLint w, GLint h) {
++	framebuffer *f = (framebuffer *)fb;
++	if (!f)
++		return;
++	// (a bigger region for the framebuffer in use: a new scene, or the draws outside the old one would be lost)
++	if (f == in_use_framebuffer && f->valid_h && (!h || h > f->valid_h || !w || w > f->valid_w))
++		needs_scene_reset = GL_TRUE;
++	f->valid_w = (uint16_t)w;
++	f->valid_h = (uint16_t)h;
++}
++
++// (IW port) whether a framebuffer's depth is loaded and stored at its next scenes (a scene that neither tests nor
++// writes depth leaves it in memory as it was: no load, no store); a change for the framebuffer in use starts a new scene
++void vglFramebufferDepthMode(GLuint fb, GLboolean load, GLboolean store) {
++	framebuffer *f = (framebuffer *)fb;
++	if (!f)
++		return;
++	if (f->depth_load != load || f->depth_store != store) {
++		if (f == in_use_framebuffer)
++			needs_scene_reset = GL_TRUE;
++		f->depth_load = load;
++		f->depth_store = store;
++	}
++}
++
++// (IW port) whether a framebuffer's depth is loaded and stored at its next scenes (a scene that neither tests nor
++// writes depth leaves it in memory as it was: no load, no store); a change for the framebuffer in use starts a new scene
++void vglFramebufferDepthMode(GLuint fb, GLboolean load, GLboolean store) {
++	framebuffer *f = (framebuffer *)fb;
++	if (!f)
++		return;
++	if (f->depth_load != load || f->depth_store != store) {
++		if (f == in_use_framebuffer)
++			needs_scene_reset = GL_TRUE;
++		f->depth_load = load;
++		f->depth_store = store;
++	}
++}
++
++// (IW port) whether a framebuffer's depth is loaded and stored at its next scenes (a scene that neither tests nor
++// writes depth leaves it in memory as it was: no load, no store); a change for the framebuffer in use starts a new scene
++void vglFramebufferDepthMode(GLuint fb, GLboolean load, GLboolean store) {
++	framebuffer *f = (framebuffer *)fb;
++	if (!f)
++		return;
++	if (f->depth_load != load || f->depth_store != store) {
++		if (f == in_use_framebuffer)
++			needs_scene_reset = GL_TRUE;
++		f->depth_load = load;
++		f->depth_store = store;
++	}
++}
++
++// (IW port) whether a framebuffer's depth is loaded and stored at its next scenes (a scene that neither tests nor
++// writes depth leaves it in memory as it was: no load, no store); a change for the framebuffer in use starts a new scene
++void vglFramebufferDepthMode(GLuint fb, GLboolean load, GLboolean store) {
++	framebuffer *f = (framebuffer *)fb;
++	if (!f)
++		return;
++	if (f->depth_load != load || f->depth_store != store) {
++		if (f == in_use_framebuffer)
++			needs_scene_reset = GL_TRUE;
++		f->depth_load = load;
++		f->depth_store = store;
++	}
++}
++
+ void scene_reset(void) {
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+ 		dirty_framebuffer = GL_FALSE;
+@@ -621,6 +826,10 @@ void scene_reset(void) {
+ 				gxm_sync_objects[gxm_back_buffer_index],
+ 				&gxm_color_surfaces[gxm_back_buffer_index],
+ 				&gxm_depth_stencil_surface);
++			vgl_scene_fb = NULL;
++			vgl_scene_fb = NULL;
++			vgl_scene_fb = NULL;
++			vgl_scene_fb = NULL;
+ #ifdef LOG_ERRORS
+ 			if (r) {
+ 				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on display.\n", __FILE__, __LINE__, get_gxm_error_literal(r));
+@@ -637,7 +846,46 @@ void scene_reset(void) {
+ 				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
+ 				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
+ 				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++				// (IW port) a framebuffer with a depth renderbuffer keeps its depth between scenes (GL's behaviour): a
++				// frame drawn in several scenes (another target in between, or split across lists) depth-tests
++				// against what it drew before, not against the background depth
++				if (active_write_fb->keep_depth) {
++					unsigned int dw = VGL_ALIGN(active_write_fb->width, SCE_GXM_TILE_SIZEX), dh = VGL_ALIGN(active_write_fb->height, SCE_GXM_TILE_SIZEY);
++					vgl_memset(active_write_fb->depthbuffer.depthData, 0x80, 4 * dw * dh); // (the mask update bit set, as STORE_DEPTH_STENCIL does)
++					sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
++					sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
++				}
++#endif
++			}
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+ 			}
++#endif
++
++#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
++			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++			}
++#endif
+ 
+ 			// If a rendertarget is not bound to the in use framebuffer, we get one for it
+ 			if (!active_write_fb->target) {
+@@ -670,9 +918,13 @@ void scene_reset(void) {
+ #else
+ 			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
+ #endif
+-					NULL, NULL, NULL,
++					fb_valid_region(active_write_fb), NULL, NULL,
+ 					&active_write_fb->colorbuffer,
+ 					active_write_fb->depthbuffer_ptr);
++			vgl_scene_fb = active_write_fb;
++			vgl_scene_fb = active_write_fb;
++			vgl_scene_fb = active_write_fb;
++			vgl_scene_fb = active_write_fb;
+ #ifdef LOG_ERRORS
+ 			if (r)
+ 				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on framebuffer 0x%08X.\n", __FILE__, __LINE__, get_gxm_error_literal(r), active_write_fb);
+@@ -992,6 +1244,58 @@ void glFlush(void) {
+ 	scene_reset();
+ }
+ 
++// (IW port) the scene open now ended, without another begun (glFlush begins the next one at once, on the display
++// too after a swap): the next draw begins it. GL_TRUE if there was one.
++GLboolean vglEndOpenScene(void) {
++	THREAD_SAFE()
++
++	if (!needs_end_scene)
++		return GL_FALSE;
++	scene_end();
++	needs_end_scene = GL_FALSE;
++	needs_scene_reset = GL_TRUE;
++	return GL_TRUE;
++}
++
++// (IW port) the scene open now ended, without another begun (glFlush begins the next one at once, on the display
++// too after a swap): the next draw begins it. GL_TRUE if there was one.
++GLboolean vglEndOpenScene(void) {
++	THREAD_SAFE()
++
++	if (!needs_end_scene)
++		return GL_FALSE;
++	scene_end();
++	needs_end_scene = GL_FALSE;
++	needs_scene_reset = GL_TRUE;
++	return GL_TRUE;
++}
++
++// (IW port) the scene open now ended, without another begun (glFlush begins the next one at once, on the display
++// too after a swap): the next draw begins it. GL_TRUE if there was one.
++GLboolean vglEndOpenScene(void) {
++	THREAD_SAFE()
++
++	if (!needs_end_scene)
++		return GL_FALSE;
++	scene_end();
++	needs_end_scene = GL_FALSE;
++	needs_scene_reset = GL_TRUE;
++	return GL_TRUE;
++}
++
++// (IW port) the scene open now ended, without another begun (glFlush begins the next one at once, on the display
++// too after a swap): the next draw begins it. GL_TRUE if there was one.
++GLboolean vglEndOpenScene(void) {
++	THREAD_SAFE()
++
++	if (!needs_end_scene)
++		return GL_FALSE;
++	scene_end();
++	needs_end_scene = GL_FALSE;
++	needs_scene_reset = GL_TRUE;
++	return GL_TRUE;
++}
++
+ void vglSetDisplayCallback(void (*cb)(void *framebuf)) {
+ 	vgl_display_cb = cb;
+ }
+diff --git a/source/shared.h b/source/shared.h
+index 6954fa3..7ac64f9 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -596,6 +596,21 @@ typedef struct {
+ 	GLboolean active;
+ 	GLboolean is_float;
+ 	uint8_t depthbuffer_state;
++	uint8_t keep_depth; // (IW port) a depth renderbuffer is attached: its depth is kept from one scene to the next
++	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint16_t valid_w, valid_h; // (IW port) the part its scenes cover, from the first row and column (0: all of it)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
++	uint8_t depth_load, depth_store; // (IW port) its depth loaded / stored at its scenes (vglFramebufferDepthMode; with keep_depth)
+ 	SceGxmRenderTarget *target;
+ 	SceGxmColorSurface colorbuffer;
+ 	SceGxmDepthStencilSurface depthbuffer;

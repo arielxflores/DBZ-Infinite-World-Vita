@@ -286,10 +286,51 @@ int plat_gl_init(void) {
     return 0;
 }
 void plat_gl_screen(int *w, int *h) { *w = 960; *h = 544; }
+/* What is on the screen (IW_SCREEN_LOG presents, default 5000: the intro and title): after a swap, the display
+   buffer that vitaGL draws into next holds the picture of three swaps ago, finished and shown (at most two swaps
+   wait in the display queue); its mean brightness over a grid of the 4:3 picture is logged with the list frame it
+   came from, 16 to a line, so pictures that flash (a frame darker or brighter than its neighbours) show up. */
+extern void *gxm_color_surfaces_addr[];
+extern unsigned int gxm_back_buffer_index;
+extern int DISPLAY_STRIDE;
+extern volatile uint32_t g_present_frame;
 void plat_gl_present(int w, int h) {
     (void)w;
     (void)h;
+    static int left = -1;
+    if (left < 0)
+        left = getenv("IW_SCREEN_LOG") ? atoi(getenv("IW_SCREEN_LOG")) : 5000;
+    static uint32_t buf_frame[8];
+    static uint8_t buf_set[8];
+    unsigned b = gxm_back_buffer_index & 7;   /* (the buffer this picture was drawn into) */
+    buf_frame[b] = g_present_frame;
+    buf_set[b] = 1;
     vglSwapBuffers(GL_FALSE);
+    if (left <= 0)
+        return;
+    unsigned nb = gxm_back_buffer_index & 7;
+    const uint32_t *fb = (const uint32_t *)gxm_color_surfaces_addr[nb];
+    if (!fb || !buf_set[nb])
+        return;
+    left--;
+    uint32_t sum = 0;
+    const int stride = DISPLAY_STRIDE > 0 ? DISPLAY_STRIDE : 960;
+    for (int gy = 0; gy < 16; gy++) {
+        const uint32_t *row = fb + (size_t)(17 + gy * 34) * stride;
+        for (int gx = 0; gx < 32; gx++) {
+            uint32_t p = row[129 + gx * 22];   /* (ABGR: the 4:3 picture is x 117..841) */
+            sum += ((p & 0xFF) * 2 + ((p >> 8) & 0xFF) * 5 + ((p >> 16) & 0xFF)) >> 3;
+        }
+    }
+    static char line[400];
+    static int n, o;
+    if (n == 0)
+        o = snprintf(line, sizeof line, "screen:");
+    o += snprintf(line + o, sizeof line - o, " %u:%.1f", (unsigned)buf_frame[nb], sum / 512.0);
+    if (++n == 16 || left == 0) {
+        rt_log("%s", line);
+        n = 0;
+    }
 }
 
 static char s_startup[1024];

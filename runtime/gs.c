@@ -465,7 +465,8 @@ void gs_dma_begin(int ch) {
            thread, and with it the vertical blanks, for most of each frame; on the Vita the game went from 57 to
            17 pictures a second in the intro, 1-2 in the title screen) */
 #ifdef PLATFORM_VITA
-        s_dma_mode = e ? atoi(e) : 3;   /* (for now: VIF1 data by reference and copied by turns, to compare them) */
+        s_dma_mode = e ? atoi(e) : 2;   /* (VIF1's by reference: the same pictures/s as copies in a demo fight, the
+                                           game's thread a fifth busy instead of two fifths, build 43) */
 #else
         s_dma_mode = e ? atoi(e) : 1;
 #endif
