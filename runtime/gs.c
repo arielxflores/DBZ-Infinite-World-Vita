@@ -2255,6 +2255,9 @@ static int wk_on(void) {
                need not go to sleep for it) */
             e = getenv("IW_VU_PRIO");
             s_wk_rp = !(e && atoi(e) > 160) && s_wk_core == 0;
+            e = getenv("IW_VU_RP");   /* (IW_VU_RP=0: the worker keeps the core while it waits for the next batch, render
+                                         or not: render gets it when the worker sleeps, after IW_VU_SPIN yields) */
+            if (e) s_wk_rp = atoi(e) != 0;
             plat_thread_create("vu", vu_worker, NULL, 256, getenv("IW_VU_CORE") ? s_wk_core + 1 : 0);
         }
         rt_log("VU1: the fast path's vertices %s%s", !s_wk_on ? "on the draw thread" : g_vu_wk_mode == 2 ?
