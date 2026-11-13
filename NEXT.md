@@ -20,6 +20,24 @@ without its programs; first check with IW_VU_POISON=3 whether the poisoned words
 programs' in build 9x's check) all come from uploads rather than from programs' own writes.
 Host soak (build 159, the draw thread 20 ms slower a picture): the whole sequence, character select and stage
 select decimated, three rounds of the fight loop, no hang.
+The CPU budget in a fight (r152a): cores 42% (render 38) / 95% (draw) / 89% (game 82 + its threads) / 74% (GS 59,
+sound 9, timer 3) at 20 drawn a second: ~300% of 400% used, and the draw, GS and render threads' work grows with the
+pictures (the game's does not: the decimation). A second draw thread (each walking every picture, the other's as
+the picture skip does, programs off: ~1.5x on paper) has no core to run on: core 0 would need the render thread's
+57% at 30 a second and the second draw thread's ~70%. So more pictures in a fight means less work a picture: the
+draw thread's per-batch cost (VIF loads, unpacks, program uploads, the call, the staging: ~9 of ~12 us), or the
+transform moved to the GPU (the native loops ~30% of the draw thread, the GS thread's homogeneous blocks ~30% of
+it): vunative.py's dataflow could emit vertex programs as it emits the C loops, if each fast-path program's ADC
+comes from its input (strip breaks) rather than from its clipping. Or, as MH3 did for GX, the game's model drawing
+done natively (the packet builders, the VIF/VU path and the GS thread's blocks all skipped): the biggest and
+longest.
+PGO coverage (scratchpad pgo_match.py file.c: the Vita compile's PGO hash against the profile's): mismatched among
+the hot ones, gs_vu1.c qcopy/qcopy_pf (NEON vs memcpy), GsVu1_Unpack, nat_call, hfp_call, kick_body,
+GsVu1_Program, rec_call, rec_match; gs_core.c rect_blocks, hash_blocks, upload_record, transfer_finish; gs.c
+gif_scan, ring_next, ref_process, ref_dma_data, tok_hash; gs_gles.c state_for_cached, GsGpu_Packed, texture_slot,
+state_for; tasks.c task_call; kernel.c hle_dmah: PLATFORM_VITA blocks (host checks, the Vita's spin) inside them.
+If 160c's A/B shows PGO is worth it, move those blocks into helpers (calls do not count in the hash) or build the
+profile host with them out (IW_PGO_GEN), and take the profile again.
 
 ## Builds 149+ (2026-11-03): select screens, stage intro, Square mashing
 
