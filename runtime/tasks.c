@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "trace.h"
 
 /* ---- the render decimation (IW_DECIMATE=1, the default; 0: off). The game's logic takes one step per picture, 60
    a second on the PS2; on the Vita a fight's picture takes 3-4 refreshes to draw, so the fight ran at a quarter to a
@@ -316,6 +317,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             }
             s_dec_run = draw ? 0 : s_dec_run + 1;
             s_dec_prev_draw = active && draw;
+            tr_ev('T', (uint8_t)(active ? 1 + draw : 0), g_task_steps);   /* (the timeline: a step begun, 2 drawn, 1 not) */
             if (active && draw)
                 s_dec_start_next = gs_dq_mark();   /* (this step's picture begins here) */
             s_step_draw = draw;
@@ -362,8 +364,10 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
 #endif
     if (!s_timing) {
         f(c, m);
-        if (g_dec_active && gw(m, node + 0x28u) == 0x4acd70u)
+        if (g_dec_active && gw(m, node + 0x28u) == 0x4acd70u) {
             s_st_tend = rt_now_us();   /* (the step's last task done) */
+            tr_ev('t', 0, 0);
+        }
         return;
     }
     uint64_t t0 = rt_now_us();

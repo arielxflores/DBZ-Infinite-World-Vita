@@ -3,7 +3,7 @@
    on the game's side, r k (b: bytes) the draw thread taking a queue entry of kind k, D c the draw thread ending a
    transfer of channel c, F s a frame end at the draw thread (s: skipped), G s at the GS thread, P s a picture
    started on the game's side (s: to be skipped), S / A the draw thread asleep / awake in its queue, L / l a render
-   list begun / ended. */
+   list begun / ended; T s a step of the game's begun (s: 2 drawn, 1 undrawn, 0 not decimated), t its last task done. */
 #include "trace.h"
 #include <stdlib.h>
 #include <string.h>

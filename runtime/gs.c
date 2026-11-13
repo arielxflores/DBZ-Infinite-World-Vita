@@ -1258,11 +1258,18 @@ int gs_vif1_mix_on(void) {   /* (hw.c, at a VIF1 chain's kick) */
     extern int g_dec_active;
     return s_mix && s_ref && g_gs_threaded && s_dma_hyb && g_dec_active && s_dma_ch == 1 && !s_cq_on && !(g_ab_mask & 65536u);
 }
+static uint32_t s_mix_lim;   /* (IW_DMA_MIX_KB, 8: a mixed entry handed on once this big, so the draw thread is fed
+                                as the game goes instead of a whole chain at its end) */
 static QHead *mix_open(uint32_t need) {   /* the open mixed entry with room for need more bytes */
     Ring *wq = WQ;
+    if (!s_mix_lim) {
+        const char *e = getenv("IW_DMA_MIX_KB");
+        uint32_t kb = e ? (uint32_t)atoi(e) : 8;
+        s_mix_lim = kb >= 1 && kb <= 64 ? kb << 10 : OPEN_MAX;
+    }
     if (s_open && s_open->kind == Q_VIF1MIX) {
         uint32_t pos = RPOS(wq, wq->pos), have = s_open->bytes;
-        if (have + need <= OPEN_MAX && pos + 16 + have + need <= wq->size) {
+        if (have + need <= s_mix_lim && pos + 16 + have + need <= wq->size) {
             int was = g_perf_where;
             g_perf_where = PERF_GPUWAIT;
             ring_wait_tail(wq, wq->pos + 16 + have + need + 16);
