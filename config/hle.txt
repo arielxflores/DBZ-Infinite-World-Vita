@@ -114,3 +114,6 @@
 00139150 hle_skin_tree asguest
 # widescreen: the screen projection built with the 16:9 factor (runtime/wide.c)
 0012a820 hle_screen_matrix asguest
+# CRI ADXM's lock / unlock: seven system calls a pair, ~2500 pairs a second in a fight (kernel.c)
+00157c90 hle_adxm_lock asguest
+00157d18 hle_adxm_unlock asguest

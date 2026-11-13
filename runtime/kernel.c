@@ -1351,11 +1351,89 @@ static void osd_config(uint32_t addr) {
     g_w32(addr, v);
 }
 
+/* ---- CRI ADXM's lock and unlock (0x157c90 / 0x157d18, config/hle.txt), here: the same steps on the threads, under
+   one hold of the kernel's lock instead of seven system calls a pair (GetThreadId, ChangeThreadPriority,
+   ReferThreadStatus and Resume / SuspendThread, each through its stub): ~2500 pairs a second in a fight, the system
+   calls 12% of the game's thread (r132a). The lock: the count at 0x424910 first taken, the caller's priority
+   raised to *(0x4248e0) (the old one at 0x42c200, its id at 0x42c204) and the thread at *(0x424968) resumed if
+   suspended (the scheduler looking after each, as the system calls do); the count up. The unlock: the count
+   down; at 0 that thread suspended unless it is already, the priority given back; the count not below 0. ---- */
+static inline uint32_t km32(const uint8_t *m, uint32_t a) { uint32_t v; memcpy(&v, m + a, 4); return v; }
+static inline void kw32(uint8_t *m, uint32_t a, uint32_t v) { memcpy(m + a, &v, 4); }
+volatile uint32_t g_adxm_locks;
+void hle_adxm_lock(CPU *restrict c, uint8_t *restrict m) {
+    IW_FN_ENTER(c, 0x157c90u);
+    g_adxm_locks++;
+    if (km32(m, 0x424910) == 0) {
+        plat_mutex_lock(K);
+        int self = cur_id();
+        if (self > 0 && self < MAX_THREADS) {
+            kw32(m, 0x42c200, (uint32_t)s_threads[self].prio);   /* (ChangeThreadPriority's answer: the old one) */
+            kw32(m, 0x42c204, (uint32_t)self);
+            s_threads[self].prio = (int)km32(m, 0x4248e0);
+            reschedule(self);   /* (as ChangeThreadPriority does) */
+        }
+        int x = (int)km32(m, 0x424968);
+        if (x > 0 && x < MAX_THREADS && s_threads[x].status != TS_FREE &&
+            (s_threads[x].status == TS_SUSPEND || s_threads[x].status == TS_WAITSUSPEND)) {
+            GThread *t = &s_threads[x];   /* (ResumeThread) */
+            if (t->suspend_count > 0 && --t->suspend_count == 0) {
+                if (t->status == TS_SUSPEND) {
+                    make_ready(x);
+                    iw_pending = 1;
+                } else if (t->status == TS_WAITSUSPEND)
+                    t->status = TS_WAIT;
+            }
+        }
+        reschedule(cur_id());
+        plat_mutex_unlock(K);
+    }
+    uint32_t n = km32(m, 0x424910) + 1;
+    kw32(m, 0x424910, n);
+    c->r[2].w[0] = n;
+    c->r[2].w[1] = (uint32_t)((int32_t)n >> 31);
+    IW_FN_LEAVE(c);
+}
+void hle_adxm_unlock(CPU *restrict c, uint8_t *restrict m) {
+    IW_FN_ENTER(c, 0x157d18u);
+    uint32_t n = km32(m, 0x424910) - 1;
+    kw32(m, 0x424910, n);
+    if (n == 0) {
+        plat_mutex_lock(K);
+        int x = (int)km32(m, 0x424968);
+        if (x > 0 && x < MAX_THREADS && s_threads[x].status != TS_FREE && x != cur_id() &&
+            s_threads[x].status != TS_SUSPEND && s_threads[x].status != TS_WAITSUSPEND) {
+            GThread *t = &s_threads[x];   /* (SuspendThread) */
+            if (t->status == TS_READY)
+                t->status = TS_SUSPEND;
+            else if (t->status == TS_WAIT)
+                t->status = TS_WAITSUSPEND;
+            t->suspend_count++;
+        }
+        int self = cur_id();
+        if (self > 0 && self < MAX_THREADS)
+            s_threads[self].prio = (int)km32(m, 0x42c200);
+        reschedule(self);
+        plat_mutex_unlock(K);
+    }
+    uint32_t v = km32(m, 0x424910);
+    if ((int32_t)v < 0)
+        kw32(m, 0x424910, 0);
+    c->r[2].w[0] = v;
+    c->r[2].w[1] = (uint32_t)((int32_t)v >> 31);
+    IW_FN_LEAVE(c);
+}
+
 volatile uint32_t g_syscalls[128];   /* (the perf report: the game's system calls by number) */
 static void iw_syscall_body(CPU *c, uint8_t *m, uint32_t pc);
+static volatile uint8_t s_cur_sys;   /* (the sampler: the system call being run) */
 void iw_syscall(CPU *c, uint8_t *m, uint32_t pc) {
     EEW_PUSH(EEW_SYSCALL);
+    uint8_t was = s_cur_sys;
+    int32_t n = (int32_t)c->r[3].w[0];
+    s_cur_sys = (uint8_t)((n < 0 ? -n : n) & 127);
     iw_syscall_body(c, m, pc);
+    s_cur_sys = was;
     EEW_POP();
 }
 static void iw_syscall_body(CPU *c, uint8_t *m, uint32_t pc) {
@@ -2023,7 +2101,7 @@ static void fnprof_report(uint32_t total, uint32_t other) {
 }
 /* where the GS and draw threads were at each sample (gs_internal.h's GSW_* / DRW_*), reported with the game's */
 extern volatile uint8_t g_gs_where, g_draw_where, g_vu_where;
-static uint32_t s_gsw[16], s_drw[16], s_vuw[2], s_eew[EEW_N];
+static uint32_t s_gsw[16], s_drw[16], s_vuw[2], s_eew[EEW_N], s_sysw[128];
 static void where_report(void) {
     static const char *gn[] = {"waiting", "GIF", "homogeneous blocks", "packed vertices", "draw states", "textures",
                                "uploads", "deferred uploads written", "waiting for the render thread",
@@ -2042,10 +2120,23 @@ static void where_report(void) {
             int o = snprintf(buf, sizeof buf, "ee thread, sampled:");
             for (int i = 0; i < EEW_N; i++)
                 if (s_eew[i]) o += snprintf(buf + o, sizeof buf - o, " %s %.1f%%,", en[i], s_eew[i] * 100.0 / sum);
-            if (o > 0 && buf[o - 1] == ',') buf[o - 1] = 0;
+            if (o > 0 && buf[o - 1] == ',') buf[--o] = 0;
+            /* (the system calls with most samples) */
+            if (s_eew[EEW_SYSCALL]) {
+                o += snprintf(buf + o, sizeof buf - o, " | system calls by number:");
+                for (int r = 0; r < 6; r++) {
+                    int best = -1;
+                    for (int i = 0; i < 128; i++)
+                        if (s_sysw[i] && (best < 0 || s_sysw[i] > s_sysw[best])) best = i;
+                    if (best < 0) break;
+                    o += snprintf(buf + o, sizeof buf - o, " %02x %.1f%%", best, s_sysw[best] * 100.0 / s_eew[EEW_SYSCALL]);
+                    s_sysw[best] = 0;
+                }
+            }
             rt_log("%s", buf);
         }
         memset(s_eew, 0, sizeof s_eew);
+        memset(s_sysw, 0, sizeof s_sysw);
     }
     for (int t = 0; t < 2; t++) {
         uint32_t *c = t ? s_drw : s_gsw, sum = 0;
@@ -2103,7 +2194,10 @@ static void fnprof_thread(void *arg) {
         total++;
         s_gsw[g_gs_where & 15]++;
         s_drw[g_draw_where & 15]++;
-        if (s_current) s_eew[g_ee_where < EEW_N ? g_ee_where : 0]++;
+        if (s_current) {
+            s_eew[g_ee_where < EEW_N ? g_ee_where : 0]++;
+            if (g_ee_where == EEW_SYSCALL) s_sysw[s_cur_sys & 127]++;
+        }
         s_vuw[g_vu_where & 1]++;
         int cur = s_current;
 #ifdef IW_FNPROF
