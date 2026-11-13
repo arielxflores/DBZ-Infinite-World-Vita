@@ -69,6 +69,11 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   make vita (nofn), save build/elfs/iw-140.elf, upload as iw-vita-140.vpk (unique staged name, check the md5),
   then queue Plains rounds: r140a IW_AB=gs0, r140b IW_AB=gsswap, r140c IW_AB=gsalone, r140d IW_AB=dmah
   (queue/r123b.env.txt's pad sequence, secs 360). queue/r138b.hold is stale (build 138): leave it.
+- PAUSED here (21:30, the user asked to stop for the usage limit). Build 140's sources are committed but NOT built
+  for the Vita yet (iwcpu.h changed: the whole gen-usa rebuilds, ~30 min on this container's 2 cores). Next:
+  make vita (nofn), save build/elfs/iw-140.elf, upload as iw-vita-140.vpk (unique staged name, check the md5),
+  then queue Plains rounds: r140a IW_AB=gs0, r140b IW_AB=gsswap, r140c IW_AB=gsalone, r140d IW_AB=dmah
+  (queue/r123b.env.txt's pad sequence, secs 360). queue/r138b.hold is stale (build 138): leave it.
 - POST EXEC (2270e0, ~2 ms a step, every step) inclusive (host build/host-stk, -DIW_FN_STACK, IW_FNPROF_TASK):
   AllAnimations_ 52%, Char_UpdateFootIK 15% (the IK solver 9%), stage collision 9%; the self time is flat (the
   sine / cosine table lookup 0x127a10 7%, the VU0 math routines 0x136000-0x13d000 2-4% each).
