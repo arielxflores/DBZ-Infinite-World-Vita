@@ -3137,6 +3137,7 @@ void GsGpu_FrameEnd(void) {
     /* The picture goes up only when this list drew into the displayed buffer (the game ends its frame by copying
        its picture there, or flips DISPFB to a buffer it drew). A list cut at a vertical blank in the middle of a
        frame (the game is slower than the display) leaves the screen as it was, so half-drawn frames never show. */
+    static uint32_t s_shown_disp_fbp = ~0u;
     int drew = L->disp_fbp != s_last_disp_fbp;
     for (uint32_t i = 0; i < L->nst && !drew; i++)
         drew = L->st[i].fbp == L->disp_fbp;
@@ -3144,11 +3145,32 @@ void GsGpu_FrameEnd(void) {
         drew = L->op[i].kind == OP_COPY_TO_TARGET && (uint32_t)L->op[i].slot == L->disp_fbp;
     s_last_disp_fbp = L->disp_fbp;
     L->has_display = target_find(L->disp_fbp) >= 0;
+    {   /* (the render decimation, tasks.c: the game copies its picture into the displayed buffer at every flip, its
+           undrawn steps' too; a copy of a picture already shown, with nothing drawn into the other buffers since,
+           is not shown again: each showing waits for the display's blank, and catching up the game makes several
+           steps in one refresh) */
+        static int back_new;
+        extern int g_dec_active;
+        int other = 0;
+        for (uint32_t i = 0; i < L->nst && !other; i++)
+            other = L->st[i].fbp != L->disp_fbp;
+        if (other)
+            back_new = 1;
+        if (drew && g_dec_active && !back_new && L->disp_fbp == s_shown_disp_fbp)
+            drew = 0;
+        if (drew) {
+            back_new = 0;
+            s_shown_disp_fbp = L->disp_fbp;
+        }
+    }
     L->present = drew;
     {   /* IW_LIST_LOG=n: the first n lists' make-up (which buffers they drew into), for finding pictures cut in two */
-        static int ll = -1, nl;
-        if (ll < 0) ll = getenv("IW_LIST_LOG") ? atoi(getenv("IW_LIST_LOG")) : 0;
-        if (nl < ll) {
+        static int ll = -1, nl, llfrom;
+        if (ll < 0) {
+            ll = getenv("IW_LIST_LOG") ? atoi(getenv("IW_LIST_LOG")) : 0;
+            llfrom = getenv("IW_LIST_LOG_FROM") ? atoi(getenv("IW_LIST_LOG_FROM")) : 0;   /* (from that list on) */
+        }
+        if (nl < ll && (int)s_frame >= llfrom) {
             char b[400]; int o = 0;
             uint32_t lastfbp = ~0u; int runs = 0;
             for (uint32_t i = 0; i < L->nop && o < 360; i++) {

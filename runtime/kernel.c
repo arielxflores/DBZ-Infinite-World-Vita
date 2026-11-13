@@ -81,6 +81,7 @@ static int s_in_irq;
 static int s_dispatch_disabled;
 static uint32_t s_heap_start, s_heap_end;
 static uint32_t s_main_gp;
+uint32_t kernel_main_gp(void) { return s_main_gp; }
 static uint32_t s_vsync_flag_addr, s_vsync_csr_addr;
 static uint32_t s_gs_imr = 0x7F00;
 static CPU s_irq_cpu;
@@ -681,6 +682,10 @@ static void perf_report_fn(void) {
     if (now - t0 < 5000000)
         return;
     double s = (double)(now - t0) / 1e6;
+    {
+        extern void tasks_report(double secs);
+        tasks_report(s);
+    }
     uint32_t tot = 0;
     for (int i = 0; i <= PERF_N; i++)
         tot += n[i];
@@ -942,9 +947,12 @@ static void perf_report_fn(void) {
             memcpy(&mask, g_ram + g - 0x75f8, 4);
             extern volatile uint32_t g_evb_count;
             static uint32_t evb0;
-            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u); early blanks %.1f/s", reload + 1, count, mask,
-                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)), (g_evb_count - evb0) / s);
+            extern volatile uint32_t g_dec_catchups;
+            static uint32_t dc0;
+            rt_log("flip: at most every %d vertical blanks (count %d, field mask %d, missed %d, flips so far %u); early blanks %.1f/s, the decimation's catch-up blanks %.1f/s", reload + 1, count, mask,
+                   (int)g_ram[g - 0x75e4], (unsigned)(*(uint32_t *)(g_ram + g - 0x75e0)), (g_evb_count - evb0) / s, (g_dec_catchups - dc0) / s);
             evb0 = g_evb_count;
+            dc0 = g_dec_catchups;
         }
         int kernel_idle_report(char *buf, int n, uint64_t wall_us);
         if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)
@@ -1021,6 +1029,48 @@ static int evb_on(void) {
     return s_evb && !(g_ab_mask & 2048u);
 }
 
+/* ---- the decimation's clock (tasks.c): in a fight, the game's steps against 60 a second. A step the game starts
+   behind it leaves its draw tasks out, and the vertical blank that ends a step the game is behind for comes as soon
+   as the game is ready to flip (the timer thread): the logic catches up. More than IW_DECIMATE_CAP (8) steps behind,
+   the clock lets the rest go (the game slows down rather than drawing nothing). ---- */
+extern int g_dec_active;
+static uint64_t s_dec_t0;
+static uint32_t s_dec_steps;
+static int s_dec_was, s_dec_cap = -1;
+volatile uint32_t g_dec_catchups;
+int kernel_dec_step_start(int active) {
+    if (!active) {
+        s_dec_was = 0;
+        return 0;
+    }
+    const double period = IW_NTSC ? 16683.0 : 20000.0;
+    uint64_t now = rt_now_us();
+    if (s_dec_cap < 0) {
+        const char *e = getenv("IW_DECIMATE_CAP");
+        s_dec_cap = e ? atoi(e) : 8;
+    }
+    if (!s_dec_was) {
+        s_dec_t0 = now;
+        s_dec_steps = 0;
+        s_dec_was = 1;
+    }
+    int behind = (int)((double)(now - s_dec_t0) / period) - (int)s_dec_steps;
+    if (behind > s_dec_cap) {   /* (too far behind: let it go) */
+        s_dec_t0 = now - (uint64_t)((double)s_dec_steps * period);
+        behind = 0;
+    }
+    s_dec_steps++;
+    return behind;
+}
+static int dec_flip_due(uint64_t now) {   /* the step just done is late: its blank now */
+    const double period = IW_NTSC ? 16683.0 : 20000.0;
+    if (!s_dec_was || !g_dec_active || now < s_dec_t0 + (uint64_t)((double)s_dec_steps * period))
+        return 0;
+    /* (and the game's main thread waiting for the flip: 0x142710 sets gp-0x75e8, the handler flips only then) */
+    uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);
+    return g && g_ram[g - 0x75e8] != 0;
+}
+
 /* the timer thread: VBLANK start / end at the video rate (59.94 Hz NTSC, 50 Hz PAL), alarms; runs handlers when the EE is idle */
 static void timer_thread(void *arg) {
     (void)arg;
@@ -1029,7 +1079,16 @@ static void timer_thread(void *arg) {
     int phase = 0;
     for (;;) {
         uint64_t now = rt_now_us();
-        if (phase == 0 && s_evb_missed && now - s_last_vb >= 2000 && next > now + 1500 && evb_on() &&
+        if (phase == 0 && g_dec_active && now - s_last_vb >= 1200 && next > now + 600 && dec_flip_due(now) &&
+            evb_want_flip() && evb_dma_idle()) {
+            /* (decimation: a late step's blank as soon as the game is ready; its end soon after) */
+            s_evb_missed = 0;
+            s_last_vb = now;
+            g_dec_catchups++;
+            kernel_vblank(1);
+            next = now + 400;
+            phase = 1;
+        } else if (phase == 0 && s_evb_missed && now - s_last_vb >= 2000 && next > now + 1500 && evb_on() &&
             evb_want_flip() && evb_dma_idle()) {
             /* (the missed blank again, now; the next one a whole period on) */
             s_evb_missed = 0;

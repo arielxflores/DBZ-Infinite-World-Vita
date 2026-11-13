@@ -1,6 +1,30 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-28, build 85.
+Updated 2026-10-28, build 90.
+
+## The render decimation (build 90): the fight at full speed
+
+The game is a list of tasks (0x140200 runs them in priority order once a step; each has a name at +0). A fight's
+step: the draw band, priorities 0x3000-0x3fff ("[BTL] PRE DRAW", "BG DRAW", "[PLY] DRAW" (the skinning),
+"[PLY] SHDW DRAW", "BG TRS DRAW", "AR DRAW", "FIX DRAW" (the HUD), ...), then the logic ("[BTL] MAIN" 4100,
+"[PLY] MAIN" 5000, "[PLY] POST EXEC" 5300, "[CAM] MAIN" 5500, "BG MAIN", "AR UPDATE", ...), then system tasks
+("# FADE #", "# EFFECT #": these draw every step). On the Vita the draw band is ~3/4 of the game thread.
+
+tasks.c (iw_call hands it each task call from 0x14023c): in a fight, a step the game starts behind its 60-a-second
+clock leaves the draw band out (not tasks named MAIN), its VIF1 / GIF transfers are dropped (hw.c g_dec_drop: the
+overlays would pile up on a picture not redrawn), and kernel.c's timer thread gives its vertical blank as soon as the
+game is ready to flip (catch-up blanks). Async: while decimating, transfers end at once (gs.c, hybrid mode) with
+what lies in the game's packet buffer (gp-0x77d0..-0x77cc, 0x7af980-0x8af980: rewritten from its start every step)
+copied and the rest by reference; a step is drawn when the draw thread is past the last drawn picture's queue mark,
+and a drawn step's draw tasks wait for that mark. The render thread does not show a copy of a picture already
+shown (the game copies its picture into the displayed buffer at every flip).
+
+Host checks: IW_SHADOW (a step run without its draw band and compared): only the camera matrix (52e700, written by
+PRE DRAW) and the players' screen positions computed from it (player+0x1a50) differ, i.e. a stale camera for the
+undrawn steps; IW_DMA_CHECK with the decimation: no referenced data changed before the draw thread read it (2.5 GB);
+IW_TEST_DRAW_MS=40 (a drawn picture costs the draw thread 40 ms more): 60 steps/s, 19.5 drawn/s.
+IW_DECIMATE=0 off; IW_DECIMATE_ASYNC=0 (or IW_AB=dasync) waits for each drawn picture; IW_DECIMATE_MAX (5) undrawn
+in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The "tasks:" line: steps/s and drawn.
 
 ## How a fight's picture goes (r73a's timeline, IW_TRACE_AT; tools/prof/timeline.py)
 

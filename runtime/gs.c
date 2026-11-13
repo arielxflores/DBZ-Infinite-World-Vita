@@ -5,6 +5,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "rt.h"
 #include "trace.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -467,7 +468,22 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         dma_end_signal((int)ch, last);
         break;
     }
-    case Q_FRAME: tr_ev('F', (uint8_t)gVuSkipFrame, 0); memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
+    case Q_FRAME:
+#ifndef PLATFORM_VITA
+    {   /* (tests) IW_TEST_DRAW_MS=n: a fight's frame that ran VU1 programs (a drawn one) takes n ms more on the draw
+           thread, as slow as the Vita's */
+        static int dms = -1;
+        static uint32_t vc0;
+        if (dms < 0) dms = getenv("IW_TEST_DRAW_MS") ? atoi(getenv("IW_TEST_DRAW_MS")) : 0;
+        extern int g_in_fight;
+        if (dms > 0 && g_in_fight && g_perf_vu1_calls - vc0 > 200) {
+            struct timespec ts = {0, (long)dms * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+        vc0 = g_perf_vu1_calls;
+    }
+#endif
+        tr_ev('F', (uint8_t)gVuSkipFrame, 0); memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
     }
 }
 
@@ -975,6 +991,56 @@ static void ref_frame_check(void) {
         s_ref_drawn = 0;
     }
 }
+uint32_t kernel_main_gp(void);
+/* ---- the render decimation (tasks.c). A drawn step's picture ends with the step (gs_dec_frame_end, at the next
+   step's start: the undrawn steps after it make no transfers, so the frame end the first transfer after a blank
+   would queue would wait for the next drawn step). Async (IW_DECIMATE_ASYNC=1): while a fight is decimated the
+   DMA ends at once with the packets copied, the REF tags' blocks of 1 KB and more (the models' and the skinned
+   vertices) by reference (gs_dec_hybrid: as IW_DMA_COPY=4), so the game goes on with its undrawn steps while the
+   draw thread draws; the game's packet buffer is one, rewritten from its start every step. A drawn step's draw
+   tasks wait for the draw thread to have read all it was given (gs_draw_wait_idle) before they rewrite the
+   vertices it points at. ---- */
+void gs_dec_frame_end(void) {
+    if (!s_ref || !g_gs_threaded || !s_ref_drawn)
+        return;
+    s_ref_frame = g_frame_count;
+    ref_submit(Q_FRAME, s_priv, sizeof s_disp);
+    s_ref_drawn = 0;
+    dq_flush();
+}
+void gs_dec_hybrid(int on) {
+    if (!s_ref || !g_gs_threaded || s_dma_zc <= 0 || s_dma_mode != 2 || s_cq_on || s_dma_ch >= 0)
+        return;
+    on = on != 0;
+    if (on != s_dma_hyb) {
+        if (s_tte_pend) {
+            s_tte_pend = 0;
+            enqueue(Q_VIF1, s_tte, 8);
+        }
+        s_dma_hyb = on;
+    }
+}
+/* a mark in the draw queue (all queued so far), whether the draw thread is past it, and the wait for that */
+uint32_t gs_dq_mark(void) {
+    if (!s_ref || !g_gs_threaded)
+        return 0;
+    dq_flush();
+    ring_flush_lazy(&s_dq);
+    return s_dq.whead;
+}
+int gs_dq_reached(uint32_t mark) {
+    if (!s_ref || !g_gs_threaded)
+        return 1;
+    return (int32_t)(__atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE) - mark) >= 0;
+}
+void gs_dq_wait(uint32_t mark) {
+    if (!s_ref || !g_gs_threaded || gs_dq_reached(mark))
+        return;
+    int was = g_perf_where;
+    g_perf_where = PERF_GPUWAIT;
+    ring_wait_tail(&s_dq, mark + s_dq.size);   /* (tail at the mark or past it) */
+    g_perf_where = was;
+}
 /* data of the channel being kicked, in main memory and big enough to be worth it: a reference (1), else 0 */
 static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
     const uint8_t *p = (const uint8_t *)data;
@@ -985,10 +1051,36 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
     if (s_dma_hyb) {
         /* (small blocks copied too: the game keeps per-object blocks it rewrites every frame, 480 bytes, behind REF
            tags; the models' vertices, kilobytes, stay where they are. IW_DMA_HYB_MIN: the size referenced from) */
-        static int hmin = -1;
-        if (hmin < 0)
+        static int hmin = -1, dmin = -1;
+        if (hmin < 0) {
             hmin = getenv("IW_DMA_HYB_MIN") ? atoi(getenv("IW_DMA_HYB_MIN")) : 1024;
-        if (!(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4) || bytes < (uint32_t)hmin)
+            /* (the decimation's: its REF tags' blocks of any size by reference; the per-object blocks too, which the
+               draw tasks write, and the next drawn step's draw tasks wait for the draw thread to have read) */
+            dmin = getenv("IW_DEC_HYB_MIN") ? atoi(getenv("IW_DEC_HYB_MIN")) : 64;
+        }
+        extern int g_dec_active;
+        if (g_dec_active) {
+            /* (the decimation's: what lies in the game's packet buffer (gp-0x77d0 to gp-0x77cc), which every step
+               rewrites from its start, the undrawn ones too (their overlays, the drawing environment), copied;
+               the rest (the skinned vertices, the models, the blocks the draw tasks write) by reference: nothing
+               else writes it before the next drawn step's draw tasks, which wait for the draw thread) */
+            static uint32_t pk_lo, pk_hi, pk_gp;
+            uint32_t gp = kernel_main_gp();
+            if (gp != pk_gp || !pk_hi) {
+                pk_gp = gp;
+                uint32_t g = gp & (IW_RAM_SIZE - 1u);
+                uint32_t lo, hi;
+                memcpy(&lo, g_ram + g - 0x77d0, 4);
+                memcpy(&hi, g_ram + g - 0x77cc, 4);
+                pk_lo = lo & (IW_RAM_SIZE - 1u);
+                pk_hi = hi & (IW_RAM_SIZE - 1u);
+                if (pk_hi <= pk_lo) pk_hi = pk_lo = 0;
+                rt_log("DMA: the decimation copies what lies in the game's packet buffer, %08x-%08x; the rest by reference", pk_lo, pk_hi);
+            }
+            uint32_t off = (uint32_t)(p - g_ram);
+            if ((off < pk_hi && off + bytes > pk_lo) || bytes < (uint32_t)dmin)
+                return 0;
+        } else if (!(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4) || bytes < (uint32_t)hmin)
             return 0;
     }
     DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7, {0, 0}, {0, 0}};
@@ -1920,9 +2012,10 @@ static void pic_start(void) {
         rt_log("GS: picture skip %s (at most %d in a row%s%s)", s_pic_on ? "on" : "off (IW_PICSKIP=0)", s_pic_max,
                s_pic_unpack ? ", their unpacks left out" : "", s_pic_force >= 0 ? ", forced (IW_PICSKIP_FORCE)" : "");
     }
+    extern int g_dec_active;
     if (!s_pic_on || !g_gs_threaded)
         return;
-    if (g_ab_mask & 256) {   /* (IW_AB=picskip: off every other period) */
+    if ((g_ab_mask & 256) || g_dec_active) {   /* (IW_AB=picskip: off every other period; the decimation in charge) */
         if (s_pic_skipping) {
             gs_stage_skip(0);
             gVuSkipFrame = 0;

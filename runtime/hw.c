@@ -120,6 +120,20 @@ void dma_kick(int ch) {
     static unsigned n;
     int timed = (n++ & 7) == 0;
     uint64_t t0 = timed ? rt_now_us() : 0;
+#ifndef PLATFORM_VITA
+    {   /* (tests) the transfers of the decimation's undrawn steps (there should be none of the GS's) */
+        extern int g_dec_active, g_dec_step_draw;
+        static int logged;
+        if (g_dec_active && !g_dec_step_draw && (ch == 1 || ch == 2) && logged < 40) {
+            logged++;
+            CPU *k = kernel_current();
+            extern uint32_t g_cur_task;
+            rt_log("decimation: an undrawn step's DMA: channel %d, MADR %08x QWC %x TADR %08x CHCR %08x (pc %08x, ra %08x, task %x)", ch,
+                   REG(s_dma_base[ch] + D_MADR), REG(s_dma_base[ch] + D_QWC), REG(s_dma_base[ch] + D_TADR),
+                   REG(s_dma_base[ch] + D_CHCR), k ? k->pc : 0, k ? k->r[31].w[0] : 0, g_cur_task);
+        }
+    }
+#endif
     dma_kick_body(ch);
     if (ch >= 0 && ch < 10) {
         if (timed)
@@ -127,6 +141,12 @@ void dma_kick(int ch) {
         g_dma_kicks[ch]++;
     }
 }
+/* (tasks.c) the decimation's undrawn step and the flip after it: their VIF1 / GIF transfers (the fade's, the
+   effects' and the title's overlays: system tasks that draw every step; the flip's copy of the picture into the
+   displayed buffer, and in some scenes its clear of the other one) end at once without reaching the GS. Drawn
+   again and again on a picture that is not redrawn, a half-transparent overlay would pile up, and a cleared buffer
+   copied would show black; the GS sees the drawn steps and their flips only */
+volatile int g_dec_drop;
 static void dma_kick_body(int ch) {
     uint32_t base = s_dma_base[ch];
     uint32_t chcr = REG(base + D_CHCR);
@@ -134,6 +154,7 @@ static void dma_kick_body(int ch) {
     int tte = (chcr >> 6) & 1;
     if (s_dma_depth > 4)
         return;
+    int drop = (ch == 1 || ch == 2) && g_dec_drop && (chcr & 1);
     if (ch == 3 || ch == 4) {   /* the IPU's channels: the IPU moves the data as it goes (ipu.c) */
         ipu_dma_start(ch, chcr, REG(base + D_MADR), REG(base + D_QWC), REG(base + D_TADR));
         return;
@@ -141,7 +162,7 @@ static void dma_kick_body(int ch) {
     s_dma_depth++;
     void gs_dma_begin(int ch);
     int gs_dma_end(int ch);
-    if (ch == 1 || ch == 2)
+    if ((ch == 1 || ch == 2) && !drop)
         gs_dma_begin(ch);
     if (ch == 8) {   /* from scratchpad: normal mode */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
@@ -169,7 +190,7 @@ static void dma_kick_body(int ch) {
         const uint8_t *p = dma_ptr(madr, qwc);
         if (ch == 3 || ch == 5) {
             rt_log_once("dmafrom", "DMA from channel %d (normal) not handled", ch);
-        } else if (p)
+        } else if (p && !drop)
             dma_to(ch, p, qwc);
         REG(base + D_MADR) = madr + qwc * 16;
         REG(base + D_QWC) = 0;
@@ -180,7 +201,7 @@ static void dma_kick_body(int ch) {
         uint32_t asr[2] = {REG(base + D_ASR0), REG(base + D_ASR1)};
         int sp = (chcr >> 4) & 3;
         /* a QWC left from before the chain started (refe ...): send it first */
-        if (qwc) {
+        if (qwc && !drop) {
             const uint8_t *p = dma_ptr(madr, qwc);
             if (p)
                 dma_to(ch, p, qwc);
@@ -202,7 +223,7 @@ static void dma_kick_body(int ch) {
             uint32_t id = (uint32_t)(tag >> 28) & 7;
             uint32_t addr = (uint32_t)(tag >> 32);
             int irq = (tag >> 31) & 1;
-            if (tte && (ch == 0 || ch == 1)) {
+            if (tte && (ch == 0 || ch == 1) && !drop) {
                 /* the tag's upper 64 bits go to the VIF as two VIF codes */
                 uint32_t w[4];
                 memcpy(w, tp + 8, 8);
@@ -237,7 +258,7 @@ static void dma_kick_body(int ch) {
                 break;
             case 7: data_addr = tadr + 16; end = 1; break;                  /* end */
             }
-            if (tqwc) {
+            if (tqwc && !drop) {
                 const uint8_t *p = dma_ptr(data_addr, tqwc);
                 {
                     extern volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
@@ -267,7 +288,7 @@ static void dma_kick_body(int ch) {
         rt_log_once("dmamode", "DMA %d: mode %u not handled", ch, mode);
     }
     s_dma_depth--;
-    if ((ch == 1 || ch == 2) && gs_dma_end(ch))
+    if ((ch == 1 || ch == 2) && !drop && gs_dma_end(ch))
         return;   /* the draw thread ends it (dma_done) when it has had the data, which is still where it was */
     REG(base + D_CHCR) = chcr & ~0x100u;   /* done */
     /* D_STAT channel bit; the DMAC interrupt (INTC line 1) when unmasked */

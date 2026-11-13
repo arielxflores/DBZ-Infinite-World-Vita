@@ -179,6 +179,11 @@ const char *guest_fn_name(uint32_t a) {
 void iw_call(CPU *c, uint8_t *m, uint32_t target, uint32_t from) {
     GuestFn f = guest_fn(target);
     if (IW_LIKELY(f != NULL)) {
+        if (IW_UNLIKELY(from == 0x14023cu)) {   /* (0x140200: the game's task list, tasks.c) */
+            extern void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f);
+            task_call(c, m, target, f);
+            return;
+        }
         f(c, m);
         return;
     }

@@ -1,0 +1,370 @@
+/* The game's task list. Everything the game does in a step is a task: 0x140200 runs each task's function (+0x1c,
+   called with the task in a0) in priority order (+0x18), once a step, from the list at 0x4acd58 (sentinel 0x4acd70,
+   next at +0x28). iw_call hands each of those calls (from 0x14023c) to task_call, which keeps each function's time
+   (IW_TASKS: the perf report's "tasks:" line, every 8th step timed) and, for tests (host), writes a hash of the fight's
+   state each step (IW_STEP_HASH=file) and leaves out chosen tasks every other step (IW_TASK_SKIP=hex,hex,...;
+   IW_TASK_SKIP_EVERY=n: n-1 steps in n left out). */
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+
+/* ---- the render decimation (IW_DECIMATE=1, the default; 0: off). The game's logic takes one step per picture, 60
+   a second on the PS2; on the Vita a fight's picture takes 3-4 refreshes to draw, so the fight ran at a quarter to a
+   third of its speed. Each step's tasks come in two bands: the draw tasks (priorities 0x3000-0x3fff: "[BTL] PRE
+   DRAW", "BG DRAW", "[PLY] DRAW", "[PLY] SHDW DRAW", "FIX DRAW", ...; three quarters of the game thread's time on
+   the Vita, the skinning among them) and the logic after them ("[PLY] MAIN", "[CAM] MAIN", "AR UPDATE", ...). In a
+   fight (the battle's player blocks there), a step the game starts behind its 60-a-second clock leaves the draw
+   band out (all but tasks named MAIN), so nothing is drawn and the step takes a few milliseconds, and its vertical
+   blank comes as soon as it is done (kernel.c's catch-up): the logic keeps 60 steps a second, the screen shows the
+   pictures of the steps that were drawn. At most IW_DECIMATE_MAX (5) steps in a row are left undrawn. ---- */
+int g_dec_active;                         /* (kernel.c, gs.c) a fight being decimated */
+int g_in_fight;                           /* (tests) a fight on */
+int g_dec_step_draw = 1;                  /* (tests, hw.c) this step draws */
+extern volatile int g_dec_drop;           /* (hw.c) an undrawn step's transfers ended at once, not drawn: its
+                                             own and its flip's (the vertical blank handler's copy of the picture into
+                                             the displayed buffer, and the clear of the other one in some scenes) */
+uint32_t g_cur_task;                      /* (tests) the task running */
+volatile uint32_t g_dec_drawn, g_dec_undrawn;
+static int s_dec_on = -1, s_dec_max = 5, s_step_draw = 1, s_dec_run, s_dec_async = 1, s_dec_waited;
+void gs_dec_frame_end(void);
+void gs_dec_hybrid(int on);
+uint32_t gs_dq_mark(void);
+int gs_dq_reached(uint32_t mark);
+void gs_dq_wait(uint32_t mark);
+static uint32_t s_dec_mark;               /* the draw queue's end after the last drawn step's picture */
+static int s_dec_prev_draw;
+extern volatile uint32_t g_ab_mask;
+int kernel_dec_step_start(int active);   /* kernel.c: steps the game is behind its clock as this one starts */
+
+#define TASK_HEAD 0x4acd58u
+#define TS_N 128
+typedef struct { uint32_t fn, prio, calls, timed; uint64_t us; char name[16]; int8_t skippable; } TaskStat;
+static TaskStat s_ts[TS_N];
+volatile uint32_t g_task_steps;
+static int s_on = -1, s_timing;
+static uint32_t s_skip[32];
+static int s_nskip, s_skip_every = 2;
+static FILE *s_hash;
+
+static inline uint32_t gw(const uint8_t *m, uint32_t a) {
+    uint32_t v;
+    memcpy(&v, m + (a & (IW_RAM_SIZE - 1)), 4);
+    return v;
+}
+
+static TaskStat *ts_get(uint32_t fn) {
+    uint32_t h = (fn >> 3) * 2654435761u;
+    for (int i = 0; i < TS_N; i++) {
+        TaskStat *t = &s_ts[(h + i) & (TS_N - 1)];
+        if (t->fn == fn) return t;
+        if (!t->fn) { t->fn = fn; return t; }
+    }
+    return NULL;
+}
+
+static void tasks_init(void) {
+    const char *e = getenv("IW_TASKS");
+    s_on = e ? atoi(e) : 1;
+    e = getenv("IW_DECIMATE");
+    s_dec_on = e ? atoi(e) != 0 : 1;
+    e = getenv("IW_DECIMATE_ASYNC");
+    s_dec_async = e ? atoi(e) != 0 : 1;
+    e = getenv("IW_DECIMATE_MAX");
+    if (e) s_dec_max = atoi(e) > 0 ? atoi(e) : 1;
+    rt_log("tasks: render decimation %s%s", s_dec_on ? "on (a fight's steps behind the clock leave their draw tasks out)" : "off (IW_DECIMATE=0)",
+           s_dec_on && s_dec_async ? ", async (the game goes on while the draw thread draws)" : "");
+#ifndef PLATFORM_VITA
+    e = getenv("IW_STEP_HASH");
+    if (e && *e) s_hash = fopen(e, "w");
+    e = getenv("IW_TASK_SKIP");
+    for (const char *p = e; p && *p && s_nskip < 32;) {
+        s_skip[s_nskip++] = (uint32_t)strtoul(p, (char **)&p, 16);
+        while (*p == ',' || *p == ' ') p++;
+    }
+    e = getenv("IW_TASK_SKIP_EVERY");
+    if (e) s_skip_every = atoi(e) > 1 ? atoi(e) : 2;
+    if (s_nskip) rt_log("tasks: %d task function(s) left out %d steps in %d (IW_TASK_SKIP)", s_nskip, s_skip_every - 1, s_skip_every);
+#endif
+}
+
+/* (host tests) the fight's state: the players' blocks (battle work at gp-0x7380: count at +0x8b68, 0x20d0 bytes each
+   from +0x800) */
+static void step_hash(const uint8_t *m, uint32_t gp) {
+    uint32_t base = gw(m, gp - 0x7380u);
+    if (!base || base >= IW_RAM_SIZE) return;
+    int32_t n = (int32_t)gw(m, base + 0x8b68u);
+    if (n < 1 || n > 4) return;
+    fprintf(s_hash, "%u", g_task_steps);
+    for (int p = 0; p < n; p++) {
+        const uint8_t *b = m + base + 0x800u + (uint32_t)p * 0x20d0u;
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < 0x20d0u; i++) h = (h ^ b[i]) * 1099511628211ull;
+        fprintf(s_hash, " %016llx", (unsigned long long)h);
+    }
+    fputc('\n', s_hash);
+}
+
+/* (host tests) IW_TASK_WRITES=n: n steps into the fight (players' blocks there), what each task writes in main memory
+   that step and the next (runs of written words, gaps under 256 bytes merged): which tasks only draw */
+#ifndef PLATFORM_VITA
+static int s_wr_at = -1, s_wr_left;
+static uint32_t s_fight_steps;
+static uint8_t *s_wr_snap;
+static void writes_report(const uint8_t *m, uint32_t fn, const char *name, uint32_t node) {
+    char buf[1400];
+    int o = snprintf(buf, sizeof buf, "writes %x %s (prio %x):", fn, name, gw(m, node + 0x18u));
+    uint32_t a = 0, total = 0, runs = 0;
+    while (a < IW_RAM_SIZE) {
+        if (memcmp(m + a, s_wr_snap + a, 4) == 0) { a += 4; continue; }
+        uint32_t b = a, last = a;
+        for (; b < IW_RAM_SIZE && b < last + 256; b += 4)
+            if (memcmp(m + b, s_wr_snap + b, 4) != 0) { last = b; total += 4; }
+        runs++;
+        if (o < (int)sizeof buf - 40) o += snprintf(buf + o, sizeof buf - o, " %x+%x", a, last + 4 - a);
+        a = last + 4;
+    }
+    rt_log("%s  (%u bytes in %u runs)", buf, total, runs);
+}
+#endif
+
+/* (host tests) IW_SHADOW=n: from n steps into the fight, every 97th step is run twice: first with its draw tasks
+   (priorities 0x3000-0x3fff) left out, main memory kept, then put back as it was and run as usual; at its end the two
+   are compared, outside the guest stack: what the draw tasks' absence changed (theirs, and anything the later tasks
+   made of it) */
+#ifndef PLATFORM_VITA
+static int s_sh_at = -1, s_sh_pending;
+static uint8_t *s_sh_snap, *s_sh_b;
+static void shadow_compare(const uint8_t *m) {
+    char buf[2000];
+    int o = snprintf(buf, sizeof buf, "shadow: step %u, differences:", s_fight_steps);
+    uint32_t a = 0, total = 0, runs = 0;
+    uint32_t bucket[32] = {0};
+    while (a < 0x1ff0000u) {
+        if (memcmp(m + a, s_sh_b + a, 4) == 0) { a += 4; continue; }
+        uint32_t b = a, last = a;
+        for (; b < 0x1ff0000u && b < last + 64; b += 4)
+            if (memcmp(m + b, s_sh_b + b, 4) != 0) { last = b; total += 4; bucket[b >> 20]++; }
+        runs++;
+        if (o < (int)sizeof buf - 40 && !(a >= 0x5d9700u && a < 0x800000u))
+            o += snprintf(buf + o, sizeof buf - o, " %x+%x", a, last + 4 - a);
+        a = last + 4;
+    }
+    rt_log("%s  (%u bytes in %u runs; the packet area 0x5d9700-0x800000 not listed)", buf, total, runs);
+    {   /* the values, A (with the draw tasks) / B (without), of short runs in the game's object areas */
+        int shown = 0;
+        for (a = 0x520000u; a < 0x8c0000u && shown < 14; a += 4) {
+            if ((a >= 0x5d9700u && a < 0x8a0000u) || (a >= 0x52e000u && a < 0x53a000u) || (a >= 0x5501f0u && a < 0x550230u) ||
+                memcmp(m + a, s_sh_b + a, 4) == 0) continue;
+            uint32_t e = a;
+            while (e < a + 0x20 && memcmp(m + e, s_sh_b + e, 4) != 0) e += 4;
+            o = snprintf(buf, sizeof buf, "shadow:   %x:", a);
+            for (uint32_t w = a & ~15u; w < ((e + 15) & ~15u) && o < 1800; w += 4) {
+                uint32_t va, vb; float fa, fb;
+                memcpy(&va, m + w, 4); memcpy(&vb, s_sh_b + w, 4); memcpy(&fa, &va, 4); memcpy(&fb, &vb, 4);
+                o += snprintf(buf + o, sizeof buf - o, " [%x] %08x/%08x (%g/%g)", w & 0xff, va, vb, fa, fb);
+            }
+            rt_log("%s", buf);
+            shown++;
+            a = (e + 15) & ~15u;
+        }
+    }
+    o = snprintf(buf, sizeof buf, "shadow: words by MB:");
+    for (int i = 0; i < 32; i++) if (bucket[i]) o += snprintf(buf + o, sizeof buf - o, " %x:%u", i, bucket[i]);
+    rt_log("%s", buf);
+}
+static void shadow_pass(CPU *c, uint8_t *m) {
+    static CPU c0;
+    if (!s_sh_snap) { s_sh_snap = malloc(IW_RAM_SIZE); s_sh_b = malloc(IW_RAM_SIZE); }
+    memcpy(s_sh_snap, m, IW_RAM_SIZE);
+    memcpy(&c0, c, sizeof c0);
+    for (uint32_t n = gw(m, TASK_HEAD); n != 0x4acd70u; n = gw(m, n + 0x28u)) {
+        uint32_t fn = gw(m, n + 0x1cu), prio = gw(m, n + 0x18u);
+        if ((int32_t)fn <= 0 || (prio >= 0x3000u && prio < 0x4000u)) continue;
+        GuestFn g = guest_fn(fn);
+        if (!g) continue;
+        c->r[4].w[0] = n; c->r[4].w[1] = 0;
+        c->r[31].w[0] = 0x140244u; c->r[31].w[1] = 0;
+        g(c, m);
+    }
+    memcpy(s_sh_b, m, IW_RAM_SIZE);
+    memcpy(m, s_sh_snap, IW_RAM_SIZE);
+    memcpy(c, &c0, sizeof c0);
+    s_sh_pending = 1;
+}
+#endif
+
+/* a draw-band task that an undrawn step leaves out (not one named MAIN) */
+static int task_skippable(const uint8_t *m, uint32_t fn, uint32_t node) {
+    TaskStat *t = ts_get(fn);
+    if (!t) return 0;
+    if (!t->skippable) {
+        char nm[16];
+        memcpy(nm, m + (node & (IW_RAM_SIZE - 1)), 15);
+        nm[15] = 0;
+        uint32_t prio = gw(m, node + 0x18u);
+        t->skippable = prio >= 0x3000u && prio < 0x4000u && !strstr(nm, "MAIN") ? 1 : -1;
+    }
+    return t->skippable > 0;
+}
+
+/* (a fight: the battle work's player blocks, as step_hash) */
+static int in_fight(const uint8_t *m, uint32_t gp) {
+    uint32_t base = gw(m, gp - 0x7380u);
+    if (!base || base >= IW_RAM_SIZE) return 0;
+    int32_t n = (int32_t)gw(m, base + 0x8b68u);
+    return n >= 2 && n <= 4;
+}
+
+void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
+    if (IW_UNLIKELY(s_on < 0)) tasks_init();
+    uint32_t node = c->r[4].w[0];
+    if (node == gw(m, TASK_HEAD)) {   /* a new step */
+        if (s_hash) step_hash(m, c->r[28].w[0]);
+#ifndef PLATFORM_VITA
+        if (s_wr_at < 0) s_wr_at = getenv("IW_TASK_WRITES") ? atoi(getenv("IW_TASK_WRITES")) : 0;
+        if (s_wr_at > 0) {
+            uint32_t gp = c->r[28].w[0], base = gw(m, gp - 0x7380u);
+            int32_t np = base && base < IW_RAM_SIZE ? (int32_t)gw(m, base + 0x8b68u) : 0;
+            if (np >= 2 && np <= 4) s_fight_steps++;
+            if (s_fight_steps == (uint32_t)s_wr_at) { s_wr_left = 2; rt_log("writes: step %u of the fight", s_fight_steps); }
+            else if (s_wr_left) s_wr_left--;
+        }
+        if (s_sh_at < 0) {
+            s_sh_at = getenv("IW_SHADOW") ? atoi(getenv("IW_SHADOW")) : 0;
+            if (s_sh_at > 0 && s_wr_at <= 0) s_wr_at = 1000000000;   /* (the fight's steps counted) */
+        }
+        static uint32_t sh_last;
+        if (s_sh_at > 0 && s_fight_steps >= (uint32_t)s_sh_at && (s_fight_steps - s_sh_at) % 97 == 0 && sh_last != s_fight_steps) {
+            sh_last = s_fight_steps;
+            GuestFn g0 = f;
+            shadow_pass(c, m);
+            (void)g0;
+        }
+#endif
+        g_task_steps++;
+        s_timing = s_on && !(g_task_steps & 7);
+        {   /* the decimation's choice for this step */
+            g_in_fight = in_fight(m, c->r[28].w[0]);
+            int active = s_dec_on && g_in_fight;
+            int async = active && s_dec_async && !(g_ab_mask & 8192u);   /* (IW_AB=dasync: sync every other period) */
+            if (active || g_dec_active)
+                gs_dec_frame_end();   /* (the last drawn step's picture ends here) */
+            if (s_dec_prev_draw || (active && !g_dec_active))
+                s_dec_mark = gs_dq_mark();   /* (the draw thread is done with that picture once past here) */
+            int behind = kernel_dec_step_start(active);
+            if (g_dec_active && !active)
+                gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
+            g_dec_active = active;
+            gs_dec_hybrid(async);
+            int draw;
+            if (!active || s_dec_run >= s_dec_max) draw = 1;
+            else if (async) draw = behind <= 1 && gs_dq_reached(s_dec_mark);   /* (the draw thread done with the last picture) */
+            else draw = behind <= 0;
+            s_dec_run = draw ? 0 : s_dec_run + 1;
+            s_dec_prev_draw = active && draw;
+            s_step_draw = draw;
+            g_dec_step_draw = draw;
+            g_dec_drop = active && !draw;
+            s_dec_waited = !async;
+            if (active) { if (draw) g_dec_drawn++; else g_dec_undrawn++; }
+        }
+    }
+    g_cur_task = target;
+    if (g_dec_active && task_skippable(m, target, node)) {
+        if (!s_step_draw)
+            return;
+        if (!s_dec_waited) {   /* (async: the draw thread done with what the last drawn step gave it) */
+            s_dec_waited = 1;
+            gs_dq_wait(s_dec_mark);
+        }
+    }
+#ifndef PLATFORM_VITA
+    if (s_nskip && (g_task_steps % (uint32_t)s_skip_every) != 0)
+        for (int i = 0; i < s_nskip; i++)
+            if (s_skip[i] == target) return;
+#endif
+#ifndef PLATFORM_VITA
+    if (s_wr_left) {
+        if (!s_wr_snap) s_wr_snap = malloc(IW_RAM_SIZE);
+        memcpy(s_wr_snap, m, IW_RAM_SIZE);
+        f(c, m);
+        char nm[16];
+        memcpy(nm, m + (node & (IW_RAM_SIZE - 1)), 15);
+        nm[15] = 0;
+        for (int i = 0; i < 15 && nm[i]; i++) if ((unsigned char)nm[i] < 32 || (unsigned char)nm[i] > 126) nm[i] = '?';
+        writes_report(m, target, nm, node);
+        return;
+    }
+#endif
+#ifndef PLATFORM_VITA
+    if (s_sh_pending) {
+        f(c, m);
+        if (gw(m, node + 0x28u) == 0x4acd70u) { s_sh_pending = 0; shadow_compare(m); }
+        return;
+    }
+#endif
+    if (!s_timing) {
+        f(c, m);
+        return;
+    }
+    uint64_t t0 = rt_now_us();
+    uint32_t prio = gw(m, node + 0x18u);
+    f(c, m);
+    uint64_t dt = rt_now_us() - t0;
+    TaskStat *t = ts_get(target);
+    if (t) {
+        t->calls++; t->us += dt; t->prio = prio;
+        if (!t->name[0]) {   /* (the task's name, at +0: 0x140300 copies it there) */
+            memcpy(t->name, m + (node & (IW_RAM_SIZE - 1)), 15);
+            t->name[15] = 0;
+            for (int i = 0; i < 15 && t->name[i]; i++)
+                if ((unsigned char)t->name[i] < 32 || (unsigned char)t->name[i] > 126) t->name[i] = '?';
+        }
+    }
+}
+
+/* the perf report's line: the tasks taking the most time, in ms a second (x8: one step in 8 timed) */
+void tasks_report(double secs) {
+    if (s_on <= 0) return;
+    static uint32_t steps0;
+    TaskStat top[12];
+    int n = 0;
+    uint64_t all = 0;
+    for (int i = 0; i < TS_N; i++) {
+        TaskStat t = s_ts[i];
+        if (!t.fn || !t.us) continue;
+        all += t.us;
+        int j;
+        if (n < 12) j = n++;
+        else if (t.us > top[11].us) j = 11;
+        else continue;
+        top[j] = t;
+        while (j > 0 && top[j - 1].us < top[j].us) { TaskStat x = top[j - 1]; top[j - 1] = top[j]; top[j] = x; j--; }
+    }
+    char buf[640];
+    static uint32_t dd0, du0;
+    int o = snprintf(buf, sizeof buf, "tasks: %.1f steps/s (decimation: %.1f/s drawn, %.1f/s not), %.1f ms/s in them; most:",
+                     (g_task_steps - steps0) / secs, (g_dec_drawn - dd0) / secs, (g_dec_undrawn - du0) / secs, all * 8 / secs / 1000.0);
+    dd0 = g_dec_drawn;
+    du0 = g_dec_undrawn;
+    for (int i = 0; i < n && o < (int)sizeof buf - 40; i++)
+        o += snprintf(buf + o, sizeof buf - o, " %x(%x) %.1f", top[i].fn, top[i].prio, top[i].us * 8 / secs / 1000.0);
+    rt_log("%s", buf);
+    if (s_on >= 2) {   /* (IW_TASKS=2: all of them, by priority: fn(prio) ms/s calls/s) */
+        TaskStat all_[TS_N];
+        int na = 0;
+        for (int i = 0; i < TS_N; i++)
+            if (s_ts[i].fn && s_ts[i].calls) all_[na++] = s_ts[i];
+        for (int i = 1; i < na; i++)
+            for (int j = i; j > 0 && all_[j - 1].prio > all_[j].prio; j--) { TaskStat x = all_[j - 1]; all_[j - 1] = all_[j]; all_[j] = x; }
+        o = snprintf(buf, sizeof buf, "tasks (all):");
+        for (int i = 0; i < na; i++) {
+            if (o > (int)sizeof buf - 40) { rt_log("%s", buf); o = snprintf(buf, sizeof buf, "  "); }
+            o += snprintf(buf + o, sizeof buf - o, " %x:%s(%x) %.2f/%.0f", all_[i].fn, all_[i].name, all_[i].prio,
+                          all_[i].us * 8 / secs / 1000.0, all_[i].calls * 8 / secs);
+        }
+        rt_log("%s", buf);
+    }
+    for (int i = 0; i < TS_N; i++) { s_ts[i].us = 0; s_ts[i].calls = 0; }
+    steps0 = g_task_steps;
+}

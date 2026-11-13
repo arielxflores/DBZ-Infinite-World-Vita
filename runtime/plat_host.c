@@ -292,6 +292,16 @@ void plat_gl_present(int w, int h) {
     if (to < 0)
         to = getenv("IW_SHOW_TO") ? atoi(getenv("IW_SHOW_TO")) : 0x7FFFFFFF;
     int dump = every > 0 && count % every == 0 && count >= from && count <= to;
+    {   /* IW_SHOW_VB=lo-hi: by the vertical blank count instead (every IW_SHOW-th shown picture in it) */
+        static int vlo = -1, vhi;
+        if (vlo < 0) {
+            const char *e = getenv("IW_SHOW_VB");
+            vlo = 0; vhi = 0;
+            if (e) sscanf(e, "%d-%d", &vlo, &vhi);
+        }
+        if (vhi > 0)
+            dump = every > 0 && count % every == 0 && (int)g_frame_count >= vlo && (int)g_frame_count <= vhi;
+    }
     count++;
     if (latest && count % 10 == 0)
         dump = 2;
