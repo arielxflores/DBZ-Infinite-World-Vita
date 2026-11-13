@@ -87,6 +87,7 @@ extern int gPortResim;
 /* The frame being computed is not shown because the machine is behind (gs_draw.c: frame skipping). Its drawing
    is left out the way a re-run frame's is; the game itself (and its sound) go on as always. */
 extern int gsSkipFrame;
+extern int gVuSkipFrame;
 #define GS_NO_PICTURE (gPortResim || gsSkipFrame)
 
 /* Settings are read from the environment all over the renderer, some of them for every batch a model sends

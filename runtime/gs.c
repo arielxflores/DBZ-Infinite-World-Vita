@@ -115,12 +115,14 @@ static PlatMutex *s_qm;
 static PlatCond *s_qdata, *s_qspace;
 #define FRAMES_AHEAD 2                     /* frames the game may queue ahead of the draw thread */
 
-static void gs_stage_frame(void);
+static void gs_stage_frame(int skipped);
+static void frame_skip_decide(void);
+extern int gsSkipFrame, gVuSkipFrame;
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     switch (kind) {
     case Q_VIF1: GsRef_Vif1((const uint32_t *)p, bytes / 4); break;
     case Q_GIF: GsRef_Gif(p, bytes / 16); break;
-    case Q_FRAME: memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(); break;
+    case Q_FRAME: memcpy(s_disp, p, sizeof s_disp); GsRef_FrameEnd(); gs_stage_frame(gVuSkipFrame); frame_skip_decide(); break;
     }
 }
 
@@ -241,7 +243,7 @@ static void gs_drain(void) {}
    on the way unless one side has to wait. ---- */
 void Gs_Gif(const uint8_t *p, uint32_t qwc);
 void GsRef_FrameEndGs(void);
-enum { G_WRAP, G_GIF, G_FRAME };
+enum { G_WRAP, G_GIF, G_FRAME, G_SKIP };
 #define GQ_BYTES (8u << 20)
 static uint8_t *s_gq;
 static uint32_t s_gq_head, s_gq_tail;     /* bytes written / read, counting on */
@@ -306,10 +308,12 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     gs_stage_commit();
 }
 
-/* the GS's part of a frame's end (the picture to the GPU), with the display registers as they were */
-static void gs_stage_frame(void) {
+/* the GS's part of a frame's end (the picture to the GPU, unless the frame was skipped), with the display
+   registers as they were */
+static void gs_stage_frame(int skipped) {
     if (!g_gs_split) {
-        GsRef_FrameEndGs();
+        if (!skipped)
+            GsRef_FrameEndGs();
         return;
     }
     while (s_gq_frames_in - __atomic_load_n(&s_gq_frames_out, __ATOMIC_SEQ_CST) >= 2) {
@@ -323,7 +327,20 @@ static void gs_stage_frame(void) {
     s_gq_frames_in++;
     uint8_t *d = gs_stage_reserve(sizeof s_disp);
     ((QHead *)d - 1)->kind = G_FRAME;
+    ((QHead *)d - 1)->pad = (uint32_t)skipped;
     memcpy(d, s_disp, sizeof s_disp);
+    gs_stage_commit();
+}
+
+/* the next frame drawn or not, for the GS thread (in order with the packets) */
+static void gs_stage_skip(int skip) {
+    if (!g_gs_split) {
+        gsSkipFrame = skip;
+        return;
+    }
+    uint8_t *d = gs_stage_reserve(0);
+    ((QHead *)d - 1)->kind = G_SKIP;
+    ((QHead *)d - 1)->pad = (uint32_t)skip;
     gs_stage_commit();
 }
 
@@ -373,9 +390,12 @@ static void gs_thread(void *arg) {
             uint64_t t0 = timed ? rt_now_us() : 0;
             if (h->kind == G_GIF) {
                 Gs_Gif((const uint8_t *)(h + 1), h->bytes / 16);
+            } else if (h->kind == G_SKIP) {
+                gsSkipFrame = (int)h->pad;
             } else {
                 memcpy(s_disp_gs, h + 1, sizeof s_disp_gs);
-                GsRef_FrameEndGs();
+                if (!h->pad)
+                    GsRef_FrameEndGs();
                 __atomic_fetch_add(&s_gq_frames_out, 1, __ATOMIC_SEQ_CST);
             }
             if (timed)
@@ -389,6 +409,34 @@ static void gs_thread(void *arg) {
             plat_mutex_unlock(s_gqm);
         }
     }
+}
+
+/* ---- frame skip: when the draw or the GS thread is a whole frame behind the game, the next frame is not drawn
+   (its vertex programs are not run, its primitives not drawn; uploads, registers and VU memory are kept up), so
+   the game keeps its speed and the picture rate drops instead. At most IW_FRAMESKIP frames in a row (Vita: 2,
+   PC: 0 = never). ---- */
+volatile uint32_t g_perf_skipped;
+static void frame_skip_decide(void) {
+    static int max = -1, run;
+    if (max < 0) {
+        const char *e = getenv("IW_FRAMESKIP");
+#ifdef PLATFORM_VITA
+        max = e ? atoi(e) : 2;
+#else
+        max = e ? atoi(e) : 0;
+#endif
+        if (max > 0)
+            rt_log("GS: frame skip on, at most %d frames in a row", max);
+    }
+    int behind = __atomic_load_n(&s_frames_queued, __ATOMIC_ACQUIRE) - __atomic_load_n(&s_frames_done, __ATOMIC_ACQUIRE) >= 2 ||
+                 (g_gs_split && s_gq_frames_in - __atomic_load_n(&s_gq_frames_out, __ATOMIC_ACQUIRE) >= 2);
+    int skip = max > 0 && g_gs_threaded && behind && run < max;
+    run = skip ? run + 1 : 0;
+    if (skip != gVuSkipFrame)
+        gs_stage_skip(skip);
+    gVuSkipFrame = skip;
+    if (skip)
+        g_perf_skipped++;
 }
 #else
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }

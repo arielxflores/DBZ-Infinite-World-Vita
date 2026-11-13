@@ -887,8 +887,8 @@ void GsVu1_Call(int addr) {
         vu.tops = vu.base + vu.ofst;
         vu.dbf = 1;
     }
-    if (GS_NO_PICTURE) {
-        /* A frame that is only being re-run (rollback, an online session's silent start-up): the program is not
+    if (gPortResim || gVuSkipFrame) {
+        /* A frame that is skipped (gs.c: the draw or GS thread is behind) or only being re-run (rollback, an online session's silent start-up): the program is not
            run. A vertex program's whole output is primitives for the GS, none of which would be drawn; what a
            later frame's programs need (their code, the data unpacked for them, the registers above) is kept up
            by the rest of the list, which is still walked. */
