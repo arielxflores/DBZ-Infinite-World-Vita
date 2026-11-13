@@ -688,7 +688,10 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         }
         uint32_t len = count * 4;
         extern volatile uint32_t g_ab_mask;
-        if (upc_on && !(g_ab_mask & (1u << 23)) && in_ram && count >= 4 && len <= 0x4000 && !(len & 15)) {   /* (IW_AB=upc) */
+        /* (pieces of an odd number of instruction pairs too, their last 8 bytes after the quadwords: a character's
+           programs come in three pieces, the last of 77-92 instructions, and those were read from the game's packets
+           each time) */
+        if (upc_on && !(g_ab_mask & (1u << 23)) && in_ram && count >= 4 && len <= 0x4000 && !(len & 7)) {   /* (IW_AB=upc) */
             uint64_t ck = (((uint64_t)off << 20) ^ count ^ ((uint64_t)words[1] << 32 | words[count / 2]) ^ ((uint64_t)words[count - 1] << 17) ^
                            ((uint64_t)words[count / 3] << 41) ^ ((uint64_t)words[0] << 7)) | 1;
             uint32_t h = (uint32_t)(blk_mix(0, ck) >> 57);   /* (7 bits; two ways: h and h ^ 1) */
@@ -724,6 +727,8 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
                     if (upc[k].key && upc[k].pos < p1 && p0 < upc[k].pos + upc[k].len)
                         upc[k].key = 0;
                 qcopy_pf(pool + p0, src, nq, pf);
+                if (len & 15)
+                    memcpy(pool + p0 + nq * 16, src + nq * 16, 8);
                 upc[h].key = ck;
                 upc[h].pos = p0;
                 upc[h].len = len;
@@ -736,8 +741,8 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
             qcopy_pf(&vu.micro[addr * 8], src, nq, pf);
         else
             qcopy(&vu.micro[addr * 8], src, nq);
-        if (count & 3)
-            memcpy(&vu.micro[addr * 8 + nq * 16], (const uint8_t *)words + nq * 16, (count & 3) * 4);
+        if (count & 3)   /* (from the pool when the piece came from there) */
+            memcpy(&vu.micro[addr * 8 + nq * 16], src + nq * 16, (count & 3) * 4);
     } else
         for (i = 0; i < count; i++)
             memcpy(&vu.micro[((addr * 8) + i * 4) & 0x3FFC], &words[i], 4);
