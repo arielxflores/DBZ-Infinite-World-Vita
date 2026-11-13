@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 evening, build 131.
+Updated 2026-10-29 evening, build 133.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,22 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## r131a, r132a/b, build 133 (2026-10-29 night)
+
+- r131a Plains IW_AB=vbdmac: drawn 20.8 with build 131's wait for undelivered DMA ends against 18.3 without.
+- r132a Plains IW_AB=dahead (build 132): drawn 22.3 / 20.9 (steps 59.2 / 58.2). Undrawn still mostly "behind the
+  clock" (123-205 a period against 32-90 busy): the game's thread is the limit, the draw thread close (waits 14-26%),
+  the GS thread too (waits 13-25%). r132b Mountains IW_AB=rbfast with the 1 KB scan: drawn 19.2 / 18.2.
+- Build 132's "ee thread, sampled" (Vita, Plains): guest code ~65%, DMA kicks ~10% + their copies 2%, interrupts
+  ~5%, system calls ~12%, skinning ~3-4%, the mirror 1.5-5%, the scan 0.2-0.8%. The system calls: ~20000 a second,
+  ReferThreadStatus / GetThreadId / ChangeThreadPriority ~5000 each, Suspend / ResumeThread ~2500: all CRI ADXM's
+  lock / unlock (0x157c90 / 0x157d18, called through CRI's function pointers: seven system calls a pair).
+- Build 133: those two natively (kernel.c hle_adxm_lock / unlock, config/hle.txt asguest; only table.c changed in
+  the regen, the calls being indirect). Host: the system calls 20000/s -> ~1000/s, fights loop. IW_AB=adxm. Also a
+  startup measure of an LwMutex lock + unlock, a cond signal, an atomic pair and the clock (the kernel's lock is
+  taken ~6 times a transfer; interrupts are ~9 us a transfer).
+- Held: r133a Plains IW_AB=adxm.
 
 ## r130a-c (build 130) and build 131 (2026-10-29 evening)
 
