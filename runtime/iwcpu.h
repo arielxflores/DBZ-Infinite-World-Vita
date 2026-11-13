@@ -192,6 +192,7 @@ typedef uint32x4_t VM;
 #define VFTOI0(a) vreinterpretq_f32_s32(vcvtq_s32_f32(a))
 #define VFTOI(a, n) vreinterpretq_f32_s32(vcvtq_n_s32_f32((a), n))
 #define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
+#define VLANE(v, n) vgetq_lane_f32((v), (n))
 #else
 typedef float VV __attribute__((vector_size(16)));
 typedef uint32_t VM __attribute__((vector_size(16)));
@@ -228,6 +229,7 @@ static inline VV VFTOI_(VV a, float k) {
 #define VFTOI0(a) VFTOI_((a), 1.0f)
 #define VFTOI(a, n) VFTOI_((a), (float)(1 << (n)))
 #define VSH(a, x, y, z, w) __builtin_shuffle((a), (VM){x, y, z, w})
+#define VLANE(v, n) ((v)[n])
 #endif
 
 /* ------------------------------------------------------------------------------------------------ helpers */

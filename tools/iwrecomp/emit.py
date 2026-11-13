@@ -293,6 +293,8 @@ class Emitter:
     SX_ALU = {'addiu', 'addi', 'addu', 'add', 'subu', 'sub', 'sll', 'srl', 'sra', 'sllv', 'srlv', 'srav', 'lui',
               'andi', 'slti', 'sltiu', 'slt', 'sltu'}
 
+    vfl = frozenset()
+
     def sx_after(self, i, sx):
         o, k = i.op, i.kind
         w = regs_of(i)[1]
@@ -408,6 +410,30 @@ class Emitter:
                     changed = True
         self.stats['sx: functions returning a sign-extended v0'] = sum(1 for v in self.ret_sx.values() if 2 in v)
         self.stats['sx: rounds'] = rounds
+
+    # -- VU0 registers in C locals (functions with many VU0 macro instructions) -----------------------------------
+    VFL_MIN = 1 << 30   # VU0 instructions a function needs for its VF registers to live in locals (off: measured, the
+                        # code came out bigger than with the registers in c, where GCC forwards stores to loads)
+
+    def vfr(self, r):
+        """VF register r's value as a VV expression"""
+        if r == 0:
+            return 'VLD(&c->vf[0])'
+        return ('v%d' % r) if r in self.vfl else 'VLD(&c->vf[%d])' % r
+
+    def vacc(self):
+        return 'vacc_' if self.vfl else 'VLD(&c->vacc)'
+
+    def vf_spill(self):
+        """C statements putting the VU0 locals back into c (before anything that may look at c->vf)"""
+        if not self.vfl:
+            return ''
+        return ' '.join(['VST(&c->vf[%d], v%d);' % (r, r) for r in sorted(self.vfl)] + ['VST(&c->vacc, vacc_);'])
+
+    def vf_fill(self):
+        if not self.vfl:
+            return ''
+        return ' '.join(['v%d = VLD(&c->vf[%d]);' % (r, r) for r in sorted(self.vfl)] + ['vacc_ = VLD(&c->vacc);'])
 
     def isx(self, r):
         """register r holds a sign-extended 32-bit value here"""
@@ -628,7 +654,9 @@ class Emitter:
             elif o == 'lwc1':
                 e('f%d = LWC1(m, %s);' % (rt, a))
             elif o == 'lqc2':
-                if rt:
+                if rt and rt in self.vfl:
+                    e('{ Q q_; LQ(m, %s, &q_); v%d = VLD(&q_); }' % (a, rt))
+                elif rt:
                     e('LQ(m, %s, &c->vf[%d]);' % (a, rt))
                 else:
                     e('{ Q q_; LQ(m, %s, &q_); }' % a)
@@ -661,7 +689,10 @@ class Emitter:
             elif o == 'swc1':
                 e('SWC1(m, %s, f%d);' % (a, rt))
             elif o == 'sqc2':
-                e('SQ(m, %s, &c->vf[%d]);' % (a, rt))
+                if rt and rt in self.vfl:
+                    e('{ Q q_; VST(&q_, v%d); SQ(m, %s, &q_); }' % (rt, a))
+                else:
+                    e('SQ(m, %s, &c->vf[%d]);' % (a, rt))
             else:
                 self.unimpl(i, out)
             return
@@ -875,20 +906,25 @@ class Emitter:
         if o == 'qmfc2':
             rt = i.rt
             if rt:
+                if fs in self.vfl:
+                    e('VST(&c->vf[%d], v%d);' % (fs, fs))
                 e('r%d = c->vf[%d].w[0]; h%d = c->vf[%d].w[1]; c->r[%d].d[1] = c->vf[%d].d[1];' % (rt, fs, rt, fs, rt, fs))
             return
         if o == 'qmtc2':
             if fs:
                 e('c->vf[%d].w[0] = %s; c->vf[%d].w[1] = %s; c->vf[%d].d[1] = c->r[%d].d[1];' % (fs, R(i.rt), fs, H(i.rt), fs, i.rt))
+                if fs in self.vfl:
+                    e('v%d = VLD(&c->vf[%d]);' % (fs, fs))
             return
         if o == 'cfc2':
+            e(self.vf_spill())
             self.set32(i.rt, 'iw_cfc2(c, %d)' % fs, out)
             return
         if o == 'ctc2':
-            e('iw_ctc2(c, m, %d, %s);' % (fs, R(i.rt)))
+            e('%s iw_ctc2(c, m, %d, %s); %s' % (self.vf_spill(), fs, R(i.rt), self.vf_fill()))
             return
         if o in ('vcallms', 'vcallmsr'):
-            e('iw_vu0_callms(c, m, %s);' % ('%du' % (((w >> 6) & 0x7FFF) * 8) if o == 'vcallms' else 'c->vi[27] * 8u'))
+            e('%s iw_vu0_callms(c, m, %s); %s' % (self.vf_spill(), '%du' % (((w >> 6) & 0x7FFF) * 8) if o == 'vcallms' else 'c->vi[27] * 8u', self.vf_fill()))
             return
         if o in ('vnop', 'vwaitq'):
             return
@@ -897,11 +933,20 @@ class Emitter:
             return 'c->vf[%d].f[%d]' % (r, n)
 
         def vstore(dst, val):
-            """a whole-register result into dst, the fields dest names (four lanes at once, iwcpu.h)"""
+            """a whole-register result into dst ('acc' or a VF number), the fields dest names (four lanes at once,
+            iwcpu.h)"""
+            mask = 'VMASK(%d, %d, %d, %d)' % ((dest >> 3) & 1, (dest >> 2) & 1, (dest >> 1) & 1, dest & 1)
+            if dst == 'acc':
+                if self.vfl:
+                    return ('vacc_ = %s;' % val) if dest == 15 else 'vacc_ = VSEL(%s, %s, vacc_);' % (mask, val)
+                mem = 'c->vacc'
+            elif dst in self.vfl:
+                return ('v%d = %s;' % (dst, val)) if dest == 15 else 'v%d = VSEL(%s, %s, v%d);' % (dst, mask, val, dst)
+            else:
+                mem = 'c->vf[%d]' % dst
             if dest == 15:
-                return 'VST(&%s, %s);' % (dst, val)
-            return 'VST(&%s, VSEL(VMASK(%d, %d, %d, %d), %s, VLD(&%s)));' % (
-                dst, (dest >> 3) & 1, (dest >> 2) & 1, (dest >> 1) & 1, dest & 1, val, dst)
+                return 'VST(&%s, %s);' % (mem, val)
+            return 'VST(&%s, VSEL(%s, %s, VLD(&%s)));' % (mem, mask, val, mem)
 
         def bcast(name):
             return 'xyzw'.index(name[-1])
@@ -912,7 +957,7 @@ class Emitter:
             if ft == 0 or dest == 0:
                 return
             val = {'vmove': 't_', 'vmr32': 'VMR32(t_)', 'vabs': 'VABS(t_)'}[o]
-            e('{ VV t_ = VLD(&c->vf[%d]); %s }' % (fs, vstore('c->vf[%d]' % ft, val)))
+            e('{ VV t_ = %s; %s }' % (self.vfr(fs), vstore(ft, val)))
             return
         if o.startswith('vitof') or o.startswith('vftoi'):
             if ft == 0 or dest == 0:
@@ -922,20 +967,21 @@ class Emitter:
                 val = 'VITOF0(t_)' if sh == 0 else 'VITOF(t_, %d)' % sh
             else:
                 val = 'VFTOI0(t_)' if sh == 0 else 'VFTOI(t_, %d)' % sh
-            e('{ VV t_ = VLD(&c->vf[%d]); %s }' % (fs, vstore('c->vf[%d]' % ft, val)))
+            e('{ VV t_ = %s; %s }' % (self.vfr(fs), vstore(ft, val)))
             return
         if o in ('vdiv', 'vsqrt', 'vrsqrt'):
             fsf = (w >> 21) & 3
             ftf = (w >> 23) & 3
+            L = lambda r, n: 'VLANE(%s, %d)' % (self.vfr(r), n)
             if o == 'vdiv':
-                e('c->vq = FDIV(c->vf[%d].f[%d], c->vf[%d].f[%d]);' % (fs, fsf, ft, ftf))
+                e('c->vq = FDIV(%s, %s);' % (L(fs, fsf), L(ft, ftf)))
             elif o == 'vsqrt':
-                e('c->vq = FSQRT(c->vf[%d].f[%d]);' % (ft, ftf))
+                e('c->vq = FSQRT(%s);' % L(ft, ftf))
             else:
-                e('c->vq = FRSQRT(c->vf[%d].f[%d], c->vf[%d].f[%d]);' % (fs, fsf, ft, ftf))
+                e('c->vq = FRSQRT(%s, %s);' % (L(fs, fsf), L(ft, ftf)))
             return
         if o == 'vclipw':
-            e('iw_vclip(c, %d, %d);' % (fs, ft))
+            e('%s iw_vclip(c, %d, %d);' % (self.vf_spill(), fs, ft))
             return
         if o in ('viadd', 'visub', 'viand', 'vior'):
             idd, iss, itt = (w >> 6) & 15, (w >> 11) & 15, (w >> 16) & 15
@@ -953,20 +999,21 @@ class Emitter:
             return
         if o in ('vmtir', 'vmfir', 'vilwr', 'viswr', 'vlqi', 'vsqi', 'vlqd', 'vsqd', 'vrnext', 'vrget', 'vrinit',
                  'vrxor'):
-            e('iw_vu0_misc(c, m, 0x%08xu);' % w)
+            e('%s iw_vu0_misc(c, m, 0x%08xu); %s' % (self.vf_spill(), w, self.vf_fill()))
             self.stats['vu:' + o] += 1
             return
         # arithmetic: vadd / vsub / vmul / vmadd / vmsub / vmax / vmini (+ bc / q / i) and their -a forms
         name = o[1:]
         if o == 'vopmula':
-            e('{ VV s_ = VLD(&c->vf[%d]), t_ = VLD(&c->vf[%d]);' % (fs, ft))
-            e('  VST(&c->vacc, VSEL(VMASK(1, 1, 1, 0), VMUL(VSH(s_, 1, 2, 0, 3), VSH(t_, 2, 0, 1, 3)), VLD(&c->vacc))); }')
+            dest = 14
+            e('{ VV s_ = %s, t_ = %s; %s }' % (self.vfr(fs), self.vfr(ft), vstore('acc', 'VMUL(VSH(s_, 1, 2, 0, 3), VSH(t_, 2, 0, 1, 3))')))
             return
         if o == 'vopmsub':
             if fd == 0:
                 return
-            e('{ VV s_ = VLD(&c->vf[%d]), t_ = VLD(&c->vf[%d]);' % (fs, ft))
-            e('  VST(&c->vf[%d], VSEL(VMASK(1, 1, 1, 0), VMSUB(VLD(&c->vacc), VSH(s_, 1, 2, 0, 3), VSH(t_, 2, 0, 1, 3)), VLD(&c->vf[%d]))); }' % (fd, fd))
+            dest = 14
+            e('{ VV s_ = %s, t_ = %s, a_ = %s; %s }' % (self.vfr(fs), self.vfr(ft), self.vacc(),
+                                                    vstore(fd, 'VMSUB(a_, VSH(s_, 1, 2, 0, 3), VSH(t_, 2, 0, 1, 3))')))
             return
         kind = rest = None
         acc_out = False
@@ -983,7 +1030,7 @@ class Emitter:
         if rest not in ('', 'x', 'y', 'z', 'w', 'q', 'i'):
             self.unimpl(i, out)
             return
-        dst = 'c->vacc' if acc_out else 'c->vf[%d]' % fd
+        dst = 'acc' if acc_out else fd
         if (not acc_out and fd == 0) or dest == 0:
             return
         # the whole register at once (iwcpu.h: NEON on the Vita); the second operand a register, one of its fields
@@ -1002,11 +1049,11 @@ class Emitter:
             ex = {'add': 'VADD(s_, VSPL(%s))', 'sub': 'VSUB(s_, VSPL(%s))', 'mul': 'VMULS(s_, %s)',
                   'madd': 'VMADDS(a_, s_, %s)', 'msub': 'VMSUBS(a_, s_, %s)', 'max': 'VMAX(s_, VSPL(%s))',
                   'mini': 'VMIN(s_, VSPL(%s))'}[kind] % x
-        loads = ['s_ = VLD(&c->vf[%d])' % fs]
+        loads = ['s_ = %s' % self.vfr(fs)]
         if 't_' in ex:
-            loads.append('t_ = VLD(&c->vf[%d])' % ft)
+            loads.append('t_ = %s' % self.vfr(ft))
         if 'a_' in ex:
-            loads.append('a_ = VLD(&c->vacc)')
+            loads.append('a_ = %s' % self.vacc())
         e('{ VV %s; %s }' % (', '.join(loads), vstore(dst, ex)))
 
     # -- one function ------------------------------------------------------------------------------------------
@@ -1306,6 +1353,24 @@ class Emitter:
             used |= r | w
         gprs = sorted(x for x in used if 0 < x < 32)
         fprs = sorted(x - FBASE for x in used if FBASE <= x < FBASE + 32)
+        # VU0 registers in locals when the function does enough VU0 work for it to pay
+        nvu, vfs = 0, set()
+        for a, i in insns.items():
+            if i.kind == 'vu' or i.op in ('lqc2', 'sqc2'):
+                nvu += 1
+                w = i.word
+                if i.op in ('lqc2', 'sqc2'):
+                    vfs.add(i.rt)
+                elif i.op not in ('qmfc2', 'qmtc2', 'cfc2', 'ctc2'):
+                    vfs |= {(w >> 16) & 31, (w >> 11) & 31, (w >> 6) & 31}
+                else:
+                    vfs.add((w >> 11) & 31)
+        vfs.discard(0)
+        ncalls = sum(1 for i in insns.values() if i.kind in ('call', 'jalr', 'syscall') or (i.kind == 'branch' and i.link))
+        # (each call puts them back into c and reads them again; NEON has 16 registers of four floats)
+        self.vfl = frozenset(vfs) if nvu >= self.VFL_MIN and ncalls <= 2 and len(vfs) <= 12 else frozenset()
+        if self.vfl:
+            self.stats['vu: functions with VU0 registers in locals'] += 1
         uses_lohi = LO in used or HI in used
         uses_facc = FACC in used
         uses_fcond = FCOND in used
@@ -1360,7 +1425,7 @@ class Emitter:
                 dirty_in[a] = alld
 
         def store(regs):
-            parts = []
+            parts = [self.vf_spill()] if self.vfl else []
             for x in sorted(regs):
                 if 0 < x < 32:
                     parts.append('c->r[%d].w[0] = r%d; c->r[%d].w[1] = h%d;' % (x, x, x, x))
@@ -1386,6 +1451,8 @@ class Emitter:
                 parts.append('facc = c->facc;')
             if uses_fcond:
                 parts.append('fcond = c->fcond;')
+            if self.vfl:
+                parts.append(self.vf_fill())
             return ' '.join(parts)
 
         gset = set(gprs)
@@ -1429,6 +1496,8 @@ class Emitter:
             e('  float facc = c->facc;')
         if uses_fcond:
             e('  uint32_t fcond = c->fcond;')
+        if self.vfl:
+            e('  VV ' + ', '.join('v%d = VLD(&c->vf[%d])' % (r, r) for r in sorted(self.vfl)) + ', vacc_ = VLD(&c->vacc);')
 
         def body(i, sink):
             self.insn(i, sink, fn)
