@@ -106,6 +106,15 @@ extern volatile uint32_t g_gs_readbacks;
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes);
 /* GS -> EE: the pixels of the current local -> host transfer (VIF1 FIFO reads, DMA channel 1 towards memory) */
 volatile uint32_t g_rb_fast_n;   /* (the perf report: reads back answered without waiting) */
+/* (tasks.c, a decimated fight's end) the draw and GS threads through everything queued, then no FINISH owed: one
+   signalled at its kick that the GS thread has not reached would else swallow a later one the game waits for */
+void gs_fight_end_sync(void) {
+#ifdef IW_GSREF
+    gs_drain();
+    gs_stage_drain();
+#endif
+    __atomic_store_n(&g_finish_early, 0, __ATOMIC_RELEASE);
+}
 int GsRef_RectEmpty(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t h);
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF

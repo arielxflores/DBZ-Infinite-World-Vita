@@ -304,6 +304,9 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
                 g_rb_trx.active = 0;        /* (hw.c's notes of the reads back's setting, kept in a fight only) */
                 g_rb_trx.seq = 0;
+                void gs_fight_end_sync(void);
+                if (g_finish_early)
+                    gs_fight_end_sync();
             }
             g_dec_active = active;
             gs_dec_hybrid(async);
