@@ -10,6 +10,9 @@
 #define HV_CULL 1u     /* triangles wound clockwise are not drawn (the outlines' facing test) */
 #define HV_STU 2u      /* s t q not divided by w (the GPU interpolates them as they are) */
 #define HV_SOA 4u      /* the four at a time layout; bits 3-4 the slot offset */
+#define HV_ARENA 32u   /* the vertices are in the GPU arena already (the draw thread put them there): the block's data
+                          is their ADC bits (16 bytes, one a vertex), the first record's index there and the arena's
+                          records handed out after them (counting on) */
 
 /* the block's data size in bytes, for n vertices */
 static inline uint32_t hv_bytes(uint32_t n, uint32_t flags) {

@@ -6,6 +6,7 @@
  */
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
+#include <psp2/touch.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -463,6 +464,7 @@ void plat_init(void) {
     s_logfd = sceIoOpen("ux0:data/iw/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
     psvDebugScreenInit();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);   /* (L2 / R2: plat_pad_buttons) */
     plat_thread_create("screen", screen_thread, NULL, 64, 0);
     plat_thread_create("vsync", vsync_thread, NULL, 64, 0);
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
@@ -625,6 +627,13 @@ uint32_t plat_pad_buttons(void) {
     if (v & SCE_CTRL_CIRCLE) b |= 0x0020;
     if (v & SCE_CTRL_CROSS) b |= 0x0040;
     if (v & SCE_CTRL_SQUARE) b |= 0x0080;
+    {   /* the Vita has no L2 / R2: the rear touch pad's left half is L2, its right half R2 (as the BT3 port) */
+        SceTouchData t;
+        memset(&t, 0, sizeof t);
+        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1) > 0)
+            for (unsigned i = 0; i < t.reportNum && i < 6; i++)
+                b |= t.report[i].x < 960 ? 0x0001u : 0x0002u;   /* (the rear pad: x 0..1919) */
+    }
     /* hold START + SELECT: quit */
     if ((v & SCE_CTRL_START) && (v & SCE_CTRL_SELECT) && (v & SCE_CTRL_LTRIGGER)) {
         rt_log("quit (START + SELECT + L)");

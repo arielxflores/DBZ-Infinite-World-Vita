@@ -784,6 +784,8 @@ static void gs_stage_frame(int skipped) {
     g_draw_where = w;
     gq_size_frame();
     s_gq.frames_in++;
+    extern void gpu_arena_frame(void);
+    gpu_arena_frame();
     uint8_t *d = ring_reserve(&s_gq, G_FRAME, sizeof s_disp);
     ((QHead *)d - 1)->pad = (uint32_t)skipped;
     memcpy(d, s_disp, sizeof s_disp);

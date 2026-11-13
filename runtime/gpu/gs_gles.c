@@ -183,6 +183,19 @@ static uint32_t s_arena_recs = 1u << 19;
 static HV *s_arena;                      /* (allocated by the render thread at its start; NULL: the old way) */
 static uint32_t s_arena_head;            /* GS thread: records handed out (counting on) */
 static uint32_t s_arena_list0;           /* GS thread: s_arena_head when the list being filled began */
+/* IW_HV_DIRECT=1: the draw thread puts the fast path's vertices into the arena itself (gs_vu1.c's hfp_call), the GS
+   thread only their triangles; the arena's records are then the draw thread's to hand out (s_arena_head is its), the
+   GS thread keeps to its lists' memory for anything else, and a list's end is the last block's (s_arena_seen) */
+static int s_direct = -1;
+static int direct_on(void) {   /* (either thread: from the setting alone) */
+    if (s_direct < 0) {
+        const char *e = getenv("IW_HV_DIRECT");
+        s_direct = e && atoi(e) != 0;
+    }
+    return s_direct;
+}
+static uint32_t s_arena_seen;            /* GS thread: the records handed out after the last direct block it took */
+static uint32_t s_arena_dframe0;         /* draw thread: s_arena_head at its last frame's end */
 static volatile uint32_t s_arena_free;   /* records the GPU is done with (counting on): the render thread writes it */
 /* lists drawn, with the fence of their last scene: the render thread's alone (build 55 had the GS thread take them
    off, only when it ran short of space: with no fast-path vertices it never did, the queue filled after 64 lists and
@@ -265,6 +278,35 @@ static void arena_fence(const List *L) {
     s_fq_last_end = L->arena_end;
     arena_poll();
 }
+
+static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff);
+/* (the draw thread) IW_HV_DIRECT: whether its fast path puts the vertices into the arena (once the render thread
+   has made it) */
+int gpu_arena_direct(void) {
+    static int logged;
+    if (!__atomic_load_n(&s_arena, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!logged) {
+        logged = 1;
+        rt_log("GPU: the fast path's vertices %s", direct_on() ? "put into the arena by the draw thread (IW_HV_DIRECT)" :
+               "put into the arena by the GS thread");
+    }
+    return direct_on();
+}
+/* n records for the draw thread (their index; the records handed out after them in *end), or NULL: its frame has
+   used half the arena (the vertices go through the GS thread's stream then, as without the arena) */
+void *gpu_arena_take(uint32_t n, uint32_t *base, uint32_t *end) {
+    if (s_arena_head + n + 96 - s_arena_dframe0 > ARENA_RECS / 2) {
+        g_arena_lists_off++;
+        return NULL;
+    }
+    *base = arena_reserve(n);
+    *end = s_arena_head;
+    return &s_arena[*base];
+}
+void gpu_arena_frame(void) { s_arena_dframe0 = s_arena_head; }   /* (the draw thread, its frame's end) */
+void gpu_hv_from_soa(void *dst, const uint8_t *data, uint32_t n, uint32_t soff) { hv_from_soa((HV *)dst, data, n, soff); }
+void *gpu_arena_at(uint32_t base) { return &s_arena[base]; }
 
 /* ------------------------------------------------------------------------------------------------ textures (game side) */
 
@@ -1007,6 +1049,13 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
 }
 
 int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
+    uint32_t dbase = 0;
+    if (flags & HV_ARENA) {   /* (the records handed out so far: the list's end, drawn or not) */
+        uint32_t dend;
+        memcpy(&dbase, data + 16, 4);
+        memcpy(&dend, data + 20, 4);
+        s_arena_seen = dend;
+    }
     if (gsSkipFrame)
         return 1;   /* (taken, not drawn) */
     uint8_t cull = (uint8_t)(flags & HV_CULL), stu = (uint8_t)((flags & HV_STU) != 0);
@@ -1035,11 +1084,15 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     HV *hv;
     uint32_t base;
     uint8_t where = 1;
-    if (s_arena && !L->arena_off && s_arena_head + n + 96 - s_arena_list0 > ARENA_RECS / 2) {
+    if (s_arena && !direct_on() && !L->arena_off && s_arena_head + n + 96 - s_arena_list0 > ARENA_RECS / 2) {
         L->arena_off = 1;   /* (half the arena in one list: the rest in its own memory, lest it wait for itself) */
         g_arena_lists_off++;
     }
-    if (s_arena && !L->arena_off) {
+    if (flags & HV_ARENA) {   /* (there already) */
+        base = dbase;
+        hv = &s_arena[base];
+        L->narena += n;
+    } else if (s_arena && !direct_on() && !L->arena_off) {
         base = arena_reserve(n);
         hv = &s_arena[base];
         L->narena += n;
@@ -1071,7 +1124,9 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         s_vc_op = ~0u;
     }
     while (L->cap_ix < L->nix + 3 * n) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
-    if (flags & HV_SOA)
+    if (flags & HV_ARENA)
+        ;
+    else if (flags & HV_SOA)
         hv_from_soa(hv, data, n, (flags >> 3) & 3u);
     else
         memcpy(hv, data, sizeof(HV) * n);
@@ -1092,7 +1147,10 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     /* the triangles, as the GS kicks them: each by its last vertex, unless that vertex has the ADC bit (its fog
        word's bit 8: read from the block, not from the records, which may be in the GPU's uncached memory) */
     uint8_t adc[96];
-    if (flags & HV_SOA) {
+    if (flags & HV_ARENA) {
+        for (uint32_t k = 0; k < n; k++)
+            adc[k] = (uint8_t)((data[k >> 3] >> (k & 7)) & 1);
+    } else if (flags & HV_SOA) {
         uint32_t soff = (flags >> 3) & 3u;
         for (uint32_t k = 0; k < n; k++) {
             uint32_t slot = k + soff;
@@ -2730,7 +2788,7 @@ void GsGpu_FrameEnd(void) {
         }
     }
     L->frame = s_frame;
-    L->arena_end = s_arena_head;
+    L->arena_end = direct_on() ? s_arena_seen : s_arena_head;
     s_arena_list0 = s_arena_head;
     extern volatile int g_perf_where;
     int was = g_perf_where;

@@ -1827,6 +1827,13 @@ static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
         if (ok)
             return;
     }
+    if (flags & HV_ARENA) {   /* (the vertices in the GPU arena: read from there, one after another) */
+        extern void *gpu_arena_at(uint32_t base);
+        uint32_t b;
+        memcpy(&b, data + 16, 4);
+        data = (const uint8_t *)gpu_arena_at(b);
+        flags &= HV_CULL | HV_STU;
+    }
     uint32_t type = (uint32_t)(gs.prim & 7);
     uint32_t nreg = (uint32_t)(rlo >> 60) & 15, has_st = 0, xyz2 = 0;
     if (!nreg) nreg = 16;

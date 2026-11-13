@@ -1189,21 +1189,68 @@ int g_hfp_skinned;   /* (IW_HFP_STATS, PC: an unpack since the last batch had da
 
 /* the batch through its fast path: its vertices into the GS thread's stream as a block, then what its packet has
    after them (the program's closing tags); 1 done, 0 not (nothing changed) */
+int gpu_arena_direct(void);
+void *gpu_arena_take(uint32_t n, uint32_t *base, uint32_t *end);
+void gpu_hv_from_soa(void *dst, const uint8_t *data, uint32_t n, uint32_t soff);
 static int hfp_call(const VuNativeProg *np) {
     uint32_t top = vu.top & 0x3FF, n;
     memcpy(&n, &vu.mem[top * 16 + 4], 4);
     n &= 0xFFFF;
     if (n < 1 || n > 96)
         return 0;
-    /* (room for either layout: hv_block.h) */
-    uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
-    uint8_t *d = gs_stage_reserve(48 + (room > room4 ? room : room4));
-    g_draw_where = DRW_HFP;
-    uint32_t r = np->hfn(d + 48);
-    g_draw_where = DRW_VU;
-    if (!r)
-        return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
-    uint32_t flags = hv_flags(r), data = hv_bytes(n, flags);
+    uint8_t *d;
+    uint32_t r, flags, data;
+    if (gpu_arena_direct()) {
+        /* IW_HV_DIRECT: the vertices into a buffer the cache keeps, then into the GPU arena as its records; the GS
+           thread gets their ADC bits and where they are */
+        static uint8_t sc[(96 + 6) / 4 * 144] __attribute__((aligned(64)));
+        g_draw_where = DRW_HFP;
+        r = np->hfn(sc);
+        g_draw_where = DRW_VU;
+        if (!r)
+            return 0;
+        flags = hv_flags(r);
+        uint32_t base, end;
+        void *dst = gpu_arena_take(n, &base, &end);
+        if (dst) {
+            d = gs_stage_reserve(48 + 32);
+            uint8_t bits[16] = {0};
+            if (flags & HV_SOA) {
+                uint32_t soff = (flags >> 3) & 3u;
+                for (uint32_t k = 0; k < n; k++) {
+                    uint32_t slot = k + soff;
+                    if (sc[144u * (slot >> 2) + 128u + 4u * (slot & 3u) + 1u])
+                        bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+                }
+                gpu_hv_from_soa(dst, sc, n, soff);
+            } else {
+                for (uint32_t k = 0; k < n; k++)
+                    if (sc[36u * k + 33u])
+                        bits[k >> 3] |= (uint8_t)(1u << (k & 7));
+                memcpy(dst, sc, 36u * n);
+            }
+            uint32_t loc[4] = {base, end, 0, 0};
+            memcpy(d + 48, bits, 16);
+            memcpy(d + 64, loc, 16);
+            flags = (flags & (HV_CULL | HV_STU)) | HV_ARENA;
+            data = 32;
+        } else {   /* (its frame has used half the arena: through the stream) */
+            data = hv_bytes(n, flags);
+            d = gs_stage_reserve(48 + data);
+            memcpy(d + 48, sc, data);
+        }
+    } else {
+        /* (room for either layout: hv_block.h) */
+        uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
+        d = gs_stage_reserve(48 + (room > room4 ? room : room4));
+        g_draw_where = DRW_HFP;
+        r = np->hfn(d + 48);
+        g_draw_where = DRW_VU;
+        if (!r)
+            return 0;   /* (the space reserved is not committed: the next reserve takes it again) */
+        flags = hv_flags(r);
+        data = hv_bytes(n, flags);
+    }
     uint32_t ka = (top + np->hkick) & 0x3FF;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
@@ -1439,7 +1486,7 @@ static int nat_call(uint32_t pc) {
     static unsigned hfp_took[256];
 #endif
     if (np->hfn && hfp_on()) {
-        int p = np->kfn ? hfp_post(np) : 0;
+        int p = np->kfn && !gpu_arena_direct() ? hfp_post(np) : 0;
         if (p > 0) {
             sNatCalls++;
 #ifndef PLATFORM_VITA
