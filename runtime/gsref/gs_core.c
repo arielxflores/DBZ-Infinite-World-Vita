@@ -1065,11 +1065,37 @@ static void transfer_write(const uint8_t *p, uint32_t bytes) {
     }
     bits = (uint32_t)Gs_PsmBits(dpsm);
     total = gs.tw * gs.th;
+    /* (the whole rectangle in this call: its pixels as they lie in p, row after row, for the GPU's copy below) */
+    const uint8_t *whole = gs.tpos == 0 && (uint64_t)bytes * 8 >= (uint64_t)total * bits ? p : NULL;
+    i = 0;
+    if (whole && dpsm == 0x00 && sGpu && !(gs.tx & 63) && !(gs.tw & 63) && !(gs.ty & 31) && !(gs.th & 31) && dbw &&
+        !(dbp & 31) && gs.tx + gs.tw <= dbw * 64u) {
+        /* One colour over whole pages (the stage intro's cross fade writes 512 x 448 of FB_MARKER, gs.c, back into
+           070 every step, seven strips of 64 rows; build 169 read each pixel back again for the GPU's copy: the GS
+           thread ~30 ms a step on the Vita through a dissolve): every word of each 8 KB page the same, whatever the
+           swizzle, so the pages are filled as they lie. */
+        uint32_t c0;
+        memcpy(&c0, p, 4);
+        uint32_t k = 1;
+        for (; k < total; k++) {
+            uint32_t c;
+            memcpy(&c, p + 4u * k, 4);
+            if (c != c0) break;
+        }
+        if (k == total) {
+            for (uint32_t py = gs.ty >> 5; py < (gs.ty + gs.th) >> 5; py++)
+                for (uint32_t px = gs.tx >> 6; px < (gs.tx + gs.tw) >> 6; px++) {
+                    uint32_t *pg = &sVram[(((dbp + py * 32u * dbw) << 6) + (px << 11)) & 0xFFFFF];
+                    for (uint32_t w = 0; w < 2048; w++) pg[w] = c0;
+                }
+            gs.tpos = total;
+            i = total;
+        }
+    }
     /* The formats textures and palettes come in, a row at a time with the tables (the game uploads the stage's
        textures again and again in every frame: this loop was a quarter of the renderer's time). The same writes
        as vram_rw makes. */
-    i = 0;
-    if (dpsm == 0x00 || dpsm == 0x02 || dpsm == 0x0A || dpsm == 0x13 || dpsm == 0x14) {
+    if (i < total && (dpsm == 0x00 || dpsm == 0x02 || dpsm == 0x0A || dpsm == 0x13 || dpsm == 0x14)) {
         uint32_t bw = dbw ? dbw : 1, count = bytes * 8 / bits;
         uint8_t *vram8 = (uint8_t *)sVram; /* (little-endian hosts only, as everything here) */
         uint16_t *vram16 = (uint16_t *)sVram;
@@ -1123,8 +1149,8 @@ static void transfer_write(const uint8_t *p, uint32_t bytes) {
         vram_rw(dbp, dbw, dpsm, x, y, 1, c);
     }
     if (sGpu && gs.tpos >= total) {
-        extern void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-        GsGpu_Transfer(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th);
+        extern void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src);
+        GsGpu_Transfer(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, whole);
     }
     /* which pages changed: every page the rectangle can touch (pages are 8 KB = 32 blocks) */
     {

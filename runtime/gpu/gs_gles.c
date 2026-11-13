@@ -1087,6 +1087,60 @@ static unsigned s_cached_serial[2], s_cached_list[2];
 static float s_c_tw[2], s_c_th[2], s_c_zscale[2];
 static int s_c_fst[2];
 
+/* The state worked out last for a context is the one to draw with while the serial stands (gGsStateSerial: bumped by
+   any change to what the state reads). In a fight it moved at nearly every block of the homogeneous fast path with
+   nothing changed in the end: each batch's GIF tag writes PRIM, and something between batches writes it back (host:
+   6.6M of PRIM's changes against 3.8M looks; at 78% of the looks no register differed from the last look's). So
+   the state also stands when the registers' signature (gs_core.c gGsRegSig, as dsig_find uses it) and everything
+   else a state depends on - the uploads, the texture slots, the render targets, the movie's picture - are as they
+   were when it was worked out: no signature search, no target note, no page marks. (r167's fights: the GS thread's
+   "draw states" 17-18% of it, the thread 81-90% busy, the draw thread waiting for it 12-15% of its time.)
+   IW_GS_KEEP=0, IW_GS_SIG=0 or IW_AB=gssig: not (the last two as the signature search); IW_GS_SIG_CHECK=1 (PC): each such state worked out as
+   well and compared. */
+static uint64_t s_cached_sig[2];
+static uint32_t s_cached_gen[2][6];
+volatile uint32_t g_gs_state_kept;   /* (the gs line: states kept by the signature) */
+static void cached_mark(int cx) {
+    extern uint64_t gGsRegSig;
+    s_cached_sig[cx] = gGsRegSig;
+    s_cached_gen[cx][0] = gGsUploadSeq;
+    s_cached_gen[cx][1] = s_slot_seq;
+    s_cached_gen[cx][2] = s_tgt_gen;
+    s_cached_gen[cx][3] = (uint32_t)g_movie_tbp;
+    s_cached_gen[cx][4] = (uint32_t)g_movie_w;
+    s_cached_gen[cx][5] = (uint32_t)g_movie_h;
+}
+static int cached_still(int cx) {
+    extern uint64_t gGsRegSig;
+    extern volatile uint32_t g_ab_mask2;
+    static int keep_on = -1;
+    if (keep_on < 0) keep_on = !(getenv("IW_GS_KEEP") && atoi(getenv("IW_GS_KEEP")) == 0);
+    if (!keep_on || s_dsig_on <= 0 || (g_ab_mask2 & 65536u) || gGsRegSig != s_cached_sig[cx] || s_cached_gen[cx][0] != gGsUploadSeq ||
+        s_cached_gen[cx][1] != s_slot_seq || s_cached_gen[cx][2] != s_tgt_gen || s_cached_gen[cx][3] != (uint32_t)g_movie_tbp ||
+        s_cached_gen[cx][4] != (uint32_t)g_movie_w || s_cached_gen[cx][5] != (uint32_t)g_movie_h)
+        return 0;
+#ifdef IW_PC_DEBUG
+    {
+        static int chk = -1;
+        static unsigned n_, bad;
+        if (chk < 0) chk = getenv("IW_GS_SIG_CHECK") != NULL;
+        if (chk) {
+            DState f;
+            state_for(cx, &f);
+            n_++;
+            if (memcmp(&f, &s_cached[cx], sizeof f) && bad++ < 20)
+                rt_log("gs sig check: a state kept by signature differs (prim %llx test %llx alpha %llx tex0 %llx tex %d/%d)",
+                       (unsigned long long)gGs.prim, (unsigned long long)gGs.test[cx], (unsigned long long)gGs.alpha[cx],
+                       (unsigned long long)gGs.tex0[cx], s_cached[cx].tex, f.tex);
+            if (n_ % 200000 == 0) rt_log("gs sig check: %u states kept, %u different", n_, bad);
+        }
+    }
+#endif
+    s_cached_serial[cx] = gGsStateSerial;
+    g_gs_state_kept++;
+    return 1;
+}
+
 /* the vertices made for the current indexed draw, by GS vertex id: a strip's next triangle shares two of them */
 static uint32_t s_vc_id[8], s_vc_ix[8], s_vc_op = ~0u, s_vc_list = ~0u, s_vc_n, s_vc_next;
 
@@ -1097,7 +1151,8 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
     List *L = &s_lists[s_fill];
     DState d;
     int cx = ctx & 1;
-    if (s_cached_serial[cx] == gGsStateSerial && s_cached_list[cx] == s_frame) {
+    if (s_cached_list[cx] == s_frame && s_cached_serial[cx] &&
+        (s_cached_serial[cx] == gGsStateSerial || cached_still(cx))) {
         d = s_cached[cx];
     } else {
         unsigned before = gGsStateSerial;
@@ -1146,6 +1201,7 @@ static int draw_begin(int type, int ctx, int want_indexed, DrawCtx *dc) {
             s_cached[cx] = d;
             s_cached_serial[cx] = gGsStateSerial;
             s_cached_list[cx] = s_frame;
+            cached_mark(cx);
             if (!by_sig)
                 dsig_put(ctx, &d);
         }
@@ -1472,6 +1528,15 @@ static void hv_from_soa(HV *hv, const uint8_t *data, uint32_t n, uint32_t soff) 
     }
 }
 
+volatile uint32_t g_hv_merged;   /* (homogeneous blocks drawn with the one before: the render line) */
+static int hv_merge_on(void) {
+    static int on = -1;
+    if (on < 0)
+        on = !(getenv("IW_HV_MERGE") && atoi(getenv("IW_HV_MERGE")) == 0);
+    extern volatile uint32_t g_ab_mask2;
+    return on && !(g_ab_mask2 & (1u << 23));   /* (IW_AB=hvmerge) */
+}
+
 int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
     uint32_t dbase = 0;
     if (flags & HV_ARENA) {   /* (the records handed out so far: the list's end, drawn or not) */
@@ -1526,6 +1591,24 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         hv = &L->hv[base];
         L->nhv += n;
         where = s_arena ? 2 : 1;
+    }
+    /* (draw_begin starts a new op after a homogeneous one: when nothing differs from the block before - the same
+       state, offsets, depth scale, culling, its vertices and indices following on - the block goes on with that op,
+       one draw for the run. A fight's list had ~2900 draws, ~2700 of them following one like them in everything
+       (IW_SPLIT_LOG): the render thread's GL calls and the GPU's per-draw work were mostly that. Not where the op's
+       drawing depends on its triangles being alone: the alpha test's second pass (AFAIL) and the destination alpha
+       test's passes. IW_HV_MERGE=0: not; IW_AB=hvmerge: not every other period.) */
+    if (L->nop >= 2 && o == &L->op[L->nop - 1] && o->kind == OP_DRAW && !o->count && !o->icount && !o->hv && hv_merge_on()) {
+        Op *p = o - 1;
+        const DState *ps = &L->st[p->state];
+        if (p->kind == OP_DRAW && p->hv == where && p->state == o->state && p->indexed && p->xo == xo && p->yo == yo &&
+            p->zs == zs && p->cull == cull && p->stu == stu && p->first + p->count == base && p->ifirst + p->icount == L->nix &&
+            !ps->date && !(ps->ate && ps->afail && ps->atst > 1)) {
+            L->nop--;
+            o = p;
+            s_vc_op = ~0u;
+            g_hv_merged++;
+        }
     }
     if (o->hv != where || o->xo != xo || o->yo != yo || o->zs != zs || o->cull != cull || o->stu != stu || o->first + o->count != base) {
         if (o->count || o->icount || o->hv) {
@@ -1874,8 +1957,9 @@ void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint3
     }
 }
 
-/* pixels written into GS memory where a render target lives: copy them into the target, in draw order */
-void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+/* pixels written into GS memory where a render target lives: copy them into the target, in draw order. src: the
+   rectangle's pixels as they came, row after row (the upload whole in one piece), else NULL (read from GS memory) */
+void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src) {
     if (!s_ready || w == 0 || h == 0)
         return;
     for (int i = 0; i < TARGETS; i++) {
@@ -1884,12 +1968,37 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
         List *L = &s_lists[s_fill];
         uint32_t *px = malloc((size_t)w * h * 4);
         int solid = px != NULL;
-        for (uint32_t yy = 0; yy < h; yy++)
-            for (uint32_t xx = 0; xx < w; xx++) {
-                uint32_t c = Gs_Expand(Gs_VramRead(dbp, dbw, dpsm, x + xx, y + yy), dpsm);
-                px[yy * w + xx] = c;
-                solid &= c == px[0];
+        if (px && src && dpsm == 0x00) {
+            /* (32-bit pixels as they came: no read through GS memory's swizzle, ~30 instructions a pixel, 229k pixels a
+               step through the stage intro's dissolves) */
+            memcpy(px, src, (size_t)w * h * 4);
+            for (uint32_t k = 1; k < w * h && solid; k++)
+                solid = px[k] == px[0];
+#ifdef IW_PC_DEBUG
+            {   /* IW_XFER_CHECK=1 (PC): the pixels read back through GS memory as well, and compared */
+                static int chk = -1;
+                static unsigned n_, bad;
+                if (chk < 0) chk = getenv("IW_XFER_CHECK") != NULL;
+                if (chk) {
+                    n_++;
+                    for (uint32_t yy = 0; yy < h; yy++)
+                        for (uint32_t xx = 0; xx < w; xx++)
+                            if (Gs_Expand(Gs_VramRead(dbp, dbw, dpsm, x + xx, y + yy), dpsm) != px[yy * w + xx]) {
+                                if (bad++ < 10) rt_log("xfer check: %ux%u at %u,%u: pixel %u,%u differs", w, h, x, y, xx, yy);
+                                yy = h;
+                                break;
+                            }
+                    if (n_ % 100 == 0) rt_log("xfer check: %u uploads into targets, %u different", n_, bad);
+                }
             }
+#endif
+        } else if (px)
+            for (uint32_t yy = 0; yy < h; yy++)
+                for (uint32_t xx = 0; xx < w; xx++) {
+                    uint32_t c = Gs_Expand(Gs_VramRead(dbp, dbw, dpsm, x + xx, y + yy), dpsm);
+                    px[yy * w + xx] = c;
+                    solid &= c == px[0];
+                }
         /* One colour all over (the stage intro's cross fade clears the frame every step by writing 512 x 448 zeros
            into it, seven strips of 64 rows: on the Vita each list took 21 ms more on the render thread, each strip's
            pixels drawn out to the screen's resolution by the CPU and written into the target's texture): a fill on
@@ -3573,6 +3682,61 @@ static void draw_list(List *L) {
         if (every < 0) every = getenv("IW_SEG_LOG") ? atoi(getenv("IW_SEG_LOG")) : 0;
         if (every > 0 && s_rframe % (unsigned)every == 0)
             seg_log(L);
+    }
+    {   /* IW_SPLIT_LOG=n (PC): every n-th list, why its draws are separate: each pair of draws one after the other,
+           by what differs between them (the state's fields, the uniforms, the vertices not following on) */
+        static int every = -1;
+        if (every < 0) every = getenv("IW_SPLIT_LOG") ? atoi(getenv("IW_SPLIT_LOG")) : 0;
+        if (every > 0 && s_rframe % (unsigned)every == 0) {
+            uint32_t ndraw = 0, nhv = 0, why[8] = {0}, fld[16] = {0}, abab = 0;
+            static const char *const fn[16] = {"fb", "tex", "tsuv", "tfx/tcc", "filter/wrap", "atest", "blend", "ztest", "zmsk", "iip", "date", "fog", "mask", "scissor", "", ""};
+            const Op *p = NULL, *pp = NULL;
+            for (uint32_t i = 0; i < L->nop; i++) {
+                const Op *o = &L->op[i];
+                if (o->kind != OP_DRAW) { p = pp = NULL; continue; }
+                ndraw++;
+                nhv += o->hv != 0;
+                if (p) {
+                    const DState *a = &L->st[p->state], *b = &L->st[o->state];
+                    int sd = memcmp(a, b, sizeof *a) != 0;
+                    if (sd) {
+                        why[0]++;
+                        fld[0] += a->fbp != b->fbp || a->fbw != b->fbw;
+                        fld[1] += a->tex != b->tex;
+                        fld[2] += a->tsu != b->tsu || a->tsv != b->tsv || a->tov != b->tov;
+                        fld[3] += a->tfx != b->tfx || a->tcc != b->tcc;
+                        fld[4] += a->linear != b->linear || a->wrap_s != b->wrap_s || a->wrap_t != b->wrap_t;
+                        fld[5] += a->ate != b->ate || a->atst != b->atst || a->aref != b->aref || a->afail != b->afail;
+                        fld[6] += a->abe != b->abe || a->ba != b->ba || a->bb != b->bb || a->bc != b->bc || a->bd != b->bd || a->fix != b->fix;
+                        fld[7] += a->zte != b->zte || a->ztst != b->ztst;
+                        fld[8] += a->zmsk != b->zmsk;
+                        fld[9] += a->iip != b->iip;
+                        fld[10] += a->date != b->date;
+                        fld[11] += a->fge != b->fge || a->fog_r != b->fog_r || a->fog_g != b->fog_g || a->fog_b != b->fog_b;
+                        fld[12] += a->mask_r != b->mask_r || a->mask_g != b->mask_g || a->mask_b != b->mask_b || a->mask_a != b->mask_a;
+                        fld[13] += a->sx0 != b->sx0 || a->sx1 != b->sx1 || a->sy0 != b->sy0 || a->sy1 != b->sy1;
+                        if (pp && !memcmp(&L->st[pp->state], b, sizeof *b)) abab++;   /* (back to the state two draws ago) */
+                    } else if (p->hv != o->hv || p->prim != o->prim || p->indexed != o->indexed)
+                        why[1]++;
+                    else if (o->hv && (p->xo != o->xo || p->yo != o->yo || p->zs != o->zs))
+                        why[2]++;
+                    else if (o->hv && (p->cull != o->cull || p->stu != o->stu))
+                        why[3]++;
+                    else if (o->hv && p->first + p->count != o->first)
+                        why[4]++;
+                    else
+                        why[5]++;
+                }
+                pp = p;
+                p = o;
+            }
+            char buf[1024];
+            int bo = snprintf(buf, sizeof buf, "split: list %u: %u draws (%u homogeneous); apart by the state %u (back to the one two before %u: ", s_rframe, ndraw, nhv, why[0], abab);
+            for (int k = 0; k < 14; k++) if (fld[k]) bo += snprintf(buf + bo, sizeof buf - bo, "%s %u ", fn[k], fld[k]);
+            snprintf(buf + bo, sizeof buf - bo, "), the kind %u, offsets / depth scale %u, cull / stu %u, vertices not following %u, nothing %u",
+                     why[1], why[2], why[3], why[4], why[5]);
+            rt_log("%s", buf);
+        }
     }
 #endif
 #endif

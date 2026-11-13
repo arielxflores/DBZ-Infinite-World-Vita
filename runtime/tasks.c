@@ -244,8 +244,23 @@ static int in_fight(const uint8_t *m, uint32_t gp) {
     return n >= 2 && n <= 4;
 }
 
+/* ---- The boot's loading picture left out. The transition task ("# FADE #", 0x27d360) draws the loading picture
+   (Transition_UpdateFloatingSpriteEffect_ 0x27b450: the Korin tower, Goku climbing) once the screen has stayed
+   covered 20 steps while the game loads, fading it in. The boot's first load (BOOT UP's 0x2b7e20) ends just past
+   that here, so the picture faded in for a third of a second and was cut off: a flash before the first logo. Until
+   the logos' task first runs it is not drawn (the screen stays black, as it is between the logos); every load
+   after that has it as before. ---- */
+static int s_logos_seen;
+void __real_F_0027b450(CPU *restrict c, uint8_t *restrict m);
+void __wrap_F_0027b450(CPU *restrict c, uint8_t *restrict m) {
+    if (s_logos_seen)
+        __real_F_0027b450(c, m);
+}
+
 void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     if (IW_UNLIKELY(s_on < 0)) tasks_init();
+    if (IW_UNLIKELY(!s_logos_seen) && (target == 0x2c5450u || target == 0x2c50f0u))   /* ("# LOGO #") */
+        s_logos_seen = 1;
     uint32_t node = c->r[4].w[0];
     if (node == gw(m, TASK_HEAD)) {   /* a new step */
         if (s_hash) step_hash(m, c->r[28].w[0]);
@@ -494,6 +509,28 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     else if (target == 0x2d9420u || target == 0x2d9270u || target == 0x2d9a80u)   /* (stage select's wheel) */
         s_ss_scene_step = g_task_steps;
 #ifdef IW_PC_DEBUG
+    {   /* (tests) IW_TASK_NEW=1: each task function logged the first time it runs (its name, priority, the step and
+           the picture), and again after IW_TASK_NEW steps without it */
+        static int on = -1;
+        static uint32_t seen_fn[1024], seen_step[1024];
+        static int nseen;
+        if (on < 0) on = getenv("IW_TASK_NEW") ? atoi(getenv("IW_TASK_NEW")) : 0;
+        if (on) {
+            int i;
+            for (i = 0; i < nseen && seen_fn[i] != target; i++) {}
+            if (i == nseen || g_task_steps - seen_step[i] > (uint32_t)(on > 1 ? on : 1000000000)) {
+                char nm[16];
+                memcpy(nm, m + (node & (IW_RAM_SIZE - 1)), 15);
+                nm[15] = 0;
+                for (int k = 0; k < 15 && nm[k]; k++) if ((unsigned char)nm[k] < 32 || (unsigned char)nm[k] > 126) nm[k] = '?';
+                extern volatile uint32_t g_perf_pictures;
+                rt_log("task new: %06x prio %04x \"%s\" node %08x at step %u (picture %u, vertical blank %u)", target,
+                       gw(m, node + 0x18u) & 0xffffu, nm, node, g_task_steps, g_perf_pictures, g_frame_count);
+                if (i == nseen && nseen < 1024) seen_fn[nseen++] = target;
+            }
+            if (i < nseen) seen_step[i] = g_task_steps;
+        }
+    }
     {   /* (tests) IW_WATCH_TASK=hex: the last step that task ran (gs_core.c's upload count by scene) */
         static uint32_t watch = 1;
         if (watch == 1) watch = getenv("IW_WATCH_TASK") ? (uint32_t)strtoul(getenv("IW_WATCH_TASK"), NULL, 16) : 0;

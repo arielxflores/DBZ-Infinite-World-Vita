@@ -11,9 +11,12 @@
 typedef struct { int16_t y0, y1, x0, x1, shift; } RepCut;
 typedef struct { uint64_t hash; uint32_t len; uint16_t w, h; uint8_t bg; uint64_t new_hash; uint8_t ncuts; const RepCut *cuts; } Rep;
 #include "upload_replace_data.h"
+#include "upload_replace_data2.h"   /* (tools/replace/help_ps2.py: the Options' Save / Load help lines) */
 /* pictures with rows painted over (tools/replace/labels.py: our own lettering, in the picture's palette indices) */
 typedef struct { uint64_t hash; uint32_t len; uint64_t new_hash; uint16_t w, y0, rows; const uint8_t *pix; } Paint;
 #include "upload_replace_paint.h"
+/* 8-bit pictures drawn over whole (tools/replace/vitapad.py: the Options' controller picture as a PS Vita) */
+#include "upload_replace_pad.h"
 
 static inline int px_get(const uint8_t *b, uint32_t i) { return (b[i >> 1] >> ((i & 1) * 4)) & 15; }
 static inline void px_set(uint8_t *b, uint32_t i, int v) {
@@ -21,6 +24,7 @@ static inline void px_set(uint8_t *b, uint32_t i, int v) {
     *p = (i & 1) ? (uint8_t)((*p & 0x0F) | (v << 4)) : (uint8_t)((*p & 0xF0) | v);
 }
 
+static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash);
 /* src: the upload's bytes (len). The changed picture (a buffer of ours, until the next call), or NULL. */
 const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash) {
     static int off = -1;
@@ -31,6 +35,47 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
     }
     if (off)
         return NULL;
+    /* (the last picture changed, again: menus upload their help lines every picture, ~60 times a second) */
+    static uint64_t last_in, last_out;
+    static uint32_t last_len;
+    static const uint8_t *last_buf;
+    if (last_buf && h == last_in && len == last_len) {
+        *new_hash = last_out;
+        return last_buf;
+    }
+    const uint8_t *res = upload_replacement_make(h, src, len, new_hash);
+    if (res) {
+        last_in = h;
+        last_len = len;
+        last_out = *new_hash;
+        last_buf = res;
+    }
+    return res;
+}
+
+static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash) {
+    for (unsigned i = 0; k_paint8[i].len; i++) {
+        const Paint8 *r = &k_paint8[i];
+        if (r->hash != h || r->len != len || (uint32_t)r->w * r->h != len)
+            continue;
+        static uint8_t *p8;
+        static uint32_t p8cap;
+        if (p8cap < len) {
+            free(p8);
+            p8 = malloc(len);
+            p8cap = p8 ? len : 0;
+        }
+        if (!p8)
+            return NULL;
+        uint32_t o = 0;
+        for (uint32_t k = 0; k + 1 < r->nrle && o < len; k += 2)
+            for (uint32_t n = r->rle[k]; n && o < len; n--)
+                p8[o++] = r->rle[k + 1];
+        if (o != len)
+            return NULL;
+        *new_hash = r->new_hash;
+        return p8;
+    }
     for (unsigned i = 0; k_paint[i].len; i++) {
         const Paint *r = &k_paint[i];
         if (r->hash != h || r->len != len)
@@ -52,8 +97,9 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
         *new_hash = r->new_hash;
         return pbuf;
     }
-    for (unsigned i = 0; k_rep[i].len; i++) {
-        const Rep *r = &k_rep[i];
+    for (unsigned t = 0; t < 2; t++)
+    for (unsigned i = 0; (t ? k_rep2 : k_rep)[i].len; i++) {
+        const Rep *r = &(t ? k_rep2 : k_rep)[i];
         if (r->hash != h || r->len != len || r->w > 1024)
             continue;
         static uint8_t *buf;
