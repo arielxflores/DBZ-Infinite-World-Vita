@@ -20,10 +20,10 @@
 #include "../gsref/hv_block.h"
 #include "../movie.h"
 
-/* The full-screen movies on the 16:9 screen (wide.c): their 4:3 pictures fill it with the middle of their height,
-   IW_MOVIE_CROP percent of it cut off (top and bottom halves; default 12.5) and the rest stretched to the width:
-   0 stretches the whole picture (a third wider), 25 cuts a quarter and stretches nothing. IW_MOVIE_43=1: shown 4:3
-   in the middle of the screen. (The cut is in the movie's own texture: the subtitles the game draws over it stay.) */
+/* The full-screen movies on the 16:9 screen (wide.c): their 4:3 pictures stretched to the width, all of them shown
+   (default), or IW_MOVIE_CROP percent of their height cut off (top and bottom halves) and the rest stretched less:
+   25 cuts a quarter and stretches nothing. IW_MOVIE_43=1: shown 4:3 in the middle of the screen. (A cut is in the
+   movie's own texture: the subtitles the game draws over it stay.) */
 int iw_wide(void);   /* (wide.c) */
 static int movie_43(void) {
     static int v = -1;
@@ -35,7 +35,7 @@ static float movie_keep(void) {   /* the part of the movie's height shown (1: al
     static float k = -1.0f;
     if (k < 0.0f) {
         const char *e = getenv("IW_MOVIE_CROP");
-        float c = e ? (float)atof(e) : getenv("IW_MOVIE_STRETCH") && atoi(getenv("IW_MOVIE_STRETCH")) ? 0.0f : 12.5f;
+        float c = e ? (float)atof(e) : 0.0f;
         if (c < 0.0f) c = 0.0f;
         if (c > 25.0f) c = 25.0f;
         k = 1.0f - c / 100.0f;
