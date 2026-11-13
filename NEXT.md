@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 evening, build 133.
+Updated 2026-10-29 night, build 135.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -56,7 +56,14 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   the regen, the calls being indirect). Host: the system calls 20000/s -> ~1000/s, fights loop. IW_AB=adxm. Also a
   startup measure of an LwMutex lock + unlock, a cond signal, an atomic pair and the clock (the kernel's lock is
   taken ~6 times a transfer; interrupts are ~9 us a transfer).
-- Held: r133a Plains IW_AB=adxm.
+- Build 134: the INTC / DMAC raises without the kernel's lock while a guest thread runs (atomic bits and the
+  pending flag, deliver_locked clearing the flag before it looks; the lock only to wake the timer thread when the EE
+  is idle): ~2 of the ~6 lock pairs a transfer gone. The ee thread line splits the DMA kicks (interrupts raised, ends
+  handed on, queue entries opened).
+- Build 135: the draw thread reads a mixed entry's referenced pieces ahead (3 segments on, 256 bytes each;
+  IW_MIX_PF / IW_MIX_PF_BYTES, IW_AB=mixpf): each batch's data came from main memory as its first VIF code was read.
+- Held: r135a Plains IW_AB=adxm, r135b Plains IW_AB=dfrac with IW_DEC_SHADOW_FRAC2=750 (less mirror copying, more
+  waiting), r135c Plains IW_AB=mixpf.
 
 ## r130a-c (build 130) and build 131 (2026-10-29 evening)
 
