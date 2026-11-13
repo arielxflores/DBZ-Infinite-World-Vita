@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 evening, build 126.
+Updated 2026-10-29 evening, build 128.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,17 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Build 128: the skinning on two cores
+
+- hle_skin's walk (the node matrices, in the guest's order) stays on the game's thread and notes each bone group
+  with its matrix; the groups are then taken in turns from a counter by the game's thread and a helper on core 0
+  ("skin", priority 150, above the render thread); the call returns when all are done, so nothing the game sees
+  changes order. Host IW_SKIN_PAR_CHECK (the groups in order on a copy, compared over the span they wrote): 3250
+  calls, five models, 0 words differed. The skinning was ~2.7 ms of a drawn step on Plains (r123b). The tasks line:
+  "of them on two cores, n% of the groups by the helper". IW_SKIN_PAR=0, IW_AB=skinpar.
+- Build 127 counts the decimation's early / ahead blanks when they are given.
+- Queued (held): r128a Plains dahead + traces, r128b Mountains rbfast, r128c Plains skinpar, r128d Plains dfrac.
 
 ## Build 126: the game runs ahead of the decimation's clock
 
