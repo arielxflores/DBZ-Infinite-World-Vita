@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29 evening, build 128.
+Updated 2026-10-29 evening, build 131.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,24 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## r130a-c (build 130) and build 131 (2026-10-29 evening)
+
+- r130a Plains IW_AB=dahead: drawn 18.3 with it against 16.4 without (draw thread 36.8 / 38.3 ms a picture), but the
+  ahead blanks were few (0.2-0.6/s) and the game's thread still idled 28%. Its traces (scratchpad stepline.py,
+  stepev.py, stepat.py): an undrawn step ~10 ms, 6.4-8.8 of it tasks, then ~1.6-2.1 ms to the next step (the
+  blank 0.3-0.6 ms after the last task, the CRI vsync thread 4 ~0.4-0.7 ms, thread 5 ~0.3-0.5, the main thread's
+  own ~0.3-0.5 with handlers); and one undrawn step in ~14 slept 13-16 ms more: the catch-up blank came with the
+  scratchpad transfers' (ch8 / ch9) DMA end interrupts raised but not delivered, deliver_locked ran the blank's
+  handler first, the game did not flip and slept till the next real blank. Build 131: the catch-up blank waits for
+  them (IW_AB=vbdmac). Drawn steps also idled 2-4 ms before their blank (the draw thread finishing the last
+  transfers; the C events now say which condition held it).
+- r130b Mountains IW_AB=rbfast: no lens-flare stall in that run (BG PRE DRAW 1-7 ms/s either way); the reads were
+  answered at once when on; but the scan of every transfer cost ~25 ms/s of the game's thread (kicks 96 against 71
+  ms/s). Build 131 scans a VIF1 transfer's first 1024 bytes only (IW_RB_SCAN), the GIF channel's whole.
+- r130c Plains IW_AB=skinpar: drawn 18.3 / 17.2, the skinning 28.7 against 34.9 ms/s, the helper 49% of the groups.
+- Uploading VPKs: device_commit_files took an old copy of a staged path that had been rewritten; use a new staged
+  file name for each upload and check the md5 on the device.
 
 ## Build 128: the skinning on two cores
 
