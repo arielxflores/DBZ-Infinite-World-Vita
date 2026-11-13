@@ -1713,7 +1713,102 @@ static GLuint compile(GLenum kind, const char *src) {
     return s;
 }
 
+/* ---- The programs as the shader compiler made them, kept on the memory card (ux0:data/iw/shaders, one file a
+   program, named by a hash of its sources): each takes the compiler half a second or more, a stall the first time a
+   draw wants it (the start screen's first picture waited for three) and some seconds at every start. Loaded again
+   with glProgramBinary. IW_SHADER_CACHE=0: not. ---- */
+#ifdef PLATFORM_VITA
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+static int s_pcache = -1;
+static uint64_t prog_key(const char *vs, const char *fs, int blit) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)blit ^ 0x6977736831ull;   /* (and a version: change it to drop them all) */
+    for (const char *p = vs; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ull;
+    h = (h ^ 0xFF) * 1099511628211ull;
+    for (const char *p = fs; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ull;
+    return h;
+}
+static GLuint prog_load(uint64_t key) {
+    char path[96];
+    snprintf(path, sizeof path, "ux0:data/iw/shaders/%016llx.bin", (unsigned long long)key);
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return 0;
+    int len = (int)sceIoLseek(fd, 0, SCE_SEEK_END);
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    void *buf = len > 64 && len < (1 << 20) ? malloc((size_t)len) : NULL;
+    int got = buf ? sceIoRead(fd, buf, (SceSize)len) : -1;
+    sceIoClose(fd);
+    if (got != len) {
+        free(buf);
+        return 0;
+    }
+    GLuint p = glCreateProgram();
+    glProgramBinary(p, 0, buf, len);
+    free(buf);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(p);
+        sceIoRemove(path);
+        return 0;
+    }
+    return p;
+}
+static void prog_save(GLuint p, uint64_t key) {
+    GLint len = 0;
+    glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+    if (len <= 64 || len > (1 << 20))
+        return;
+    void *buf = malloc((size_t)len + 4096);
+    if (!buf)
+        return;
+    GLsizei got = 0;
+    GLenum fmt = 0;
+    glGetProgramBinary(p, len + 4096, &got, &fmt, buf);
+    if (got > 64) {
+        sceIoMkdir("ux0:data/iw/shaders", 0777);
+        char path[96], tmp[100];
+        snprintf(path, sizeof path, "ux0:data/iw/shaders/%016llx.bin", (unsigned long long)key);
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+        if (fd >= 0) {
+            int w = sceIoWrite(fd, buf, (SceSize)got);
+            sceIoClose(fd);
+            if (w == got)
+                sceIoRename(tmp, path);
+            else
+                sceIoRemove(tmp);
+        }
+    }
+    free(buf);
+}
+#endif
+static GLuint program_compile(const char *vs, const char *fs, int blit);
 static GLuint program(const char *vs, const char *fs, int blit) {
+#ifdef PLATFORM_VITA
+    if (s_pcache < 0)
+        s_pcache = !(getenv("IW_SHADER_CACHE") && atoi(getenv("IW_SHADER_CACHE")) == 0);
+    uint64_t key = s_pcache ? prog_key(vs, fs, blit) : 0;
+    if (s_pcache) {
+        uint64_t t0 = rt_now_us();
+        GLuint p = prog_load(key);
+        if (p) {
+            static unsigned n;
+            if (n++ < 3 || n % 16 == 0)
+                rt_log("GPU: program %016llx from the memory card in %u ms (%u so far)", (unsigned long long)key, (unsigned)((rt_now_us() - t0) / 1000), n);
+            return p;
+        }
+    }
+    GLuint p = program_compile(vs, fs, blit);
+    if (p && s_pcache)
+        prog_save(p, key);
+    return p;
+#else
+    return program_compile(vs, fs, blit);
+#endif
+}
+static GLuint program_compile(const char *vs, const char *fs, int blit) {
     GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
     if (!v || !f)
         return 0;   /* (vitaGL would crash linking a shader that did not compile) */
