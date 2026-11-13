@@ -110,11 +110,45 @@ def roles(vn, bA, slots, kv, kick):
 # register (the GIF tag's REGS nibbles expected: ST 2, RGBAQ 1, XYZF2 4)
 REGID = {'st': 2, 'rgba': 1, 'xyz': 4}
 
+def hfp_pattern(vn, bA, slots, kc, N, pat):
+    """the fast path's own period and peeled vertices: what each vertex computes here (its position, registers and
+    other stores, without the clipping decisions) repeats more simply than the native loop's work (a strip's first
+    two vertices, which make no triangle, compute the same; a list's vertices all compute the same)"""
+    seq = []
+    try:
+        for k in range(N):
+            parts, others = roles(vn, bA, slots, k, kc)
+            memo = {}
+            t = []
+            for role, x in parts:
+                if role == 'xyz':
+                    form, fg = x
+                    fn_ = fg[1] if isinstance(fg, tuple) else fg
+                    t.append(('xyz', form[0], isinstance(fg, tuple)) + tuple(vn.canon(nd, k, memo, N) for nd in form[1:] + (fn_,)))
+                else:
+                    t.append((role, vn.canon(x, k, memo, N)))
+            for b in others:
+                t.append(('other', b, vn.canon(bA.slots[b][k], k, memo, N)))
+            seq.append(tuple(t))
+    except HfpUnsup:
+        return pat
+    best = pat
+    for P2 in (1, 2, 3):
+        try:
+            f, b = vn.pattern(seq, P2)
+        except vn.Unsup:
+            continue
+        if N - f - b < 2 * P2:
+            continue
+        if f + b + P2 < best[1] + best[2] + best[0]:
+            best = (P2, f, b)
+    return best
+
 def emit_hfp(vn, h, entry, g, suffix=''):
     bA = g['bA']
     N = 9
-    P, front, back = g['pat']
     slots = sorted(bA.slots)
+    P, front, back = hfp_pattern(vn, bA, slots, g['kick'][0], N, g['pat'])
     name = 'vh_%s_%d%s' % (h[:16], entry, suffix)
     plan = [('fix', k, k) for k in range(front)]
     plan += [('loop', front + P + r, r) for r in range(P)]
@@ -263,7 +297,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
     w('    uint32_t n = ld32(VUMEM(top) + 4) & 0xFFFFu;')
     # (the native loop wants a whole period twice over, its clipping decisions read the vertices before; the fast
     # path only each vertex's own values: the first vertices and the last ones are enough)
-    w('    if (n < %d || n > 96%s) return 0;' % (max(front + back, P, 1), (' || n %% %d' % P) if P == 3 else ''))
+    w('    if (n < %d || n > 96) return 0;' % max(front + back, 1))
     for rgn in sorted(REGS):
         if rgn.startswith('V'): w('    const v4sf R_%s = LDQ((const uint8_t *)&gVu1.vf[%s]);' % (rgn, rgn[1:]))
         elif rgn.startswith('i'): w('    const uint32_t R_%s = gVu1.vi[%s];' % (rgn, rgn[1:]))
