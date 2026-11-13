@@ -793,7 +793,7 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
 static GLuint s_prog, s_vbo, s_ibo, s_white, s_blit_prog;
-static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog;
+static GLint u_tex, u_tfx, u_tcc, u_textured, u_ate, u_atst, u_aref, u_tscale, u_fix, u_fog, u_xy;
 static GLint s_slot_tex[SLOTS];
 static int s_screen_w = 960, s_screen_h = 544;
 
@@ -805,8 +805,9 @@ static const char *k_vs =
     "varying vec3 v_tc;\n"
     "varying vec4 v_col;\n"
     "varying float v_fog;\n"
+    "uniform vec2 u_xy;\n"
     "void main() {\n"
-    "  gl_Position = vec4(a_pos.xy, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "  gl_Position = vec4(a_pos.xy * u_xy - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
     "  gl_PointSize = 1.0;\n"
     "  v_tc = a_tc;\n"
     "  v_col = a_col;\n"
@@ -1011,6 +1012,9 @@ static void gc_cap(GLenum cap, int *known, int on) {
 static void gc_u1(int k, GLint loc, float x) {
     if (G.u[k][0] != x) { G.u[k][0] = x; glUniform1f(loc, x); }
 }
+static void gc_u2(int k, GLint loc, float x, float y) {
+    if (G.u[k][0] != x || G.u[k][1] != y) { G.u[k][0] = x; G.u[k][1] = y; glUniform2f(loc, x, y); }
+}
 static void gc_u3(int k, GLint loc, float x, float y, float z) {
     if (G.u[k][0] != x || G.u[k][1] != y || G.u[k][2] != z) { G.u[k][0] = x; G.u[k][1] = y; G.u[k][2] = z; glUniform3f(loc, x, y, z); }
 }
@@ -1140,7 +1144,8 @@ static void draw_list(List *L) {
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
                 glViewport(0, 0, t->w, t->h);
             }
-            /* positions are in target pixels (made -1..1 per draw on the CPU, to_clip) */
+            /* positions are in target pixels: -1..1 in the vertex shader */
+            gc_u2(9, u_xy, 2.0f / (float)target_width(d->fbw), 2.0f / (float)TGT_H);
             gc_cap(GL_SCISSOR_TEST, &G.scissor_on, 1);
             {
                 GLint sc[4] = {d->sx0, d->sy0, d->sx1 >= d->sx0 ? d->sx1 - d->sx0 + 1 : 0, d->sy1 >= d->sy0 ? d->sy1 - d->sy0 + 1 : 0};
@@ -1294,28 +1299,6 @@ static void present(List *L) {
 }
 
 /* vertex positions to clip space, per draw, with the size of its target (on the render thread) */
-static void to_clip(List *L) {
-    uint32_t cur_state = ~0u;
-    float sx = 1, sy = 1;
-    for (uint32_t i = 0; i < L->nop; i++) {
-        Op *o = &L->op[i];
-        if (o->kind != OP_DRAW)
-            continue;
-        if (o->state != cur_state) {
-            cur_state = o->state;
-            const DState *d = &L->st[o->state];
-            sx = 2.0f / (float)target_width(d->fbw);
-            sy = 2.0f / (float)TGT_H;
-        }
-        for (uint32_t k = 0; k < o->count; k++) {
-            V *v = &L->v[o->first + k];
-            /* + 0.5: GS pixel centres sit at .5 like GL's, but the GS samples at the integer corner (top-left rule) */
-            v->x = v->x * sx - 1.0f;
-            v->y = v->y * sy - 1.0f;
-        }
-    }
-}
-
 static void render_thread(void *arg) {
     (void)arg;
     if (plat_gl_init() != 0) {
@@ -1336,6 +1319,7 @@ static void render_thread(void *arg) {
     u_tscale = glGetUniformLocation(s_prog, "u_tscale");
     u_fix = glGetUniformLocation(s_prog, "u_fix");
     u_fog = glGetUniformLocation(s_prog, "u_fog");
+    u_xy = glGetUniformLocation(s_prog, "u_xy");
     glUseProgram(s_blit_prog);
     glUniform1i(glGetUniformLocation(s_blit_prog, "u_tex"), 0);
     glGenBuffers(1, &s_vbo);
@@ -1358,10 +1342,8 @@ static void render_thread(void *arg) {
         static int null_gpu = -1;
         if (null_gpu < 0)
             null_gpu = getenv("IW_GPU_NULL") != NULL;   /* host tests: the CPU side alone (nothing is drawn) */
-        if (!null_gpu) {
-            to_clip(L);
+        if (!null_gpu)
             draw_list(L);
-        }
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
             uint32_t draws = 0, verts = 0, ups = 0;
             for (uint32_t i = 0; i < L->nop; i++) {
