@@ -1139,6 +1139,9 @@ static void gc_blend(const DState *d) {
     }
 }
 
+/* the perf report's render line (render thread) */
+volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
+volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies;
 static void draw_list(List *L) {
     s_rframe++;
     gc_reset();
@@ -1166,6 +1169,8 @@ static void draw_list(List *L) {
     for (uint32_t i = 0; i < L->nop; i++) {
         Op *o = &L->op[i];
         if (o->kind == OP_UPLOAD) {
+            uint64_t tx0 = rt_now_us();
+            g_rt_uploads++;
             if (!s_slot_tex[o->slot]) {
                 GLuint t;
                 glGenTextures(1, &t);
@@ -1175,9 +1180,12 @@ static void draw_list(List *L) {
             gc_tex((GLuint)s_slot_tex[o->slot]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
             cur_state = ~0u;
+            g_rt_opx_us += rt_now_us() - tx0;
             continue;
         }
         if (o->kind == OP_COPY_TO_TARGET) {
+            uint64_t tx0 = rt_now_us();
+            g_rt_copies++;
             RTgt *t = rtarget((uint32_t)o->slot, (uint32_t)(s_tgt[target_find((uint32_t)o->slot) >= 0 ? target_find((uint32_t)o->slot) : 0].fbw), 1);
             gc_reset();   /* (a new target sets state of its own) */
             glUseProgram(s_prog);
@@ -1185,6 +1193,7 @@ static void draw_list(List *L) {
             glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)o->x, (GLint)o->y, (GLsizei)o->w, (GLsizei)o->h, GL_RGBA,
                             GL_UNSIGNED_BYTE, o->pixels);
             cur_state = ~0u;
+            g_rt_opx_us += rt_now_us() - tx0;
             continue;
         }
         const DState *d = &L->st[o->state];
@@ -1197,6 +1206,7 @@ static void draw_list(List *L) {
                     glUseProgram(s_prog);
                 }
                 cur = t;
+                g_rt_switches++;
                 glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
                 glViewport(0, 0, t->w, t->h);
             }
@@ -1256,6 +1266,7 @@ static void draw_list(List *L) {
                     su = d->tsu;
                     sv = d->tsv;
                 } else {
+                    g_rt_tgtsamples++;
                     RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
                     tex = src ? src->tex : s_white;
                     param = src ? &src->param : NULL;
@@ -1292,6 +1303,24 @@ static void draw_list(List *L) {
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         DRAW_OP();
+        {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
+            static int every = -2;
+            if (every == -2)
+                every = getenv("IW_GPU_AREA") ? atoi(getenv("IW_GPU_AREA")) : 0;
+            if (every > 0 && s_rframe % (unsigned)every == 0) {
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+                uint32_t n = o->indexed ? o->icount : o->count;
+                for (uint32_t k = 0; k < n; k++) {
+                    const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+                    if (v->x < x0) x0 = v->x;
+                    if (v->x > x1) x1 = v->x;
+                    if (v->y < y0) y0 = v->y;
+                    if (v->y > y1) y1 = v->y;
+                }
+                rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices, x %.0f-%.0f y %.0f-%.0f (%.0f px) abe %u tfx %u",
+                       s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe, d->tfx);
+            }
+        }
         if (two_pass) {
             /* the pixels that failed: the opposite test, the writes AFAIL allows */
             static const uint8_t inv[8] = {1, 0, 5, 6, 7, 2, 3, 4};
@@ -1425,6 +1454,7 @@ static void render_thread(void *arg) {
         movie_render_begin();
         if (!null_gpu)
             draw_list(L);
+        g_rt_draw_us += rt_now_us() - t0;
         if (getenv("IW_GPU_DEBUG") && s_rframe % 100 == 1) {
             uint32_t draws = 0, verts = 0, ups = 0;
             for (uint32_t i = 0; i < L->nop; i++) {
@@ -1480,7 +1510,9 @@ static void render_thread(void *arg) {
            every stage behind it, down to the game's thread, for most of each refresh (the game nearly stopped) */
         static int unswapped;
         if (!no_shaders && ((shown.present && shown.has_display) || ++unswapped >= 6)) {
+            uint64_t p0 = rt_now_us();
             present(&shown);
+            g_rt_present_us += rt_now_us() - p0;
             unswapped = 0;
         }
         g_perf_render_us += rt_now_us() - t0;

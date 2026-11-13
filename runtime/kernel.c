@@ -472,6 +472,36 @@ static void perf_sample(void) {
         xu0 = gGsXferUs;
         ub1 = gGsUploadBytes;
     }
+    {   /* the render thread: per list */
+        extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
+        extern volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies;
+        static uint64_t rd0, rp0, rx0;
+        static uint32_t rs0, rt0, ru0, rc0;
+        double nl = lists * s;
+        if (nl > 0)
+            rt_log("render: per list %.2f ms drawing (%.1f target switches, %.1f draws from a target, %.1f uploads, %.1f copies, %.2f ms in those), %.2f ms showing",
+                   (double)(g_rt_draw_us - rd0) / 1000.0 / nl, (g_rt_switches - rs0) / nl, (g_rt_tgtsamples - rt0) / nl,
+                   (g_rt_uploads - ru0) / nl, (g_rt_copies - rc0) / nl, (double)(g_rt_opx_us - rx0) / 1000.0 / nl,
+                   (double)(g_rt_present_us - rp0) / 1000.0 / nl);
+        rd0 = g_rt_draw_us; rp0 = g_rt_present_us; rx0 = g_rt_opx_us;
+        rs0 = g_rt_switches; rt0 = g_rt_tgtsamples; ru0 = g_rt_uploads; rc0 = g_rt_copies;
+    }
+    {   /* where the game's thread waited for the draw / GS threads */
+        extern volatile uint64_t g_gs_wait_room_us, g_gs_wait_frames_us, g_gs_drain_us;
+        extern volatile uint32_t g_gs_readbacks;
+        static uint64_t wr0, wf0, dr1;
+        static uint32_t rb1;
+        rt_log("waits: %.1f ms/s for frames ahead, %.1f ms/s for queue room, %.1f readbacks/s (%.1f ms/s draining)",
+               (double)(g_gs_wait_frames_us - wf0) / 1000.0 / s, (double)(g_gs_wait_room_us - wr0) / 1000.0 / s,
+               (g_gs_readbacks - rb1) / s, (double)(g_gs_drain_us - dr1) / 1000.0 / s);
+        wf0 = g_gs_wait_frames_us; wr0 = g_gs_wait_room_us; dr1 = g_gs_drain_us; rb1 = g_gs_readbacks;
+    }
+    {
+        int GsVu1_Report(char *buf, int n, double secs);
+        char vb[640];
+        if (GsVu1_Report(vb, sizeof vb, s) > 0)
+            rt_log("%s", vb);
+    }
     {
         int plat_cpu_report(char *buf, int n, uint64_t wall_us);
         char cb[512];

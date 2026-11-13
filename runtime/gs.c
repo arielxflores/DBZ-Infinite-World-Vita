@@ -62,12 +62,17 @@ void gs_csr_event(uint32_t bits) {
 
 static void gs_drain(void);
 void gs_stage_drain(void);
+extern volatile uint64_t g_gs_drain_us;
+extern volatile uint32_t g_gs_readbacks;
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes);
 /* GS -> EE: the pixels of the current local -> host transfer (VIF1 FIFO reads, DMA channel 1 towards memory) */
 uint32_t gs_readback(uint8_t *dst, uint32_t bytes) {
 #ifdef IW_GSREF
+    uint64_t t0 = rt_now_us();
     gs_drain();   /* the GS must have done everything queued before */
     gs_stage_drain();
+    g_gs_readbacks++;
+    g_gs_drain_us += rt_now_us() - t0;
     uint32_t n = GsRef_ReadImage(dst, bytes);
 #else
     uint32_t n = 0;
@@ -131,6 +136,8 @@ static void ring_init(Ring *r, uint32_t size) {
 /* (writer or anyone else) until the reader got to `upto` bytes in, or for frames: until fewer than `frames` of
    the frame ends written are not done */
 volatile uint64_t g_gs_wait_us;   /* time the game's thread waited for room in the draw / GS queues */
+volatile uint64_t g_gs_wait_room_us, g_gs_wait_frames_us, g_gs_drain_us;   /* (the perf report's waits line) */
+volatile uint32_t g_gs_readbacks;
 static void ring_wait_tail(Ring *r, uint32_t upto) {
     if (upto - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) <= r->size)
         return;
@@ -143,8 +150,11 @@ static void ring_wait_tail(Ring *r, uint32_t upto) {
         __atomic_fetch_sub(&r->waiters, 1, __ATOMIC_SEQ_CST);
         plat_mutex_unlock(r->m);
     }
-    if (r->game_writes)
-        __atomic_fetch_add(&g_gs_wait_us, rt_now_us() - t0, __ATOMIC_RELAXED);
+    if (r->game_writes) {
+        uint64_t dt = rt_now_us() - t0;
+        __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_gs_wait_room_us, dt, __ATOMIC_RELAXED);
+    }
 }
 static void ring_wait_frames(Ring *r, uint32_t frames) {
     if (r->frames_in - __atomic_load_n(&r->frames_out, __ATOMIC_ACQUIRE) < frames)
@@ -158,8 +168,11 @@ static void ring_wait_frames(Ring *r, uint32_t frames) {
         __atomic_fetch_sub(&r->waiters, 1, __ATOMIC_SEQ_CST);
         plat_mutex_unlock(r->m);
     }
-    if (r->game_writes)
-        __atomic_fetch_add(&g_gs_wait_us, rt_now_us() - t0, __ATOMIC_RELAXED);
+    if (r->game_writes) {
+        uint64_t dt = rt_now_us() - t0;
+        __atomic_fetch_add(&g_gs_wait_us, dt, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_gs_wait_frames_us, dt, __ATOMIC_RELAXED);
+    }
 }
 static void ring_drain(Ring *r) {
     uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
@@ -535,7 +548,7 @@ static void frame_skip_decide(void) {
     if (max < 0) {
         const char *e = getenv("IW_FRAMESKIP");
 #ifdef PLATFORM_VITA
-        max = e ? atoi(e) : 2;
+        max = e ? atoi(e) : 0;   /* (off: a skipped frame can leave a half-drawn picture up: flicker) */
 #else
         max = e ? atoi(e) : 0;
 #endif

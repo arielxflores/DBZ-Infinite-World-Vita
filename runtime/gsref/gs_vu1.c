@@ -65,6 +65,12 @@ static int sRecDirty = 1;
 static int sRecValid[64], sRecNValid;
 static uint32_t sUpStart, sUpEnd;   /* the program being uploaded: its extent in micro memory (bytes) */
 static unsigned sRecCalls, sRecMiss;
+/* per compiled program (index in gVu1Rec; the last slot: the interpreter): calls, time (one call in 16 timed, x16),
+   GIF qwords kicked, for the perf report's vu1 line */
+#define VSTAT_N 80
+static volatile uint32_t sVsCalls[VSTAT_N], sVsKickQw[VSTAT_N];
+static volatile uint64_t sVsUs[VSTAT_N];
+static int sVsCur = VSTAT_N - 1;
 
 static void rec_match(void) {
     int i = 0;
@@ -184,6 +190,7 @@ static int rec_call(uint32_t pc) {
                 return 1;
             }
 #endif
+            sVsCur = sRecValid[k] < VSTAT_N - 1 ? sRecValid[k] : VSTAT_N - 2;
             uint32_t r = p->fn(pc);
             sRecCalls++;
             if (r & VU_REC_INTERP) {
@@ -393,6 +400,7 @@ void GsVu1_Kick(uint32_t addr) {
             break;
         }
     }
+    sVsKickQw[sVsCur] += len / 16;
     if (len) {
         uint8_t *d = g_gs_split ? gs_stage_reserve(len) : buf;
         uint32_t first = (a0 & 0x3FFF) + len <= 0x4000 ? len : 0x4000 - (a0 & 0x3FFF);
@@ -1008,17 +1016,54 @@ void GsVu1_Call(int addr) {
         extern volatile uint32_t g_perf_vu1_calls;
         int timed = (g_perf_vu1_calls++ & 15) == 0;   /* (one in 16 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;
+        sVsCur = VSTAT_N - 1;
         int r = rec_call(addr < 0 ? vu.pc : (uint32_t)addr);
         if (r == 0) {
             run(addr < 0 ? vu.pc : (uint32_t)addr);
         } else if (r & 0x10000) {
             run((uint32_t)r & 0x7FF);
         }
-        if (timed)
-            g_perf_vu1_us += (rt_now_us() - t0) * 16;
+        sVsCalls[sVsCur]++;
+        if (timed) {
+            uint64_t dt = (rt_now_us() - t0) * 16;
+            g_perf_vu1_us += dt;
+            sVsUs[sVsCur] += dt;
+        }
         if (!g_gs_threaded)
             g_perf_where = was;
     }
+}
+
+/* the perf report's vu1 line: the programs that took the most time since the last report */
+int GsVu1_Report(char *buf, int n, double secs) {
+    static uint32_t c0[VSTAT_N], q0[VSTAT_N];
+    static uint64_t u0[VSTAT_N];
+    uint32_t dc[VSTAT_N], dq[VSTAT_N];
+    uint64_t du[VSTAT_N], total = 0;
+    for (int i = 0; i < VSTAT_N; i++) {
+        uint32_t c = sVsCalls[i], q = sVsKickQw[i];
+        uint64_t u = sVsUs[i];
+        dc[i] = c - c0[i]; dq[i] = q - q0[i]; du[i] = u - u0[i];
+        c0[i] = c; q0[i] = q; u0[i] = u;
+        total += du[i];
+    }
+    if (!total)
+        return 0;
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs:", (double)total / 1000.0 / secs);
+    for (int shown = 0; shown < 6 && len < n - 80; shown++) {
+        int best = -1;
+        for (int i = 0; i < VSTAT_N; i++)
+            if (du[i] && (best < 0 || du[i] > du[best]))
+                best = i;
+        if (best < 0)
+            break;
+        const char *name = best == VSTAT_N - 1 ? "interpreter" : best < gVu1RecCount ? gVu1Rec[best].name : "?";
+        len += snprintf(buf + len, (size_t)(n - len), " %.13s %.1f ms/s (%.0f calls/s, %.1f us, %.0f qw/call)%s", name,
+                        (double)du[best] / 1000.0 / secs, dc[best] / secs, dc[best] ? (double)du[best] / dc[best] : 0.0,
+                        dc[best] ? (double)dq[best] / dc[best] : 0.0, "");
+        du[best] = 0;
+    }
+    return len;
 }
 
 void GsVu1_FrameEnd(void) {
