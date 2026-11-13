@@ -25,6 +25,7 @@ compiled programs.
 import os, re, sys
 sys.path.insert(0, os.path.dirname(__file__))
 import vurecomp
+import vusoa
 
 class Unsup(Exception):
     pass
@@ -1300,6 +1301,8 @@ def gen_batch(sym, h, entry, branches=(), assume=None):
         outs.append(('acc', 0, sA.acc))
     return dict(bA=bA, pat=pat, fixed=fixed, kick=kk, outs=outs, next=sA.ended, pre=pA, assume=assume or {})
 
+SOA_LOG = []
+
 def emit_batch(h, entry, g, suffix=''):
     bA = g['bA']
     N = 9
@@ -1401,6 +1404,48 @@ def emit_batch(h, entry, g, suffix=''):
     for kind, kv, r in plan:
         lines, gn = code_for(kx(kind, kv, r), kv, 2, filled[kv])
         p2.append((kind, lines))
+    # the loop's four-period code (tools/vu/vusoa.py), per pass: (uniform lines, one body per residue) or None
+    def soa_pass(which):
+        if os.environ.get('VUSOA', '1') == '0':
+            return None
+        try:
+            tmp = [0]
+            ug = Gen(N, 'k', -1, {}, set())
+            ug.regs, ug.consts = REGS, CONSTS
+            ug.ntmp = 10000
+            res_filled = {r: filled[kv] for kind, kv, r in plan if kind == 'loop'} if which == 2 else {}
+            stored = set()
+            gens = []
+            # first every residue's array values (lanes read each other's: a strip's vertex reads the flags of the
+            # two before it, which for P > 1 may belong to another residue), then each residue's work
+            for kind, kv, r in plan:
+                if kind != 'loop':
+                    continue
+                sg = vusoa.Soa(sys.modules[__name__], N, P, front, r, kv, arrays, filled[kv] if which == 2 else set(), ug, tmp, res_filled, stored)
+                roots = list(bA.fb.get(kv, [])) if which == 1 else [bA.slots[base][kv] for base in slots]
+                sg.pre_stores(roots)
+                gens.append((sg, kv, roots, list(sg.lines)))
+                sg.lines = []
+            bodies = [pl for _, _, _, pl in gens]
+            for sg, kv, roots, _ in gens:
+                if which == 1:
+                    for x in roots:
+                        c = sg.ex(x)
+                        if not isinstance(c, vusoa.Lane) or c.typ != 'i':
+                            raise vusoa.SoaUnsup('fallback condition not an integer')
+                        sg.lines.append('fb |= %s;' % c.vec())
+                else:
+                    vals = [sg.ex(x) for x in roots]
+                    for base, v in zip(slots, vals):
+                        if not isinstance(v, vusoa.Vec):
+                            raise vusoa.SoaUnsup('slot value not a vector')
+                        sg.store4(['(vb + 16u * (%d + 3 * %s))' % (base, sg.vidx(0, l)) for l in range(4)], v)
+                bodies.append(sg.lines)
+            return (list(ug.lines), bodies, which)
+        except vusoa.SoaUnsup as e:
+            SOA_LOG.append('%s pass %d: %s' % (name, which, e))
+            return None
+    soa1, soa2 = soa_pass(1), soa_pass(2)
     # an array value pass 2 reads of an earlier vertex that pass 1 never computed: not supported (rare)
     # fixed stores and the registers left
     gf = Gen(N, 'n', -1, {}, set())
@@ -1450,8 +1495,8 @@ def emit_batch(h, entry, g, suffix=''):
     # what the batch reads and writes relative to TOP must not reach the constants (addresses wrap at 1024)
     ends = ['%d + 3 * n' % b for b in slots] + ['%d + 3 * n' % (1 + 3)]
     ends += ['%d + %d * n' % (c + 1, nn) for (c, t, nn), _ in g['fixed'] if t]
+    w('    uint32_t span = 0;')
     w('    {')
-    w('        uint32_t span = 0;')
     for e in ends:
         w('        if (%s > span) span = %s;' % (e, e))
     for c in sorted(CONSTS):
@@ -1460,9 +1505,13 @@ def emit_batch(h, entry, g, suffix=''):
         if not t:
             w('        if (((%du - top) & 0x3FFu) < span) return 0;' % c)
     w('    }')
+    if soa1 or soa2:
+        # (the four-period loops address VU memory from TOP without wrapping: only when the batch does not wrap)
+        w('    uint8_t *const vb = gVu1.mem + 16u * top;')
+        w('    (void)vb;')
     for a, (nm, typ) in sorted(arrays.items(), key=lambda x: x[1][0]):
         w('    %s %s[100];' % ({'v': 'v4sf', 'f': 'float', 'i': 'uint32_t'}[typ], nm))
-    def put(parts):
+    def put(parts, soa):
         i = 0
         while i < len(parts):
             kind, lines = parts[i]
@@ -1473,6 +1522,19 @@ def emit_batch(h, entry, g, suffix=''):
                     i += 1
                 w('    {')
                 w('    uint32_t k = %d;' % front)
+                if soa:
+                    # four periods at a time first (lane l: the vertex P * l further on), then one at a time
+                    ul, bodies, which = soa
+                    w('    {')
+                    for l in ul: w('    ' + l)
+                    if which == 1: w('    v4su fb = SPLU(0u);')
+                    w('    if (g_vu_soa && top + span <= 1024u)')
+                    w('    for (; k + %d <= n - %d; k += %d) {' % (4 * P, back, 4 * P))
+                    for b_ in bodies:
+                        for l in b_: w('        ' + l)
+                    w('    }')
+                    if which == 1: w('    if (soa_any(fb)) return 0;')
+                    w('    }')
                 w('    for (; k + %d <= n - %d; k += %d) {' % (P, back, P))
                 for b_ in body:
                     w('        {')
@@ -1490,8 +1552,8 @@ def emit_batch(h, entry, g, suffix=''):
             for l in lines: w('        ' + l)
             w('    }')
             i += 1
-    put(p1)
-    put(p2)
+    put(p1, soa1)
+    put(p2, soa2)
     for l in gf.lines + fl + gl.lines + ol:
         w('    ' + l)
     c, t, nn = g['kick']
@@ -1569,11 +1631,14 @@ def main():
         f.write('/* generated by tools/vu/vunative.py: the VU1 programs\' batch loops as native code */\n')
         f.write(vurecomp.PRELUDE)
         f.write(PRELUDE_EXTRA)
+        f.write(vusoa.PRELUDE)
         f.write('\n\n'.join(funcs))
         f.write('\n\nconst VuNativeProg gVu1Native[] = {\n')
         for st, h, e, name, mf, mi in table:
             f.write('    {0x%x, 0x%sull, %d, %s, 0x%08xu, 0x%04xu},\n' % (st, h, e, name, mf, mi))
         f.write('};\nconst int gVu1NativeCount = %d;\n' % len(table))
+    for l in SOA_LOG:
+        print('one vertex at a time only:', l)
 
 if __name__ == '__main__':
     main()

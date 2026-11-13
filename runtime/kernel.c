@@ -350,6 +350,7 @@ volatile uint32_t g_perf_pictures, g_perf_lists;
 volatile uint64_t g_perf_render_us, g_perf_vu1_us, g_perf_draw_us, g_perf_kick_us;
 volatile uint64_t g_gs_packed_us;
 volatile uint32_t g_gs_packed_verts;
+volatile uint64_t g_gs_begin_us, g_gs_packed_calls;
 volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
 volatile uint32_t g_perf_vu1_calls, g_perf_draws, g_perf_verts, g_perf_states;
 
@@ -480,9 +481,11 @@ static void perf_sample(void) {
         extern unsigned g_gs_state_hits;
         static uint64_t pu0;
         static uint32_t pv0, sb0, sh0;
-        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s), %.0f draw states worked out/s (%.0f more found worked out before)", (g_gs_packed_verts - pv0) / 1000.0 / s,
-               (double)(g_gs_packed_us - pu0) / 1000.0 / s, (g_gs_state_builds - sb0) / s, (g_gs_state_hits - sh0) / s);
-        pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds; sh0 = g_gs_state_hits;
+        static uint64_t gb0, gc0;
+        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s, %.1f of it working out the draw, %.0f packets/s), %.0f draw states worked out/s (%.0f more found worked out before)", (g_gs_packed_verts - pv0) / 1000.0 / s,
+               (double)(g_gs_packed_us - pu0) / 1000.0 / s, (double)(g_gs_begin_us - gb0) / 1000.0 / s, (double)(g_gs_packed_calls - gc0) / s,
+               (g_gs_state_builds - sb0) / s, (g_gs_state_hits - sh0) / s);
+        pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds; sh0 = g_gs_state_hits; gb0 = g_gs_begin_us; gc0 = g_gs_packed_calls;
     }
     {   /* the render thread: per list */
         extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;

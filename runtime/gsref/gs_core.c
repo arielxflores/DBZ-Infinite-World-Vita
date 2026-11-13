@@ -1780,6 +1780,8 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 static unsigned pk;
                 int timed = (pk++ & 15) == 0;
                 uint64_t pt0 = timed ? rt_now_us() : 0;
+                extern volatile uint64_t g_gs_packed_calls;
+                g_gs_packed_calls++;
                 int used = GsGpu_Packed(q, loops, nr ? nr : 16, tag_hi, qwc);
                 if (timed)
                     g_gs_packed_us += (rt_now_us() - pt0) * 16;

@@ -1236,8 +1236,25 @@ void GsVu1_Call(int addr) {
     }
 }
 
+/* the native batch loops four periods at a time (tools/vu/vusoa.py) or one vertex at a time: IW_VU_SOA=1 / 0;
+   2 (the Vita's default for now): each perf report period the other way, for comparing the two on the device */
+int g_vu_soa = 1;
+static int sSoaMode = -1;
+
 /* the perf report's vu1 line: the programs that took the most time since the last report */
 int GsVu1_Report(char *buf, int n, double secs) {
+    if (sSoaMode < 0) {
+        const char *e = getenv("IW_VU_SOA");
+#ifdef PLATFORM_VITA
+        sSoaMode = e ? atoi(e) : 2;
+#else
+        sSoaMode = e ? atoi(e) : 1;
+#endif
+        g_vu_soa = sSoaMode != 0;
+    }
+    int soa_was = g_vu_soa;
+    if (sSoaMode == 2)
+        g_vu_soa = !g_vu_soa;
     static uint32_t c0[VSTAT_N], q0[VSTAT_N];
     static uint64_t u0[VSTAT_N];
     uint32_t dc[VSTAT_N], dq[VSTAT_N];
@@ -1251,7 +1268,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
     }
     if (!total)
         return 0;
-    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs:", (double)total / 1000.0 / secs);
+    int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs (%s):", (double)total / 1000.0 / secs,
+                       soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time");
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;
         for (int i = 0; i < VSTAT_N; i++)
