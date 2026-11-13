@@ -11,10 +11,12 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/dmac.h>
 #include <psp2/power.h>
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arm_neon.h>
 #include "rt.h"
 #include "vita/debugScreen.h"
 
@@ -289,6 +291,18 @@ void plat_gl_present(int w, int h) {
     vglSwapBuffers(GL_FALSE);
 }
 
+static char s_startup[512];   /* (what plat_init measured, logged again after the run's first line) */
+void plat_startup_report(void) {
+    char *p = s_startup;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (!e) break;
+        *e = 0;
+        rt_log("%s", p);
+        p = e + 1;
+    }
+}
+
 void plat_init(void) {
     setenv("BT3_GS", "gpu", 0);   /* the GPU back end draws (runtime/gpu/gs_gles.c on vitaGL) */
     sceIoMkdir("ux0:data/iw", 0777);
@@ -325,6 +339,8 @@ void plat_init(void) {
         int rg = gpu > 0 ? scePowerSetGpuClockFrequency(gpu) : 0;
         rt_log("Vita: clocks set (%08x %08x %08x): ARM %d MHz, bus %d MHz, GPU %d MHz", (unsigned)ra, (unsigned)rb,
                (unsigned)rg, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
+        snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "Vita: clocks ARM %d MHz, bus %d MHz, GPU %d MHz\n",
+                 scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
     }
     {
         /* the memory system, measured once (the draw queue copies a few MB a frame): memcpy of 4 MB, 8 times */
@@ -340,7 +356,26 @@ void plat_init(void) {
             for (int k = 0; k < (4 << 20); k += 64)
                 sum += a[k];
             uint64_t t2 = sceKernelGetProcessTimeWide();
-            rt_log("Vita: memcpy %.0f MB/s, reading %.0f MB/s", 32.0 / ((double)(t1 - t0) / 1e6), 4.0 * 64 / 64 / ((double)(t2 - t1) / 1e6 + 1e-9));
+            /* a NEON copy (64 bytes a step, prefetching ahead) and the DMA engine, for comparison */
+            uint64_t t3 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 8; k++) {
+                const uint8_t *src = (k & 1) ? b : a;
+                uint8_t *dst = (k & 1) ? a : b;
+                for (int o = 0; o < (4 << 20); o += 64) {
+                    __builtin_prefetch(src + o + 512);
+                    uint8x16x4_t v = vld1q_u8_x4(src + o);
+                    vst1q_u8_x4(dst + o, v);
+                }
+            }
+            uint64_t t4 = sceKernelGetProcessTimeWide();
+            for (int k = 0; k < 8; k++)
+                sceDmacMemcpy((k & 1) ? a : b, (k & 1) ? b : a, 4 << 20);
+            uint64_t t5 = sceKernelGetProcessTimeWide();
+            rt_log("Vita: memcpy %.0f MB/s, NEON copy %.0f MB/s, DMA copy %.0f MB/s, reading %.0f MB/s", 32.0 / ((double)(t1 - t0) / 1e6),
+                   32.0 / ((double)(t4 - t3) / 1e6), 32.0 / ((double)(t5 - t4) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6 + 1e-9));
+            snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup),
+                     "Vita: memcpy %.0f MB/s, NEON copy %.0f MB/s, DMA copy %.0f MB/s, reading %.0f MB/s\n", 32.0 / ((double)(t1 - t0) / 1e6),
+                     32.0 / ((double)(t4 - t3) / 1e6), 32.0 / ((double)(t5 - t4) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6 + 1e-9));
         }
         free(a);
         free(b);

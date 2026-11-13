@@ -93,6 +93,7 @@ static void fake_vsync(void *arg) {
     }
 }
 int plat_vsync_report(char *buf, int n, uint64_t wall_us) { (void)buf; (void)n; (void)wall_us; return 0; }
+void plat_startup_report(void) {}
 void plat_init(void) {
     if (getenv("IW_FAKE_VSYNC"))
         plat_thread_create("vsync", fake_vsync, (void *)(uintptr_t)atoi(getenv("IW_FAKE_VSYNC")), 64, 0);

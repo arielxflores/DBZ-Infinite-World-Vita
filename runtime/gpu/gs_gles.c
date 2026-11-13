@@ -311,7 +311,9 @@ static int target_width(uint32_t fbw) { return (int)(fbw ? fbw : 10) * 64; }
 static DState s_cur;
 static int s_have_cur;
 
+volatile uint32_t g_gs_state_builds;
 static void state_for(int ctx, DState *d) {
+    g_gs_state_builds++;
     uint64_t prim = gGs.prim;
     uint64_t frame = gGs.frame[ctx], zbuf = gGs.zbuf[ctx], test = gGs.test[ctx], alpha = gGs.alpha[ctx];
     uint64_t tex0 = gGs.tex0[ctx], tex1 = gGs.tex1[ctx], clamp = gGs.clamp[ctx], sc = gGs.scissor[ctx];

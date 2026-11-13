@@ -348,6 +348,8 @@ void kernel_vblank(int start) {
 volatile int g_perf_where;
 volatile uint32_t g_perf_pictures, g_perf_lists;
 volatile uint64_t g_perf_render_us, g_perf_vu1_us, g_perf_draw_us, g_perf_kick_us;
+volatile uint64_t g_gs_packed_us;
+volatile uint32_t g_gs_packed_verts;
 volatile uint64_t g_dma_ref_bytes, g_dma_inline_bytes;
 volatile uint32_t g_perf_vu1_calls, g_perf_draws, g_perf_verts, g_perf_states;
 
@@ -471,6 +473,15 @@ static void perf_sample(void) {
         cp0 = gGsUploadCopied;
         xu0 = gGsXferUs;
         ub1 = gGsUploadBytes;
+    }
+    {   /* the GS thread: the VU programs' vertices into the GPU's list, the draw states it worked out */
+        extern volatile uint64_t g_gs_packed_us;
+        extern volatile uint32_t g_gs_packed_verts, g_gs_state_builds;
+        static uint64_t pu0;
+        static uint32_t pv0, sb0;
+        rt_log("gs: %.0fk packed vertices/s (%.1f ms/s), %.0f draw states worked out/s", (g_gs_packed_verts - pv0) / 1000.0 / s,
+               (double)(g_gs_packed_us - pu0) / 1000.0 / s, (g_gs_state_builds - sb0) / s);
+        pu0 = g_gs_packed_us; pv0 = g_gs_packed_verts; sb0 = g_gs_state_builds;
     }
     {   /* the render thread: per list */
         extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;

@@ -290,6 +290,10 @@ int iw_main(int argc, char **argv) {
     if (lvl)
         g_log_level = atoi(lvl);
     rt_log("=== Infinite World (recompiled) new run ===");
+    {
+        void plat_startup_report(void);
+        plat_startup_report();
+    }
     g_ram = plat_alloc_ram(IW_RAM_SIZE);
     if (!g_ram)
         rt_fatal("cannot allocate 32 MB of main memory");

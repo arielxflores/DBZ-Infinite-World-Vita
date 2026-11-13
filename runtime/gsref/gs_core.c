@@ -1774,7 +1774,17 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
             if (loops != 0 && ((tag_lo >> 58) & 3) == 0 && sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE) {
                 /* the vertices of the VU programs' packets: straight to the GPU back end, all of them at once */
                 uint32_t nr = (uint32_t)(tag_lo >> 60) & 15;
+                extern volatile uint64_t g_gs_packed_us;
+                extern volatile uint32_t g_gs_packed_verts;
+                extern uint64_t rt_now_us(void);
+                static unsigned pk;
+                int timed = (pk++ & 15) == 0;
+                uint64_t pt0 = timed ? rt_now_us() : 0;
                 int used = GsGpu_Packed(q, loops, nr ? nr : 16, tag_hi, qwc);
+                if (timed)
+                    g_gs_packed_us += (rt_now_us() - pt0) * 16;
+                if (used > 0)
+                    g_gs_packed_verts += loops;
                 if (used > 0) {
                     sStat[5] += loops;
                     q += 2 * (uint32_t)used;
