@@ -872,8 +872,15 @@ void plat_init(void) {
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);   /* (L2 / R2: plat_pad_buttons) */
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
-    /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...) */
+    /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...). A play
+       build (-DIW_PLAY: one to play by hand) leaves it alone: a test round stopped midway can leave its settings
+       there (an IW_PAD_SEQ would press the buttons for whoever plays), and a play build runs as a release would. */
+#ifdef IW_PLAY
+    rt_log("play build: the tests' settings (ux0:data/iw/env.txt) not read");
+    SceUID fd = -1;
+#else
     SceUID fd = sceIoOpen("ux0:data/iw/env.txt", SCE_O_RDONLY, 0);
+#endif
     if (fd >= 0) {
         static char buf[8192];   /* (IW_PAD_SEQ scripts run long) */
         int n = sceIoRead(fd, buf, sizeof buf - 1);

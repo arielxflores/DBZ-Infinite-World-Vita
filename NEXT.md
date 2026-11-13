@@ -79,6 +79,18 @@ Updated 2026-11-04, build 167.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Play build 168p and the USB send (2026-11-05)
+
+iw-vita-168p.vpk (md5 472c5837): 168c (clang PGO ThinLTO) built with -DIW_PLAY, for the user to play by hand: it does
+not read ux0:data/iw/env.txt (r168d's settings are still there, IW_PAD_SEQ included: its round was stopped before
+the empty file went back). make vita VITA_DIR=build/vita-play VITA_EXTRA="-DIW_NO_FNPROF -DIW_PLAY" VITA_TC=clang
+VITA_PGO=pgo/iw.profdata VITA_LD=lld VITA_LTO=1 (build/vita-play: a copy of build/vita-pgo, so only plat_vita.c
+rebuilt). The Wi-Fi upload of a VPK stalled at 0 bytes; iw-results/iw-usb.sh sends a build over the profiler's USB
+link instead (retail-cp's copy from host0:, as the RL port's rl-usb.sh; 168c went in 3 s, 4.7 MB/s) and installs it
+over Wi-Fi, writing queue/installed.md5; iwtest.sh now sends over that link first when it is up, Wi-Fi otherwise,
+and finds psp2-tooling in Documents\vita-agent-use first (the files left OneDrive). After the user plays 168p, a
+round's build is installed again (installed.md5 differs) as long as 168p went in through iw-usb.sh.
+
 ## Next on the Vita (once the user says it is free; NOT before)
 
 Build 168 = 167 + the boot picture no longer drawn again by the GL after vitaGL's logo (it flickered back for a
