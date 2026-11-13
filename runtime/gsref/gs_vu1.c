@@ -2373,7 +2373,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync", "dearly", "dshadow", "dmix"};
         ab_bit = 0;
         for (int k = 0; e && k < 13; k++)
-            if (!strcmp(e, names[k])) ab_bit = 1 << k;
+            if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
     }
     uint32_t ab_was = g_ab_mask;
     if (ab_bit)

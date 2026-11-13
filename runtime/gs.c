@@ -523,11 +523,43 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
         GsRef_Gif(p, r->bytes / 16);
 }
 
+/* (the draw thread: a mixed entry's referenced pieces read ahead, IW_MIX_PF segments on (3; 0 off), their first
+   IW_MIX_PF_BYTES (256): each batch's data came from main memory as its first VIF code was read, a stall per batch,
+   ~3000 a picture; the VIF commands and the unpacks ~30% of the draw thread. IW_AB=mixpf: not every other period) */
+static int s_mix_pf = -1, s_mix_pf_bytes;
+extern volatile uint32_t g_ab_mask;
+static inline const uint8_t *mix_seg_next(const uint8_t *q) {
+    const MixSeg *sg = (const MixSeg *)q;
+    return sg->type == MIX_DATA ? q + MIXSEG_DATA_HDR + ((sg->bytes + 15) & ~15u) : q + sizeof(MixSeg);
+}
+static inline const uint8_t *mix_pf_step(const uint8_t *la, const uint8_t *end, const uint8_t *base) {
+    if (la + MIXSEG_DATA_HDR > end)
+        return la;
+    const MixSeg *sg = (const MixSeg *)la;
+    if (sg->type != MIX_DATA) {
+        const uint8_t *d = base + sg->off;
+        uint32_t n = sg->bytes < (uint32_t)s_mix_pf_bytes ? sg->bytes : (uint32_t)s_mix_pf_bytes;
+        for (uint32_t o = 0; o < n; o += 32)
+            __builtin_prefetch(d + o);
+    }
+    return mix_seg_next(la);
+}
 static void mix_process(const uint8_t *p, uint32_t bytes) {
     const uint8_t *q = p, *end = p + bytes;
     const uint8_t *base = ref_base();
+    if (s_mix_pf < 0) {
+        s_mix_pf = getenv("IW_MIX_PF") ? atoi(getenv("IW_MIX_PF")) : 3;
+        s_mix_pf_bytes = getenv("IW_MIX_PF_BYTES") ? atoi(getenv("IW_MIX_PF_BYTES")) : 256;
+    }
+    const uint8_t *la = q;
+    int pf = s_mix_pf > 0 && !(g_ab_mask & (1u << 31));
+    if (pf)
+        for (int k = 0; k < s_mix_pf; k++)
+            la = mix_pf_step(la, end, base);
     while (q + MIXSEG_DATA_HDR <= end) {
         const MixSeg *sg = (const MixSeg *)q;
+        if (pf)
+            la = mix_pf_step(la, end, base);
         if (sg->type == MIX_DATA) {
             q += MIXSEG_DATA_HDR;
             if (sg->flags & 2)   /* (a tag's two VIF codes in the first quadword's upper half, its data after) */
