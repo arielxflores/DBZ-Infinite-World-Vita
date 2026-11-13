@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-10-29, build 119.
+Updated 2026-10-29, build 122.
 
 ## The render decimation (build 90): the fight at full speed
 
@@ -41,6 +41,24 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - With IW_DMA_MIX on the game waited 32 ms/s for room in the 512 KB draw queue (0 with it off), and l2pf touched
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
+
+## Builds 120-122 (2026-10-29 afternoon)
+
+- r120a froze ~18 s in (the Bandai Namco screen), every thread's log too: the log's ring lock was a bare spin; the log
+  thread (priority 190) shares core 0 with the render thread (160), and render preempting it while it held the lock
+  then spinning on it stopped both for good (the GS, draw and game threads behind them). Build 121: a short spin,
+  then sceKernelDelayThread; and a watchdog ("WATCH:" lines, written straight to the file) when no picture or step
+  has come for 4 s. (r121a never ran: the agent's "uncertain command" state.)
+- Build 120's startup TLB benchmark (taken out in 121): a read a page apart over 32 MB 337 ns (heap), 352 (user
+  block), 328 (physically contiguous block) against 142-173 a line apart: no bigger pages to be had.
+- Build 120: "pictures done X ms after their swap" (decimation line): the swap to the display callback.
+- The draw thread in r117a's profile (build 117 rebuilt bit for bit: build/elfs/iw-117.elf; the profiler's first
+  second and its last 1.5 s, before / after its freeze): unpack_body 21%, vif_body 8%, GsVu1_Call 7%, the uploads'
+  match ~12% (GsVu1_Program 4.1, hash_blocks 3.5 (texture uploads), rec_match 2.5, bytes_equal 2.4), the fast-path
+  loops ~26% (5108cf4a_78 3.4, 19b3e9d3_160 3.0, d8bfbb85_180 2.5, 6fcc31fd_150 2.4, 9d7b9307_150 2.3, ...).
+- Build 122: the uploads' match remembered by micro memory's state (blocks keyed by the upload that wrote them),
+  the pieces copied from a pool the caches keep. Host: 98% of matches from the memo, 100% from the pool, none wrong.
+  IW_AB=vsig / upc to compare on the Vita.
 
 ## Build 119: the game beyond the title demo (host, 2026-10-29)
 
