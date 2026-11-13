@@ -1963,9 +1963,9 @@ void hv_co_close(void) {
     gs_stage_commit_bytes(48 + data + s_co.tail_len);
 }
 /* whether the batch just run (its tag at VU address ka, n vertices) can be part of a block of strips: a PACKED tag
-   with PRE, a triangle strip, no EOP, and after its vertices a tail packet of NOP registers with EOP, copied to tail
-   (its length in *tlen) */
-static int co_block_ok(uint32_t ka, uint32_t n, uint8_t *tail, uint32_t *tlen) {
+   with PRE, a triangle strip, no EOP, and after its vertices a tail packet of NOP registers with EOP: its address in
+   VU memory (bytes) in *tat, its length in *tlen (copied by the caller, once it is kept) */
+static int co_block_ok(uint32_t ka, uint32_t n, uint32_t *tat, uint32_t *tlen) {
     uint64_t lo;
     memcpy(&lo, &vu.mem[ka * 16], 8);
     uint32_t nreg = (uint32_t)(lo >> 60) & 15;
@@ -1981,8 +1981,12 @@ static int co_block_ok(uint32_t ka, uint32_t n, uint8_t *tail, uint32_t *tlen) {
     uint64_t m = tn >= 16 ? ~0ull : ((1ull << (4 * tn)) - 1);
     if (!((tlo >> 15) & 1) || ((tlo >> 58) & 3) != 0 || (thi & m) != m)
         return 0;
-    *tlen = kick_inline(ta, tail);
-    return *tlen != 0;
+    uint32_t len = 16u * (1u + (uint32_t)(tlo & 0x7FFF) * tn);
+    if (len > KICK_INLINE_MAX || ta * 16u + len > 0x4000u)
+        return 0;
+    *tat = ta * 16u;
+    *tlen = len;
+    return 1;
 }
 static uint8_t s_co_tmp[(CO_MAXV + 8u) * 36u];
 static int hfp_call(const VuNativeProg *np) {
@@ -2149,9 +2153,8 @@ static int hfp_call(const VuNativeProg *np) {
             flags = hv_aos_fix(out, n, flags);
         data = hv_bytes(n, flags);
         if (co) {
-            uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0;
-            static uint8_t tail[KICK_INLINE_MAX];
-            int ok = aos && !(flags & HV_SOA) && co_block_ok(ka, n, tail, &tlen);
+            uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0, tat = 0;
+            int ok = aos && !(flags & HV_SOA) && co_block_ok(ka, n, &tat, &tlen);
             if (append && ok && flags == s_co.flags && !memcmp(&vu.mem[ka * 16] + 2, s_co.tag + 2, 14) &&
                 ((vu.mem[ka * 16 + 1] ^ s_co.tag[1]) & 0x80) == 0) {
                 /* the same program's next strip: on in the open block */
@@ -2163,8 +2166,10 @@ static int hfp_call(const VuNativeProg *np) {
                 out[33] = 1;
                 if (n > 1) out[36 + 33] = 1;
                 s_co.n += pad + n;
-                memcpy(s_co.tail, tail, tlen);
+                qcopy(s_co.tail, &vu.mem[tat], tlen / 16);
                 s_co.tail_len = tlen;
+                sStatKicks++;
+                sKickInline++;
                 sCoBatches++;
                 sHfpCalls++;
                 vu.pc = r & 0x7FF;
@@ -2184,8 +2189,10 @@ static int hfp_call(const VuNativeProg *np) {
                 s_co.n = n;
                 s_co.flags = flags;
                 memcpy(s_co.tag, &vu.mem[ka * 16], 16);
-                memcpy(s_co.tail, tail, tlen);
+                qcopy(s_co.tail, &vu.mem[tat], tlen / 16);
                 s_co.tail_len = tlen;
+                sStatKicks++;
+                sKickInline++;
                 g_hv_co_open = 1;
                 sCoBatches++;
                 sHfpCalls++;

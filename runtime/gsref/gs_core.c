@@ -2633,8 +2633,14 @@ static void vif_body(const uint32_t *w, uint32_t count) {
 
         if ((s_vif_direct | s_vif_need) == 0 && w[i] == 0) {
             /* (a NOP: most DMA tags carry one of their two VIF codes as one, ~2.4 a batch in a fight; through the whole
-               decode below they were ~6% of the draw thread's instructions, host callgrind) */
+               decode below they were ~6% of the draw thread's instructions, host callgrind. Runs of them (~13 words a
+               batch in a fight, host: padding) four words at a time once aligned: this line alone was 2% of the draw
+               thread's instructions, a word a turn) */
             i++;
+            while (i < count && (i & 3) && w[i] == 0)
+                i++;
+            while (i + 4 <= count && (w[i] | w[i + 1] | w[i + 2] | w[i + 3]) == 0)
+                i += 4;
             continue;
         }
         if (s_vif_direct != 0) {
