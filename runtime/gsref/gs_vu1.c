@@ -210,16 +210,19 @@ extern const int gVu1RecWordsCount __attribute__((weak));
 static const uint32_t *sRecWords[256];       /* by gVu1Rec index */
 static uint8_t sRecIs[256];                 /* in micro memory as of the last match */
 static uint32_t sDirtyLo = 0, sDirtyHi = 0x4000;   /* micro memory uploaded since the last match (bytes) */
-/* Micro memory's state by what wrote it (build 122): each 64-byte block's key, from the upload that wrote it (where
-   its words came from in main memory, how many, where they went, a few of them: the same key, the same words), so a
-   state of micro memory has a signature, and the match's result (which compiled programs are in it) is remembered by
-   it: the game sends its programs A B A B at the same places, some 300 uploads a picture, the match (comparing words
-   against the programs' known ones) a twelfth of the draw thread (r117a: GsVu1_Program 4.1%, rec_match 2.5%,
-   bytes_equal 2.4%). A block written from elsewhere than main memory has key 0: no signature then. IW_VU_SIG=0: off;
-   IW_VU_SIG_CHECK=1 (PC): the match worked out as well, and compared. */
-static uint64_t sBlkKey[256];      /* (key 1: as at the start, zeros) */
-static uint32_t sBlkUnknown;       /* blocks with key 0 */
-static uint64_t sMicroSig;         /* XOR of each block's mix of its index and key */
+/* Micro memory's state by what wrote it (builds 122-123): a list of its stretches, each with the key of the upload
+   whose words it holds (where they came from in main memory, how many, where they went, a few of them: the same key,
+   the same words) and where that upload began, so a state of micro memory has a signature, and the match's result
+   (which compiled programs are in it) is remembered by it: the game sends its programs A B A B at the same places,
+   some 300 uploads a picture, and the match (comparing words against the programs' known ones) was a twelfth of the
+   draw thread (r117a: GsVu1_Program 4.1%, rec_match 2.5%, bytes_equal 2.4%). A stretch from elsewhere than main
+   memory has key 0: no signature then. (Build 122 kept a key per 64-byte block: some 100 64-bit mixes an upload, on
+   the Vita's 32-bit cores dearer than the match it saved: r122a.) IW_VU_SIG=0: off; IW_VU_SIG_CHECK=1 (PC): the
+   match worked out as well, and compared. */
+#define SPAN_N 64
+typedef struct { uint64_t k; uint32_t org, lo, hi; } Span;
+static Span sSpan[SPAN_N];   /* (sorted, not overlapping, all of micro memory) */
+static int sSpanN = -1, sSpanUnknown;   /* (sSpanN -1: not set up; sSpanUnknown: stretches with key 0, or too many) */
 static int sSigOn = -1;
 #define SIGM_N 128
 static struct { uint64_t sig; uint64_t is[4]; } sSigMemo[SIGM_N];
@@ -231,86 +234,58 @@ static inline uint64_t blk_mix(uint32_t b, uint64_t k) {
     x ^= x >> 29;
     return x;
 }
-static void blk_init(void) {
-    static int done;
-    if (done) return;
-    done = 1;
-    for (uint32_t b = 0; b < 256; b++) {
-        sBlkKey[b] = 1;
-        sMicroSig ^= blk_mix(b, 1);
-    }
+static void span_reset(uint64_t k) {
+    sSpan[0].k = k;
+    sSpan[0].org = 0;
+    sSpan[0].lo = 0;
+    sSpan[0].hi = 0x4000;
+    sSpanN = 1;
+    sSpanUnknown = !k;
 }
-static inline void blk_set(uint32_t b, uint64_t k) {
-    uint64_t o = sBlkKey[b];
-    if (o == k) return;
-    if (!o) sBlkUnknown--;
-    if (!k) sBlkUnknown++;
-    sMicroSig ^= blk_mix(b, o) ^ blk_mix(b, k);
-    sBlkKey[b] = k;
-}
-/* an upload of [lo, hi) with key k (0: unknown). A block it covers whole takes the key (k, where in the upload);
-   one it covers in part keeps each of its eight 8-byte units' own (k, where), and its key is made from those: so a
-   block's key follows from which uploads' words it holds, not from the order they came in (the A B A B pieces that
-   end in the middle of a block came back to the same words, but a key chained from the old one never repeated) */
-static uint64_t sBlkUnit[256][8];  /* (a block's units' keys, when sBlkMixed) */
-static uint8_t sBlkMixed[256];
-static uint64_t sBlkK[256];        /* (a block written whole: its upload's key and where in it) */
-static uint32_t sBlkBase[256];
-static inline uint64_t unit_key(uint64_t k, uint32_t at) { return k ? blk_mix(at, k) | 1 : 0; }
 static void blk_upload(uint32_t lo, uint32_t hi, uint64_t k) {
-    blk_init();
+    if (sSpanN < 0) span_reset(1);   /* (key 1: zeros, as at the start) */
     if (hi > 0x4000) hi = 0x4000;
-    lo &= ~7u;
-    hi = (hi + 7) & ~7u;
-    for (uint32_t b = lo >> 6; b <= ((hi - 1) >> 6) && lo < hi; b++) {
-        uint32_t b0 = b << 6, b1 = b0 + 64;
-        if (lo <= b0 && hi >= b1) {   /* whole */
-            sBlkMixed[b] = 0;
-            sBlkK[b] = k;
-            sBlkBase[b] = b0 - lo;
-            blk_set(b, k ? (blk_mix(b0 - lo, k) ^ 0x5bd1e995ull) | 2 : 0);
-            continue;
-        }
-        if (!sBlkMixed[b]) {   /* (its units, from the upload that wrote it whole) */
-            for (int u = 0; u < 8; u++)
-                sBlkUnit[b][u] = sBlkKey[b] == 1 ? 1 : unit_key(sBlkK[b], sBlkBase[b] + 8u * u);
-            sBlkMixed[b] = 1;
-        }
-        for (uint32_t a = (lo > b0 ? lo : b0); a < (hi < b1 ? hi : b1); a += 8)
-            sBlkUnit[b][(a - b0) >> 3] = unit_key(k, a - lo);
-        uint64_t bk = 0x9E3779B97F4A7C15ull;
-        int unknown = 0;
-        for (int u = 0; u < 8; u++) {
-            unknown |= !sBlkUnit[b][u];
-            bk = (bk ^ sBlkUnit[b][u]) * 0x100000001B3ull;
-        }
-        blk_set(b, unknown ? 0 : bk | 2);
+    if (lo >= hi) return;
+    static Span t[SPAN_N + 2];
+    int n = 0, unk = !k, over = 0;
+    for (int i = 0; i < sSpanN; i++) {
+        if (sSpan[i].hi <= lo) { t[n] = sSpan[i]; unk += !t[n].k; n++; continue; }
+        if (sSpan[i].lo >= hi) continue;
+        if (sSpan[i].lo < lo) { t[n] = sSpan[i]; t[n].hi = lo; unk += !t[n].k; n++; }
     }
+    t[n].k = k; t[n].org = lo; t[n].lo = lo; t[n].hi = hi; n++;
+    for (int i = 0; i < sSpanN; i++) {
+        if (sSpan[i].hi <= hi) continue;
+        if (n >= SPAN_N) { over = 1; break; }
+        t[n] = sSpan[i];
+        if (t[n].lo < hi) t[n].lo = hi;
+        unk += !t[n].k;
+        n++;
+    }
+    if (over) {   /* (too many stretches: micro memory as one unknown one till something resets it) */
+        span_reset(0);
+        return;
+    }
+    memcpy(sSpan, t, (size_t)n * sizeof sSpan[0]);
+    sSpanN = n;
+    sSpanUnknown = unk;
+}
+static uint64_t span_sig(void) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (int i = 0; i < sSpanN; i++)
+        h = blk_mix(sSpan[i].lo ^ (sSpan[i].hi << 16), h ^ sSpan[i].k ^ ((uint64_t)sSpan[i].org << 40));
+    return h;
 }
 /* does micro memory hold [lo, hi) as an upload with key k would leave it (the same words already there)? */
 static int blk_holds(uint32_t lo, uint32_t hi, uint64_t k) {
-    blk_init();
-    if (!k || hi > 0x4000) return 0;
-    lo &= ~7u;
-    hi = (hi + 7) & ~7u;
-    for (uint32_t b = lo >> 6; b <= ((hi - 1) >> 6) && lo < hi; b++) {
-        uint32_t b0 = b << 6, b1 = b0 + 64;
-        if (lo <= b0 && hi >= b1) {
-            if (sBlkKey[b] != ((blk_mix(b0 - lo, k) ^ 0x5bd1e995ull) | 2)) return 0;
-            continue;
-        }
-        for (uint32_t a = (lo > b0 ? lo : b0); a < (hi < b1 ? hi : b1); a += 8) {
-            uint32_t u = (a - b0) >> 3;
-            uint64_t have = sBlkMixed[b] ? sBlkUnit[b][u] : sBlkKey[b] == 1 ? 1 : unit_key(sBlkK[b], sBlkBase[b] + 8u * u);
-            if (have != unit_key(k, a - lo)) return 0;
-        }
-    }
-    return 1;
+    if (!k || sSpanN < 0 || hi > 0x4000) return 0;
+    for (int i = 0; i < sSpanN; i++)
+        if (sSpan[i].lo <= lo && sSpan[i].hi >= hi)
+            return sSpan[i].k == k && sSpan[i].org == lo;
+    return 0;
 }
 static void sigs_unknown(void) {   /* (micro memory changed under the keys: none known, all of it matched again) */
-    blk_init();
-    for (uint32_t b = 0; b < 256; b++)
-        blk_set(b, 0);
+    span_reset(0);
     sRecDirty = 1;
     sDirtyLo = 0;
     sDirtyHi = 0x4000;
@@ -364,7 +339,7 @@ static void rec_match(void) {
     }
     if (sig_slot >= 0) {   /* (this state's result, for the next time micro memory is in it) */
 #ifndef PLATFORM_VITA
-        if (sSigMemo[sig_slot].sig == sMicroSig) {   /* (IW_VU_SIG_CHECK: what the memo would have said, compared) */
+        if (sSigMemo[sig_slot].sig == msig) {   /* (IW_VU_SIG_CHECK: what the memo would have said, compared) */
             static unsigned nchk, nbad;
             int bad = 0;
             for (int k = 0; k < gVu1RecCount && k < 256; k++)
@@ -374,7 +349,7 @@ static void rec_match(void) {
             else if (nchk % 20000 == 0) rt_log("VU1 signature check: %u right, %u wrong", nchk - nbad, nbad);
         }
 #endif
-        sSigMemo[sig_slot].sig = sMicroSig;
+        sSigMemo[sig_slot].sig = msig;
         memset(sSigMemo[sig_slot].is, 0, sizeof sSigMemo[sig_slot].is);
         for (int k = 0; k < gVu1RecCount && k < 256; k++)
             if (sRecIs[k])
