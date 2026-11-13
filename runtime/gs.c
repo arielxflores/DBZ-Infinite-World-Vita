@@ -295,6 +295,12 @@ int gs_dma_report_toggle(int toggle) {
         s_dma_zc = !was;
     if (s_dma_mode == 5 && toggle)   /* (5: 2 and 4 by turns, each perf report period) */
         s_dma_hyb = !s_dma_hyb;
+    if (s_dma_mode == 7) {           /* (7: 2 and 6 by turns: the game's thread changes over at its next frame's end) */
+        extern volatile int g_cq_want, g_cq_was;
+        was = g_cq_was ? 3 : was;
+        if (toggle)
+            g_cq_want = !g_cq_want;
+    }
     return was;
 }   /* GIF (PATH3) data by reference too (IW_DMA_COPY=0); IW_DMA_COPY=2: VIF1 only (the
                                 vertical blank handler's sceGsPutDrawEnv polls the GIF channel: it must end at once) */
@@ -318,6 +324,28 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
     if (s_dma_check) {
         int changed = dma_sum(p, r->bytes) != r->sum;
         s_chk_bytes[r->pad & 7][changed] += r->bytes;
+        {   /* (the references by size, KB: under 1 KB, 1-4, 4-16, 16 and over) */
+            static uint64_t sz[4];
+            static unsigned m;
+            sz[r->bytes < 1024 ? 0 : r->bytes < 4096 ? 1 : r->bytes < 16384 ? 2 : 3] += r->bytes;
+            if (m++ % 20000 == 0)
+                rt_log("DMA check: referenced by size: <1K %llu KB, 1-4K %llu KB, 4-16K %llu KB, 16K+ %llu KB", (unsigned long long)(sz[0] >> 10),
+                       (unsigned long long)(sz[1] >> 10), (unsigned long long)(sz[2] >> 10), (unsigned long long)(sz[3] >> 10));
+        }
+        if (changed) {   /* (where: the first few of each 64 KB of memory) */
+            static uint8_t seen[512];
+            uint32_t b = (r->off >> 16) & 511;
+            if (seen[b] < 3) {
+                seen[b]++;
+#ifndef PLATFORM_VITA
+                extern uint16_t *g_skin_mark;
+                const char *sk = g_skin_mark && g_skin_mark[r->off >> 8] ? " (skinning wrote there)" : "";
+#else
+                const char *sk = "";
+#endif
+                rt_log("DMA check: changed: %08x, %u bytes, tag %u%s", r->off, r->bytes, r->pad & 7, sk);
+            }
+        }
         static unsigned n;
         if (n++ % 20000 == 0) {
             static const char *nm[8] = {"refe", "cnt", "next", "ref", "refs", "call", "ret", "end"};
@@ -381,12 +409,62 @@ static void draw_thread(void *arg) {
    their atomics) */
 static QHead *s_open;          /* the entry being filled (not yet published) */
 #define OPEN_MAX (64u << 10)
+/* ---- IW_DMA_COPY=6: the game's thread queues VIF1 data by reference, as with 2, but to a copier thread (core 0,
+   which the render thread leaves mostly idle) instead of the draw thread: it copies the data into the draw queue and
+   ends the transfer then, so the game waits for a copy at most, never for the VU1 work; nor does it copy anything
+   itself (with copies, 1, a fifth of its time in a fight). A reference of 32 KB or more (a picture uploaded from where
+   it lies) goes on by reference, its transfer ended by the draw thread as with 2 (the upload tokens need it). ---- */
+static Ring s_cq;
+static int s_cq_on;
+volatile int g_cq_want = 1, g_cq_was;   /* (IW_DMA_COPY=7: the copier wanted this period / was on the last one) */
+#define WQ (s_cq_on ? &s_cq : &s_dq)   /* (the ring the game's thread writes) */
+#define CQ_REF_MAX (32u << 10)
+static uint32_t s_cq_fwd[3];         /* the copier: refs passed on by reference in the transfer being copied, by channel */
+volatile uint64_t g_cq_bytes;        /* (copied by the copier) */
+static void cq_write(uint32_t kind, const void *data, uint32_t bytes, uint32_t frame) {
+    uint8_t *d = ring_reserve(&s_dq, kind, bytes);
+    ((QHead *)d - 1)->frame = frame;
+    plat_copy(d, data, bytes);
+    ring_commit(&s_dq);
+}
+void dma_end_signal(int ch, int str_off);
+static void copier_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        const QHead *h = ring_next(&s_cq);
+        const uint8_t *p = (const uint8_t *)(h + 1);
+        if (h->kind == Q_VIF1REF || h->kind == Q_GIFREF) {
+            DmaRef r;
+            memcpy(&r, p, sizeof r);
+            uint32_t ch = h->kind == Q_VIF1REF ? 1 : 2;
+            if (r.bytes >= CQ_REF_MAX) {
+                cq_write(h->kind, &r, sizeof r, h->frame);
+                s_cq_fwd[ch]++;
+            } else {
+                cq_write(h->kind == Q_VIF1REF ? Q_VIF1 : Q_GIF, g_ram + r.off, r.bytes, h->frame);
+                g_cq_bytes += r.bytes;
+            }
+        } else if (h->kind == Q_DMADONE) {
+            uint32_t ch = *(const uint32_t *)p & 3;
+            if (s_cq_fwd[ch]) {   /* (something of it by reference: the draw thread ends it) */
+                s_cq_fwd[ch] = 0;
+                cq_write(Q_DMADONE, p, 4, h->frame);
+            } else {
+                int last = __atomic_sub_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST) == 0;
+                dma_end_signal((int)ch, last);
+            }
+        } else
+            cq_write(h->kind, p, h->bytes, h->frame);
+        ring_done(&s_cq, h, 0);
+    }
+}
 static void dq_flush(void) {
     if (!s_open)
         return;
-    s_dq.need = 16 + ((s_open->bytes + 15) & ~15u);
+    Ring *w = WQ;
+    w->need = 16 + ((s_open->bytes + 15) & ~15u);
     s_open = NULL;
-    ring_commit(&s_dq);
+    ring_commit(w);
 }
 /* The draw queue's size (the game's thread writes it, the draw thread reads it): the whole 16 MB, or IW_DQ_KB (a
    power of two): the draw thread is the slower one, so the queue stays full and it reads what the game wrote a
@@ -417,7 +495,7 @@ static void dq_size_frame(void) {
         const char *e = getenv("IW_DQ_KB"), *ab = getenv("IW_DQ_AB");
 #ifdef PLATFORM_VITA
         uint32_t kb = e ? (uint32_t)atoi(e) : 512;
-        s_dq_ab = ab ? atoi(ab) : 1;
+        s_dq_ab = ab ? atoi(ab) : 0;   /* (r66a: 512 KB and 16 MB the same in a fight; by turns it confounded every other A/B) */
 #else
         uint32_t kb = e ? (uint32_t)atoi(e) : 0;
         s_dq_ab = ab ? atoi(ab) : 0;
@@ -434,11 +512,12 @@ static void dq_size_frame(void) {
 }
 static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     int was = g_perf_where;
+    Ring *wq = WQ;
     if (s_open) {
-        uint32_t pos = RPOS(&s_dq, s_dq.pos), have = s_open->bytes;
-        if (kind == Q_VIF1 && have + bytes <= OPEN_MAX && pos + 16 + have + bytes <= s_dq.size) {
+        uint32_t pos = RPOS(wq, wq->pos), have = s_open->bytes;
+        if (kind == Q_VIF1 && have + bytes <= OPEN_MAX && pos + 16 + have + bytes <= wq->size) {
             g_perf_where = PERF_GPUWAIT;
-            ring_wait_tail(&s_dq, s_dq.pos + 16 + have + bytes + 16);
+            ring_wait_tail(wq, wq->pos + 16 + have + bytes + 16);
             g_perf_where = PERF_GS;
             plat_copy((uint8_t *)(s_open + 1) + have, data, bytes);
             s_open->bytes = have + bytes;
@@ -450,13 +529,31 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     }
     g_perf_where = PERF_GPUWAIT;
     if (kind == Q_FRAME) {
-        ring_wait_frames(&s_dq, FRAMES_AHEAD);
+        static int ahead = -1;   /* IW_DQ_AHEAD: frames the game may queue ahead of the draw thread */
+        if (ahead < 0)
+            ahead = getenv("IW_DQ_AHEAD") ? atoi(getenv("IW_DQ_AHEAD")) : FRAMES_AHEAD;
+        ring_wait_frames(&s_dq, ahead < 1 ? 1 : (uint32_t)ahead);
         s_dq.frames_in++;
-        dq_size_frame();
+        if (s_dma_mode == 7 && s_cq.buf && g_cq_want != s_cq_on) {   /* (7: the copier on or off from here) */
+            if (s_open) {
+                dq_flush();
+                wq = WQ;
+            }
+            if (s_cq_on) {
+                ring_drain(&s_cq);   /* (all of it in the draw queue first, then the game writes there itself) */
+                s_dq.game_writes = 1;
+            } else
+                s_dq.game_writes = 0;
+            s_cq_on = g_cq_want;
+            wq = WQ;
+        }
+        g_cq_was = s_cq_on;
+        if (!s_cq_on && s_dma_mode != 7)
+            dq_size_frame();
     }
-    if (16 + bytes + 32 > s_dq.size)
+    if (!s_cq_on && 16 + bytes + 32 > s_dq.size)
         dq_resize(s_dq_full);   /* (an entry bigger than the small ring: the whole ring until the next frame) */
-    uint8_t *d = ring_reserve(&s_dq, kind, bytes);
+    uint8_t *d = ring_reserve(wq, kind, bytes);
     g_perf_where = PERF_GS;
     g_perf_queued_bytes += bytes;
     ((QHead *)d - 1)->frame = g_frame_count;
@@ -464,7 +561,7 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     if (kind == Q_VIF1)
         s_open = (QHead *)d - 1;   /* kept open for the runs that follow */
     else
-        ring_commit(&s_dq);
+        ring_commit(wq);
     g_perf_where = was;
 }
 
@@ -473,6 +570,12 @@ static void gs_drain(void) {
     if (!g_gs_threaded)
         return;
     dq_flush();
+    if (s_cq_on) {   /* (the copier's queue first: then the draw queue has everything) */
+        int was = g_perf_where;
+        g_perf_where = PERF_GPUWAIT;
+        ring_drain(&s_cq);
+        g_perf_where = was;
+    }
     int was = g_perf_where;
     g_perf_where = PERF_GPUWAIT;
     ring_drain(&s_dq);
@@ -506,8 +609,15 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
         return 0;
     /* IW_DMA_COPY=4: the data the chain's REF tags point at (the models' vertices, kept where they are) by reference,
        the packets' own data (CNT, NEXT, ...: rewritten every frame) copied, and the transfer ends at once */
-    if (s_dma_hyb && !(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4))
-        return 0;
+    if (s_dma_hyb) {
+        /* (small blocks copied too: the game keeps per-object blocks it rewrites every frame, 480 bytes, behind REF
+           tags; the models' vertices, kilobytes, stay where they are. IW_DMA_HYB_MIN: the size referenced from) */
+        static int hmin = -1;
+        if (hmin < 0)
+            hmin = getenv("IW_DMA_HYB_MIN") ? atoi(getenv("IW_DMA_HYB_MIN")) : 1024;
+        if (!(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4) || bytes < (uint32_t)hmin)
+            return 0;
+    }
     DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7};
     enqueue(kind, &r, sizeof r);
     s_dma_refs++;
@@ -541,8 +651,19 @@ void gs_dma_begin(int ch) {
 #else
         s_dma_mode = e ? atoi(e) : 1;
 #endif
-        s_dma_zc = s_dma_mode == 0 || s_dma_mode == 2 || s_dma_mode == 3 || s_dma_mode == 4 || s_dma_mode == 5;
+        s_dma_zc = s_dma_mode == 0 || s_dma_mode >= 2;
         s_dma_hyb = s_dma_mode == 4;
+        if ((s_dma_mode == 6 || s_dma_mode == 7) && g_gs_threaded && !s_cq_on) {
+            dq_flush();
+            ring_drain(&s_dq);
+            ring_init(&s_cq, 4u << 20);
+            s_cq.game_writes = 1;
+            s_dq.game_writes = 0;
+            dq_resize(s_dq_full ? s_dq_full : (16u << 20));
+            s_cq_on = 1;
+            plat_thread_create("copier", copier_thread, NULL, 256, 0);
+            rt_log("DMA: VIF1 data copied by a thread of its own (IW_DMA_COPY=6), the transfer ended once it has");
+        }
         s_dma_gif_refs = s_dma_mode == 0;
         e = getenv("IW_DMA_CHECK");
         s_dma_check = e && atoi(e) != 0;

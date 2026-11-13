@@ -612,6 +612,13 @@ static void perf_sample(void) {
                (gGsUploadsSkipped + gGsUploadsWritten + gGsUploadsDeferred - us0 - uw0 - de1) / s, (double)(gGsUploadBytes - ub1) / 1024.0 / s,
                (gGsUploadsDeferred - de1) / s, (gGsUploadsShared - sh0) / s, (double)(gGsUploadCopied - cp0) / 1024.0 / s,
                (double)(gGsXferUs - xu0) / 1000.0 / s);
+        {   /* the copier thread (IW_DMA_COPY=6) */
+            extern volatile uint64_t g_cq_bytes;
+            static uint64_t cb0;
+            if (g_cq_bytes != cb0)
+                rt_log("copier: %.0f KB/s copied for the draw thread", (double)(g_cq_bytes - cb0) / 1024.0 / s);
+            cb0 = g_cq_bytes;
+        }
         {   /* the upload tokens (gs.c, gs_core.c) */
             extern volatile uint32_t g_tok_n, g_tok_full;
             extern volatile uint64_t g_tok_bytes;

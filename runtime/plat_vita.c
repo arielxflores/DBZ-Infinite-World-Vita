@@ -67,7 +67,7 @@ static int core3_ok(void) {
 }
 
 static int role_mask(const char *name) {
-    if (!strcmp(name, "render") || !strcmp(name, "vu"))
+    if (!strcmp(name, "render") || !strcmp(name, "vu") || !strcmp(name, "copier"))
         return SCE_KERNEL_CPU_MASK_USER_0;
     if (!strcmp(name, "draw"))
         return SCE_KERNEL_CPU_MASK_USER_1;

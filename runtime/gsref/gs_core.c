@@ -2224,6 +2224,7 @@ static void vif(const uint32_t *w, uint32_t count) {
     static uint32_t direct;                    /* quadwords of GIF data still to come */
     static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
     static int part;                           /* its data unpacked piece by piece (GsVu1_UnpackPart), not collected */
+    static uint32_t carry[4], carry_n;         /* (the words of a vector a piece ended in the middle of) */
     uint32_t i = 0;
     if (s_vif_pf < 0)
         s_vif_pf = !(getenv("IW_VIF_PREFETCH") && atoi(getenv("IW_VIF_PREFETCH")) == 0);
@@ -2260,27 +2261,44 @@ static void vif(const uint32_t *w, uint32_t count) {
         }
         if (need != 0) {
             uint32_t n = count - i < need - have ? count - i : need - have;
-            if (have == 0) {   /* (the first piece: an UNPACK V4-32 whose data starts on a quadword is unpacked as it comes) */
+            if (have == 0) {   /* (the first piece: an UNPACK V4-32 is unpacked as it comes, a vector cut by the end of a
+                                  piece carried over to the next) */
                 uint32_t c = (pend >> 24) & 0x7F;
-                part = (c & 0x6F) == 0x6C && ((uintptr_t)&w[i] & 15) == 0;
+                part = (c & 0x6F) == 0x6C && (g_vu_skip_unpack || GsVu1_UnpackPart(c, pend & 0xFFFF, 0, &w[i], 0));
+                carry_n = 0;
             }
-            if (part && n % 4 == 0) {
-                uint32_t c = (pend >> 24) & 0x7F;
-                if (g_vu_skip_unpack || GsVu1_UnpackPart(c, pend & 0xFFFF, have / 4, &w[i], n / 4)) {
-                    have += n;
-                    i += n;
-                    if (have == need)
-                        need = have = 0;
-                    continue;
+            if (part) {
+                uint32_t c = (pend >> 24) & 0x7F, imm = pend & 0xFFFF, left = n, vec = (have - carry_n) / 4;
+                const uint32_t *src = &w[i];
+                if (carry_n) {   /* (the vector the last piece began) */
+                    uint32_t k = 4 - carry_n < left ? 4 - carry_n : left;
+                    memcpy(&carry[carry_n], src, k * 4);
+                    carry_n += k;
+                    src += k;
+                    left -= k;
+                    if (carry_n == 4) {
+                        if (!g_vu_skip_unpack)
+                            GsVu1_UnpackPart(c, imm, vec, carry, 1);
+                        vec++;
+                        carry_n = 0;
+                    }
                 }
-                if (have != 0) {   /* (cannot happen: the state it depends on does not change in between) */
-                    rt_log_once("vifpart", "VIF: an unpack in pieces could not go on as it began");
-                    need = have = 0;
-                    i += n;
-                    continue;
+                if (left >= 4) {
+                    if (!g_vu_skip_unpack)
+                        GsVu1_UnpackPart(c, imm, vec, src, left / 4);
+                    src += left / 4 * 4;
+                    left &= 3;
                 }
+                if (left) {
+                    memcpy(carry, src, left * 4);
+                    carry_n = left;
+                }
+                have += n;
+                i += n;
+                if (have == need)
+                    need = have = carry_n = 0;
+                continue;
             }
-            part = 0;
             if (have + n <= 2048) {
                 memcpy(&buf[have], &w[i], n * 4);
             }

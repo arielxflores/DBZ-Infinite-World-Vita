@@ -418,6 +418,8 @@ int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t 
     uint32_t cl = vu.cl ? vu.cl : 1, wl = vu.wl ? vu.wl : 1;
     if (masked || vu.mode != 0 || vn != 3 || vl != 0 || wl > cl || vu_wk_active())
         return 0;
+    if (n == 0)
+        return 1;   /* (the question only: can it) */
     uint32_t base = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0);
     const uint8_t *src = (const uint8_t *)data;
     if (cl == wl) {
@@ -1824,7 +1826,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
     static unsigned up0, us0;
     int len = snprintf(buf, (size_t)n, "vu1: %.1f ms/s in programs, %.1f in unpacks (%s, homogeneous fast path %s: %.0f batches/s, %.0f/s of them on the worker%s; VIF1 data %s; GS queue %d KB; draw queue %d KB; programs uploaded %.0f/s, %.0f/s the same again):", (double)total / 1000.0 / secs,
                        unms, soa_was ? "loops 4 vertices at a time" : "loops 1 vertex at a time", hfp_was ? "on" : "off", hfc / secs, hpc / secs, wk_was ? "" : " (off this period)",
-                       dma_was == 2 ? "by reference where the chain points (REF), copied otherwise" : dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
+                       dma_was == 3 ? "by reference, copied by the copier thread" : dma_was == 2 ? "by reference where the chain points (REF), copied otherwise" : dma_was ? "by reference" : "copied", gq_was, dq_was, (sUploads - up0) / secs, (sUploadsSame - us0) / secs);
     up0 = sUploads; us0 = sUploadsSame;
     for (int shown = 0; shown < 6 && len < n - 80; shown++) {
         int best = -1;
