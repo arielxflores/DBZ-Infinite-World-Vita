@@ -42,6 +42,14 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
   ~1 GB/s (28 MB/s with it off): to look into (host IW_L2PF=1).
 - Undrawn because the draw thread was busy ~70%, behind the clock ~30%.
 
+## The Wi-Fi profiler freezes the game (r115h, r117a)
+
+- psp2prof over Wi-Fi (prof 155 20): the port's threads all stop a second or two into the capture and run again when
+  it ends (r117a's timeline: render / draw / game 0% from 2 to 18 s), disc reads of 2.5 and 16.6 s around it, the
+  fight's steps 1-2 a second. Runs without it (r115i-k) have no such stall; r108a's "fight's end" stall sat in its
+  capture window too. Do not profile with it until that is understood; its numbers come from the first seconds only.
+- r117a's env upload timed out (the harness then sent an empty env.txt): no A/B, no traces that run.
+
 ## r115h-k (build 115-116), 2026-10-29 morning
 
 - r115h: the pace v2 reset took the delay uncapped (405 ms): the render thread held each swap, the GS thread waited
