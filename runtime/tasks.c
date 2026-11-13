@@ -26,7 +26,7 @@ extern volatile int g_dec_drop;           /* (hw.c) an undrawn step's transfers 
                                              the displayed buffer, and the clear of the other one in some scenes) */
 uint32_t g_cur_task;                      /* (tests) the task running */
 volatile uint32_t g_dec_drawn, g_dec_undrawn;
-volatile uint32_t g_md_dropped, g_md_drawn;   /* (the perf report) character select's steps dropped / drawn */
+volatile uint32_t g_md_dropped, g_md_drawn, g_md_even;   /* (the perf report) character select's steps dropped / drawn */
 int g_menu_async;                             /* (gs.c) character select's transfers ending at once */
 volatile uint32_t g_ma_steps;                 /* (the perf report) its steps so */
 static uint32_t s_md_scene_step;
@@ -336,26 +336,41 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                    its transfers dropped (the screen keeps the last picture), at most IW_MENU_RUN (4) in a row.
                    Without it (in step), the game waited for the draw thread a picture ahead: 30 steps a second on
                    the host with the draw thread made 20 ms slower a picture, everything at half speed. */
-                static int mdec_on = -1, mfrac = -1, mrun_max = -1, m_prev_draw = 1, m_run;
+                static int mdec_on = -1, mfrac = -1, mrun_max = -1, m_prev_draw = 1, m_run, meven_on = -1, m_even, m_fast;
                 static uint32_t m_mark, m_mark0, m_start, m_start_next;
                 if (mdec_on < 0) {
                     mdec_on = getenv("IW_MENU_DEC") ? atoi(getenv("IW_MENU_DEC")) : 1;
                     mfrac = getenv("IW_MENU_FRAC") ? atoi(getenv("IW_MENU_FRAC")) : 500;
                     mrun_max = getenv("IW_MENU_RUN") ? atoi(getenv("IW_MENU_RUN")) : 4;
+                    meven_on = getenv("IW_MENU_EVEN") ? atoi(getenv("IW_MENU_EVEN")) : 1;
                 }
                 s_ma_drop = 0;
                 if (ma) {
                     uint32_t mk = gs_dq_mark();
-                    if (!ma_was) { m_mark0 = m_mark = m_start = m_start_next = mk; m_prev_draw = 1; m_run = 0; }
+                    if (!ma_was) { m_mark0 = m_mark = m_start = m_start_next = mk; m_prev_draw = 1; m_run = 0; m_even = m_fast = 0; }
                     else if (m_prev_draw) { m_mark0 = m_mark; m_mark = mk; m_start = m_start_next; }
                     /* (a drawn step's picture not done: what the draw thread has still to read of it into the mirror;
                        after a dropped step nothing new references main memory, the mirror's stretch stands) */
                     if (m_prev_draw && !gs_dq_reached(mk) && !gs_dq_shadow(mk))
                         gs_dq_wait(mk);
                     if (mdec_on > 0 && !(g_ab_mask2 & 512u) && m_run < mrun_max) {
-                        int reached = gs_dq_reached(m_mark) ||
-                                      (mfrac < 1000 && gs_dq_reached(m_mark0) && gs_dq_progress(m_start, m_mark) >= mfrac);
-                        s_ma_drop = !reached;
+                        int reached = gs_dq_reached(m_mark) || (mfrac < 1000 && gs_dq_reached(m_mark0) && gs_dq_progress(m_start, m_mark) >= mfrac);
+                        /* (an even pace, IW_MENU_EVEN=1 default, IW_AB=meven: not every other period: once a step had
+                           to be dropped with the draw thread's pictures taking 14.5 ms or more (gs.c g_draw_pic_us,
+                           its waits for work left out), the one after each drawn step is, so the pictures come
+                           every other step instead of now one step apart and now two, the wheels turning unevenly;
+                           until they take under 15.5 ms for 60 drawn steps in a row) */
+                        extern volatile uint32_t g_draw_pic_us;
+                        if (m_even && m_run == 0) {
+                            s_ma_drop = 1;
+                            m_fast = g_draw_pic_us < 15500u ? m_fast + 1 : 0;
+                            if (m_fast >= 60) m_even = m_fast = 0;
+                            g_md_even++;
+                        } else {
+                            s_ma_drop = !reached;
+                            if (s_ma_drop && meven_on > 0 && !(g_ab_mask2 & 1024u) && g_draw_pic_us >= 14500u) m_even = 1, m_fast = 0;
+                        }
+                        if (g_ab_mask2 & 1024u) m_even = 0;
                     }
                     m_prev_draw = !s_ma_drop;
                     m_run = s_ma_drop ? m_run + 1 : 0;

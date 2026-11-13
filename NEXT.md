@@ -95,6 +95,12 @@ Updated 2026-11-03, build 149.
   IW_TEST_DRAW_SPREAD=1, new: all at the picture's end made the mirror's wait for the entry being worked as long as
   the whole sleep): in step 30 steps a second, 31 drawn; decimated 59-60 steps, 32 drawn. Pictures the same as
   without (the cursor going down the wheel, the models and bust-ups loaded as it goes), the flow on to the fight.
+  An even pace (IW_MENU_EVEN=1 default, IW_AB=meven): once a step had to be dropped with the draw thread's pictures
+  taking 14.5 ms or more (gs.c g_draw_pic_us: its time from frame to frame that ran VU1 programs, its waits for work
+  left out, averaged over ~8; in the frame line), the step after each drawn one is dropped too, so the pictures come
+  every other step (30 a second, the wheels turning evenly) rather than one step apart and then two; back to every
+  step once they take under 15.5 ms for 60 drawn steps. Host: +20 ms a picture 60 steps, 29.7 drawn, even; +12 ms
+  (17-20 ms a picture measured) the same; +6 ms (10 ms) 60 drawn of 60.
 - Build 154, the upload tokens' hash (gs.c tok_hash): a picture uploaded from the same place with the same length and
   the same sample (every 8th 32-byte block and the last 32 bytes) keeps its hash. Character select's uploads are 4-64
   KB (under the sparse hash's 256 KB), 1.8 MB a picture, all repeats: Gs_TokenHash was 22% of the draw thread (host

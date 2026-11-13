@@ -1012,12 +1012,13 @@ static void perf_report_fn(void) {
         extern volatile uint64_t g_ee_wait_pipe_us;
         static uint32_t f0, a0, pd0, ps0;
         static uint64_t pw0;
-        extern volatile uint32_t g_md_dropped, g_md_drawn, g_ma_steps;
-        static uint32_t md0, mw0, ma0;
-        rt_log("frame: the game's pictures %.1f/s, %.1f/s of them drawn, %.1f/s skipped; the EE waited for the draw thread %.0f ms/s; FRAME set %.0f/s through EE packets, %.0f/s in all; character select's steps %.1f/s dropped, %.1f/s drawn, %.1f/s in step with the draw thread",
+        extern volatile uint32_t g_md_dropped, g_md_drawn, g_md_even, g_ma_steps, g_draw_pic_us;
+        static uint32_t md0, mw0, ma0, me0;
+        rt_log("frame: the game's pictures %.1f/s, %.1f/s of them drawn, %.1f/s skipped; the EE waited for the draw thread %.0f ms/s; FRAME set %.0f/s through EE packets, %.0f/s in all; character select's steps %.1f/s dropped (%.1f/s for an even pace), %.1f/s drawn, %.1f/s in step with the draw thread; the draw thread %.1f ms a drawn picture",
                (g_pic_drawn + g_pic_skipped - pd0 - ps0) / s, (g_pic_drawn - pd0) / s, (g_pic_skipped - ps0) / s,
                (g_ee_wait_pipe_us - pw0) / 1000.0 / s, (g_frame_sets_p23 - f0) / s, (g_frame_sets_all - a0) / s,
-               (g_md_dropped - md0) / s, (g_md_drawn - mw0) / s, (g_ma_steps - ma0) / s);
+               (g_md_dropped - md0) / s, (g_md_even - me0) / s, (g_md_drawn - mw0) / s, (g_ma_steps - ma0) / s, g_draw_pic_us / 1000.0);
+        me0 = g_md_even;
         ma0 = g_ma_steps;
         md0 = g_md_dropped;
         mw0 = g_md_drawn;
