@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 184.
+Updated 2026-11-13, build 185.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
@@ -78,6 +78,19 @@ Updated 2026-11-13, build 184.
   a store and a load). They supersede r166a-e (167 is 166 plus the above). Look at the gpu lines (070 in one
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
+
+## Build 185 (2026-11-13): the shown picture the frame pixel for pixel
+
+iw-vita-185c.vpk (md5 4895334e), iw-vita-185p.vpk (IW_PLAY, md5 cd564d87), APP_VER 01.85: 184 + the below. Rounds
+r185a-k = r184a-k on 185c (r184 superseded).
+
+- Sprites drawn from a render target, 1:1 on an axis with their texels at the pixels' corners + 0.5 (the GS's exact
+  copy: the frame copy 070 -> 000 every picture, s at x + 0.5), are read half a texel back on that axis
+  (gs_gles.c tgt_half, before the list is drawn): the GS samples at a pixel's corner, the GL at its centre, which at
+  1.875 times the size is a GS half pixel off. The shown picture was the frame moved a screen pixel left, its right
+  column doubled, 6% of each next column mixed in; now host IW_TGT_DUMP=70,step + IW_TGT_DUMP_NEXT=0 +
+  IW_TGT_DUMP_COPY=1 (070 at the copy's list, 000 at the next): 0 pixels different. The copy's t is at + 0 (a blend
+  of two rows on the GS): left, read whole (sharper). IW_TGT_HALF=0: as before.
 
 ## Build 184 (2026-11-13): multisampling to try, the select screens' flicker to catch, clocks after the LiveArea
 

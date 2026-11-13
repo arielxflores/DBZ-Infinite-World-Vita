@@ -3256,6 +3256,71 @@ static int deflicker_pass(const List *L, uint32_t i) {
     }
     return dt > 0.0f && dt < 0.004f;   /* (a texel of a 512 or 1024 high texture: 0.002 or 0.001) */
 }
+/* Sprites drawn from a render target (the game's frame copy 070 -> 000 every picture, its effects' passes): the GS
+   samples a pixel's texture at the pixel's top left corner, the GL at its centre, half a pixel on. At the PS2's
+   resolution that is the same pixel; drawn 1.875 times bigger it is a GS half pixel off: the copy's strips (s at
+   x + 0.5, the GS's own exact copy) read a screen pixel to the right with 6% of the next (host IW_TGT_DUMP: the shown
+   picture one pixel left of the frame, the column at the right edge doubled, a hair softer). On an axis drawn 1:1
+   with the texels at the corners + 0.5 (the GS's exact copy) s or t is taken back half a texel: an exact copy here
+   too (host: the shown picture the frame pixel for pixel). Before the list is drawn (the
+   deflicker pass is recognised against the copy it repeats: both moved alike). IW_TGT_HALF=0: not. */
+volatile uint32_t g_rt_tgthalf;
+static void tgt_half(List *L) {
+    static int on = -1;
+    if (on < 0) {
+        on = !(getenv("IW_TGT_HALF") && atoi(getenv("IW_TGT_HALF")) == 0);
+        rt_log("GPU: sprites from render targets %s", on ? "read at the GS's pixel corners (IW_TGT_HALF=0: at the centres)" : "read at the pixels' centres (IW_TGT_HALF=0)");
+    }
+    if (!on || (s_rsx == 1.0f && s_rsy == 1.0f))
+        return;
+    for (uint32_t i = 0; i < L->nop; i++) {
+        const Op *o = &L->op[i];
+        if (o->kind != OP_DRAW || o->hv || o->indexed || o->count != 6 || o->prim != (uint8_t)GL_TRIANGLES)
+            continue;
+        const DState *d = &L->st[o->state];
+        if (d->tex > -2 || d->tex == TEX_MOVIE)
+            continue;
+        V *v = &L->v[o->first];
+        float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y, sa = v[0].s, sb = v[0].s, ta = v[0].t, tb = v[0].t;
+        int ok = 1;
+        if (v[0].pad[1] != 6)   /* (a GS sprite: GsGpu_Draw's mark) */
+            continue;
+        for (int k = 0; k < 6; k++) {
+            if (v[k].q != 1.0f || v[k].pad[0] != 0 || v[k].pad[2] != 0) { ok = 0; break; }   /* (a box, or moved already) */
+            if (v[k].x < x0) { x0 = v[k].x; sa = v[k].s; }
+            if (v[k].x > x1) { x1 = v[k].x; sb = v[k].s; }
+            if (v[k].y < y0) { y0 = v[k].y; ta = v[k].t; }
+            if (v[k].y > y1) { y1 = v[k].y; tb = v[k].t; }
+        }
+        if (!ok || x1 - x0 < 1.0f || y1 - y0 < 1.0f)
+            continue;
+        /* (a sprite: s follows x and t follows y alone) */
+        for (int k = 0; k < 6 && ok; k++) {
+            float es = sa + (sb - sa) * (v[k].x - x0) / (x1 - x0) - v[k].s, et = ta + (tb - ta) * (v[k].y - y0) / (y1 - y0) - v[k].t;
+            ok = fabsf(es) <= 1e-5f && fabsf(et) <= 1e-5f;
+        }
+        if (!ok)
+            continue;
+        /* (in the source's texels: only an axis drawn 1:1 whose texels sit at the pixels' corners + 0.5, the GS's
+           exact copy, moves; one at + 0 is a blend of two texels on the GS, read whole here: sharper, left so) */
+        const RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
+        if (!src)
+            continue;
+        const float tsx = d->tsu * (float)src->w, tsy = d->tsv * (float)src->h;
+        const float kx = (sb - sa) * tsx / (x1 - x0), ky = (tb - ta) * tsy / (y1 - y0);
+        const float ox = sa * tsx - x0, oy = (ta * d->tsv + d->tov) * (float)src->h - y0;
+        const float ds = fabsf(kx - 1.0f) < 0.01f && fabsf(ox - 0.5f) < 0.1f ? 0.5f / tsx : 0.0f;
+        const float dt = fabsf(ky - 1.0f) < 0.01f && fabsf(oy - 0.5f) < 0.1f ? 0.5f / tsy : 0.0f;
+        if (ds == 0.0f && dt == 0.0f)
+            continue;
+        for (int k = 0; k < 6; k++) {
+            v[k].s -= ds;
+            v[k].t -= dt;
+            v[k].pad[2] = 1;
+        }
+        g_rt_tgthalf++;
+    }
+}
 /* A target's scene, planned as it begins (the draws into it until the next target, other ops skipped):
    - none tests or writes depth (2D: the final copy, the start screen's layers): its depth neither loaded nor stored;
    - the scene covers only the rows its draws' scissors reach, rounded up to 32 (vglFramebufferValidRegion: the tiles
@@ -3905,6 +3970,7 @@ static void draw_list(List *L) {
     gc_reset();
     s_area_in = area_every() > 0 && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi;   /* (the clock moves on while
                                                                                                          a long list is drawn) */
+    tgt_half(L);
     hoist_segments(L, 1);
     shadow_cull(L);
 #ifdef IW_PC_DEBUG   /* (PC debugging: not in the profile's build, so that draw_list has the Vita's shape) */
@@ -3917,7 +3983,13 @@ static void draw_list(List *L) {
             const char *e = getenv("IW_TGT_DUMP");
             if (e) { dir[0] = '.'; dir[1] = 0; sscanf(e, "%x,%d,%255s", (unsigned *)&fbp, &at, dir); }
         }
-        if (fbp >= 0 && (int)g_task_steps >= at) {
+        int copy_ok = 1;   /* IW_TGT_DUMP_COPY=1 (PC): only at a list that copies the frame (a draw into 000 from 070) */
+        if (fbp >= 0 && getenv("IW_TGT_DUMP_COPY") && at > 0) {
+            copy_ok = 0;
+            for (uint32_t i = 0; i < L->nop && !copy_ok; i++)
+                copy_ok = L->op[i].kind == OP_DRAW && L->st[L->op[i].state].fbp == 0 && L->st[L->op[i].state].tex == -2 - 0x70;
+        }
+        if (fbp >= 0 && (int)g_task_steps >= at && copy_ok) {
             for (int i = 0; i < TARGETS; i++)
                 if (s_rt[i].used && s_rt[i].fbp == (uint32_t)fbp) {
                     int w = s_rt[i].pw, h = s_rt[i].ph;
