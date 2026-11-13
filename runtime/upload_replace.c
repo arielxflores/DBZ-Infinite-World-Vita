@@ -41,6 +41,22 @@ static int pad_variant(void) {
     }
     return 0;
 }
+/* (IW_PAD_ANIM=0: the grid's own picture uploaded, as before build 178; else the pages' one always, the GPU back end
+   moving it on the grid: pad_variant_now) */
+static int pad_anim(void) {
+    static int on = -1;
+    if (on < 0)
+        on = !(getenv("IW_PAD_ANIM") && atoi(getenv("IW_PAD_ANIM")) == 0);
+    return on;
+}
+int pad_variant_now(void) { return pad_anim() ? pad_variant() : 0; }
+/* the Vita picture as uploaded (the pages' version) */
+int pad_pic_hash(uint64_t h) {
+    for (unsigned i = 0; h && k_paint8[i].len; i++)
+        if (k_paint8[i].variant == 0 && k_paint8[i].new_hash == h)
+            return 1;
+    return 0;
+}
 static int is_pad8(uint64_t h) {
     for (unsigned i = 0; k_paint8[i].len; i++)
         if (k_paint8[i].hash == h)
@@ -82,7 +98,7 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         if (r->hash != h || r->len != len || (uint32_t)r->w * r->h != len)
             continue;
         if (pv < 0)
-            pv = pad_variant();
+            pv = pad_anim() ? 0 : pad_variant();
         if (r->variant != pv)
             continue;
         static uint8_t *p8;
@@ -201,6 +217,26 @@ static int vita_rec(const uint8_t *m, uint32_t a) {
             return 0;
     return 1;
 }
+/* one element of the page's lines at a, as the game made it or as made from records already patched (the page entered
+   again): its line's index, or -1 */
+static int line_el(const uint8_t *m, uint32_t a) {
+    if (rf(m, a + 0x20) != 1.0f || rf(m, a + 0x24) != 1.0f)   /* (its scale: 1, 1) */
+        return -1;
+    for (unsigned k = 0; k < sizeof k_lines / sizeof k_lines[0]; k++) {
+        const LinePatch *p = &k_lines[k];
+        if (rf(m, a - 0x60u) != p->cx)
+            continue;
+        int orig = rf(m, a) == p->uv[0] && rf(m, a + 4) == p->uv[1] && rf(m, a + 8) == p->uv[2] && rf(m, a + 12) == p->uv[3] &&
+                   rf(m, a - 0x5cu) == p->cy;
+        int done = rf(m, a) == p->nuv[0] && rf(m, a + 4) == p->nuv[1] && rf(m, a + 8) == p->nuv[2] && rf(m, a + 12) == p->nuv[3] &&
+                   rf(m, a - 0x5cu) == p->ncy;
+        if (orig || done)
+            return (int)k;
+    }
+    return -1;
+}
+#define CL_LO 0x100000u
+#define CL_CHUNK 0x100000u   /* (searched per step: 1 MB, 64 K places; the whole RAM in 31 steps) */
 void ctrl_lines_patch(uint8_t *m) {
     static uint32_t recs[4];
     static int nrec, off = -1;
@@ -210,47 +246,87 @@ void ctrl_lines_patch(uint8_t *m) {
     }
     if (off)
         return;
-    int ok = nrec > 0;
-    for (int i = 0; i < nrec; i++)
-        ok &= vita_rec(m, recs[i]);
-    if (!ok) {   /* (the page's layout loaded anew: found again, once) */
-        nrec = 0;
-        for (uint32_t a = 0x100000u; a + 0x30u < IW_RAM_SIZE && nrec < 4; a += 16)
-            if (rf(m, a) == 340.0f && vita_rec(m, a))
-                recs[nrec++] = a;
-        if (!nrec)
-            return;
+    /* The page's records and elements are found by searching the RAM a part per step (build 177 searched all of it, a
+       few ms on the Vita, in every step something was missing: entering the page a second time, every step - the
+       slowdown), from where they were last found (the page entered again: most often the same place, found at once),
+       until one whole pass is done; then only checked, and searched again when one no longer holds. */
+    extern volatile uint32_t g_task_steps;
+    static uint32_t rpos, rleft, epos, eleft, rhint = CL_LO, ehint = CL_LO + 0x60u;
+    uint32_t now = g_task_steps;
+    {   /* the Vita records */
+        int n = 0, lost = 0;
+        for (int i = 0; i < nrec; i++)
+            if (vita_rec(m, recs[i]))
+                recs[n++] = recs[i];
+            else
+                lost = 1;
+        nrec = n;
+        if ((lost || !nrec) && !rleft) {
+            rpos = rhint;
+            rleft = IW_RAM_SIZE - CL_LO;
+        }
+        if (rleft) {
+            uint32_t todo = rleft < CL_CHUNK ? rleft : CL_CHUNK;
+            rleft -= todo;
+            for (; todo; todo -= 16, rpos += 16) {
+                if (rpos + 0x30u >= IW_RAM_SIZE)
+                    rpos = CL_LO;
+                if (rf(m, rpos) != 340.0f || !vita_rec(m, rpos))
+                    continue;
+                int have = 0;
+                for (int i = 0; i < nrec; i++)
+                    have |= recs[i] == rpos;
+                if (!have && nrec < 4) {
+                    recs[nrec++] = rpos;
+                    rhint = rpos & ~0xfffffu;
+                    rt_log("pictures: the Controller page's Vita record found at %x (step %u)", rpos, now);
+                }
+            }
+        }
     }
     /* the page's elements as drawn (made from the records when the page loads: from their texels' rectangle, the
-       anchor at -0x60 and the half rectangle -w, 0, 0, h at -0xa0; the size drawn is that one's): found by their texels and anchor once,
-       then kept while they still hold them; patched after each run of the page's task */
+       anchor at -0x60 and the half rectangle -w, 0, 0, h at -0xa0; the size drawn is that one's): patched after each run
+       of the page's task */
     static uint32_t els[2 * (sizeof k_lines / sizeof k_lines[0])];
     static uint8_t elk[2 * (sizeof k_lines / sizeof k_lines[0])];
-    static int nel = -1;
-    int eok = nel > 0;
-    for (int i = 0; eok && i < nel; i++) {
-        const LinePatch *p = &k_lines[elk[i]];
-        eok = rf(m, els[i] - 0x60u) == p->cx && (rf(m, els[i]) == p->uv[0] || rf(m, els[i]) == p->nuv[0]) &&
-              (rf(m, els[i] + 8) == p->uv[2] || rf(m, els[i] + 8) == p->nuv[2]);
-    }
-    if (!eok) {
-        nel = 0;
-        for (uint32_t a = 0x100000u + 0x60u; a + 0x30u < IW_RAM_SIZE && nel < (int)(sizeof els / sizeof els[0]); a += 16)
-            for (unsigned k = 0; k < sizeof k_lines / sizeof k_lines[0]; k++) {
-                const LinePatch *p = &k_lines[k];
-                if (rf(m, a) != p->uv[0] || rf(m, a + 4) != p->uv[1] || rf(m, a + 8) != p->uv[2] || rf(m, a + 12) != p->uv[3] ||
-                    rf(m, a - 0x60u) != p->cx || rf(m, a - 0x5cu) != p->cy || rf(m, a + 0x20) != 1.0f || rf(m, a + 0x24) != 1.0f)
+    static int nel;
+    {
+        int n = 0, lost = 0;
+        for (int i = 0; i < nel; i++)
+            if (line_el(m, els[i]) == elk[i]) {
+                els[n] = els[i];
+                elk[n++] = elk[i];
+            } else
+                lost = 1;
+        nel = n;
+        static uint32_t ewait;
+        if ((lost || !nel) && !eleft && now - ewait < 0x80000000u) {
+            epos = ehint;
+            eleft = IW_RAM_SIZE - CL_LO;
+        }
+        if (eleft) {
+            uint32_t todo = eleft < CL_CHUNK ? eleft : CL_CHUNK;
+            eleft -= todo;
+            for (; todo; todo -= 16, epos += 16) {
+                if (epos + 0x30u >= IW_RAM_SIZE)
+                    epos = CL_LO + 0x60u;
+                int k = line_el(m, epos);
+                if (k < 0)
                     continue;
-                els[nel] = a;
-                elk[nel++] = (uint8_t)k;
-                break;
+                int have = 0;
+                for (int i = 0; i < nel; i++)
+                    have |= els[i] == epos;
+                if (!have && nel < (int)(sizeof els / sizeof els[0])) {
+                    els[nel] = epos;
+                    elk[nel++] = (uint8_t)k;
+                    ehint = (epos & ~0xfffffu) + 0x60u;
+                }
             }
-        {
-            char b[200];
-            int o = snprintf(b, sizeof b, "pictures: the Controller page's lines found:");
-            for (int i = 0; i < nel && o < 180; i++)
-                o += snprintf(b + o, sizeof b - o, " %d@%x", elk[i], els[i]);
-            rt_log("%s", b);
+            if (!eleft) {
+                rt_log("pictures: the Controller page's lines: %d found (step %u)", nel, now);
+                if (!nel)
+                    ewait = now + 60u;   /* (none: searched again in 1 s) */
+            }
         }
     }
     for (int i = 0; i < nel; i++) {

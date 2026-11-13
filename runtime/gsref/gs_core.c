@@ -1702,6 +1702,17 @@ uint64_t Gs_TextureIdentity(uint64_t t0, uint64_t texa) {
     return id ? id : 2;
 }
 
+/* the hash of the upload TEX0's picture came from whole (as gs_core.c had it after upload_replace.c: the changed
+   picture's), 0 when not one upload's (the GPU back end: the Options' Vita picture, moved where drawn) */
+uint64_t Gs_TextureUploadHash(uint64_t t0) {
+    uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
+    uint32_t seq = sBlockWriter[tbp & 0x3FFF];
+    const UpRec *r = &sUpLog[seq % UPLOG];
+    if (seq && r->seq == seq && r->dbp == tbp && r->dbw == tbw && r->dpsm == psm && r->x == 0 && r->y == 0)
+        return r->hash;
+    return 0;
+}
+
 /* this upload (bytes hash h) is what the blocks it covers already hold: they all still belong to one earlier upload
    of the same place, size and bytes */
 static int same_as_before(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,

@@ -346,6 +346,7 @@ typedef struct Slot {
     uint32_t last_frame;
     int used;
     int patched;             /* tex_patch.c knows it (decoded again when its setting changes) */
+    int vita;                /* the Options' Vita picture (upload_replace.c): drawn moved, pad_shift */
 } Slot;
 static Slot s_slots[SLOTS];
 static uint32_t s_frame;
@@ -471,6 +472,11 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     s->key_tex0 = key;
     s->key_texa = ktexa;
     s->chash = ch;
+    {
+        extern uint64_t Gs_TextureUploadHash(uint64_t t0);
+        extern int pad_pic_hash(uint64_t h);
+        s->vita = bits == 8 && pad_pic_hash(Gs_TextureUploadHash(t0));
+    }
     s_slot_seq++;
     s->w = tw;
     s->h = th;
@@ -1385,6 +1391,33 @@ static void sprite_bake_box(V *q, const DrawCtx *dc) {
     }
 }
 
+/* The Options' Vita picture (upload_replace.c) is uploaded as the Controller page has it; on the main menu's grid it
+   is drawn moved by (-1.24, +25.2) texels (its picture up and to the right: on the grid's middle), eased over a
+   quarter of a second as the menu changes (before build 178 two pictures, the grid's uploaded when the menu came back:
+   it jumped into place). The move's share 0..1 (smoothstep), once per frame. */
+static float s_pad_t = -1.0f;
+static uint32_t s_pad_frame, s_pad_seen;
+static float pad_shift(void) {
+    if (s_pad_frame != s_frame || s_pad_t < 0.0f) {
+        extern int pad_variant_now(void);
+        float tgt = (float)pad_variant_now();
+#ifdef IW_PC_DEBUG
+        if (s_pad_t != tgt && getenv("IW_PAD_LOG"))
+            rt_log("padpic: frame %u step %u: moved %.3f, to %.0f%s", s_frame, g_task_steps, s_pad_t, tgt,
+                   s_frame - s_pad_seen > 8u ? " (at once)" : "");
+#endif
+        if (s_pad_t < 0.0f || s_frame - s_pad_seen > 8u)
+            s_pad_t = tgt;   /* (not drawn just before: where it belongs at once) */
+        else if (s_pad_t < tgt)
+            s_pad_t = s_pad_t + 1.0f / 18.0f > tgt ? tgt : s_pad_t + 1.0f / 18.0f;
+        else if (s_pad_t > tgt)
+            s_pad_t = s_pad_t - 1.0f / 18.0f < tgt ? tgt : s_pad_t - 1.0f / 18.0f;
+        s_pad_frame = s_frame;
+    }
+    s_pad_seen = s_frame;
+    return s_pad_t * s_pad_t * (3.0f - 2.0f * s_pad_t);
+}
+
 extern int gsSkipFrame;   /* (gs.c's picture skip: this picture's primitives not drawn) */
 void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
     if (gsSkipFrame)
@@ -1474,6 +1507,23 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         }
         if (ti != -1) {
             put_box(q, 6, &dc);   /* (its edge texels sampled at their centres: no line of the next one along an edge) */
+            if (ti >= 0 && s_slots[ti].vita) {   /* (moved inside its box: past its edges, the edges' empty texels) */
+                float e = pad_shift();
+                if (e > 0.0f) {
+                    float ds = -1.2422f * e / tw, dt = 25.2066f * e / th;
+                    for (int j = 0; j < 6; j++) {
+                        q[j].s += ds;
+                        q[j].t += dt;
+                    }
+                    if (!q[0].pad[0]) {   /* (no box: put_box's whole picture instead) */
+                        float b[4] = {0.5f / tw, 0.5f / th, 231.5f / tw, 159.5f / th};
+                        for (int j = 0; j < 6; j++) {
+                            memcpy(q[j].box, b, sizeof b);
+                            q[j].pad[0] = 255;
+                        }
+                    }
+                }
+            }
             sprite_bake_box(q, &dc);
         }
         o->count += 6;

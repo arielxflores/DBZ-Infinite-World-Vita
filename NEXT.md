@@ -79,6 +79,35 @@ Updated 2026-11-11, build 177.
   scene; the GPU's ms a picture against r152a's 36-52), drawn a second, the shadows (no darker patches), the far
   ground (no shimmer, not soft), and everything listed below.
 
+## Build 178 (2026-11-11 night): what the user saw playing 177p
+
+iw-vita-178c.vpk (md5 0d490a21), iw-vita-178p.vpk (IW_PLAY, md5 f83334aa), APP_VER 01.78, PGO profile 177's (the
+functions changed here go without it). Rounds r178a-g = r177a-g on 178c (r177 superseded); r178h the fight with
+IW_VU_WORKER=2 (the VU worker by turns on core 0: the draw thread was 90-100% busy through r168d's intro and fight,
+and the render thread is lighter since 170).
+
+- Very slow after the Controller page (entering it again): ctrl_lines_patch (upload_replace.c) searched the whole
+  RAM in every step something was missing. On a second visit the page's elements, made from records it had
+  already patched, no longer matched the search (it looked for the game's values only), and the page's layout
+  loads a few steps after the page's task starts, so its records were missing too: a 32 MB search per step (a few
+  ms each on the Vita) for as long as the page was up. Now: elements match the game's values or the patched ones;
+  records and elements are searched 1 MB a step (the whole RAM in 31 steps), from where they were last found
+  (found in the first step on a second visit), and only while one is missing; stale addresses are never written.
+  Host: three visits, each found at once, tasks 6-9 ms/s on the Options screen as with IW_CTRL_LINES=0.
+- The Vita picture's jump into place on the Options grid after leaving the Controller page: the grid's version of
+  the picture (moved 2, -30.5 Vita pixels) was uploaded when the menu came back, a jump. Now only the pages'
+  version is uploaded and the GPU back end draws its sprite moved by (-1.24, +25.2) texels on the grid
+  (gs_gles.c pad_shift: eased over 18 pictures, smoothstep; at once when the picture was not drawn just before;
+  inside its box, the empty edge texels beyond). The slot knows the picture by the hash of the upload its texture
+  came from whole (gs_core.c Gs_TextureUploadHash). IW_PAD_ANIM=0: the two versions as before. Host IW_PAD_LOG=1:
+  the move per picture (0 -> 1 over 18 pictures at the menu's return, 1 -> 0 as the page opens); its end matches
+  the old grid version (sub-pixel resampling only).
+- Stage intros: r167a / r168d (the last Vita logs with an intro) show 19-26 pictures a second through the intro,
+  the same as the fight after it: the draw thread 75-100% busy, the GS thread 75-100%, the game 70-80%, the GPU's
+  lists 31-37 ms. No shader compiles mid-intro since 169 (every variant compiled after start-up in r14x-r16x logs
+  is in the start-up list). Nothing intro-specific found on the host; r178a-h on 178c measure it (their pad
+  sequence plays the Plains intro) with 177's in-place batches and native DMA sends A/B and the VU worker.
+
 ## Build 177 (2026-11-11): menus no longer cut at the frame copy's strips; the Controller page's lines to the Vita
 
 iw-vita-177c.vpk (md5 7b76877e), iw-vita-177p.vpk (IW_PLAY, md5 0b230c74), APP_VER 01.77. Rounds r177a-g.
