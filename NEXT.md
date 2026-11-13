@@ -82,8 +82,9 @@ in a row at most; IW_DECIMATE_CAP (8) steps behind before the clock lets go. The
 - Build 124: a slow read writes only the deferred uploads in the pages it reads (IW_RB_ALL=1 / IW_AB=rbrect: all,
   as before); the reads' times in the waits line ("writing uploads", "reading").
 - IW_DMA_SLOW_US=n (now on the Vita too): each kick longer than n us logged (channel, tags, bytes, task, drawn).
-- r123a (vsig A/B) / r123b (upc A/B): the draw thread per drawn picture 37.6 / 35.9 ms (vsig on / off) and 34.5 /
-  34.9 (upc): noise-level either way; both stay on.
+- r123a (vsig A/B, Mountains) / r123b (upc A/B, Plains), read right (the A/B mark is in the vu1 line after its
+  period's tasks line: scratchpad ab.py): the draw thread 34.3 ms a drawn picture with vsig against 36.8 without,
+  drawn 18.1 / 16.9; upc 32.3 against 34.5, drawn 20.8 / 19.4. Both ~6-7%: on.
 - Where Plains' drawn pictures go now (r123b): undrawn mostly "behind the clock" (165 against 53 busy): the game's
   thread. A drawn step 30.6 ms (24.9 tasks, 3.2 idle, 2.8 other threads), an undrawn one 11.3 (6.9 tasks, 2.4
   idle, 1.2 other): 30.6 D + 11.3 (60 - D) = 1000 gives D = 16.7, as measured. Each ms off the undrawn step is worth
