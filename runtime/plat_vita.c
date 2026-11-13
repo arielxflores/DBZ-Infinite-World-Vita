@@ -435,6 +435,9 @@ extern volatile uint32_t g_present_frame;
    that follows how late the pictures come, at most IW_PACE_MAX_MS), at the refresh before which it is due. The
    render thread is not held (at most two pictures wait in the display queue). ---- */
 static volatile uint64_t s_pace_nom[8];
+static volatile uint64_t s_swap_us[8];   /* (when each buffer's picture was handed to vitaGL: the GPU's latency) */
+volatile uint64_t g_gpu_lat_sum;
+volatile uint32_t g_gpu_lat_n, g_gpu_lat_max;
 extern volatile uint64_t g_pace_nominal_next;
 extern uint64_t g_pace_d_us;
 extern volatile uint32_t g_pace_n, g_pace_late, g_pace_waited_us, g_pace_judder_n, g_pace_judder_sum, g_pace_r_max, g_pace_r_min;
@@ -451,11 +454,20 @@ static void pace_display_cb(void *framebuf) {
         dmax = (getenv("IW_PACE_MAX_MS") ? atoi(getenv("IW_PACE_MAX_MS")) : 120) * 1000;
         decay = getenv("IW_PACE_DECAY_US") ? atoi(getenv("IW_PACE_DECAY_US")) : 300;
     }
-    uint64_t nom = 0;
+    uint64_t nom = 0, sw = 0;
     for (int i = 0; i < gxm_display_buffer_count && i < 8; i++)
-        if (gxm_color_surfaces_addr[i] == framebuf)
+        if (gxm_color_surfaces_addr[i] == framebuf) {
             nom = s_pace_nom[i];
+            sw = s_swap_us[i];
+        }
     uint64_t now = rt_now_us(), toff = plat_time_us() - now;   /* (the step times are rt_now_us's) */
+    if (sw && now > sw && now - sw < 1000000) {   /* (the swap to the display thread: the GPU's work, and any wait behind
+                                                     the picture before it in the display queue) */
+        uint32_t l = (uint32_t)(now - sw);
+        g_gpu_lat_sum += l;
+        g_gpu_lat_n++;
+        if (l > g_gpu_lat_max) g_gpu_lat_max = l;
+    }
     const uint64_t P = 16683;
     if (!nom || now < nom || now - nom > 1000000) {
         prev_nom = 0;
@@ -536,6 +548,7 @@ void plat_gl_present(int w, int h) {
     unsigned b = gxm_back_buffer_index & 7;   /* (the buffer this picture was drawn into) */
     buf_frame[b] = g_present_frame;
     buf_set[b] = 1;
+    s_swap_us[b] = rt_now_us();
     vglSwapBuffers(GL_FALSE);
     if (left <= 0)
         return;
@@ -834,6 +847,44 @@ void plat_init(void) {
             snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup),
                      "Vita: memcpy %.0f MB/s, NEON copy %.0f MB/s, DMA copy %.0f MB/s, reading %.0f MB/s\n", 32.0 / ((double)(t1 - t0) / 1e6),
                      32.0 / ((double)(t4 - t3) / 1e6), 32.0 / ((double)(t5 - t4) / 1e6), 4.0 / ((double)(t2 - t1) / 1e6 + 1e-9));
+        }
+        {   /* the TLB: a read a 4 KB page over 32 MB in scrambled order (a TLB miss and a cache miss each) against a
+               read a line (a cache miss each, a TLB miss in 64), in the heap (memalign, as the PS2's memory) and in
+               memory blocks of the kinds the kernel may map with bigger pages; ns a read */
+            static const struct { const char *name; SceKernelMemBlockType type; } kinds[] = {
+                {"heap", 0}, {"user rw block", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW},
+                {"phycont block", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW}};
+            char out[400];
+            int o = snprintf(out, sizeof out, "Vita: ns a read, a page apart (scrambled) / a line apart:");
+            for (int k = 0; k < 3; k++) {
+                const uint32_t size = kinds[k].type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW ? 8u << 20 : 32u << 20;
+                uint8_t *m = NULL;
+                SceUID uid = -1;
+                if (!kinds[k].type)
+                    m = memalign(4096, size);
+                else {
+                    uid = sceKernelAllocMemBlock("iwtlb", kinds[k].type, size, NULL);
+                    if (uid >= 0) sceKernelGetMemBlockBase(uid, (void **)&m);
+                }
+                if (!m) { o += snprintf(out + o, sizeof out - o, " %s -", kinds[k].name); continue; }
+                for (uint32_t a = 0; a < size; a += 4096) m[a] = 1;   /* (mapped and touched) */
+                volatile uint32_t sum = 0;
+                const uint32_t pages = size >> 12, n = 3 * 8192;
+                uint64_t t0 = sceKernelGetProcessTimeWide();
+                for (uint32_t i = 0, pg = 0; i < n; i++) {   /* (page order scrambled: no stride the caches could follow) */
+                    pg = (pg + 2731u) % pages;
+                    sum += m[(pg << 12) + ((i * 64u) & 4095u)];
+                }
+                uint64_t t1 = sceKernelGetProcessTimeWide();
+                for (uint32_t i = 0; i < n; i++)   /* (line after line: a cache miss each, a TLB miss in 64) */
+                    sum += m[(i * 64u) % size];
+                uint64_t t2 = sceKernelGetProcessTimeWide();
+                o += snprintf(out + o, sizeof out - o, " %s %.0f / %.0f", kinds[k].name, (double)(t1 - t0) * 1000.0 / n,
+                              (double)(t2 - t1) * 1000.0 / n);
+                if (!kinds[k].type) free(m);
+                else sceKernelFreeMemBlock(uid);
+            }
+            startup_log("%s", out);
         }
         {   /* the clock's own cost (the draw thread reads it for its timings) */
             uint64_t c0 = sceKernelGetProcessTimeWide(), c1 = c0;

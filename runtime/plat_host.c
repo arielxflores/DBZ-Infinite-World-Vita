@@ -141,6 +141,8 @@ void plat_present_picture(const uint32_t *rgba, int w, int h) {
 }
 uint32_t pad_script_buttons(void);
 uint32_t plat_pad_buttons(void) { return pad_script_buttons(); }
+volatile uint64_t g_gpu_lat_sum;   /* (plat_vita.c's: the GPU's latency, not measured here) */
+volatile uint32_t g_gpu_lat_n, g_gpu_lat_max;
 void plat_pad_sticks(uint8_t out[4]) { out[0] = out[1] = out[2] = out[3] = 0x80; }
 
 void *plat_alloc_ram(size_t size) {

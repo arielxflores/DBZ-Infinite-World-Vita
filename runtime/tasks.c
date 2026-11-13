@@ -477,10 +477,19 @@ void tasks_report(double secs) {
         shb0 = g_sh_bytes;
         shc0 = g_sh_count;
 #define PER(a, k) (s_st_n[k] ? (a)[k] / 1000.0 / s_st_n[k] : 0.0)
+        extern volatile uint64_t g_gpu_lat_sum;
+        extern volatile uint32_t g_gpu_lat_n, g_gpu_lat_max;
+        static uint64_t gls0;
+        static uint32_t gln0;
         rt_log("decimation: steps drawn %.1f ms long, %.1f of it the tasks (%.1f waiting for the draw thread or copying for "
-               "the mirror), %.1f the EE idle, %.1f the game's other threads; undrawn %.1f ms, %.1f the tasks, %.1f idle, %.1f other threads",
+               "the mirror), %.1f the EE idle, %.1f the game's other threads; undrawn %.1f ms, %.1f the tasks, %.1f idle, %.1f other threads; "
+               "pictures done %.1f ms after their swap (at most %.1f)",
                PER(s_st_len, 1), PER(s_st_work, 1), PER(s_st_dqw, 1), PER(s_st_idle, 1), PER(s_st_other, 1),
-               PER(s_st_len, 0), PER(s_st_work, 0), PER(s_st_idle, 0), PER(s_st_other, 0));
+               PER(s_st_len, 0), PER(s_st_work, 0), PER(s_st_idle, 0), PER(s_st_other, 0),
+               g_gpu_lat_n - gln0 ? (g_gpu_lat_sum - gls0) / 1000.0 / (g_gpu_lat_n - gln0) : 0.0, g_gpu_lat_max / 1000.0);
+        gls0 = g_gpu_lat_sum;
+        gln0 = g_gpu_lat_n;
+        g_gpu_lat_max = 0;
 #undef PER
         memset(s_st_len, 0, sizeof s_st_len);
         memset(s_st_work, 0, sizeof s_st_work);
