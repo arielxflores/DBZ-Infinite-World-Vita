@@ -401,11 +401,27 @@ static const QHead *ring_next(Ring *r) {
                 tr_ev('w', 0, 0);
             }
 #ifdef PLATFORM_VITA
-            int spin;
-            for (spin = 0; spin < 3000 && __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == t; spin++)
-                __asm__ volatile("yield");
-            if (spin < 3000)
-                continue;
+            /* (the draw thread has core 1 to itself: it looks on 2 ms (IW_DQ_SPIN_US) before it sleeps,
+               as Grarak's MH3 port's draw thread spins up to 20 ms (a parked thread's wake took 0.1-1.9 ms there);
+               character select woke it ~400 times a second, each a system call or three on the game's side too.
+               The GS thread shares core 3 with the sound: 3000 turns, as before) */
+            static int dq_spin_us = -1;
+            if (dq_spin_us < 0) dq_spin_us = getenv("IW_DQ_SPIN_US") ? atoi(getenv("IW_DQ_SPIN_US")) : 2000;
+            int spin, got = 0;
+            if (r == &s_dq && dq_spin_us > 0) {
+                uint64_t until = rt_now_us() + (uint64_t)dq_spin_us;
+                for (spin = 0;; spin++) {
+                    if (__atomic_load_n(&r->head, __ATOMIC_RELAXED) != t) { got = 1; break; }
+                    __asm__ volatile("yield");
+                    if ((spin & 1023) == 1023 && rt_now_us() >= until) break;
+                }
+            } else {
+                for (spin = 0; spin < 3000 && __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == t; spin++)
+                    __asm__ volatile("yield");
+                got = spin < 3000;
+            }
+            if (got)
+                continue;   /* (the acquire load at the loop's top) */
 #endif
             plat_mutex_lock(r->m);
             __atomic_store_n(&r->sleeping, 1, __ATOMIC_SEQ_CST);
@@ -569,9 +585,15 @@ int gs_ram_offset(const void *p, uint32_t n, uint32_t *off) {
 }
 static inline const uint8_t *ref_base(void) {
     if (__builtin_expect(s_shadow != NULL, 0)) {
-        uint32_t lo = __atomic_load_n(&s_sh_lo, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE);
-        if ((int32_t)(s_cur_pos - lo) >= 0 && (int32_t)(hi - s_cur_pos) > 0)
+        /* (relaxed, the fence only for an entry in the stretch: the mirror's bytes, copied before the stretch was
+           published, are read then; outside it the queue's own acquire covers what is read. On the A9 an acquire
+           load is a load and a barrier, two of them for every entry the draw thread works, after Grarak's MH3
+           port: barriers counted off the per-call paths) */
+        uint32_t lo = __atomic_load_n(&s_sh_lo, __ATOMIC_RELAXED), hi = __atomic_load_n(&s_sh_hi, __ATOMIC_RELAXED);
+        if ((int32_t)(s_cur_pos - lo) >= 0 && (int32_t)(hi - s_cur_pos) > 0) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             return s_shadow;
+        }
     }
     return g_ram;
 }
