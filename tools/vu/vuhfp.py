@@ -72,6 +72,8 @@ def xyz_parts(vn, n):
         n, fog = n.args
     if not _is(n, 'FTOI4({0})'):
         return None
+    if fog is None:
+        fog = ('lane3', n)    # (the XYZ word's w as FTOI4 left it: the fog byte)
     x = n.args[0]
     if _is(x, 'CL(MULS({0}, {1}))'):
         p, d = x.args
@@ -140,8 +142,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
             if role == 'xyz':
                 form, fog = x
                 nodes += list(form[1:])
-                if fog is not None:
-                    nodes.append(fog)
+                nodes.append(fog[1] if isinstance(fog, tuple) else fog)
             else:
                 nodes.append(x)
         for x in nodes:
@@ -157,7 +158,7 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                     pos = 'hv_scaled(%s, %s)' % (xv, pv)
                 else:
                     pos = 'VSETU(%s, 3, 0x3f800000u)' % gn.ex(form[1])
-                fog = gn.ex(fg) if fg is not None else '0u'
+                fog = ('VLANEU(%s, 3)' % gn.ex(fg[1])) if isinstance(fg, tuple) else gn.ex(fg)
             elif role == 'rgba':
                 rgba = gn.ex(x)
             else:
@@ -196,7 +197,9 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                         else:
                             xv = sg.ex(form[1])
                             pos = [xv.comp(c) for c in range(3)] + ['SPL(1.0f)']
-                        if fg is not None:
+                        if isinstance(fg, tuple):
+                            fog = '((v4su)%s)' % sg.ex(fg[1]).comp(3)
+                        else:
                             fog = sg.ex(fg).vec()
                     elif role == 'rgba':
                         v = sg.ex(x)
@@ -258,7 +261,9 @@ def emit_hfp(vn, h, entry, g, suffix=''):
     w('static uint32_t %s(uint8_t *out) {' % name)
     w('    uint32_t top = gVu1.top & 0x3FFu;')
     w('    uint32_t n = ld32(VUMEM(top) + 4) & 0xFFFFu;')
-    w('    if (n < %d || n > 96%s) return 0;' % (front + back + 2 * P, (' || n %% %d' % P) if P == 3 else ''))
+    # (the native loop wants a whole period twice over, its clipping decisions read the vertices before; the fast
+    # path only each vertex's own values: the first vertices and the last ones are enough)
+    w('    if (n < %d || n > 96%s) return 0;' % (max(front + back, P, 1), (' || n %% %d' % P) if P == 3 else ''))
     for rgn in sorted(REGS):
         if rgn.startswith('V'): w('    const v4sf R_%s = LDQ((const uint8_t *)&gVu1.vf[%s]);' % (rgn, rgn[1:]))
         elif rgn.startswith('i'): w('    const uint32_t R_%s = gVu1.vi[%s];' % (rgn, rgn[1:]))

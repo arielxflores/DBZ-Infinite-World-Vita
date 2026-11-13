@@ -8,6 +8,7 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -95,6 +96,106 @@ int main(int argc, char **argv) {
             rec_match();
             sRecDirty = 0;
             int k = sNatAt[pc & 0x7FF];
+            if (argc > 4 && !strcmp(argv[4], "vs") && k >= 0 && gVu1Native[k].hfn) {
+                /* the fast path's vertices against the compiled program's packet: positions divided by w here and
+                   compared with its XYZ (to 1/16 pixel and a little), s t q, colour, fog */
+                static unsigned calls, cmp, skipped, bad, vbad[8];
+                static uint8_t capr[0x40000];
+                uint32_t r1 = gVu1Native[k].hfn(out);
+                memcpy(&gVu1, &recs1, sizeof gVu1);
+                sCap = capr; sCapLen = 0; sCapMax = sizeof capr;
+                int ok = 0;
+                for (int v = 0; v < sRecNValid; v++) {
+                    const VuRecProg *p = &gVu1Rec[sRecValid[v]];
+                    if (p->hash == gVu1Native[k].hash && p->start == gVu1Native[k].start) {
+                        uint32_t r = p->fn(pc);
+                        if (!(r & VU_REC_INTERP)) ok = 1;
+                        break;
+                    }
+                }
+                sCap = NULL;
+                calls++;
+                if (!r1 || !ok || sCapLen < 4) { skipped++; goto vs_next; }
+                {
+                    uint32_t len; memcpy(&len, capr, 4);
+                    const uint8_t *pk = capr + 4;
+                    uint64_t lo, hi; memcpy(&lo, pk, 8); memcpy(&hi, pk + 8, 8);
+                    uint32_t nl = lo & 0x7FFF, nr = (lo >> 60) & 15; if (!nr) nr = 16;
+                    uint32_t top = recs1.top & 0x3FF, nn; memcpy(&nn, &recs1.mem[top * 16 + 4], 4); nn &= 0xFFFF;
+                    if (nl != nn || (1 + nl * nr) * 16 > len) { skipped++; goto vs_next; }   /* (the clipper changed the packet) */
+                    cmp++;
+                    int any = 0;
+                    for (uint32_t v = 0; v < nn; v++) {
+                        const uint8_t *hv = out + 36 * v;
+                        float P[4], st[3]; uint32_t col, f;
+                        memcpy(P, hv, 16); memcpy(st, hv + 16, 12); memcpy(&col, hv + 28, 4); memcpy(&f, hv + 32, 4);
+                        for (uint32_t r = 0; r < nr; r++) {
+                            uint32_t id = (hi >> (4 * r)) & 15;
+                            const uint8_t *q = pk + 16 * (1 + v * nr + r);
+                            uint32_t w4[4]; memcpy(w4, q, 16);
+                            if (id == 2) {
+                                float a[3]; memcpy(a, q, 12);
+                                if (a[2] == 0.0f) a[2] = 1.0f;
+                                for (int c = 0; c < 3; c++)
+                                    if (!(fabsf(a[c] - st[c]) <= 1e-5f * fabsf(a[c]) + 1e-30f)) { vbad[0]++; any = 1; break; }
+                            } else if (id == 1) {
+                                uint32_t cc = (w4[0] & 255) | (w4[1] & 255) << 8 | (w4[2] & 255) << 16 | (w4[3] & 255) << 24;
+                                if (cc != col) { vbad[1]++; any = 1; }
+                            } else if (id == 4) {
+                                int adc = (w4[3] >> 15) & 1;
+                                if (adc && !((f >> 8) & 1)) { vbad[7]++; continue; }   /* (culled by the clipping test: the GPU's job) */
+                                if (adc != (int)((f >> 8) & 1)) { vbad[6]++; any = 1; }
+                                float x = (float)(w4[0] & 0xFFFF) / 16.0f, y = (float)(w4[1] & 0xFFFF) / 16.0f;
+                                float z = (float)((w4[2] >> 4) & 0xFFFFFF);
+                                float hx = P[0] / P[3], hy = P[1] / P[3], hz = P[2] / P[3];
+                                if (fabsf(hx - x) > 0.13f) { vbad[2]++; any = 1; }
+                                if (fabsf(hy - y) > 0.13f) { vbad[3]++; any = 1; }
+                                if (fabsf(hz - z) > 1.5f + 1e-5f * fabsf(z)) { vbad[4]++; any = 1; }
+                                if (((w4[3] >> 4) & 255) != (f & 255)) { vbad[5]++; any = 1; }
+                                static int shown;
+                                int xybad = fabsf(hx - x) > 0.13f || fabsf(hy - y) > 0.13f, fbad = ((w4[3] >> 4) & 255) != (f & 255);
+                                if ((xybad || fbad) && shown++ < 12)
+                                    printf("  xy/fog: call %d %016llx e%u v%u: gs %.3f %.3f f %u / hv %.3f %.3f f %u (w %g) w3 %08x\n", i, (unsigned long long)gVu1Native[k].hash,
+                                           gVu1Native[k].entry, v, x, y, (w4[3] >> 4) & 255, hx, hy, f & 255, P[3], w4[3]);
+                                if (0 && any)
+                                    printf("call %d %016llx e%u v%u: gs %.3f %.3f %.0f / hv %.3f %.3f %.1f (w %g)\n", i, (unsigned long long)gVu1Native[k].hash,
+                                           gVu1Native[k].entry, v, x, y, z, hx, hy, hz, P[3]);
+                            }
+                        }
+                    }
+                    if (any) bad++;
+                }
+            vs_next:
+                if (i == lim - 1)
+                    printf("fast path vs compiled: %u calls, %u compared, %u skipped (clipped / not taken), %u differed: st %u col %u x %u y %u z %u fog %u adc %u (clip culls left to the GPU %u)\n",
+                           calls, cmp, skipped, bad, vbad[0], vbad[1], vbad[2], vbad[3], vbad[4], vbad[5], vbad[6], vbad[7]);
+                continue;
+            }
+            if (argc > 4 && !strcmp(argv[4], "why") && k >= 0) {
+                /* per entry: calls the fast path takes, the native loop takes, neither */
+                static unsigned cnt[256][4];
+                uint32_t r1 = gVu1Native[k].hfn ? gVu1Native[k].hfn(out) : 0;
+                memcpy(&gVu1, &recs1, sizeof gVu1);
+                sKickMute = 1;
+                uint32_t r2 = gVu1Native[k].fn();
+                sKickMute = 0;
+                cnt[k & 255][(r1 != 0) * 2 + (r2 != 0)]++;
+                if (!r1 && !r2) {
+                    uint32_t top = recs1.top & 0x3FF, nn;
+                    memcpy(&nn, &recs1.mem[top * 16 + 4], 4);
+                    static int shown;
+                    if (shown++ < 12) printf("neither: %016llx entry %u top %u n %u vi13 %u\n", (unsigned long long)gVu1Native[k].hash, gVu1Native[k].entry, top, nn & 0xFFFF, recs1.vi[13]);
+                }
+                if (i == lim - 1 || feof(f2)) {}
+                static int last_done;
+                (void)last_done;
+                if (i == lim - 1)
+                    for (int j = 0; j < gVu1NativeCount && j < 256; j++)
+                        if (cnt[j][0] + cnt[j][1] + cnt[j][2] + cnt[j][3])
+                            printf("%016llx entry %3u: hfp+native %u, hfp only %u, native only %u, neither %u\n", (unsigned long long)gVu1Native[j].hash,
+                                   gVu1Native[j].entry, cnt[j][3], cnt[j][2], cnt[j][1], cnt[j][0]);
+                continue;
+            }
             if (argc > 4 && !strcmp(argv[4], "check") && k >= 0 && gVu1Native[k].hfn) {
                 /* four at a time against one at a time: the same vertices, memory and registers */
                 static uint8_t out2[96 * 36 + 64];
