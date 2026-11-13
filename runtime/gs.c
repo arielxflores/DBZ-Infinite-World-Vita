@@ -902,16 +902,23 @@ static inline void dq_peek_prefetch(const QHead *h) {
 /* (tasks.c's character select pace) the draw thread's time a drawn picture (a frame that ran VU1 programs), its
    waits for work left out, averaged over the last ~8: us */
 volatile uint32_t g_draw_pic_us;
+volatile uint64_t g_draw_pic_start_us;   /* (tasks.c) when the draw thread began the picture it is on */
 static void draw_thread(void *arg) {
     (void)arg;
     uint64_t pic_t0 = rt_now_us(), pic_idle = 0;
     uint32_t pic_vc0 = 0;
+    int pic_new = 1;
     for (;;) {
         g_draw_where = DRW_IDLE_;
         int empty = __atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE) == s_dq.tail;
         uint64_t ti = empty ? rt_now_us() : 0;
         const QHead *h = ring_next(&s_dq);
-        if (empty) pic_idle += rt_now_us() - ti;
+        uint64_t t1 = empty ? rt_now_us() : 0;
+        if (empty) pic_idle += t1 - ti;
+        if (pic_new) {
+            g_draw_pic_start_us = empty ? t1 : rt_now_us();
+            pic_new = 0;
+        }
         g_draw_where = DRW_VIF_;
         dq_peek_prefetch(h);
         static unsigned n;
@@ -926,6 +933,8 @@ static void draw_thread(void *arg) {
            marked done, which is when a game draining the queues goes on to the GS thread's) */
         if (__atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE) == s_dq.tail + 16 + ((h->bytes + 15) & ~15u))
             gq_flush();
+        if (h->kind == Q_FRAME)
+            pic_new = 1;
         if (h->kind == Q_FRAME && g_perf_vu1_calls - pic_vc0 > 200) {
             uint64_t now = rt_now_us(), d = now - pic_t0 - (pic_idle < now - pic_t0 ? pic_idle : now - pic_t0);
             uint32_t e = g_draw_pic_us;

@@ -101,6 +101,11 @@ Updated 2026-11-03, build 149.
   every other step (30 a second, the wheels turning evenly) rather than one step apart and then two; back to every
   step once they take under 15.5 ms for 60 drawn steps. Host: +20 ms a picture 60 steps, 29.7 drawn, even; +12 ms
   (17-20 ms a picture measured) the same; +6 ms (10 ms) 60 drawn of 60.
+  The mirror there (frame line: its copies a second and their size): a drawn step's picture the draw thread is not
+  through when the next step begins has its rest copied, 1.4-1.5 MB a time with the draw thread 30 ms a picture
+  (host +20 ms), ~350 KB at 19 ms. When the draw thread is on that picture and its time a picture less its time on it
+  so far is under IW_MENU_WAIT_US (3000), the game waits for it instead (gs.c g_draw_pic_start_us; IW_AB=mwait): host
+  +12 ms, half the copies become waits, still 59-60 steps a second.
 - Build 156, the GS thread's uploads (stage select r152a: the GS thread 88% busy, 287 ms/s in uploads, 3060 a second;
   character select 142 ms/s): each upload marks every block it covers with its id and owner (rect_blocks), the owner
   change looked up in the uploads' table block by block (block_owner: pend_of of the old owner, 4096 entries), the

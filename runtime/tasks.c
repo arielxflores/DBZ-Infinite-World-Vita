@@ -26,7 +26,7 @@ extern volatile int g_dec_drop;           /* (hw.c) an undrawn step's transfers 
                                              the displayed buffer, and the clear of the other one in some scenes) */
 uint32_t g_cur_task;                      /* (tests) the task running */
 volatile uint32_t g_dec_drawn, g_dec_undrawn;
-volatile uint32_t g_md_dropped, g_md_drawn, g_md_even;   /* (the perf report) character select's steps dropped / drawn */
+volatile uint32_t g_md_dropped, g_md_drawn, g_md_even, g_md_waits;   /* (the perf report) character select's steps dropped / drawn */
 int g_menu_async;                             /* (gs.c) character select's transfers ending at once */
 volatile uint32_t g_ma_steps;                 /* (the perf report) its steps so */
 static uint32_t s_md_scene_step;
@@ -336,13 +336,14 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                    its transfers dropped (the screen keeps the last picture), at most IW_MENU_RUN (4) in a row.
                    Without it (in step), the game waited for the draw thread a picture ahead: 30 steps a second on
                    the host with the draw thread made 20 ms slower a picture, everything at half speed. */
-                static int mdec_on = -1, mfrac = -1, mrun_max = -1, m_prev_draw = 1, m_run, meven_on = -1, m_even, m_fast;
+                static int mdec_on = -1, mfrac = -1, mrun_max = -1, m_prev_draw = 1, m_run, meven_on = -1, m_even, m_fast, mwait_us;
                 static uint32_t m_mark, m_mark0, m_start, m_start_next;
                 if (mdec_on < 0) {
                     mdec_on = getenv("IW_MENU_DEC") ? atoi(getenv("IW_MENU_DEC")) : 1;
                     mfrac = getenv("IW_MENU_FRAC") ? atoi(getenv("IW_MENU_FRAC")) : 500;
                     mrun_max = getenv("IW_MENU_RUN") ? atoi(getenv("IW_MENU_RUN")) : 4;
                     meven_on = getenv("IW_MENU_EVEN") ? atoi(getenv("IW_MENU_EVEN")) : 1;
+                    mwait_us = getenv("IW_MENU_WAIT_US") ? atoi(getenv("IW_MENU_WAIT_US")) : 3000;
                 }
                 s_ma_drop = 0;
                 if (ma) {
@@ -351,8 +352,20 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                     else if (m_prev_draw) { m_mark0 = m_mark; m_mark = mk; m_start = m_start_next; }
                     /* (a drawn step's picture not done: what the draw thread has still to read of it into the mirror;
                        after a dropped step nothing new references main memory, the mirror's stretch stands) */
-                    if (m_prev_draw && !gs_dq_reached(mk) && !gs_dq_shadow(mk))
-                        gs_dq_wait(mk);
+                    if (m_prev_draw && !gs_dq_reached(mk)) {
+                        /* (the draw thread on that picture, its time a picture minus its time on it so far under
+                           IW_MENU_WAIT_US (3000): waited for, instead of copying what it has still to read into the
+                           mirror, ~1.5 MB each time: the copy is the game thread's, and its memory traffic slows the
+                           draw thread down too. IW_AB=mwait: not every other period) */
+                        extern volatile uint32_t g_draw_pic_us;
+                        extern volatile uint64_t g_draw_pic_start_us;
+                        int64_t left = (int64_t)g_draw_pic_us - (int64_t)(rt_now_us() - g_draw_pic_start_us);
+                        if (mwait_us > 0 && !(g_ab_mask2 & 2048u) && gs_dq_reached(m_mark0) && left < mwait_us) {
+                            gs_dq_wait(mk);
+                            g_md_waits++;
+                        } else if (!gs_dq_shadow(mk))
+                            gs_dq_wait(mk);
+                    }
                     if (mdec_on > 0 && !(g_ab_mask2 & 512u) && m_run < mrun_max) {
                         int reached = gs_dq_reached(m_mark) || (mfrac < 1000 && gs_dq_reached(m_mark0) && gs_dq_progress(m_start, m_mark) >= mfrac);
                         /* (an even pace, IW_MENU_EVEN=1 default, IW_AB=meven: not every other period: once a step had
