@@ -1,0 +1,4 @@
+build 191c
+secs 240
+env IW_MC=mct
+env IW_SHADER_SWEEP=1

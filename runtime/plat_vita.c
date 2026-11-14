@@ -565,6 +565,17 @@ int plat_gl_init(void) {
         else if (m >= 4) msaa = SCE_GXM_MULTISAMPLE_4X;
         if (m) rt_log("vitaGL: %dx multisampling (IW_MSAA)", m >= 4 ? 4 : 2);
     }
+    /* IW_VGL_PARAM_MB=n (a test, build 191): GXM's parameter buffer, the binned geometry of the scenes in flight
+       (vitaGL's default 16 MB). When a scene's geometry outgrows it the GPU renders the scene in parts (a partial
+       render: colour and depth stored and loaded back in the middle of the scene), a cost the GPU lines show as a
+       slow scene. The Burst Limit port's fight waited ~250 ms a frame where it had too little. */
+    if (getenv("IW_VGL_PARAM_MB")) {
+        int mb = atoi(getenv("IW_VGL_PARAM_MB"));
+        if (mb >= 4 && mb <= 64) {
+            vglSetParamBufferSize((uint32_t)mb << 20);
+            rt_log("vitaGL: GXM parameter buffer %d MB (IW_VGL_PARAM_MB)", mb);
+        }
+    }
     /* (as vglInitExtended, but leaving 16 MB of physically contiguous memory to the movie player's pictures) */
     GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 16 * 1024 * 1024,
                                              SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, msaa);

@@ -80,7 +80,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 01.90
+APP_VER ?= 01.91
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
@@ -91,7 +91,10 @@ VPK_ASSETS := -a $(VITA_ICON)=sce_sys/icon0.png \
               -a $(VITA_LA)/startup.png=sce_sys/livearea/contents/startup.png \
               -a vita/sce_sys/pic0.png=sce_sys/pic0.png \
               -a vita/boot.z=boot.z \
-              $(foreach f,$(wildcard vita/shaders/*.bin),-a $(f)=shaders/$(notdir $(f)))
+              $(foreach f,$(wildcard vita/shaders/*.bin),-a $(f)=shaders/$(notdir $(f))) \
+              $(if $(SWEEP_DIR),$(foreach f,$(wildcard $(SWEEP_DIR)/list.txt $(SWEEP_DIR)/*.vs $(SWEEP_DIR)/*.fs),-a $(f)=sweep/$(notdir $(f))))
+# (SWEEP_DIR=dir, test builds: the shader sweep's sources (tools/vita/gxpsweep.py gen) packed as app0:sweep, compiled on
+#  the Vita with env.txt IW_SHADER_SWEEP=1; gs_gles.c shader_sweep logs each program's instruction counts)
 # (vita/shaders: the GPU programs a Vita run compiled, from its ux0:data/iw/shaders, packed so that a new install has
 #  none to compile: gs_gles.c prog_load looks in app0:shaders after the memory card)
 $(VITA_DIR)/iw.vpk: $(VITA_DIR)/eboot.bin $(VITA_ICON) $(wildcard $(VITA_LA)/*) vita/sce_sys/pic0.png vita/boot.z $(wildcard vita/shaders/*.bin)

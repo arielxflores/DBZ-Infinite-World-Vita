@@ -2661,6 +2661,8 @@ static GLuint compile(GLenum kind, const char *src) {
 #ifdef PLATFORM_VITA
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 static int s_pcache = -1;
 static uint64_t prog_key(const char *vs, const char *fs, int blit) {
     uint64_t h = 1469598103934665603ull ^ (uint64_t)blit ^ 0x6977736831ull;   /* (and a version: change it to drop them all) */
@@ -4000,8 +4002,115 @@ static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the aren
 #ifdef PLATFORM_VITA
 static int s_mip_wait;   /* (mipmaps made by the transfer engine not yet waited for: see the upload op) */
 #endif
+#ifdef IW_PC_DEBUG
+/* IW_VAR_STATS=n (PC, build 191): every n lists, the fragment program variants the draws since used, with their draws,
+   vertices and the pixels their triangles cover (GS pixels, clipped to the scissor's box, overdraw counted: what the
+   GPU shades for blended and alpha-tested draws, an upper bound for opaque ones). Weights for the variants'
+   instruction counts (tools/vita/gxpsweep.py). */
+static int s_draw_key;
+static uint32_t s_vs_draws[NPV];
+static uint64_t s_vs_verts[NPV];
+static double s_vs_px[NPV];
+static int var_stats_every(void) {
+    static int e = -1;
+    if (e < 0) e = getenv("IW_VAR_STATS") ? atoi(getenv("IW_VAR_STATS")) : 0;
+    return e;
+}
+static double tri_px(float ax, float ay, float bx, float by, float cx, float cy, const DState *d) {
+    double a = 0.5 * fabs((double)(bx - ax) * (cy - ay) - (double)(cx - ax) * (by - ay));
+    float x0 = fminf(ax, fminf(bx, cx)), x1 = fmaxf(ax, fmaxf(bx, cx)), y0 = fminf(ay, fminf(by, cy)), y1 = fmaxf(ay, fmaxf(by, cy));
+    double bw = x1 - x0, bh = y1 - y0;
+    if (bw <= 0 || bh <= 0) return 0;
+    double iw = fmin(x1, (float)d->sx1 + 1) - fmax(x0, (float)d->sx0), ih = fmin(y1, (float)d->sy1 + 1) - fmax(y0, (float)d->sy0);
+    if (iw <= 0 || ih <= 0) return 0;
+    return a * (iw * ih) / (bw * bh);
+}
+/* (and by variant, blend on / off and target: varstat lines with "fbp") */
+typedef struct VsT { uint32_t id, draws; uint64_t verts; double px; } VsT;
+static VsT s_vst[2048];
+static VsT *vst_slot(uint32_t id) {
+    uint32_t h = (id * 0x9E3779B1u) >> 21;
+    for (uint32_t k = 0; k < 2048; k++) {
+        VsT *t = &s_vst[(h + k) & 2047];
+        if (t->id == id + 1) return t;
+        if (!t->id) { t->id = id + 1; return t; }
+    }
+    return NULL;
+}
+static void var_stat(const List *L, const Op *o, const DState *d) {
+    int key = s_draw_key & (NPV - 1);
+    uint32_t n = o->indexed ? o->icount : o->count;
+    s_vs_draws[key]++;
+    s_vs_verts[key] += n;
+    VsT *t = vst_slot((uint32_t)key | (uint32_t)(d->abe ? 1 : 0) << 11 | (d->fbp & 0xFFFFFu) << 12);
+    if (t) { t->draws++; t->verts += n; }
+    if (o->prim != (uint8_t)GL_TRIANGLES) {
+        s_vs_px[key] += n;
+        if (t) t->px += n;
+        return;
+    }
+    double px = 0;
+    float P[3][2];
+    for (uint32_t k = 0; k + 2 < n + 0 && k < n; k++) {
+        int ok = 1;
+        for (int j = 0; j < 3; j++) {
+            uint32_t vi = o->indexed ? L->ix[o->ifirst + k + j] : o->first + k + j;
+            if (o->hv) {
+                const HV *hv0 = o->hv == 1 && s_arena ? s_arena : L->hv;
+                if (!hv0) return;
+                const HV *v = &hv0[vi];
+                if (!(v->w > 0.0f)) ok = 0;
+                P[j][0] = v->x / v->w - o->xo;
+                P[j][1] = v->y / v->w - o->yo;
+            } else {
+                const V *v = &L->v[vi];
+                P[j][0] = v->x;
+                P[j][1] = v->y;
+            }
+        }
+        if (ok)
+            px += tri_px(P[0][0], P[0][1], P[1][0], P[1][1], P[2][0], P[2][1], d);
+        k += 2;
+    }
+    s_vs_px[key] += px;
+    if (t) t->px += px;
+}
+static void var_stats_dump(void) {
+    int every = var_stats_every();
+    if (every <= 0 || s_rframe % (unsigned)every)
+        return;
+    double all = 0;
+    for (int k = 0; k < NPV; k++) all += s_vs_px[k];
+    rt_log("varstat: list %u, step %u: %.0f GS pixels drawn since the last", s_rframe, g_task_steps, all);
+    for (int pass = 0; pass < NPV; pass++) {
+        int best = -1;
+        for (int k = 0; k < NPV; k++)
+            if (s_vs_draws[k] && (best < 0 || s_vs_px[k] > s_vs_px[best])) best = k;
+        if (best < 0) break;
+        rt_log("varstat: %03x draws %u vertices %llu pixels %.0f (%.1f%%)", best, s_vs_draws[best],
+               (unsigned long long)s_vs_verts[best], s_vs_px[best], all > 0 ? 100.0 * s_vs_px[best] / all : 0.0);
+        s_vs_draws[best] = 0;
+        s_vs_verts[best] = 0;
+        s_vs_px[best] = 0;
+    }
+    for (int pass = 0; pass < 24; pass++) {
+        VsT *best = NULL;
+        for (int k = 0; k < 2048; k++)
+            if (s_vst[k].id && s_vst[k].draws && (!best || s_vst[k].px > best->px)) best = &s_vst[k];
+        if (!best) break;
+        uint32_t id = best->id - 1;
+        rt_log("varstat: fbp %05x %03x blend %u draws %u vertices %llu pixels %.0f (%.1f%%)", id >> 12, id & 2047, (id >> 11) & 1,
+               best->draws, (unsigned long long)best->verts, best->px, all > 0 ? 100.0 * best->px / all : 0.0);
+        best->draws = 0;
+    }
+    memset(s_vst, 0, sizeof s_vst);
+}
+#endif
 static void draw_list(List *L) {
     s_rframe++;
+#ifdef IW_PC_DEBUG
+    var_stats_dump();
+#endif
     gc_reset();
     s_area_in = area_every() > 0 && (int)area_clock() >= s_area_vlo && (int)area_clock() <= s_area_vhi;   /* (the clock moves on while
                                                                                                          a long list is drawn) */
@@ -4537,6 +4646,9 @@ static void draw_list(List *L) {
                     sharp = 1;
                 }
                 use_prog(prog_for(key));
+#ifdef IW_PC_DEBUG
+                s_draw_key = key;
+#endif
             }
             /* positions are in target pixels: -1..1 in the vertex shader */
             gc_u2(U_XY, 2.0f / (float)target_width(d->fbw), 2.0f / (float)TGT_H);
@@ -4676,6 +4788,10 @@ static void draw_list(List *L) {
         }
         DRAW_OP();
         prof_op_done(i);
+#ifdef IW_PC_DEBUG
+        if (var_stats_every() > 0)
+            var_stat(L, o, d);
+#endif
         {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
             int every = area_every(), vlo = s_area_vlo, vhi = s_area_vhi;
             if (every > 0 && s_rframe % (unsigned)every == 0 && o->hv && vhi &&
@@ -5001,6 +5117,138 @@ static void boot_gone(void) {
 #endif
 }
 
+#ifndef IW_PLAY
+/* The shader sweep (build 191; tests only, env.txt IW_SHADER_SWEEP=1, or a folder): the programs listed in
+   <folder>/list.txt ("NAME KIND" lines, KIND 0 a draw program, 1 a blit; NAME.vs and NAME.fs beside it) compiled one
+   by one with this build's vitaGL and the shader compiler, each program's binary (vitaGL's program binary: the vertex
+   and the fragment GXP) written to NAME.bin, then the process ends (IW_SHADER_SWEEP_EXIT=0: the game goes on). For
+   measuring what the GPU runs, without the Vita: in Vita3K with the user's libshacccg.suprx (tools/vita/gxpsweep.py
+   writes the sources and reads the GXPs' instruction and register counts). Any source text can be tried that way
+   with no build of its own. Folder default: ux0:data/iw/sweep (PC: sweep). */
+void *plat_file_open(const char *path);
+long plat_file_pread(void *f, void *buf, size_t n, uint64_t off);
+void plat_file_close(void *f);
+static char *sweep_read(const char *path) {
+    void *f = plat_file_open(path);
+    if (!f)
+        return NULL;
+    char *buf = malloc(65537);
+    long n = buf ? plat_file_pread(f, buf, 65536, 0) : -1;
+    plat_file_close(f);
+    if (n < 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = 0;
+    return buf;
+}
+/* (each GXP in a program binary: what its header says the GPU runs; the fields as Vita3K's SceGxmProgram has them) */
+static void sweep_gxp_log(const char *name, const uint8_t *b, int len) {
+    char line[400];
+    int k = snprintf(line, sizeof line, "sweep: %s", name);
+    int which = 0;
+    for (int p = 0; p + 72 <= len && which < 2; p++) {
+        if (b[p] != 'G' || b[p + 1] != 'X' || b[p + 2] != 'P' || b[p + 3] != 0)
+            continue;
+        uint32_t f[18];
+        memcpy(f, b + p, sizeof f);
+        uint16_t pa = (uint16_t)(f[12] & 0xFFFF), sa = (uint16_t)(f[12] >> 16);
+        uint32_t nd = 0, dep = 0;
+        for (int w = 7; w <= 8; w++)
+            for (int t = 0; t < 8; t++) {
+                nd += (f[w] >> (4 * t)) & 1;
+                dep += (f[w] >> (4 * t + 1)) & 1;
+            }
+        k += snprintf(line + k, sizeof line - k, " %s: %u instructions, %u temps, %u PA, %u SA, %u secondary, %u direct reads, %u dependent reads;",
+                      which ? "fragment" : "vertex", f[15], f[13], pa, sa, f[17], nd, dep);
+        which++;
+        p += 71;
+    }
+    rt_log("%s", line);
+}
+static void shader_sweep(void) {
+    const char *e = getenv("IW_SHADER_SWEEP");
+    if (!e || !*e || !strcmp(e, "0"))
+        return;
+    char dir[200], path[260];
+#ifdef PLATFORM_VITA
+    /* (1: ux0:data/iw/sweep, as Vita3K's harness lays it out, else app0:sweep, the sources packed with a test build:
+       the counts are in the log either way, the binaries written only where the folder can take them) */
+    snprintf(dir, sizeof dir, "%s", strcmp(e, "1") ? e : "ux0:data/iw/sweep");
+    snprintf(path, sizeof path, "%s/list.txt", dir);
+    if (!strcmp(e, "1")) {
+        void *f = plat_file_open(path);
+        if (f) plat_file_close(f);
+        else snprintf(dir, sizeof dir, "app0:sweep");
+    }
+#else
+    snprintf(dir, sizeof dir, "%s", strcmp(e, "1") ? e : "sweep");
+#endif
+    snprintf(path, sizeof path, "%s/list.txt", dir);
+    char *list = sweep_read(path);
+    rt_log("sweep: %s %s", path, list ? "read" : "not found");
+    int n = 0, bad = 0;
+    for (char *l = list; l && *l;) {
+        char *nl = strchr(l, '\n');
+        if (nl)
+            *nl = 0;
+        char name[96];
+        int kind = 0;
+        if (sscanf(l, "%95s %d", name, &kind) >= 1 && name[0] != '#') {
+            snprintf(path, sizeof path, "%s/%s.vs", dir, name);
+            char *vs = sweep_read(path);
+            snprintf(path, sizeof path, "%s/%s.fs", dir, name);
+            char *fs = sweep_read(path);
+            uint64_t t0 = rt_now_us();
+            GLuint p = vs && fs ? program_compile(vs, fs, kind) : 0;
+            unsigned ms = (unsigned)((rt_now_us() - t0) / 1000);
+            int saved = 0;
+#ifdef PLATFORM_VITA
+            if (p) {
+                GLint len = 0;
+                glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+                void *buf = len > 64 && len < (1 << 20) ? malloc((size_t)len + 4096) : NULL;
+                GLsizei got = 0;
+                GLenum fmt = 0;
+                if (buf)
+                    glGetProgramBinary(p, len + 4096, &got, &fmt, buf);
+                if (got > 64)
+                    sweep_gxp_log(name, (const uint8_t *)buf, got);
+                snprintf(path, sizeof path, "%s/%s.bin", dir, name);
+                SceUID fd = got > 64 && !strncmp(dir, "ux0:", 4) ? sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666) : -1;
+                if (fd >= 0) {
+                    saved = sceIoWrite(fd, buf, (SceSize)got) == got;
+                    sceIoClose(fd);
+                }
+                free(buf);
+            }
+#endif
+            rt_log("sweep: %s %s in %u ms%s", name, !vs || !fs ? "(sources missing)" : p ? "compiled" : "DOES NOT BUILD", ms,
+                   saved ? ", saved" : "");
+            n++;
+            bad += !p;
+            if (p)
+                glDeleteProgram(p);
+            free(vs);
+            free(fs);
+        }
+        l = nl ? nl + 1 : NULL;
+    }
+    free(list);
+    rt_log("sweep: done, %d programs, %d did not build", n, bad);
+    if (!(getenv("IW_SHADER_SWEEP_EXIT") && atoi(getenv("IW_SHADER_SWEEP_EXIT")) == 0)) {
+        extern void plat_log_flush(void);
+        plat_log_flush();
+#ifdef PLATFORM_VITA
+        sceKernelDelayThread(500000);
+        sceKernelExitProcess(0);
+#else
+        exit(0);
+#endif
+    }
+}
+#endif
+
 /* vertex positions to clip space, per draw, with the size of its target (on the render thread) */
 extern volatile uint8_t g_render_where;   /* (plat_*.c: a freeze's diagnosis) */
 static void render_thread(void *arg) {
@@ -5012,6 +5260,9 @@ static void render_thread(void *arg) {
     }
     plat_gl_screen(&s_screen_w, &s_screen_h);
     rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
+#ifndef IW_PLAY
+    shader_sweep();
+#endif
     prog_setup(&s_uber, program(k_vs, k_fs, 0));
     s_blit_prog = program(k_blit_vs, k_blit_fs, 1);
     s_copy_prog = program(k_blit_vs, k_copy_fs, 1);

@@ -1,6 +1,49 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-13, build 190.
+Updated 2026-11-14, build 191.
+
+## Build 191 (2026-11-14): measuring the GPU programs without the Vita
+
+iw-vita-191c.vpk (test build only: nothing a player sees changed, 190p stays the play build), APP_VER 01.91.
+Rounds r191a-m (r190 superseded): r191a the shader sweep on the Vita, r191b the fight with IW_VGL_PARAM_MB=32 against
+r191c (= r190a, the same fight with the default 16 MB), r191c-m = r190a-k on 191c.
+
+- From the Burst Limit chat (the user: "scan our DBZ Burst Limit Vita chat and run virtual tests"): that port found
+  its GPU time by counting the instructions of every compiled program, compiled by the user's libshacccg.suprx in
+  Vita3K (a01f2b1, which they saved as vita3k-a01f2b1-linux-x64.tar.gz in their Burst Limit folder), and its big
+  win was the same as this port's build 6x one (no discard unless the alpha test is on: k_fs_var already has it).
+- The shader sweep (gs_gles.c shader_sweep, not in play builds): env.txt IW_SHADER_SWEEP=1 compiles every program in
+  ux0:data/iw/sweep/list.txt, else app0:sweep (SWEEP_DIR=dir at make packs a folder into the VPK), right after the
+  GL starts; each program's two GXP headers go to the log ("sweep: NAME vertex: n instructions, t temps, PA, SA,
+  secondary, direct / dependent texture reads; fragment: ..."), its binary to NAME.bin where the folder is
+  writable; then the process ends (IW_SHADER_SWEEP_EXIT=0: not). Any GLSL can be measured that way with no build of
+  its own. tools/vita/gxpsweep.py gen writes the sources exactly as the Vita build makes them (k_vs, k_fs_var with
+  the variant's #defines, HALF 1, MIPBIAS -1.00; --host: the PC's way, for Mesa), stats / cmp read the .bin files or
+  the log, weighted by IW_VAR_STATS. tools/vita/emu_iw.sh runs a VPK in Vita3K headless (the disc linked,
+  env.txt, the sweep folder, libshacccg.suprx in ur0:data). 191c packs /root/emu/sweep191 (tools/vita mksweep set,
+  99 programs): v = the 33 variants the logs show (menus, fights, the prewarm list) and the blits; a = the alpha
+  test as one interval test (u_atv: (x - lo) * (hi - x) * sign < 0 discards; floor(a) in [lo, hi] is x = a*128+0.5
+  in [lo, hi + 1), the alphas never land on an integer) instead of the seven-way chain; n = no clamp at the end
+  (expected to cost correctness under blending: the patcher blends in the shader); h = lowp colour and fog
+  varyings; s = a vertex program per variant writing only the varyings its fragment program reads (untextured: no
+  v_tc / v_box / v_fog; 3D: no v_box), the fragment program's varyings guarded the same way. All 99 build on the PC
+  (Mesa) with --host sources. Not yet run on the Vita or in Vita3K (the user's Vita busy; the emulator's tarball
+  and libshacccg.suprx are in the Burst Limit folder, out of this chat's reach until copied to iw-results/tools).
+- IW_VAR_STATS=n (PC): every n lists the variants' draws, vertices and covered pixels (GS pixels, triangles clipped
+  to the scissor's box, overdraw counted), and by target and blend. A fight picture (cs_seq, steps 9600-21000):
+  2.30 M GS pixels (x 1.82 on the Vita's 960 x 544), 000 (untextured) 38% with ~30k vertices, 089 (3D divided)
+  14.5%, 0c9 (3D direct) 14.3%, 0c3 (the frame copy, 8 strips) 10%, 100 (a fixed-alpha untextured 512 x 448 quad,
+  one a picture) 9.9%, 0e9 (3D direct, alpha test) 7.3%, 049 2.7%, 2c9 2.3% (144 draws). Dragon Mission's first
+  field (seq_dmfield): 2.57 M, 000 34% (two untextured blended full-screen quads a picture, 459k, and the ground
+  pieces), 0c9 blended 21%, 049 10%, 099 (3D, fog) 9.7% with 24k vertices, the copy and the 100 quad as in fights.
+  So the fragment programs of 000, 089, 0c9 and 0e9 and the three full-screen quads (two in the field, one
+  everywhere) are where an instruction saved counts.
+- IW_VGL_PARAM_MB=n (4-64, a test): GXM's parameter buffer (vitaGL default 16 MB): too small and a scene renders
+  in parts (Burst Limit's fight lost ~250 ms a frame to it); r191b against r191c says whether the fight's 070 scene
+  (14-27 ms in r167/186p) changes.
+- The host's GS reference renderer (BT3_GS=1) cannot check Dragon Mission's field: started mid-run it shows only
+  the clear (the field's 3D comes through the homogeneous fast path, which goes to the GPU back end, not the GIF).
+  The field on the PC (dmf191 shots: the crater intro, Goku with his aura, the plain, the HUD) draws right.
 
 ## Build 167 (2026-11-04): the GPU's side, and what the picture still lacked
 
