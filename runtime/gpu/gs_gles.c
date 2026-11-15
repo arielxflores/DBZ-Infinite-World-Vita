@@ -2345,6 +2345,8 @@ void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint3
 
 /* pixels written into GS memory where a render target lives: copy them into the target, in draw order. src: the
    rectangle's pixels as they came, row after row (the upload whole in one piece), else NULL (read from GS memory) */
+int g_xfer_solid;          /* (gs_core.c, build 194) the upload is g_xfer_solid_c all over: src not read */
+uint32_t g_xfer_solid_c;
 void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src) {
     if (!s_ready || w == 0 || h == 0)
         return;
@@ -2352,8 +2354,15 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
         if (!s_tgt[i].used || s_tgt[i].fbp * 32 != dbp || Gs_PsmBits(dpsm) < 16)
             continue;
         List *L = &s_lists[s_fill];
-        uint32_t *px = malloc((size_t)w * h * 4);
-        int solid = px != NULL;
+        uint32_t *px = NULL;
+        int solid;
+        uint32_t c0 = 0;
+        if (g_xfer_solid) {
+            solid = 1;
+            c0 = g_xfer_solid_c;
+        } else {
+        px = malloc((size_t)w * h * 4);
+        solid = px != NULL;
         if (px && src && dpsm == 0x00) {
             /* (32-bit pixels as they came: no read through GS memory's swizzle, ~30 instructions a pixel, 229k pixels a
                step through the stage intro's dissolves) */
@@ -2385,6 +2394,9 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
                     px[yy * w + xx] = c;
                     solid &= c == px[0];
                 }
+        if (px)
+            c0 = px[0];
+        }
         /* One colour all over (the stage intro's cross fade clears the frame every step by writing 512 x 448 zeros
            into it, seven strips of 64 rows: on the Vita each list took 21 ms more on the render thread, each strip's
            pixels drawn out to the screen's resolution by the CPU and written into the target's texture): a fill on
@@ -2394,9 +2406,9 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
         if (fill_on < 0) fill_on = !(getenv("IW_COPY_FILL") && atoi(getenv("IW_COPY_FILL")) == 0);
         /* the words gs.c answered a read back of a GPU picture with (FB_MARKER), written back: the picture as it was
            at that read (GsGpu_ReadBack's copy) put in instead; a fill of their colour otherwise */
-        int fb = solid && px[0] == 0x7a5b3c01u && s_snap_ok;
+        int fb = solid && c0 == 0x7a5b3c01u && s_snap_ok;
         if (solid && (fill_on || fb)) {
-            uint32_t c = px[0] == 0x7a5b3c01u && !fb ? 0u : px[0];   /* (the marker with no copy taken: zeros, as before) */
+            uint32_t c = c0 == 0x7a5b3c01u && !fb ? 0u : c0;   /* (the marker with no copy taken: zeros, as before) */
             uint32_t kind = fb ? 2 : 1;
             free(px);
             Op *p = L->nop ? &L->op[L->nop - 1] : NULL;
@@ -2419,6 +2431,13 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
             }
             s_have_cur = 0;
             return;
+        }
+        if (!px) {   /* (one colour, not a fill: its pixels made) */
+            px = malloc((size_t)w * h * 4);
+            if (!px)
+                return;
+            for (uint32_t k = 0; k < w * h; k++)
+                px[k] = c0;
         }
         GROW(L->op, L->nop, L->cap_op, Op);
         Op *o = &L->op[L->nop++];
@@ -3549,6 +3568,12 @@ static void scene_plan(const List *L, uint32_t i, RTgt *t) {
     if (plan && rows) {
         if (cover >= rows) zload = 0;
         if (t->vrows != rows) {
+#ifdef IW_PC_DEBUG
+            static int pl = -1;   /* (IW_PLAN_LOG=1: a target's scenes' region as it changes) */
+            if (pl < 0) pl = getenv("IW_PLAN_LOG") != NULL;
+            if (pl)
+                rt_log("plan: list %u step %u target %03x rows %u (was %u)", s_rframe, g_task_steps, fbp, rows, t->vrows);
+#endif
             t->vrows = rows;
             int ph = rsy((int)rows);
             ph = ph > t->ph ? t->ph : ph;
@@ -3561,6 +3586,15 @@ static void scene_plan(const List *L, uint32_t i, RTgt *t) {
     }
     if (!zuse) g_rt_nodepth++;
     else if (!zload) g_rt_nodepth_load++;
+#ifdef IW_PC_DEBUG
+    {   /* (IW_ZPLAN_LOG=lo-hi: each scene's depth plan in those lists: target, first op, depth used / loaded, cover) */
+        static int zl = -1, zlo, zhi;
+        if (zl < 0) { zl = 0; const char *e = getenv("IW_ZPLAN_LOG"); if (e) zl = sscanf(e, "%d-%d", &zlo, &zhi) == 2; }
+        if (zl && (int)s_rframe >= zlo && (int)s_rframe <= zhi)
+            rt_log("zplan: list %u op %u target %03x rows %u: depth %s%s (cover %u)", s_rframe, i, fbp, rows, zuse ? "used" : "unused",
+                   zuse ? (zload ? ", loaded" : ", not loaded") : "", cover);
+    }
+#endif
     int dl = (zuse && zload) || zkeep, ds = zuse || zkeep;
 #ifdef PLATFORM_VITA
     vglFramebufferDepthMode(t->fbo, dl, ds);

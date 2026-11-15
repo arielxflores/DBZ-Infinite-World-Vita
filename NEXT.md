@@ -1,6 +1,43 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-15, build 194.
+Updated 2026-11-15, build 195.
+
+## r194 on the Vita (2026-11-15 morning) and build 195: the stage intro's cross fade cheap
+
+The user installed 194p and freed the Vita; the runner ran r194c, f, l, m, n, q, s, then t-w and r195c / s / x.
+- The start (r194c, a test build, with the measurements): the game's first step 6.37 s after the launch, its dark
+  start 0.28 s (step 221), the first logo at 6.66 s; the pad sequence's START at the movie (2069) -> the title in
+  0.45 s (the skip's fast steps). Programs from the memory card (33).
+- The fight (r194c, Plains): 60 steps a second, 23-26 pictures (mean 24.1 over 45 periods; r167: 22.3), the draw
+  thread 85-107% busy, ~40 ms a drawn picture; the GPU 22.7 ms a list (median; r167 27-30). r194n (IW_ZCLEAR=0
+  IW_NOOP_BLACK=0): 24.0 ms, 23.5 pictures: 193's depth clear saves ~1.4 ms of the GPU a fight picture.
+- The stage intro (r194c's 16th period, ~75-80 s): 14.1 pictures a second (the fight 24). The game thread's tasks
+  890 ms/s, "BG CROSS FADE" (0x1ddea0) 716 of them: its drawn steps 58 ms long; the GS thread 42% in uploads (676
+  ms/s, 1.35 MB a drawn picture: the 512 x 448 read back, zeros, written into 070 in seven strips every drawn step,
+  plus the new shot's), the draw thread waiting for the GS thread 48%, the game for room 21%. Build 195: such an
+  upload (into a target, 32-bit, collected in pieces) is checked piece by piece and, when one word all over, neither
+  copied nor hashed: the pages filled, and GsGpu_Transfer told its colour (g_xfer_solid: no malloc, copy or scan);
+  and no target upload is hashed any more (its hash was never asked for). Host with the Vita's 256 KB GS queue
+  (IW_GQ_KB=256): the intro's uploads 20-22 MB/s copied -> 0, the GS thread's time in them 22-29 ms/s -> 5-6, 90-135
+  of them a second; the intro's dissolves drawn as before (from black). IW_UNI_UPLOAD=0: as before. r195c / r195x
+  (the same, IW_UNI_UPLOAD=0) measure it on the Vita.
+- The profiler: every Wi-Fi capture so far stops the game 3-4 s in (r194l, r194q, r167d, as r117a: the port's
+  threads 0% from 4 s to the end, the log's periods 0.2-0.6 pictures a second through it): only a capture's first
+  4 s are the game's. p2pf_check.py now says so ("THE GAME STOPPED 4 s INTO IT"); iwprof_report.py --to 3.9 reads
+  just that. Core 3 (the GS thread, the fourth core) is not in a capture at all (r194s, 0x8: no process of the
+  game's). r195s profiles the GS thread with IW_CORE3=0 (on core 0, 0x1), 4 s at the intro. r194m: the request's
+  upload failed once (Wi-Fi -4): iwtest.sh now tries it three times (iwtest.sh.bak194 the old one; changed in place
+  only past the running round's place in the file, bash reads a script as it goes).
+- The fight's draw thread, r194l's first 4 s: GsRef_Vif1 25% of the core (its hottest 32 bytes vif_prefetch's PLD
+  loop, ~10% of it), gs_stage_gif 7.4%, the native loops (vl_*) ~25%, rec_match 3.3%, ref_process 2.6%, memcmp /
+  memmove 1.3% each. The game thread at the fight's start (r194q's first 4 s): gs_dq_shadow 5.5%, gs_vif1_mix_tag
+  4%, dma_kick 3.8%, skin_group 2.8%, guest code spread thin.
+- The clouds' flicker (r194f, IW_SCREEN_GRID): seen on the Vita at last. Character select (steps 3951-4249, 30
+  pictures a second): the bottom row of cells (y 510-539 of 544), x 420-570, now and then a picture 15-20 darker
+  (80 -> 62 -> 81): the "SELECT Guide" legend's panel (tex 735, x 189-325 y 411-441 of 512 x 448) over the clouds.
+  Its window 2 (5100-5249) fell in the fight's loading, not stage select (this sequence's steps: stage select 4634).
+  The bottom 32 rows of the 544 are the last tile row of the target (GXM tiles 32 x 32): r194t (IW_VALID_REGION=0),
+  r194u (IW_SCENE_PLAN=0), r194v (IW_ZCLEAR=0) and r194w (none) with windows 3950 and 4640 tell which.
 
 ## Build 194 (2026-11-15): what the user saw playing 193p; the start quicker; the profiler rounds checked
 

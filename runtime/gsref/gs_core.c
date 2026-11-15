@@ -980,6 +980,41 @@ uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
 }
 
 static void transfer_write(const uint8_t *p, uint32_t bytes);
+/* (build 194) an upload into a render target collected in pieces that were all one word (the stage intro's cross fade
+   writes its 512 x 448 read back, zeros, into the frame every drawn step: 0.9 MB through the GS thread each, which on
+   the Vita was 42% of that thread through the intro, the draw thread waiting on it half the time, 14 pictures a
+   second): the pieces are only checked, not copied or hashed; the pages are filled and the GPU fills the target
+   without reading them again. IW_UNI_UPLOAD=0: as before. */
+static int sUniKnown;          /* transfer_write's whole rectangle is sUniC all over (its bytes not there) */
+static uint32_t sUniC;
+static int sStageToTarget;     /* the upload being collected goes into a render target or a display buffer */
+static int sUniOn = -1;
+static int sUniRun;            /* every piece so far was sUniC all over (its bytes not copied) */
+unsigned gGsUniUploads;        /* (the render line) such uploads */
+static int words_all(const uint8_t *p, uint32_t n, uint32_t c) {
+    const uint8_t *e = p + (n & ~15u);
+    uint32_t w;
+    for (; p < e; p += 16) {
+        uint32_t a[4];
+        memcpy(a, p, 16);
+        if ((a[0] ^ c) | (a[1] ^ c) | (a[2] ^ c) | (a[3] ^ c))
+            return 0;
+    }
+    for (e += n & 15u; p < e; p += 4) {
+        memcpy(&w, p, 4);
+        if (w != c)
+            return 0;
+    }
+    return 1;
+}
+static void words_fill(uint8_t *d, uint32_t n, uint32_t c) {
+    if (!c) {
+        memset(d, 0, n);
+        return;
+    }
+    for (uint32_t k = 0; k + 4 <= n; k += 4)
+        memcpy(d + k, &c, 4);
+}
 static void transfer_stage_begin(void);
 int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc);
 static uint8_t *sStage;           /* where the upload being collected goes: sStageBuf, or straight into the pool */
@@ -1068,7 +1103,17 @@ static void transfer_write(const uint8_t *p, uint32_t bytes) {
     /* (the whole rectangle in this call: its pixels as they lie in p, row after row, for the GPU's copy below) */
     const uint8_t *whole = gs.tpos == 0 && (uint64_t)bytes * 8 >= (uint64_t)total * bits ? p : NULL;
     i = 0;
-    if (whole && dpsm == 0x00 && sGpu && !(gs.tx & 63) && !(gs.tw & 63) && !(gs.ty & 31) && !(gs.th & 31) && dbw &&
+    if (whole && dpsm == 0x00 && sGpu && sUniKnown && !(gs.tx & 63) && !(gs.tw & 63) && !(gs.ty & 31) && !(gs.th & 31) &&
+        dbw && !(dbp & 31) && gs.tx + gs.tw <= dbw * 64u) {
+        /* (build 194: transfer_data_ saw every piece of it the one word: the pages filled, nothing read) */
+        for (uint32_t py = gs.ty >> 5; py < (gs.ty + gs.th) >> 5; py++)
+            for (uint32_t px = gs.tx >> 6; px < (gs.tx + gs.tw) >> 6; px++) {
+                uint32_t *pg = &sVram[(((dbp + py * 32u * dbw) << 6) + (px << 11)) & 0xFFFFF];
+                for (uint32_t w = 0; w < 2048; w++) pg[w] = sUniC;
+            }
+        gs.tpos = total;
+        i = total;
+    } else if (whole && dpsm == 0x00 && sGpu && !(gs.tx & 63) && !(gs.tw & 63) && !(gs.ty & 31) && !(gs.th & 31) && dbw &&
         !(dbp & 31) && gs.tx + gs.tw <= dbw * 64u) {
         /* One colour over whole pages (the stage intro's cross fade writes 512 x 448 of FB_MARKER, gs.c, back into
            070 every step, seven strips of 64 rows; build 169 read each pixel back again for the GPU's copy: the GS
@@ -1150,7 +1195,12 @@ static void transfer_write(const uint8_t *p, uint32_t bytes) {
     }
     if (sGpu && gs.tpos >= total) {
         extern void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src);
+        extern int g_xfer_solid;
+        extern uint32_t g_xfer_solid_c;
+        g_xfer_solid = sUniKnown && whole && dpsm == 0x00;   /* (one colour all over: GsGpu_Transfer reads nothing) */
+        g_xfer_solid_c = sUniC;
         GsGpu_Transfer(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, whole);
+        g_xfer_solid = 0;
     }
     /* which pages changed: every page the rectangle can touch (pages are 8 KB = 32 blocks) */
     {
@@ -1240,6 +1290,8 @@ static void stage_hash_begin(void) {
 #define SPARSE_MIN (256u << 10)
 static int sHashSparse;
 static void stage_hash_more(void) {
+    if (sStageToTarget)
+        return;   /* (build 194: a target's upload is written as it comes, its hash never asked for) */
     uint32_t nb = (sStageLen - sHashPos) / 32;
     if (sHashPos == 0) {
         static int full = -1;
@@ -1883,7 +1935,17 @@ static void transfer_finish(void) {
            (palette textures uploaded where a target also lives are only ever read as textures) */
         pend_need_rect(dbp, dbw, dpsm, gs.ty, gs.th);
         UPCOUNT(sStageLen < sStageTotal ? 'p' : 't');
+        if (sUniRun) {   /* (its pieces all one word, not copied: whole pages filled without them, else made real) */
+            if (sStageLen == sStageTotal && dpsm == 0x00 && gs.tpos == 0 && !(gs.tx & 63) && !(gs.tw & 63) &&
+                !(gs.ty & 31) && !(gs.th & 31) && dbw && !(dbp & 31) && gs.tx + gs.tw <= dbw * 64u) {
+                sUniKnown = 1;
+                gGsUniUploads++;
+            } else
+                words_fill(sStage, sStageLen, sUniC);
+            sUniRun = 0;
+        }
         transfer_write(sStage, sStageLen);
+        sUniKnown = 0;
         gGsUploadsWritten++;
         upload_record(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, 0, NULL);
         stage_release();
@@ -2136,6 +2198,22 @@ static void transfer_data_(const uint8_t *p, uint32_t bytes) {
             return;
         }
         stage_alloc();
+        /* (a 32-bit upload into a target: one word all over so far? its pieces then only checked) */
+        sUniRun = sUniOn > 0 && sStageToTarget && ((gs.bitbltbuf >> 56) & 0x3F) == 0x00 && n >= 4 && !(n & 3) &&
+                  !(sStageTotal & 3);
+        if (sUniRun)
+            memcpy(&sUniC, p, 4);
+    }
+    if (sUniRun) {
+        if (words_all(p, n, sUniC)) {
+            sStageLen += n;
+            sStagePieces++;
+            if (sStageLen >= sStageTotal)
+                transfer_finish();
+            return;
+        }
+        words_fill(sStage, sStageLen, sUniC);   /* (not one word after all: the pieces so far made real) */
+        sUniRun = 0;
     }
     memcpy(sStage + sStageLen, p, n);
     gGsUploadCopied += n;
@@ -2171,6 +2249,10 @@ static void transfer_stage_begin(void) {
     sStageInPool = 0;
     sStageDeferrable = defer && (dpsm == 0x00 || dpsm == 0x13 || dpsm == 0x14) && !(GsGpu_TargetAt(dbp) && bits >= 16) &&
                        !(dbp == 0 && dbw == 8);
+    sStageToTarget = (GsGpu_TargetAt(dbp) && bits >= 16) || (dbp == 0 && dbw == 8);
+    if (sUniOn < 0)
+        sUniOn = !(getenv("IW_UNI_UPLOAD") && atoi(getenv("IW_UNI_UPLOAD")) == 0);
+    sUniRun = 0;
 }
 
 /* where an upload that comes in pieces is collected (at its first piece) */

@@ -1154,10 +1154,13 @@ static void perf_report_fn(void) {
         extern uint64_t gGsUploadCopied, gGsXferUs;
         static unsigned sh0, de1;
         static uint64_t cp0, xu0, ub1;
-        rt_log("uploads: %.0f/s, %.0f KB/s (%.0f deferred/s, %.0f of them sharing bytes already there), %.0f KB/s copied, %.1f ms/s in them on the GS thread",
+        extern unsigned gGsUniUploads;
+        static unsigned uu0;
+        rt_log("uploads: %.0f/s, %.0f KB/s (%.0f deferred/s, %.0f of them sharing bytes already there), %.0f KB/s copied, %.1f ms/s in them on the GS thread, %.1f/s one colour all over into targets (not copied)",
                (gGsUploadsSkipped + gGsUploadsWritten + gGsUploadsDeferred - us0 - uw0 - de1) / s, (double)(gGsUploadBytes - ub1) / 1024.0 / s,
                (gGsUploadsDeferred - de1) / s, (gGsUploadsShared - sh0) / s, (double)(gGsUploadCopied - cp0) / 1024.0 / s,
-               (double)(gGsXferUs - xu0) / 1000.0 / s);
+               (double)(gGsXferUs - xu0) / 1000.0 / s, (gGsUniUploads - uu0) / s);
+        uu0 = gGsUniUploads;
         {   /* the copier thread (IW_DMA_COPY=6) */
             extern volatile uint64_t g_cq_bytes, g_cq_fwd_bytes, g_cq_pool_bytes, g_cq_pool_wait_us;
             extern volatile uint32_t g_cq_fwd_n, g_cq_ends, g_cq_fwd_ends;

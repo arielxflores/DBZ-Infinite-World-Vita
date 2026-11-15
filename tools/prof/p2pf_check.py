@@ -65,10 +65,29 @@ def main():
     procs = sorted(p for p in mods if p != KERNEL_PID)
     top = ', '.join('%s %.0f%%' % (n, 100.0 * c / len(samples)) for n, c in by.most_common(5))
     ok = share >= 5.0
+    # (r194l / r194q: over Wi-Fi the game stops 3-4 s into a capture and runs again when it ends, the profiler's own
+    #  stall, r117a's: each second's port share says where it stopped; only what comes before is the game's)
+    t0 = samples[0][0]
+    per = collections.defaultdict(lambda: [0, 0])
+    for smp in samples:
+        k = int((smp[0] - t0) / 1e6)
+        per[k][0] += 1
+        per[k][1] += ours(smp)
+    secs = [100.0 * per[k][1] / per[k][0] for k in sorted(per) if per[k][0] >= 50]
+    stop = None
+    if secs and max(secs) >= 20.0:
+        top_s = max(secs)
+        for k in range(1, len(secs) - 2):
+            if secs[k] < top_s / 8 and secs[k + 1] < top_s / 8 and secs[k + 2] < top_s / 8 and max(secs[:k]) >= 20.0:
+                stop = k
+                break
+    note = ''
+    if stop is not None:
+        note = '; THE GAME STOPPED %d s INTO IT (the Wi-Fi profiler\'s stall): only its first %d s are the game\'s' % (stop, stop)
     print('prof-check: %s: %d samples over %.1f s (cores 0x%x, %d dropped%s), the port %.1f%%%s; %d processes with '
-          'modules besides the kernel' % ('fit to read' if ok else 'THE PORT IS NOT IN THIS CAPTURE', len(samples), span,
-                                          cores, dropped, '' if done else ', no END record', share,
-                                          ' (' + top + ')' if top else '', len(procs)))
+          'modules besides the kernel%s' % ('fit to read' if ok else 'THE PORT IS NOT IN THIS CAPTURE', len(samples), span,
+                                            cores, dropped, '' if done else ', no END record', share,
+                                            ' (' + top + ')' if top else '', len(procs), note))
     return 0 if ok else 1
 
 

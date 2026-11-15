@@ -47,15 +47,22 @@ def main():
     count = [0] * 576
     for w in wins:
         n = 0
+        cw = [0] * 576
         for i in range(1, len(w) - 1):
             a, b, c = w[i - 1][2], w[i][2], w[i + 1][2]
             for k in range(576):
                 if abs(b[k] - a[k]) > T and abs(c[k] - b[k]) > T and abs(c[k] - a[k]) <= T2:
                     count[k] += 1
+                    cw[k] += 1
                     n += 1
         steps = w[-1][1] - w[0][1]
         print('window: %d pictures, steps %d-%d (%.1f a second at 60 steps), %d cell blinks'
               % (len(w), w[0][1], w[-1][1], 60.0 * len(w) / max(steps, 1), n))
+        if len(wins) > 1 and n:   # (build 194: each window's own map too)
+            for y in range(18):
+                row = ''.join('.' if cw[y * 32 + x] == 0 else ('#' if cw[y * 32 + x] >= 10 else str(cw[y * 32 + x])) for x in range(32))
+                if row.strip('.'):
+                    print('    y %3d-%3d  %s' % (y * 30, y * 30 + 29, row))
     print('cells that blinked (32 x 18, 30 x 30 pixels each; top row first):')
     for y in range(18):
         print('  ' + ''.join('.' if count[y * 32 + x] == 0 else ('#' if count[y * 32 + x] >= 10 else str(count[y * 32 + x]))
