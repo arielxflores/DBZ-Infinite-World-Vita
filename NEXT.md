@@ -1,6 +1,33 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-15, build 195.
+Updated 2026-11-15, build 195h.
+
+## The clouds' flicker found (r194v2-r194xh, 2026-11-15) and fixed (195g); manumastro's BT3 work looked at (195h)
+
+- What it was: character and stage select's bottom cloud band, five sprites of one picture (tex 1019, x -438..946,
+  y 363..452 on the 512 x 448 frame of a 512-wide, 512-row target), one depth, GEQUAL, depth written, scrolling. In
+  single pictures one sprite was missing (IW_GRID_DUMP's crops, 195f, gdump.py: the dark picture's difference with the
+  one before is that sprite's cloud, whole), at the same cloud positions in run after run (r194t and r194xe the same
+  values 8 steps apart; r194xd's per-picture notes the same for dark and normal pictures: 2 lists, 3 scenes, no
+  arena flush, no no-op draw). Not the read of the grid (r194xe read it in the display callback, as shown), not the
+  valid region / scene plan / zclear / depth keep / menu async / menu decimation / no-op draws / hoist / box bake /
+  the mirror's still references (SH_STILL) / the fragment programs' precision, box variants or the general program
+  (r194t, u, v2, y1-y5, x, z1, xf1-xf3: all still flickered). The PC never did it with every step drawn (csz5, csz6).
+  The sprite lowest in the band reaches 4 rows below the target's frame, three of them past its sides: the GPU cut
+  them itself.
+- The fix (195g, gs_gles.c sprite_clip): a sprite's two triangles cut on the CPU to the box of its target and scissor
+  (a GS pixel past the scissor; the GL scissor trims as before), s / q along x and t along y in proportion. r194xh:
+  character select's bottom row without a blink (r194x: 55 cells), stage select 103 cell blinks in all, a few at the
+  bottom (r194x: 378, the bottom row all blinking). Host pictures the same (the portraits, which reach past the
+  sides too, unchanged). IW_SPRITE_CLIP=0: not.
+- manumastro's BT3 pull request (arielxflores/Tenkaichi3Decomp-Vita #6, 1.2.3): his vitaGL patch that leaves out a
+  draw's GXM state calls that set what is set already (programs, textures, vertex streams; all set again when a scene
+  begins) is in vitagl-iw.patch now (195h; IW_GXM_CACHE=0: off; the render line counts the calls); BT3: 45% of those
+  calls left out, its render thread 4% less busy. The rest: the shader bank and half-precision effects this port has;
+  the fourth core's upload-hash helper (this port's GS thread is on the fourth core already); screen-filling effects at
+  a quarter of the pixels (the GPU is not what holds a fight here: 23 ms a list against 41 ms a picture, the render
+  thread 14 ms); the stage's kept parts and the game naming its meshes to the renderer (the decompilation's knowledge;
+  this port is a recompilation: not as such).
 
 ## r194 on the Vita (2026-11-15 morning) and build 195: the stage intro's cross fade cheap
 
