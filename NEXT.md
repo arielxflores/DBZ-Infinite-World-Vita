@@ -4,6 +4,12 @@ Updated 2026-11-15, build 195h.
 
 ## The clouds' flicker found (r194v2-r194xh, 2026-11-15) and fixed (195g); manumastro's BT3 work looked at (195h)
 
+Paused here (the user, 05:56): queued on the PC when paused: r194xi (195h: the GXM cache's calls and the render
+thread per list, the flicker windows), r195c / r195x (195c, IW_UNI_UPLOAD on / off: the Plains intro's pictures a
+second against r194c's 14.1), r195s (the GS thread's profile on core 0). Next: read those; then the release build
+195 (p and m, from efb95de and after) with the sprite clip, the GXM cache if r194xi shows no harm, the intro's
+uploads; the user's install line `bash iw-usb.sh 195p`.
+
 - What it was: character and stage select's bottom cloud band, five sprites of one picture (tex 1019, x -438..946,
   y 363..452 on the 512 x 448 frame of a 512-wide, 512-row target), one depth, GEQUAL, depth written, scrolling. In
   single pictures one sprite was missing (IW_GRID_DUMP's crops, 195f, gdump.py: the dark picture's difference with the
