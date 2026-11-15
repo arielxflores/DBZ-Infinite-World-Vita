@@ -1522,7 +1522,16 @@ static void timer_thread(void *arg) {
            kicks its last scratchpad transfers; a blank given meanwhile was taken at the next safe point with those
            transfers' end handlers not run yet (INTC first), and the game did not flip: r136a's traces) */
         int dmac_wait = (s_dmac_bits || s_current == 1) && !(g_ab_mask & (1u << 29));   /* (IW_AB=vbdmac: not every other period) */
-        if (phase == 0 && g_dec_active && now - s_last_vb >= 1200 && next > now + 600 && !dmac_wait && dec_flip_due(now) &&
+        /* (the dark start, fast: tasks.c g_start_fast, the game waiting for its flip: its blank now) */
+        extern volatile int g_start_fast;
+        int fast_wait = g_start_fast && s_main_gp && g_ram[(s_main_gp & (IW_RAM_SIZE - 1u)) - 0x75e8] != 0;
+        if (phase == 0 && fast_wait && now - s_last_vb >= 1000 && next > now + 600 && !dmac_wait && evb_dma_idle()) {
+            s_evb_missed = 0;
+            s_last_vb = now;
+            kernel_vblank(1);
+            next = now + 400;
+            phase = 1;
+        } else if (phase == 0 && g_dec_active && now - s_last_vb >= 1200 && next > now + 600 && !dmac_wait && dec_flip_due(now) &&
             evb_want_flip() && evb_dma_idle()) {
             /* (decimation: a late step's blank as soon as the game is ready; its end soon after) */
             s_evb_missed = 0;
@@ -1555,7 +1564,8 @@ static void timer_thread(void *arg) {
                 uint64_t gap = s_last_vb + 1200;
                 cap = gap > now ? gap - now + 10 : s_dec_poll_us;
                 if (cap > 2000) cap = 2000;
-            }
+            } else if (phase == 0 && g_start_fast)
+                cap = 250;   /* (the dark start, fast: the game's wait for its flip seen soon) */
             plat_mutex_lock(K);
             if (s_current || !iw_pending)
                 plat_cond_timedwait_us(s_idle_cond, K, (uint32_t)(d > cap ? cap : d));

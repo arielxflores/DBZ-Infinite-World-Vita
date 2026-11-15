@@ -3014,7 +3014,33 @@ static void pic_start(void) {
                s_pic_unpack ? ", their unpacks left out" : "", s_pic_force >= 0 ? ", forced (IW_PICSKIP_FORCE)" : "");
     }
     extern int g_dec_active, g_menu_async;
-    if (!s_pic_on || !g_gs_threaded)
+    extern volatile int g_start_fast;
+    if (!g_gs_threaded)
+        return;
+    static int black_shown;
+    if (g_start_fast == 2 && !black_shown) {   /* (the skip's fast steps: one picture drawn, the screen black) */
+        black_shown = 1;
+        if (s_pic_skipping) {
+            gs_stage_skip(0);
+            gVuSkipFrame = 0;
+            g_vu_skip_unpack = 0;
+            s_pic_skipping = 0;
+        }
+        g_pic_drawn++;
+        return;
+    }
+    if (g_start_fast) {   /* (tasks.c: the dark start's steps fast, their pictures, black, not drawn) */
+        if (!s_pic_skipping) {
+            gs_stage_skip(1);
+            gVuSkipFrame = 1;
+            g_vu_skip_unpack = s_pic_on < 0 || s_pic_unpack;
+            s_pic_skipping = 1;
+        }
+        s_pic_left = 0;
+        g_pic_skipped++;
+        return;
+    }
+    if (!s_pic_on)
         return;
     /* (and not in character select's steps in step with the draw thread, tasks.c: there the game's waits are the
        mirror's, and skipping pictures traded drawn ones for steps: host, the draw thread 20 ms slower a picture

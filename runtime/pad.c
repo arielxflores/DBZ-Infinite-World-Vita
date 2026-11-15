@@ -69,6 +69,8 @@ HLE(hle_scePadRead) {
         return;
     }
     uint32_t b = plat_pad_buttons();   /* active high, PS2 bit order */
+    extern uint32_t intro_pad(uint32_t b);
+    b = intro_pad(b);   /* (tasks.c: Cross or START at the start skips to the title) */
 #ifndef PLATFORM_VITA
     if (getenv("IW_PAD_LOG"))
         pad_dm_field();   /* (logs the Dragon Mission field coming and going) */

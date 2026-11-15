@@ -246,6 +246,8 @@ static void *prof_thread(void *arg) {
     return NULL;
 }
 int main(int argc, char **argv) {
+    extern uint64_t g_launch_us;   /* (tasks.c's start marks; the Vita's clock is the process's own, from 0) */
+    g_launch_us = plat_time_us();
     if (getenv("IW_PROF")) {
         pthread_t t;
         pthread_create(&t, NULL, prof_thread, NULL);

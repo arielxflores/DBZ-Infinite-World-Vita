@@ -21,6 +21,9 @@ from pathlib import Path
 
 KERNEL_PID = 0x10005
 NM = os.path.join(os.environ.get('VITASDK', '/root/vita/sdk'), 'bin', 'arm-vita-eabi-nm')
+if not os.path.exists(NM):   # (the PC's Ubuntu without the VitaSDK: llvm-nm or binutils' nm read the ELF's symbols too)
+    import shutil
+    NM = shutil.which('llvm-nm') or shutil.which('nm') or NM
 
 
 def read_p2pf(path):

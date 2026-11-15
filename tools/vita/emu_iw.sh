@@ -46,6 +46,14 @@ pgrep -x Xvfb >/dev/null || (Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &); 
 pkill -x Vita3K 2>/dev/null; sleep 1
 cp -f "$VPK" "$OUT/app.vpk"
 (cd "$OUT" && exec "$V3K" app.vpk > "$OUT/v3k.log" 2>&1 &)
+# (BURST=at:n, build 194: n screenshots one after another from at seconds on, shots/burst-NNN.png: what changes from
+#  one shown picture to the next, a flicker; each takes ~0.1-0.3 s, so not every picture)
+if [ -n "${BURST:-}" ]; then
+  ( sleep "${BURST%%:*}"; for i in $(seq -w 1 "${BURST##*:}"); do import -window root "$OUT/shots/burst-$i.png" 2>/dev/null; done ) &
+fi
+if [ -n "${BURST2:-}" ]; then   # (a second one: shots/burst2-NNN.png)
+  ( sleep "${BURST2%%:*}"; for i in $(seq -w 1 "${BURST2##*:}"); do import -window root "$OUT/shots/burst2-$i.png" 2>/dev/null; done ) &
+fi
 t=0
 while [ $t -lt "$SECS" ]; do
   sleep 5; t=$((t + 5))

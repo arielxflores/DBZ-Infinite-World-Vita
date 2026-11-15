@@ -434,9 +434,72 @@ static int text_relief(uint32_t *px, uint32_t tw, uint32_t th, uint32_t pw, uint
         r[0] = (l & 0xFFFFFF) | ((uint32_t)((l >> 24) * 2 / 5) << 24);
         r[pw + 1] = (rr & 0xFFFFFF) | ((uint32_t)((rr >> 24) * 2 / 5) << 24);
     }
+    /* (build 194) the column outside the edge from the same letter elsewhere in the picture: the edge's last (first)
+       5 columns of a line found the same, row for row, at another place of a line (the font's glyphs are the same
+       pixels wherever they stand), the column after (before) them there is the one the edge lacks: nothing when the
+       letter is whole (the main menu's "settings": its "s" ends at the edge, as the "s" of "as" ends before a space,
+       and the soft copy made it look cut flat), its curve when the letter was cut. Of the columns found: one seen
+       twice or more, else an empty one, else a single one; none found: the soft copy above. */
+    int fixed = 0;
+    for (uint32_t b0 = 0; b0 + 26 <= ph; b0 += 26)
+        for (int side = 0; side < 2; side++) {
+            const uint32_t K = 5;
+            uint32_t ex = side ? pw - K : 0;   /* (the edge's columns, in the picture's own columns) */
+            int ink = 0;
+            for (uint32_t y = b0; y < b0 + 26; y++)
+                ink |= (px[(size_t)y * tw + 1 + (side ? pw - 1 : 0)] >> 24) >= 0x40;
+            if (!ink)
+                continue;
+            uint32_t cand[8][26];
+            int cnt[8], nc = 0, empty_seen = 0;
+            for (uint32_t c0 = 0; c0 + 26 <= ph; c0 += 26)
+                for (uint32_t x = side ? 0 : 1; x + K + (side ? 1 : 0) <= pw; x++) {
+                    if (c0 == b0 && x == ex)
+                        continue;
+                    int same = 1;
+                    for (uint32_t y = 0; y < 26 && same; y++) {
+                        const uint32_t *a = px + (size_t)(b0 + y) * tw + 1 + ex, *bb = px + (size_t)(c0 + y) * tw + 1 + x;
+                        for (uint32_t k = 0; k < K; k++)
+                            if (a[k] != bb[k]) { same = 0; break; }
+                    }
+                    if (!same)
+                        continue;
+                    uint32_t col[26], any = 0;
+                    uint32_t ox = side ? x + K : x - 1;   /* (the column outside, there) */
+                    for (uint32_t y = 0; y < 26; y++) {
+                        col[y] = px[(size_t)(c0 + y) * tw + 1 + ox];
+                        any |= col[y] >> 24;
+                    }
+                    if (!any) {
+                        empty_seen = 1;
+                        continue;
+                    }
+                    int i;
+                    for (i = 0; i < nc && memcmp(cand[i], col, sizeof col); i++) {}
+                    if (i < nc)
+                        cnt[i]++;
+                    else if (nc < 8) {
+                        memcpy(cand[nc], col, sizeof col);
+                        cnt[nc++] = 1;
+                    }
+                }
+            int best = -1;
+            for (int i = 0; i < nc; i++)
+                if (cnt[i] >= 2 && (best < 0 || cnt[i] > cnt[best]))
+                    best = i;
+            if (best < 0 && !empty_seen && nc == 1)
+                best = 0;
+            if (best < 0 && !empty_seen)
+                continue;   /* (nothing like it elsewhere: the soft copy) */
+            uint32_t dx = side ? pw + 1 : 0;
+            for (uint32_t y = 0; y < 26; y++)
+                px[(size_t)(b0 + y) * tw + dx] = best >= 0 ? cand[best][y] : 0;
+            fixed++;
+        }
     static unsigned n;
     if (n++ < 20)
-        rt_log("GPU: a help line's picture (%ux%u) cut at its edge: moved a texel right, its edges softened", pw, ph);
+        rt_log("GPU: a help line's picture (%ux%u) cut at its edge: moved a texel right, its edges softened (%d of them from "
+               "the same letter elsewhere)", pw, ph, fixed);
     return 1;
 }
 
@@ -1599,11 +1662,28 @@ static void sprite_whole(V *q, const DrawCtx *dc, const GsVertex *a, const GsVer
     if (!fst && ((a->q != 0.0f && a->q != 1.0f) || (b->q != 0.0f && b->q != 1.0f)))
         return;
     float u0 = ua < ub ? ua : ub, u1 = ua < ub ? ub : ua, v0 = va < vb ? va : vb, v1 = va < vb ? vb : va;
-    if (fabsf(u0 - 0.5f) > 0.01f || fabsf(v0 - 0.5f) > 0.01f || fabsf(u1 - ((float)sl->pw - 0.5f)) > 0.01f ||
-        fabsf(v1 - ((float)sl->ph - 0.5f)) > 0.01f)
-        return;
     float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y, s0 = q[0].s, s1 = q[2].s, t0 = q[0].t, t1 = q[2].t;
     if (x1 == x0 || y1 == y0 || s1 == s0 || t1 == t0)
+        return;
+    if (sl->relief && fabsf(u0) < 0.01f && fabsf(v0) < 0.01f && fabsf(u1 - (float)sl->pw) < 0.01f &&
+        fabsf(v1 - (float)sl->ph) < 0.01f) {
+        /* (build 194) a text_relief picture drawn by its texels' edges (u 0 to w: the main menu's help bubble,
+           184 texels into 157 pixels): the picture is a texel right in its texture, so the quad as the game has it
+           showed the soft left column and lost the last one (the "s" of "settings" cut flat): the texture read a
+           texel on, the quad a texel wider each side for the two added columns */
+        float one = (s1 > s0 ? 1.0f : -1.0f) / tw, kx = (x1 - x0) / (s1 - s0), sh = 1.0f / tw;
+        float b4[4] = {0.5f / tw, 0.5f / th, ((float)sl->pw + 1.5f) / tw, ((float)sl->ph - 0.5f) / th};
+        for (int j = 0; j < 6; j++) {
+            int ax = q[j].x == x0;
+            q[j].x = ax ? x0 - one * kx : x1 + one * kx;
+            q[j].s = (ax ? s0 - one : s1 + one) + sh;
+            memcpy(q[j].box, b4, sizeof b4);
+            q[j].pad[0] = 255;
+        }
+        return;
+    }
+    if (fabsf(u0 - 0.5f) > 0.01f || fabsf(v0 - 0.5f) > 0.01f || fabsf(u1 - ((float)sl->pw - 0.5f)) > 0.01f ||
+        fabsf(v1 - ((float)sl->ph - 0.5f)) > 0.01f)
         return;
     float hs = (s1 > s0 ? 0.5f : -0.5f) / tw, ht = (t1 > t0 ? 0.5f : -0.5f) / th;   /* (half a texel, outward) */
     float kx = (x1 - x0) / (s1 - s0), ky = (y1 - y0) / (t1 - t0);
@@ -1669,7 +1749,9 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
         {   /* IW_SPRITE_LOG=tbp (hex, PC): the sprites drawn from the texture there, as the game sends them */
             static int lt = -2;
             if (lt == -2) lt = getenv("IW_SPRITE_LOG") ? (int)strtoul(getenv("IW_SPRITE_LOG"), NULL, 16) : -1;
-            if (lt >= 0 && (int)(gGs.tex0[ctx] & 0x3FFF) == lt) {
+            static int rl = -1;   /* (IW_RELIEF_LOG=1: the sprites of text_relief's pictures) */
+            if (rl < 0) rl = getenv("IW_RELIEF_LOG") != NULL;
+            if ((lt >= 0 && (int)(gGs.tex0[ctx] & 0x3FFF) == lt) || (rl && ti >= 0 && s_slots[ti].relief)) {
                 static unsigned nlog;
                 if (tw >= 128.0f && nlog++ < 200)
                     rt_log("sprite %x: xy %.2f,%.2f - %.2f,%.2f fst %d uv %.2f,%.2f - %.2f,%.2f st %.4f,%.4f - %.4f,%.4f tex %gx%g ti %d rgba %02x%02x%02x%02x alpha %llx frame %llx step %u",
@@ -5159,6 +5241,11 @@ static void present(List *L) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_shown_tex, 0);
     }
     RTgt *t = L->has_display && L->present ? rtarget(L->disp_fbp, 0, 0) : NULL;
+    /* (tasks.c: Cross or START at the start, the steps to the title fast: the screen black meanwhile) */
+    extern volatile int g_start_fast;
+    int black = g_start_fast == 2;
+    if (black)
+        t = NULL;
     static int direct = -1;   /* IW_SHOWN_COPY=1: the picture copied into s_shown first, as before build 66 */
     if (direct < 0)
         direct = !(getenv("IW_SHOWN_COPY") && atoi(getenv("IW_SHOWN_COPY")) != 0);
@@ -5173,7 +5260,7 @@ static void present(List *L) {
             lu1 = (float)(L->disp_dbx + L->disp_w) / (float)t->w;
             lv0 = (float)L->disp_dby / (float)t->h;
             lv1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
-        } else if (last_fbp != ~0u)
+        } else if (last_fbp != ~0u && !black)
             t = rtarget(last_fbp, 0, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, s_screen_w, s_screen_h);
@@ -5213,7 +5300,7 @@ static void present(List *L) {
     glViewport(0, 0, s_screen_w, s_screen_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (s_shown_ok) {
+    if (s_shown_ok && !black) {
         /* 16:9 (wide.c): the whole width (the full-screen movies too: movie_keep), or 4:3 in the middle */
         int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */

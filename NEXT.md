@@ -1,8 +1,71 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-14, build 193.
+Updated 2026-11-15, build 194.
 
-## Build 193 (2026-11-14): from the other ports' chats
+## Build 194 (2026-11-15): what the user saw playing 193p; the start quicker; the profiler rounds checked
+
+The user (193p by hand): a long black screen before the logos; wants Cross / START to skip the logos, notices and the
+opening movie to the start screen; the "s" of the main menu's "settings" bubble still cut on its right; character
+select's and stage select's clouds still flickering; part of Goku's leg left at the screen's left edge going from
+character select to stage select; frame dips in the Plains stage intro. And: would automatic psp2prof rounds help.
+
+- The black start (tasks.c, kernel.c, gs.c): from the game's first step to its first logo (160 steps: its first
+  load, the memory card's check, its fades; 2.7 s at the video rate, all black) the vertical blank that ends a step
+  comes as soon as the game waits for its flip (kernel.c's timer thread: g_start_fast) and those pictures are not
+  drawn (gs.c pic_start: skipped, as the picture skip's, uploads kept). Host: the first logo 0.32-0.35 s after the
+  launch (was ~2.9). IW_START_FAST=0: at the video rate. At most 900 steps. "start:" lines in the log: the
+  milestones in ms after the launch (the Vita's process clock), for the Vita to say how long its black is.
+- Cross / START until the title's "Press Start" first comes up (pad.c -> tasks.c intro_pad / intro_task): the logos
+  (Splash_Update 0x2c50f0: the logo shown becomes the last, faded out at once; the table at 0x47cb50 has a per-logo
+  START flag the game never set), the opening movie and the title's intro (START given every other read while
+  0x2df060 / 0x2da630 run: the game's own skips), with the steps from the logos' end to the title's intro fast and the
+  screen black (g_start_fast 2: one picture drawn, the present black). Host: press -> "Press Start" 0.3-0.6 s; the
+  press during the legal text or the movie; not pressed, everything plays as before. A press given after the
+  intro ended was taken by "Press Start" (to the main menu): injected only while the intro ran in the step just
+  run. Later openings (the title left alone): Cross skips them as START does. IW_INTRO_SKIP=0: none of it.
+- The "settings" bubble: the picture (DATA_USA.AFS #100 picture 6, 184 x 104) is drawn by its texels' edges (u 0 to
+  184, into 157 pixels), not their centres, so sprite_whole never applied, while text_relief had moved it a texel
+  right in its texture: the quad showed the soft left column and lost the picture's last column (the s's right
+  side). Now such a picture's quad reads a texel on and is a texel wider each side. And text_relief's outer
+  columns come from the same letter elsewhere in the picture when it is there (the "s" of "as" ends before a space:
+  the edge's s is whole, nothing outside it), the 40% copy only otherwise. Host: the s whole and round.
+- Goku's leg: Menu_CharPreview_Draw (0x2be530) slides a chosen fighter 20 units out (+0xb8, 2 a step); in 16:9 the
+  picture shows more at its sides and the left one's back foot (x 0-10 of 512) stayed at the edge until stage
+  select (not in 4:3: IW_WIDE=0 host). tasks.c model_slide_wide: in 16:9 the slide goes on to 32, one coming back
+  starts from 32. Host: the edge clean from the slide's end to stage select.
+- The profiler rounds: r168d's capture (3253 samples, "done, 0 dropped") has no sample of the game: core 1 idle 99%,
+  only the kernel's modules listed, while the game's log shows the fight running through it; nobody noticed, and
+  168c's ELF went in the source recovery (build/elfs holds placeholders), so nothing could have named it anyway.
+  Usable Vita fight profiles so far: r108a's last 8 s and r167d (the title's demo, the settings upload having timed
+  out). tools/prof/p2pf_check.py reads a capture without an ELF (the port's share, its threads); iwtest.sh runs it
+  after a profiling round into test-<name>/prof-check.txt (iwtest.sh.bak193 the old one). Each build's ELF kept on
+  the PC from now (iw-results/elfs/iw-NNNc.elf) for iwprof_report.py, which now takes llvm-nm or nm when the
+  VitaSDK's is not there.
+- The shader bank (vita/shaders -> app0:shaders, 59 programs, 240 KB): the programs the start-up list compiles
+  (37) and Dragon Mission's field's (22 more), as Vita3K made them with the user's libshacccg (the same module, so
+  the same GXPs: two runs' 37 identical byte for byte). gs_gles.c prog_load already looked there after the memory
+  card. A new install or a build whose shader sources changed (192, 193) compiled all 37 at its first start, half a
+  second or more each, while the screen was black: that, more than the game's own 2.7 s, is likely what 193p's
+  first start showed. To refresh after a shader change: emu_iw.sh runs of the menus and a Dragon Mission field,
+  their shaders/*.bin into vita/shaders (old keys are dead weight only).
+- A play build (IW_PLAY) skips the start's measurements (locks, memcpy / NEON / DMA, the clock, the L2, the unpacks'
+  copy: ~0.6 s on the Vita, logged only); plat_copy_init's DMA check stays (it decides).
+- The clouds' flicker (character select's bottom middle, stage select's bottom left): Vita3K does not show it either
+  (194a, 150 screenshots of character select: the band only scrolls and fades, a few pixels a picture). Not
+  precision (vitaGL's translator defines lowp / mediump / highp away and vec4 as float4; fastprecision off). Still
+  only the Vita: rounds r194f / r194g (IW_SCREEN_GRID, 150 shown pictures of each screen read back) are the way to
+  see it, or a phone video from the user. The band is one draw (5 sprites, tex 1019, x -149..553 of 512, y 363-452,
+  ABCD 0101, its alpha changing 61-121 as the clouds fade, depth GEQUAL written, REGION_CLAMP, no upload in the
+  lists): an uneven picture pace in the menus (the menu decimation drops steps) would make its slow scroll judder.
+- The Plains intro's dips: nothing new on the host (its own fights are 16-22 drawn a second on this 2-core VM, the
+  intro as the fight); r178a-h / r194c measure it on the Vita (the fight sequence plays the intro), r194q profiles
+  the draw thread from 140 s (a guess at the intro's window; the log's tasks lines say where it fell).
+- Checks: host: the dark start 0.18-0.2 s, skip from the legal text / the movie to "Press Start" in 0.3-0.6 s, no
+  press plays everything (logos to step 2004, the movie, the title); the "settings" s; the leg. Vita3K (194a): the
+  dark start 0.74 s, the skip to "Press Start" 6.6 s (the emulated movie player slow to stop: the fast steps' cap is
+  8 s, not steps), the legal text then black then the title; the "settings" s whole; character select, the slide,
+  stage select drawn right.
+- Rounds r194b-q = r193b-p on 194c (r193 superseded) plus r194q (psp2prof 0x2 from 140 s).
 
 iw-vita-193c / 193p / 193m, APP_VER 01.93. Rounds r193a-m = r192a-m on 193c (r192a-m superseded), r193n the fight
 with IW_ZCLEAR=0 IW_NOOP_BLACK=0 (against r193c's GPU lines), r193o Dragon Mission's field with IW_GPU_PROF=120,

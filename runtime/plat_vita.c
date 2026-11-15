@@ -1030,6 +1030,7 @@ void plat_init(void) {
         snprintf(s_startup + strlen(s_startup), sizeof s_startup - strlen(s_startup), "Vita: clocks ARM %d MHz, bus %d MHz, GPU %d MHz, crossbar %d MHz\n",
                  scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
     }
+#ifndef IW_PLAY   /* (build 194: the measurements only, ~0.6 s of the start; a play build goes without them: plat_copy_init still decides) */
     {
         {   /* the locks, measured once: an LwMutex's lock / unlock with nobody else on it, a cond signal with nobody
                waiting, and an atomic compare-and-swap pair, 20000 each (the kernel's lock K is taken ~6 times a DMA
@@ -1175,6 +1176,7 @@ void plat_init(void) {
         if (ub >= 0) sceKernelFreeMemBlock(ub);
     }
     copy_bench();
+#endif
     plat_copy_init();
 }
 

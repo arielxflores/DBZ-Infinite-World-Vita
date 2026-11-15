@@ -9,6 +9,7 @@
 #include "rt.h"
 #include "trace.h"
 #include "pc_debug.h"
+#include "target.h"
 
 /* ---- the render decimation (IW_DECIMATE=1, the default; 0: off). The game's logic takes one step per picture, 60
    a second on the PS2; on the Vita a fight's picture takes 3-4 refreshes to draw, so the fight ran at a quarter to a
@@ -318,10 +319,180 @@ void __wrap_F_0027b450(CPU *restrict c, uint8_t *restrict m) {
         __real_F_0027b450(c, m);
 }
 
+/* ---- The start, quicker (build 194).
+   - The dark start runs fast: from the game's first step until its first logo the screen is black while the game
+     starts up (its first load, the memory card's check, its fades: 160 steps, 2.7 s at the video rate). There the
+     vertical blank that ends a step comes as soon as the game waits for it (kernel.c's timer thread) and those
+     steps' pictures are not drawn (gs.c's picture skip; nothing but black in them): the logos come as soon as the
+     game is ready for them. IW_START_FAST=0: at the video rate. At most 8 s.
+   - Cross or START from the start until the title's "Press Start" screen first comes up (pad.c: intro_pad) skips
+     the logos and notices, the opening movie and the title's own intro:
+     the logos ("# LOGO #", Splash_Update 0x2c50f0, its work at node+0x30: state +0x44, 1 fading in, 2 shown,
+     3 fading out, 4 done; the logo +0x48, its alpha +0x4c and alpha step +0x50; their count at *(node+0x30)+0x10;
+     the table at 0x47cb50, whose first word lets START end a logo: none has it in this version): the one shown
+     now becomes the last, faded out at once: the task ends at the next step, as after the last logo;
+     the opening movie ("# OPENING #" 0x2df060) and the title's intro (the fighters coming in, "# TITLE #"
+     0x2da630): START given to the game (their own skip) every other read while they run. The title's "Press
+     Start" screen (0x2da2e0) ends it, nothing pressed for it there.
+     From the logos' end (or the movie, when pressed there) to the title's intro the steps run fast as the dark
+     start's, the screen black (g_start_fast 2: gs.c draws one picture, gs_gles.c's present shows black): host, the
+     press to "Press Start" 0.3-0.6 s (2.5 s with the movie's own fade and the title's start at the video rate).
+   - The opening movie later (the title left alone plays it again): Cross skips it as START does.
+   - "start:" lines in the log: the milestones in ms after the launch (the Vita's process clock).
+   IW_INTRO_SKIP=0: none of the skipping. ---- */
+volatile int g_start_fast;          /* (kernel.c, gs.c) the dark start's steps fast */
+static int s_intro_skip;            /* Cross or START pressed before the title */
+static int s_title_seen;            /* the title's "Press Start" screen came up once */
+static uint32_t s_open_step, s_tintro_step;   /* the last steps the opening movie / the title's intro ran */
+static int s_skip_on = -1;
+uint64_t g_launch_us;               /* (plat_*.c) when the process began, plat_time_us's clock */
+void rt_start_mark(const char *what) {
+    rt_log("start: %s at %u ms after the launch (step %u)", what, (unsigned)((plat_time_us() - g_launch_us) / 1000u), g_task_steps);
+}
+static void intro_logo_skip(uint8_t *m, uint32_t node) {
+    uint32_t st = gw(m, node + 0x44u), tab = gw(m, node + 0x30u) & (IW_RAM_SIZE - 1u);
+    int32_t n = tab ? (int32_t)gw(m, tab + 0x10u) : 0;
+    if (st < 1 || st > 3 || n < 1 || n > 64)
+        return;
+    uint32_t last = (uint32_t)(n - 1), three = 3;
+    float zero = 0.0f, down = -1.0f;
+    memcpy(m + ((node + 0x48u) & (IW_RAM_SIZE - 1u)), &last, 4);
+    memcpy(m + ((node + 0x44u) & (IW_RAM_SIZE - 1u)), &three, 4);
+    memcpy(m + ((node + 0x4cu) & (IW_RAM_SIZE - 1u)), &zero, 4);
+    memcpy(m + ((node + 0x50u) & (IW_RAM_SIZE - 1u)), &down, 4);
+    static int logged;
+    if (!logged++)
+        rt_start_mark("the logos skipped (Cross or START)");
+}
+static uint32_t s_fast_from;   /* (the step the skip's fast steps began) */
+static uint64_t s_fast_t0;     /* (and when: at most 8 s of them, the opening movie's player slow to stop, Vita3K 5.8 s) */
+static void intro_task(uint8_t *m, uint32_t target, uint32_t node) {
+    if (g_start_fast && s_logos_seen && (g_task_steps - s_fast_from > 20000u || rt_now_us() - s_fast_t0 > 8000000u)) {
+        g_start_fast = 0;
+        rt_start_mark("no title after 8 s: the fast steps end");
+    }
+    switch (target) {
+    case 0x2c50f0u:   /* (the logos) */
+        if (s_intro_skip)
+            intro_logo_skip(m, node);
+        break;
+    case 0x2df290u:   /* (the opening movie's start) */
+    case 0x2df060u:   /* (the opening movie) */
+        if (s_intro_skip && !g_start_fast && !s_fast_from && !s_title_seen) {
+            /* (skipping, from the logos' end (the screen black) or the movie's picture when it was pressed to the
+               title's intro: the opening movie stopped by START and its fade, the title's start, fast as the dark
+               start, their pictures not drawn) */
+            static int fast = -1;
+            if (fast < 0) fast = !(getenv("IW_START_FAST") && atoi(getenv("IW_START_FAST")) == 0);
+            g_start_fast = fast ? 2 : 0;   /* (2: its first picture drawn, the screen shown black: gs.c, gs_gles.c) */
+            s_fast_from = g_task_steps;
+            s_fast_t0 = rt_now_us();
+        }
+        if (target == 0x2df290u)
+            break;
+        if (!s_open_step || g_task_steps - s_open_step > 60u)
+            rt_start_mark("the opening movie");
+        s_open_step = g_task_steps;
+        break;
+    case 0x2da630u:   /* (the title's intro) */
+        s_tintro_step = g_task_steps;
+        if (g_start_fast) {
+            g_start_fast = 0;
+            rt_start_mark("the title: the skip's fast steps end");
+        }
+        break;
+    case 0x2da2e0u:   /* (the title's "Press Start") */
+        g_start_fast = 0;
+        if (!s_title_seen) {
+            s_title_seen = 1;
+            s_intro_skip = 0;
+            rt_start_mark("the title's Press Start");
+        }
+        break;
+    }
+}
+/* (pad.c, each read of the pad: the Vita's buttons, active high, the PS2's order: START 0x0800, Cross 0x0040) */
+uint32_t intro_pad(uint32_t b) {
+    if (s_skip_on < 0)
+        s_skip_on = !(getenv("IW_INTRO_SKIP") && atoi(getenv("IW_INTRO_SKIP")) == 0);
+    static uint32_t last;
+    static int give, cross_open;
+    uint32_t pressed = b & ~last;
+    last = b;
+    if (!s_skip_on)
+        return b;
+    /* (the step just run: a press given after the title's intro ended was taken by its "Press Start", host) */
+    int opening = s_open_step && s_open_step == g_task_steps;
+    int tintro = !s_title_seen && s_tintro_step && s_tintro_step == g_task_steps;
+    if (pressed & 0x0840u) {
+        if (!s_title_seen) {
+            if (!s_intro_skip)
+                rt_start_mark("Cross or START: the start skipped to the title");
+            s_intro_skip = 1;
+        } else if (opening && (pressed & 0x0040u))
+            cross_open = 1;
+    }
+    if (!opening)
+        cross_open = 0;
+    if ((s_intro_skip && (opening || tintro)) || cross_open) {
+        give ^= 1;   /* (START every other read: each a new press) */
+        b = give ? (b | 0x0800u) : (b & ~0x0800u);
+    }
+    return b;
+}
+static void start_fast_step(uint32_t target) {
+    if (target == 0x2c5450u || target == 0x2c50f0u) {   /* ("# LOGO #") */
+        s_logos_seen = 1;
+        if (g_start_fast) {
+            g_start_fast = 0;
+            rt_start_mark("the dark start's fast steps end");
+        }
+        rt_start_mark("the first logo");
+    } else if (g_task_steps == 1u && !g_start_fast) {
+        static int fast = -1;
+        if (fast < 0) {
+            fast = !(getenv("IW_START_FAST") && atoi(getenv("IW_START_FAST")) == 0);
+            rt_start_mark(fast ? "the game's first step, its dark start fast (IW_START_FAST=0: not)" : "the game's first step");
+            s_fast_t0 = rt_now_us();
+        }
+        g_start_fast = fast;
+    } else if (g_start_fast && (g_task_steps > 20000u || rt_now_us() - s_fast_t0 > 8000000u)) {
+        g_start_fast = 0;
+        rt_start_mark("no logo after 8 s: the fast steps end");
+    }
+}
+
+/* ---- Character select's fighters slid out of the wider screen (build 194). A chosen fighter's model slides away
+   (Menu_CharPreview_Draw, "# MODEL #" 0x2be530; its work at *(node+0x30): the state +0xb0, 4 sliding out, 2 sliding
+   back in, the slide +0xb8, 0 to 20 at 2 a step (gp-0x7614's rate), the side +0xb2, 0 left): at 20 the 4:3 picture
+   has it out of sight, but the 16:9 one shows more at its sides (wide.c) and the left one's back foot stayed there,
+   at the screen's edge, until stage select. In 16:9 the slide goes on to 32 at the same speed, and one coming back
+   starts from 32. ---- */
+static void model_slide_wide(uint8_t *m, uint32_t node) {
+    extern int iw_wide(void);
+    if (!iw_wide())
+        return;
+    uint32_t w = gw(m, node + 0x30u) & (IW_RAM_SIZE - 1u);
+    if (!w)
+        return;
+    uint16_t st;
+    float off, rate;
+    memcpy(&st, m + w + 0xb0u, 2);
+    memcpy(&off, m + w + 0xb8u, 4);
+    memcpy(&rate, m + ((IW_GP - 0x7614u) & (IW_RAM_SIZE - 1u)), 4);
+    if (!(rate > 0.0f && rate < 8.0f))
+        rate = 1.0f;
+    if (st == 4 && off >= 20.0f && off < 32.0f)
+        off = off + 2.0f * rate < 32.0f ? off + 2.0f * rate : 32.0f;
+    else if (st == 2 && off == 20.0f)
+        off = 32.0f;
+    else
+        return;
+    memcpy(m + w + 0xb8u, &off, 4);
+}
+
 void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     if (IW_UNLIKELY(s_on < 0)) tasks_init();
-    if (IW_UNLIKELY(!s_logos_seen) && (target == 0x2c5450u || target == 0x2c50f0u))   /* ("# LOGO #") */
-        s_logos_seen = 1;
     uint32_t node = c->r[4].w[0];
     if (node == gw(m, TASK_HEAD)) {   /* a new step */
         if (s_hash) step_hash(m, c->r[28].w[0]);
@@ -585,10 +756,15 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             }
         }
     }
+    if (IW_UNLIKELY(!s_logos_seen))
+        start_fast_step(target);
+    if (IW_UNLIKELY(!s_title_seen || target == 0x2df060u))
+        intro_task(m, target, node);
     g_cur_task = target;
-    if (target == 0x2be530u)   /* (character select's "# MODEL #") */
+    if (target == 0x2be530u) {   /* (character select's "# MODEL #") */
         s_md_scene_step = g_task_steps;
-    else if (target == 0x2d9420u || target == 0x2d9270u || target == 0x2d9a80u)   /* (stage select's wheel) */
+        model_slide_wide(m, node);
+    } else if (target == 0x2d9420u || target == 0x2d9270u || target == 0x2d9a80u)   /* (stage select's wheel) */
         s_ss_scene_step = g_task_steps;
 #ifdef IW_PC_DEBUG
     {   /* (tests) IW_TASK_NEW=1: each task function logged the first time it runs (its name, priority, the step and
