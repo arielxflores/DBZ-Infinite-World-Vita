@@ -1,6 +1,54 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-14, build 192.
+Updated 2026-11-15, build 193.
+
+## Build 193 (2026-11-15): from the other ports' chats
+
+iw-vita-193c / 193p / 193m, APP_VER 01.93. Rounds r193a-m = r192a-m on 193c, r193n the fight with IW_ZCLEAR=0
+IW_NOOP_BLACK=0 (against r193c's GPU lines).
+
+The user: "scan our DBZ Burst Limit, Nitronic Rush, Conduit 2, BT3, Daxter, SCP:CB, Destroy All Humans! 2 Vita chats
+and run virtual tests for any optimizations or improvements you could make to Infinite World". What they had, and
+where this port stands on each:
+- Already here: the recompiler's calls store only what the callee reads and reload only what it writes and the
+  caller still needs (DAH2's b27/b36 masked reloads, Conduit 2's interprocedural liveness: emit.py's sin / sout /
+  saved, the hi halves too); PGO and ThinLTO (MH3 via Conduit 2 / BT3); threads made on their final cores and the
+  fourth core (CapUnlocker); three display buffers (MH3's presentation, Nitronic Rush): vitaGL's default here;
+  the program cache on the memory card (BT3, Nitronic Rush); no discard without the alpha test (Burst Limit's big
+  win: k_fs_var since the variants); clocks 444/222/222 kept up (BT3, SCP); a PC build for virtual runs (all).
+- Not taken: Conduit 2's vertex cache (the VU programs' output changes every picture), the projective read for the
+  3D divided variants (texture2DProj: the same 8 instructions, still a dependent read), lowp varyings (vitaGL
+  ignores the qualifier), the barriers in the GS rings (gs.c's publish / consume: 3 dmb a publish, MH3's lesson,
+  but a few thousand a second here, not millions; no way to time them without the Vita), qemu-arm instruction
+  counts (Daxter): the draw thread's cost is native code already profiled on the Vita (r167d).
+- Taken (shader sweep in Vita3K with the Vita's compiler, as Burst Limit counts its programs):
+  - the vertex colour as a half4 varying in the variants without the alpha test (untextured 4 -> 2 instructions a
+    pixel, FIX 4 -> 3; with the alpha test it cost 1-2 more): weighted fragment work -12%;
+  - the colour grade (k_grade_lin_fs, every pixel of every picture) as three rows of a 3 x 4 matrix: 11 -> 8
+    (the half version 7, not taken: an 8-bit step off now and then); the same picture (3 of 3 million channel
+    values a step apart, float rounding);
+  - BT3's "useless full-screen drawing skipped" and "alpha-only passes": the fights' first draw on the frame each
+    picture (a sprite over all of it, ABCD 2 2 2 1 FIX: the colour and alpha kept, the depth written 0) is the depth
+    clear it is: zclear_draw, glClear's depth clear under the same scissor, which vitaGL draws with the fragment
+    program off (IW_ZCLEAR=0: drawn); Dragon Mission's fields draw a black sprite over the frame each picture
+    (ABCD 0 2 0 1: the colour kept, alpha 0x80 written) that nothing reads before the next clear overwrites it
+    (the frame copy reads the colour only): noop_draw's black_src left out (IW_NOOP_BLACK=0: drawn).
+- Measured: the Vita compiler's counts (Vita3K sweep, 193c's own sources) against 192's first sweep, weighted by a
+  fight's and a field's pixels: fragment instructions -26.6% (192's min(c, 1) and 193's half colour); 000 5 -> 2,
+  100 5 -> 3, 0c9 6 -> 5, 089 / 049 9 -> 8, 0e9 17 -> 16, the grade 11 -> 8. Plus, in GPU passes: a fight
+  picture's full-screen FIX quad (its fragment work and blend) now a depth-only clear; a field picture's black
+  alpha quad gone.
+- Checks: every program builds on the PC and with the Vita's compiler; the grade's rows against the old formula
+  over a million colours: 11 channel values of 3 million a step apart. The two left-out passes by construction
+  (the same depth under the same scissor, vitaGL's glClear read: depth only, the fragment program off, its state
+  restored after; the alpha quad written over before anything reads it). PC runs of a fight and the field draw
+  right, but they are no pixel check: two PC runs of the same sequence are not at the same picture at the same step
+  (the fights' AI, the field's intro), so 191 against 193 by pixels could not be done. Vita3K: 193c through the
+  title, stage select, a fight's READY, Kaioken / SSJ fighters, a Kamehameha, the HUD, and Dragon Mission's first
+  field with Goku, his aura, the orb counter, the paths and mountains. Vita3K shows no fighters' shadows, for 191c
+  just as for 193c (the Vita draws them: r167a's captures): the emulator's, as its black top 80 rows are. Vita3K
+  failed once making a 2760 x 622 target in the menus (SCE_GXM_ERROR_DRIVER, then a crash); the same run again went
+  through: the emulator's too.
 
 ## Build 192 (2026-11-14): the GPU programs cut by the Vita compiler's own counts
 

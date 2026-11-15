@@ -2504,7 +2504,10 @@ static const char *k_fs =
    (x - lo) * (hi + 1 - x) >= 0, and NOTEQUAL / NEVER flip it with -1 (gc_atest). The seven-way chain of comparisons
    with the test in a uniform it replaces: 75-84 instructions a pixel by the Vita's compiler (shader sweep, Vita3K),
    now 15-25; the alpha-tested draws were ~30% of a fight's and a field's fragment work by that measure.
-   The colour's clamp to 1 only (build 192): nothing here is ever below 0 (textures, vertex colours times a positive
+   The vertex colour read as half4 (build 193, the Vita, the variants without the alpha test): the iterators hand it
+   over at half precision (11 bits: the colours are 8), no conversion in the program and half the registers:
+   untextured 4 -> 2 instructions, the fixed-alpha ones 4 -> 3 by the Vita's compiler (with the alpha test it cost
+   1-2 more, so not there). The colour's clamp to 1 only (build 192): nothing here is ever below 0 (textures, vertex colours times a positive
    factor, their sums and products, fog's mix with a coefficient in 0..1, interpolated within a triangle), so
    min(c, 1) is clamp(c, 0, 1), an instruction fewer a pixel by the Vita's compiler (5 to 4 for the untextured draws).
    The same for one combination of texture function, alpha source, fog and alpha test (#defines in front): no branches,
@@ -2516,7 +2519,11 @@ static const char *k_fs_var =
     "#if TEX\n"
     "varying vec3 v_tc;\n"
     "#endif\n"
+    "#if HALF && !ATE\n"
+    "varying half4 v_col;\n"
+    "#else\n"
     "varying vec4 v_col;\n"
+    "#endif\n"
     "#if FOG\n"
     "varying float v_fog;\n"
     "#endif\n"
@@ -2629,15 +2636,19 @@ static const char *k_grade_fs =
     "  c = mix(vec3(l), c, u_grade.x) * u_grade.y + u_grade.z;\n"
     "  gl_FragColor = vec4(pow(clamp(c, 0.0, 1.0), vec3(u_grade.w)), 1.0);\n"
     "}\n";
+/* (gamma 1, the default: the grade is linear, a 3 x 4 matrix on (r, g, b, 1): saturation's mix with the luma and the
+   straight line folded into three rows, u_r0..u_r2 (grade_rows); 8 instructions a pixel by the Vita's compiler
+   against 11 for the mix-and-multiply form it replaces (build 193), on every pixel of every picture) */
 static const char *k_grade_lin_fs =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
-    "uniform vec4 u_grade;\n"
+    "uniform vec4 u_r0;\n"
+    "uniform vec4 u_r1;\n"
+    "uniform vec4 u_r2;\n"
     "void main() {\n"
-    "  vec3 c = texture2D(u_tex, v_uv).rgb;\n"
-    "  float l = dot(c, vec3(0.299, 0.587, 0.114));\n"
-    "  gl_FragColor = vec4(clamp(mix(vec3(l), c, u_grade.x) * u_grade.y + u_grade.z, 0.0, 1.0), 1.0);\n"
+    "  vec4 t = vec4(texture2D(u_tex, v_uv).rgb, 1.0);\n"
+    "  gl_FragColor = vec4(clamp(vec3(dot(t, u_r0), dot(t, u_r1), dot(t, u_r2)), 0.0, 1.0), 1.0);\n"
     "}\n";
 
 static volatile const char *s_init_stage = "starting";   /* (where the render thread's set-up is, for the log) */
@@ -3308,6 +3319,7 @@ static void gc_blend(const DState *d) {
 /* the perf report's render line (render thread) */
 volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
 volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_fills, g_rt_nodepth, g_rt_deflicker, g_rt_date2;
+volatile uint32_t g_rt_zclears;   /* (zclear_draw's depth clears) */
 
 /* The game's last step for every picture: the frame copied to the displayed buffer in 64-pixel strips, each strip
    drawn twice: as it is, then blended at half strength one line lower (alpha 64, t a texel on): the PS2's
@@ -3851,6 +3863,76 @@ static void shadow_cull(List *L) {
     }
 }
 
+/* A depth clear drawn as a sprite (build 193): a quad over the whole scissor's box, one depth at its corners, the depth
+   test ALWAYS and written, the colour left as it is (a blend that gives Cd: A = B, or FIX 0, or the colour masked) and
+   the alpha too (masked, or FIX: gc_blend keeps it). Its only effect is the depth, so it is glClear's depth clear
+   under the same scissor: vitaGL draws that with the fragment program off (the depth only), where the draw ran a
+   fragment program and the blend on every pixel. The fights draw one a picture over the whole frame first thing
+   (rgba 255 255 255 128, A B C D 2 2 2 1: the "100" quad, 10% of a fight's pixels by IW_VAR_STATS). IW_ZCLEAR=0:
+   drawn as before. */
+static int zclear_draw(const List *L, uint32_t i, float *zv) {
+    static int on = -1;
+    if (on < 0)
+        on = getenv("IW_ZCLEAR") ? atoi(getenv("IW_ZCLEAR")) : 1;
+    const Op *o = &L->op[i];
+    if (!on || o->kind != OP_DRAW || o->hv || o->indexed || o->count != 6 || o->prim != (uint8_t)GL_TRIANGLES)
+        return 0;
+    const DState *d = &L->st[o->state];
+    if (d->zmsk || d->ztst != 1 || d->ate || d->date)
+        return 0;
+    int rgb_kept = d->mask_r && d->mask_g && d->mask_b;
+    if (!rgb_kept && d->abe && d->bd == 1)
+        rgb_kept = d->ba == d->bb || (d->bc == 2 && d->fix == 0);
+    int a_kept = d->mask_a || (d->abe && d->bc == 2);
+    if (!rgb_kept || !a_kept)
+        return 0;
+    const V *v = &L->v[o->first];
+    float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
+    for (int k = 1; k < 6; k++) {
+        if (v[k].z != v[0].z)
+            return 0;
+        x0 = fminf(x0, v[k].x); x1 = fmaxf(x1, v[k].x); y0 = fminf(y0, v[k].y); y1 = fmaxf(y1, v[k].y);
+    }
+    /* (the two triangles cover their box: their areas add up to it) */
+    float a = 0.0f;
+    for (int t = 0; t < 6; t += 3)
+        a += 0.5f * fabsf((v[t + 1].x - v[t].x) * (v[t + 2].y - v[t].y) - (v[t + 2].x - v[t].x) * (v[t + 1].y - v[t].y));
+    float box = (x1 - x0) * (y1 - y0);
+    if (box <= 0.0f || fabsf(a - box) > box * 1e-4f)
+        return 0;
+    /* (the box over every pixel centre the scissor lets through) */
+    if (!(x0 <= (float)d->sx0 + 0.5f && x1 > (float)d->sx1 + 0.5f && y0 <= (float)d->sy0 + 0.5f && y1 > (float)d->sy1 + 0.5f))
+        return 0;
+    *zv = v[0].z;
+    return 1;
+}
+
+/* a draw that writes every pixel's alpha of its scissor's box, whatever was there (noop_draw's black_src): unblended
+   (or blended with the alpha its own, bc 0 / 1: gc_blend writes the source's), alpha not masked, no tests that leave
+   pixels out (alpha test, destination alpha test, depth test other than ALWAYS), one quad over the box */
+static int alpha_overwrite(const List *L, uint32_t j) {
+    const Op *o = &L->op[j];
+    if (o->kind != OP_DRAW || o->hv || o->indexed || o->count != 6 || o->prim != (uint8_t)GL_TRIANGLES)
+        return 0;
+    const DState *d = &L->st[o->state];
+    if (d->mask_a || d->ate || d->date || d->ztst != 1 || (d->abe && d->bc == 2))
+        return 0;
+    const V *v = &L->v[o->first];
+    float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
+    for (int k = 1; k < 6; k++) {
+        x0 = fminf(x0, v[k].x); x1 = fmaxf(x1, v[k].x); y0 = fminf(y0, v[k].y); y1 = fmaxf(y1, v[k].y);
+    }
+    float a = 0.0f;
+    for (int t = 0; t < 6; t += 3)
+        a += 0.5f * fabsf((v[t + 1].x - v[t].x) * (v[t + 2].y - v[t].y) - (v[t + 2].x - v[t].x) * (v[t + 1].y - v[t].y));
+    float box = (x1 - x0) * (y1 - y0);
+    if (box <= 0.0f || fabsf(a - box) > box * 1e-4f)
+        return 0;
+    /* (over the whole target: its frame buffer width and the frame's height) */
+    return x0 <= 0.5f && y0 <= 0.5f && x1 > (float)target_width(d->fbw) - 0.5f && y1 > (float)TGT_H - 0.5f &&
+           x0 <= (float)d->sx0 + 0.5f && x1 > (float)d->sx1 + 0.5f && y0 <= (float)d->sy0 + 0.5f && y1 > (float)d->sy1 + 0.5f;
+}
+
 static int noop_draw(const List *L, uint32_t i) {
     static int on = -1;
     if (on < 0)
@@ -3862,8 +3944,18 @@ static int noop_draw(const List *L, uint32_t i) {
     if (!d->abe || d->ate || d->bd != 1)
         return 0;
     uint32_t n = o->indexed ? o->icount : o->count;
+    /* (build 193) Cs * C + Cd with the source black, untextured and unfogged (A Cs, B 0): the colour kept as well, but
+       its alpha is written, so only when a later draw in the list writes the whole target's alpha first (black_src
+       below): Dragon Mission's fields draw one over the whole frame each picture (alpha 0x80; ABCD 0 2 0 1) that the
+       frame copy does not read (its texture's colour only) and the next clear overwrites */
+    int black_src = 0;
+    static int black_on = -1;
+    if (black_on < 0)
+        black_on = getenv("IW_NOOP_BLACK") ? atoi(getenv("IW_NOOP_BLACK")) : 1;
     if (d->ba != d->bb) {   /* (A - B) * C + Cd: C must be 0 */
-        if (d->bc == 2) {
+        if (black_on && d->ba == 0 && d->bb == 2 && d->tex == -1 && !d->fge) {
+            black_src = 1;
+        } else if (d->bc == 2) {
             if (d->fix != 0)
                 return 0;
         } else if (d->bc == 0) {   /* the source's alpha: the vertices' alpha 0, and no texture alpha in it */
@@ -3874,10 +3966,12 @@ static int noop_draw(const List *L, uint32_t i) {
     }
     for (uint32_t k = 0; k < n; k++) {
         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
-        if (d->ba != d->bb && d->bc == 0 && v->a != 0)
+        if (black_src ? (v->r | v->g | v->b) != 0 : d->ba != d->bb && d->bc == 0 && v->a != 0)
             return 0;
     }
     int writes_z = !d->zmsk, writes_a = !d->mask_a;
+    if (black_src && !writes_a)
+        black_src = 0;   /* (nothing written at all: as before) */
     /* one that writes depth is drawn: the game clears depth with such a draw (the whole screen at depth 0, ALWAYS:
        character select's, which lets the wheels drawn after it pass where a sky band had left its depth; stage
        select's, between its layers). Left out, the later draws are tested against the old depth, and a draw in a
@@ -3890,6 +3984,8 @@ static int noop_draw(const List *L, uint32_t i) {
         const Op *oj = &L->op[j];
         if (oj->kind == OP_COPY_TO_TARGET && (uint32_t)oj->slot == d->fbp)
             return 0;   /* (pixels written into it from memory: keep it simple) */
+        if (black_src && oj->kind == OP_SNAPSHOT && (uint32_t)oj->slot == d->fbp)
+            return 0;   /* (its picture read back) */
         if (oj->kind != OP_DRAW)
             continue;
         const DState *dj = &L->st[oj->state];
@@ -3899,8 +3995,12 @@ static int noop_draw(const List *L, uint32_t i) {
             continue;
         if (writes_a && dj->abe && dj->bc == 1)
             return 0;   /* (its alpha read by a blend) */
+        if (black_src && dj->date)
+            return 0;   /* (by the destination alpha test) */
+        if (black_src && alpha_overwrite(L, j))
+            return 1;   /* (the whole target's alpha written again before anything read it) */
     }
-    return 1;
+    return !black_src;
 }
 
 #ifdef IW_PC_DEBUG
@@ -4621,6 +4721,8 @@ static void draw_list(List *L) {
             g_rt_noop++;
             continue;
         }
+        float zclear_v = 0.0f;
+        int zclear = zclear_draw(L, i, &zclear_v);
         {   /* the draw's vertices with and without their box (the fragment program variant, below) */
             int bm = PV_BOX2;
             if (o->hv && d->tex != -1 && hv_qw1_on() && !hv_mip_sampled(d)) {
@@ -4832,10 +4934,16 @@ static void draw_list(List *L) {
             gc_masks(d3m[0], d3m[1], d3m[2], GL_FALSE, d3m[3]);
             gc_blend(d);
         }
-        DRAW_OP();
+        if (zclear) {   /* (zclear_draw: the scissor, the depth mask and the target as the draw has them) */
+            glClearDepthf(zclear_v);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            g_rt_zclears++;
+        } else {
+            DRAW_OP();
+        }
         prof_op_done(i);
 #ifdef IW_PC_DEBUG
-        if (var_stats_every() > 0)
+        if (var_stats_every() > 0 && !zclear)
             var_stat(L, o, d);
 #endif
         {   /* IW_GPU_AREA=n: every n-th list, each draw's target, texture, vertex count and the area it covers */
@@ -5349,7 +5457,18 @@ static void render_thread(void *arg) {
             if (s_grade_prog) {
                 glUseProgram(s_grade_prog);
                 glUniform1i(glGetUniformLocation(s_grade_prog, "u_tex"), 0);
-                glUniform4f(glGetUniformLocation(s_grade_prog, "u_grade"), g[0], sc, of, g[4]);
+                if (lin) {
+                    /* c' = sc * (sat * c + (1 - sat) * dot(c, w)) + of, a row a channel */
+                    static const float w[3] = {0.299f, 0.587f, 0.114f};
+                    static const char *rn[3] = {"u_r0", "u_r1", "u_r2"};
+                    for (int i = 0; i < 3; i++) {
+                        float r[3];
+                        for (int j = 0; j < 3; j++) r[j] = sc * ((i == j ? g[0] : 0.0f) + (1.0f - g[0]) * w[j]);
+                        glUniform4f(glGetUniformLocation(s_grade_prog, rn[i]), r[0], r[1], r[2], of);
+                    }
+                } else {
+                    glUniform4f(glGetUniformLocation(s_grade_prog, "u_grade"), g[0], sc, of, g[4]);
+                }
             }
             rt_log("GPU: colour grade: saturation %.2f, contrast %.2f, brightness %+.2f, black point %.2f, gamma %.2f%s", g[0], g[1],
                    g[2], g[3], g[4], s_grade_prog ? "" : " (the program did not build: none)");

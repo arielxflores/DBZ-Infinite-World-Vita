@@ -1234,22 +1234,22 @@ static void perf_report_fn(void) {
     {   /* the render thread: per list */
         extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
         extern volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_fills, g_rt_prog_switches;
-        extern volatile uint32_t g_rt_nodepth, g_rt_deflicker, g_rt_noop, g_rt_date2, g_rt_mips, g_rt_hoisted, g_rt_nodepth_load, g_rt_scull_in, g_rt_scull_out, g_rt_qw1;
+        extern volatile uint32_t g_rt_nodepth, g_rt_deflicker, g_rt_noop, g_rt_date2, g_rt_mips, g_rt_hoisted, g_rt_nodepth_load, g_rt_scull_in, g_rt_scull_out, g_rt_qw1, g_rt_zclears;
         static uint64_t rd0, rp0, rx0;
-        static uint32_t rs0, rt0, ru0, rc0, rfl0, rq0, rz0, rf0, rn0, ra0, rm0, rh0, rl0, rci0, rco0, rw0;
+        static uint32_t rs0, rt0, ru0, rc0, rfl0, rq0, rz0, rf0, rn0, ra0, rm0, rh0, rl0, rci0, rco0, rw0, rzc0;
         double nl = lists * s;
         void GsGpu_MemInfo(char *buf, int n);
         char mem[160];
         GsGpu_MemInfo(mem, sizeof mem);
         if (nl > 0)
-            rt_log("render: per list %.2f ms drawing (%.1f target switches, %.1f of them without depth, %.1f without its load, %.1f runs drawn first, %.1f deflicker passes left out, %.1f draws that change nothing left out, %.1f program switches, %.1f homogeneous draws read without a division, %.1f destination alpha test passes, %.0f of %.0f shadow triangles left out, %.1f draws from a target, %.1f uploads (%.1f mipmapped), %.1f copies (%.1f of them fills), %.2f ms in those), %.2f ms showing%s",
+            rt_log("render: per list %.2f ms drawing (%.1f target switches, %.1f of them without depth, %.1f without its load, %.1f runs drawn first, %.1f deflicker passes left out, %.1f draws that change nothing left out, %.1f depth clears drawn as clears, %.1f program switches, %.1f homogeneous draws read without a division, %.1f destination alpha test passes, %.0f of %.0f shadow triangles left out, %.1f draws from a target, %.1f uploads (%.1f mipmapped), %.1f copies (%.1f of them fills), %.2f ms in those), %.2f ms showing%s",
                    (double)(g_rt_draw_us - rd0) / 1000.0 / nl, (g_rt_switches - rs0) / nl, (g_rt_nodepth - rz0) / nl, (g_rt_nodepth_load - rl0) / nl, (g_rt_hoisted - rh0) / nl,
-                   (g_rt_deflicker - rf0) / nl, (g_rt_noop - rn0) / nl, (g_rt_prog_switches - rq0) / nl, (g_rt_qw1 - rw0) / nl, (g_rt_date2 - ra0) / nl, (g_rt_scull_out - rco0) / nl, (g_rt_scull_in - rci0) / nl,
+                   (g_rt_deflicker - rf0) / nl, (g_rt_noop - rn0) / nl, (g_rt_zclears - rzc0) / nl, (g_rt_prog_switches - rq0) / nl, (g_rt_qw1 - rw0) / nl, (g_rt_date2 - ra0) / nl, (g_rt_scull_out - rco0) / nl, (g_rt_scull_in - rci0) / nl,
                    (g_rt_tgtsamples - rt0) / nl, (g_rt_uploads - ru0) / nl, (g_rt_mips - rm0) / nl, (g_rt_copies - rc0) / nl, (g_rt_fills - rfl0) / nl,
                    (double)(g_rt_opx_us - rx0) / 1000.0 / nl, (double)(g_rt_present_us - rp0) / 1000.0 / nl, mem);
         rd0 = g_rt_draw_us; rp0 = g_rt_present_us; rx0 = g_rt_opx_us;
         rs0 = g_rt_switches; rt0 = g_rt_tgtsamples; ru0 = g_rt_uploads; rc0 = g_rt_copies; rfl0 = g_rt_fills; rq0 = g_rt_prog_switches;
-        rz0 = g_rt_nodepth; rf0 = g_rt_deflicker; rn0 = g_rt_noop; ra0 = g_rt_date2; rm0 = g_rt_mips; rh0 = g_rt_hoisted; rl0 = g_rt_nodepth_load; rci0 = g_rt_scull_in; rco0 = g_rt_scull_out; rw0 = g_rt_qw1;
+        rz0 = g_rt_nodepth; rf0 = g_rt_deflicker; rn0 = g_rt_noop; ra0 = g_rt_date2; rm0 = g_rt_mips; rh0 = g_rt_hoisted; rl0 = g_rt_nodepth_load; rci0 = g_rt_scull_in; rco0 = g_rt_scull_out; rw0 = g_rt_qw1; rzc0 = g_rt_zclears;
     }
     {   /* the disc image's reads (cdimage.c) */
         extern volatile uint32_t g_cd_reads, g_cd_sectors;
