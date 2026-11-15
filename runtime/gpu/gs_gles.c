@@ -2411,10 +2411,16 @@ static const char *k_vs =
     "attribute vec4 a_col;\n"
     "attribute vec2 a_fog;\n"
     "attribute vec4 a_box;\n"
+    "#if VTEX\n"
     "varying vec3 v_tc;\n"
+    "#endif\n"
     "varying vec4 v_col;\n"
+    "#if VFOG\n"
     "varying float v_fog;\n"
+    "#endif\n"
+    "#if VBOX\n"
     "varying vec4 v_box;\n"
+    "#endif\n"
     "uniform vec2 u_xy;\n"
     "uniform vec3 u_ofs;\n"
     "uniform float u_hv;\n"
@@ -2424,14 +2430,24 @@ static const char *k_vs =
     "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
     "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
     "  gl_PointSize = 1.0;\n"
+    "#if VTEX\n"
     "  vec3 tc = vec3(a_tc.x * u_tscale.x, a_tc.y * u_tscale.y + a_tc.z * u_tscale.z, a_tc.z);\n"
     "  v_tc = u_hv > 1.5 ? tc : tc * w;\n"
+    "#endif\n"
     "  v_col = a_col * u_cmul;\n"
+    "#if VFOG\n"
     "  v_fog = a_fog.x;\n"
+    "#endif\n"
+    "#if VBOX\n"
     "  vec2 b0 = vec2(a_box.x * u_tscale.x, a_box.y * u_tscale.y + u_tscale.z);\n"
     "  vec2 b1 = vec2(a_box.z * u_tscale.x, a_box.w * u_tscale.y + u_tscale.z);\n"
     "  v_box = a_fog.y > 0.5 ? vec4(min(b0, b1), max(b0, b1)) : vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
+    "#endif\n"
     "}\n";
+/* (build 192: k_vs comes with VTEX / VFOG / VBOX defined, vs_for: a variant's vertex program writes only the varyings
+   its fragment program reads, every one for the general program. The shader sweep in Vita3K with the Vita's
+   compiler: 46 instructions a vertex for all, now 15 for the untextured draws, 27-28 for the 3D ones, 45 for the 2D
+   ones with their box; 8-16 output words instead of 20, the parameter buffer's share of each vertex with them) */
 
 /* Colours in GL's units, the GS's arithmetic folded into factors: the vertex shader multiplies the vertex colour by
    u_cmul (cmul() below: 255/128 where the GS divides by 128, 255*255/128/128 for a modulated alpha), so that the
@@ -2482,19 +2498,33 @@ static const char *k_fs =
     "  gl_FragColor = clamp(c, 0.0, 1.0);\n"
     "}\n";
 
-/* The same for one combination of texture function, alpha source, fog and alpha test (#defines in front): no branches,
+/* The alpha test (build 192): the GS's alpha (floor(c.a * 128 + 0.5), its 0..255) against AREF by TEST.ATST is a
+   test of x = c.a * 128 + 0.5 against an interval: floor(x) in [lo, hi] is x in [lo, hi + 1) (x never lands on an
+   integer: the alphas are n / 128, a texture's alpha times 255 / 128), so u_atv = (lo, hi + 1, 1) keeps
+   (x - lo) * (hi + 1 - x) >= 0, and NOTEQUAL / NEVER flip it with -1 (gc_atest). The seven-way chain of comparisons
+   with the test in a uniform it replaces: 75-84 instructions a pixel by the Vita's compiler (shader sweep, Vita3K),
+   now 15-25; the alpha-tested draws were ~30% of a fight's and a field's fragment work by that measure.
+   The colour's clamp to 1 only (build 192): nothing here is ever below 0 (textures, vertex colours times a positive
+   factor, their sums and products, fog's mix with a coefficient in 0..1, interpolated within a triangle), so
+   min(c, 1) is clamp(c, 0, 1), an instruction fewer a pixel by the Vita's compiler (5 to 4 for the untextured draws).
+   The same for one combination of texture function, alpha source, fog and alpha test (#defines in front): no branches,
    and no discard unless the alpha test is on (on the Vita's GPU a shader with a discard makes every draw that uses
    it a punch-through object, whether it discards or not). The varyings as in the general one (vitaGL pairs them by
    name). */
 static const char *k_fs_var =
     "precision mediump float;\n"
+    "#if TEX\n"
     "varying vec3 v_tc;\n"
+    "#endif\n"
     "varying vec4 v_col;\n"
+    "#if FOG\n"
     "varying float v_fog;\n"
+    "#endif\n"
+    "#if TEX && (BOX == 0 || BOX == 1)\n"
     "varying vec4 v_box;\n"
+    "#endif\n"
     "uniform sampler2D u_tex;\n"
-    "uniform float u_atst;\n"
-    "uniform float u_aref;\n"
+    "uniform vec3 u_atv;\n"
     "uniform float u_fix;\n"
     "uniform vec4 u_fog;\n"
     "uniform highp vec2 u_tsz;\n"
@@ -2557,25 +2587,16 @@ static const char *k_fs_var =
     "  c.rgb = mix(CV3(u_fog.rgb), c.rgb, CF(v_fog));\n"
     "#endif\n"
     "#if ATE\n"
-    "  float a = floor(float(c.a) * 128.0 + 0.5);\n"
-    "  bool keep = true;\n"
-    "  if (u_atst < 0.5) keep = false;\n"
-    "  else if (u_atst < 1.5) keep = true;\n"
-    "  else if (u_atst < 2.5) keep = a < u_aref;\n"
-    "  else if (u_atst < 3.5) keep = a <= u_aref;\n"
-    "  else if (u_atst < 4.5) keep = a == u_aref;\n"
-    "  else if (u_atst < 5.5) keep = a >= u_aref;\n"
-    "  else if (u_atst < 6.5) keep = a > u_aref;\n"
-    "  else keep = a != u_aref;\n"
-    "  if (!keep) discard;\n"
+    "  float ax = float(c.a) * 128.0 + 0.5;\n"
+    "  if (u_atv.z * (ax - u_atv.x) * (u_atv.y - ax) < 0.0) discard;\n"
     "#endif\n"
     "#if FIX\n"
     "  c.a = CF(u_fix);\n"
     "#endif\n"
     "#if PREMUL\n"
-    "  c.rgb *= clamp(c.a, CF(0.0), CF(1.0));\n"
+    "  c.rgb *= min(c.a, CF(1.0));\n"
     "#endif\n"
-    "  gl_FragColor = vec4(clamp(c, CF(0.0), CF(1.0)));\n"
+    "  gl_FragColor = vec4(min(c, CF(1.0)));\n"
     "}\n";
 
 static const char *k_blit_vs =
@@ -2948,9 +2969,9 @@ static struct {
 
 /* the programs: the general one and the variants (made when first wanted; one that does not build is not tried
    again and the general one stands in), each with its uniforms' locations and the values last given them */
-enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, U_TSZ, NU };
+enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, U_TSZ, U_ATV, NU };
 static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
-                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul", "u_tsz"};
+                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul", "u_tsz", "u_atv"};
 typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
 /* PV_BOX1: every vertex of the draw has its box (2D, q 1: the coordinates clamped, not divided); PV_BOX2: none has
    (divided, not clamped); neither: some have (both, as the general one) */
@@ -2990,6 +3011,15 @@ static const char k_deriv_ext[] = "";   /* (vitaGL's translator drops #extension
 #else
 static const char k_deriv_ext[] = "#extension GL_OES_standard_derivatives : enable\n";
 #endif
+/* the vertex program for a variant (key -1: the general program's, every varying) */
+static const char *vs_for(int key) {
+    static char vsrc[2560];
+    int tex = key < 0 || (key & PV_TEX), fog = key < 0 || (key & PV_FOG);
+    int box = (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
+    snprintf(vsrc, sizeof vsrc, "#define VTEX %d\n#define VFOG %d\n#define VBOX %d\n%s", tex ? 1 : 0, fog ? 1 : 0,
+             key < 0 || (tex && (box == 0 || box == 1)) ? 1 : 0, k_vs);
+    return vsrc;
+}
 /* the program for a draw state: its variant, or the general one */
 static Prog *prog_for(int key) {
     static int uber = -1;
@@ -3021,7 +3051,7 @@ static Prog *prog_for(int key) {
                  key & PV_SHARP ? k_deriv_ext : "",
                  key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
                  s_fs_half > 0, key & PV_FIX ? 1 : 0, key & PV_PREMUL ? 1 : 0, key & PV_SHARP ? 1 : 0, mip_bias() != 0.0f, mip_bias(), k_fs_var);
-        prog_setup(P, program(k_vs, src, 0));
+        prog_setup(P, program(vs_for(key), src, 0));
         rt_log("GPU: fragment program variant %03x (texture %d, function %d, alpha %d, fog %d, alpha test %d, box %d%s%s%s) %s in %u ms", key,
                key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
                key & PV_FIX ? ", fixed alpha" : key & PV_PREMUL ? ", colour times alpha" : "", key & PV_SHARP ? ", sharp" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
@@ -3133,6 +3163,23 @@ static void gc_u4(int k, float x, float y, float z, float w) {
         P->u[k][0] = x; P->u[k][1] = y; P->u[k][2] = z; P->u[k][3] = w;
         if (P->loc[k] != -1) glUniform4f(P->loc[k], x, y, z, w);
     }
+}
+/* the alpha test's uniforms: ATST / AREF for the general program, the interval for the variants (k_fs_var) */
+static void gc_atest(int atst, int aref) {
+    gc_u1(U_ATST, (float)atst);
+    gc_u1(U_AREF, (float)aref);
+    float lo = -1.0f, hi = 1000.0f, sg = 1.0f, r = (float)aref;
+    switch (atst & 7) {
+    case 0: sg = -1.0f; break;                       /* never */
+    case 1: break;                                   /* always */
+    case 2: hi = r; break;                           /* less: x < aref */
+    case 3: hi = r + 1.0f; break;                    /* lequal */
+    case 4: lo = r; hi = r + 1.0f; break;            /* equal */
+    case 5: lo = r; break;                           /* gequal */
+    case 6: lo = r + 1.0f; break;                    /* greater */
+    default: lo = r; hi = r + 1.0f; sg = -1.0f;      /* notequal: outside [aref, aref + 1) */
+    }
+    gc_u3(U_ATV, lo, hi, sg);
 }
 static void gc_tex(GLuint t) {
     if (G.tex != t) { G.tex = t; glBindTexture(GL_TEXTURE_2D, t); }
@@ -4756,8 +4803,7 @@ static void draw_list(List *L) {
             gc_u1(U_TFX, (float)d->tfx);
             gc_u1(U_TCC, (float)d->tcc);
             gc_u1(U_ATE, (float)ate_eff);
-            gc_u1(U_ATST, (float)atst_eff);
-            gc_u1(U_AREF, (float)d->aref);
+            gc_atest(atst_eff, d->aref);
             gc_u1(U_FIX, (d->abe && d->bc == 2) ? (float)d->fix / 128.0f : -1.0f);
             gc_u4(U_FOG, (float)d->fog_r / 255.0f, (float)d->fog_g / 255.0f, (float)d->fog_b / 255.0f, (float)d->fge);
             {   /* the vertex colour's factors for the texture function (k_fs's comment) */
@@ -4849,7 +4895,7 @@ static void draw_list(List *L) {
         if (two_pass) {
             /* the pixels that failed: the opposite test, the writes AFAIL allows */
             static const uint8_t inv[8] = {1, 0, 5, 6, 7, 2, 3, 4};
-            gc_u1(U_ATST, (float)inv[d->atst & 7]);
+            gc_atest(inv[d->atst & 7], d->aref);
             if (two_pass == 1) gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, !d->mask_a, GL_FALSE);
             else if (two_pass == 2) gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE, !d->zmsk);
             else gc_masks(!d->mask_r, !d->mask_g, !d->mask_b, GL_FALSE, GL_FALSE);
@@ -5263,7 +5309,7 @@ static void render_thread(void *arg) {
 #ifndef IW_PLAY
     shader_sweep();
 #endif
-    prog_setup(&s_uber, program(k_vs, k_fs, 0));
+    prog_setup(&s_uber, program(vs_for(-1), k_fs, 0));
     s_blit_prog = program(k_blit_vs, k_blit_fs, 1);
     s_copy_prog = program(k_blit_vs, k_copy_fs, 1);
     if (s_copy_prog) {

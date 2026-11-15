@@ -1,6 +1,34 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-14, build 191.
+Updated 2026-11-14, build 192.
+
+## Build 192 (2026-11-14): the GPU programs cut by the Vita compiler's own counts
+
+iw-vita-192c.vpk / 192p (IW_PLAY) / 192m (+ 4x multisampling), APP_VER 01.92. Rounds r192a-m = r191a-m on 192c.
+
+- The shader sweep ran in Vita3K (the user's saved a01f2b1 build and libshacccg.suprx, from the Burst Limit folder
+  with their permission; tools/vita/emu_iw.sh): 191c's 99 programs and 192's all compiled by the Vita's compiler.
+  Per pixel: the alpha-tested variants 75-96 instructions against 4-13 for the rest (the seven-way chain on
+  uniforms), ~30% of the fragment work of a fight and the field by IW_VAR_STATS's pixels; every vertex program 46.
+- 192 (in k_vs / k_fs_var, gc_atest, vs_for): the alpha test as one interval test (u_atv; 0e9 77 -> 17, 069 81 ->
+  21, 0f9 80 -> 21, 469 96 -> 36); the final clamp as min(c, 1) (every colour here is >= 0: one instruction fewer
+  everywhere, 000 5 -> 4); a vertex program per variant writing only the varyings its fragment program reads (46 ->
+  15 untextured, 27-28 3D, 45 2D with the box; output words 20 -> 8-16). Weighted by the fight's and the field's
+  pixels and vertices: fragment instructions -27% (before the min), vertex -50%. lowp varyings: no change (vitaGL
+  ignores the qualifier), not taken.
+- Checks: the alpha test's two forms over every ATST / AREF and 600k alphas (vertex n/128, texture t/255 in half
+  precision x 255/128, a fine sweep 0-6): no difference (gs_gles.c's comment has why: the alphas never land on an
+  integer of x). min(c, 1) for clamp(c, 0, 1): every colour is >= 0. Every program builds on the PC (Mesa) and on
+  the Vita's compiler (192c's sweep: 0e9 17, 000 4, ...; with the min, fragment -30% or so). 192c in Vita3K
+  through the title, character select, the attract fights and a CPU fight (the fight sequence with START pressed
+  until the main menu comes, below) in their colours: alpha-tested tree leaves, the HUD, the auras, a Dragon Fist
+  (its cyan power-up flash and the dragon). 192p boots in Vita3K and compiles its 37 programs. Vita3K shows every
+  picture 960 x 464 with its top 80 rows black, 190 and 191 alike: the emulator's, not the game's (the Vita's
+  pictures are whole); its timing is no measure (a fight ~9 steps a second).
+- The rounds' fight sequence: START at the title now pressed until the main menu comes (start/?2c3ff0): a single
+  press 20 steps after the fade was missed by two PC runs and the emulator (the title then waits forever).
+- The PC pixel check of 191 against 192 (zrunb.sh with BIN=) did not get far: both PC runs stuck at the title (the
+  press above); a fight comparison with the new sequence is still to do.
 
 ## Build 191 (2026-11-14): measuring the GPU programs without the Vita
 

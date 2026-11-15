@@ -143,6 +143,8 @@ def gen(args):
         for n, fs in (('uber', None), ('blit', 'k_blit_fs'), ('copy', 'k_copy_fs'), ('grade', 'k_grade_fs'),
                       ('gradelin', 'k_grade_lin_fs')):
             vs = L['k_vs'] if fs is None else L['k_blit_vs']
+            if fs is None and 'VTEX' in vs:  # (the general program: every varying)
+                vs = '#define VTEX 1\n#define VFOG 1\n#define VBOX 1\n' + vs
             open(os.path.join(out, prefix + n + '.vs'), 'w').write(vs)
             open(os.path.join(out, prefix + n + '.fs'), 'w').write(L['k_fs'] if fs is None else L[fs])
             names.append((prefix + n, 0 if fs is None else 1))
