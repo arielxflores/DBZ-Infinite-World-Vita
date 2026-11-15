@@ -1,11 +1,12 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-15, build 193.
+Updated 2026-11-14, build 193.
 
-## Build 193 (2026-11-15): from the other ports' chats
+## Build 193 (2026-11-14): from the other ports' chats
 
-iw-vita-193c / 193p / 193m, APP_VER 01.93. Rounds r193a-m = r192a-m on 193c, r193n the fight with IW_ZCLEAR=0
-IW_NOOP_BLACK=0 (against r193c's GPU lines).
+iw-vita-193c / 193p / 193m, APP_VER 01.93. Rounds r193a-m = r192a-m on 193c (r192a-m superseded), r193n the fight
+with IW_ZCLEAR=0 IW_NOOP_BLACK=0 (against r193c's GPU lines), r193o Dragon Mission's field with IW_GPU_PROF=120,
+r193p the same with IW_NOOP_BLACK=0 (against r193o).
 
 The user: "scan our DBZ Burst Limit, Nitronic Rush, Conduit 2, BT3, Daxter, SCP:CB, Destroy All Humans! 2 Vita chats
 and run virtual tests for any optimizations or improvements you could make to Infinite World". What they had, and
@@ -25,7 +26,7 @@ where this port stands on each:
   - the vertex colour as a half4 varying in the variants without the alpha test (untextured 4 -> 2 instructions a
     pixel, FIX 4 -> 3; with the alpha test it cost 1-2 more): weighted fragment work -12%;
   - the colour grade (k_grade_lin_fs, every pixel of every picture) as three rows of a 3 x 4 matrix: 11 -> 8
-    (the half version 7, not taken: an 8-bit step off now and then); the same picture (3 of 3 million channel
+    (the half version 7, not taken: an 8-bit step off now and then); the same picture (11 of 3 million channel
     values a step apart, float rounding);
   - BT3's "useless full-screen drawing skipped" and "alpha-only passes": the fights' first draw on the frame each
     picture (a sprite over all of it, ABCD 2 2 2 1 FIX: the colour and alpha kept, the depth written 0) is the depth
