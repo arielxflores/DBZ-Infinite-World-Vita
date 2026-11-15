@@ -1,0 +1,5 @@
+build 195e
+secs 300
+env IW_MC=mct
+env IW_SCREEN_GRID=3950,150,4640,140
+env IW_PAD_SEQ=?2df060,start/!2df060,?2da2e0,?27d630,+20,start/?2c3ff0,?2da070,?27d630,+30,cross,?2b4140,+30,cross,?2b3a60,+30,up,+15,cross,?2b3d50,+30,cross,?2c58a0,?27d630,+30,down,+15,cross,?2de300,?27d630,+30,down,+12,down,+12,down,+20,cross,?2dc8d0,?2c3ff0,?2be530,?2b9fd0,+30,right,+40,right,+40,left,+40,left,+40,down,+40,up,+40,+600,right,+40,right,+40,left,+40,left,+40,+30,cross,?2c0ef0,+20,cross,!2c0ef0,?2b9fd0,+30,cross,?2c0ef0,+20,cross,?2d9420,?27d630,+600,right,+60,right,+60,right,+60,right,+60,+600,left,+60,left,+60,+300,cross,+1800,start,+400,start,+100,[,?24f890,+60,cross,!24f890,+60,]

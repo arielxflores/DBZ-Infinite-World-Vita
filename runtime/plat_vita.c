@@ -611,7 +611,69 @@ extern volatile uint64_t g_pace_r_sum;
 extern volatile uint32_t g_ab_mask;
 extern void *gxm_color_surfaces_addr[];
 extern uint8_t gxm_display_buffer_count;
+/* ---- IW_SCREEN_GRID=step,n[,step,n]: from that logic step on, n pictures each logged as the mean brightness of a
+   32 x 18 grid of the screen (cells of 30 x 30, 16 samples each; a byte per cell in hex, two lines of 288), the second
+   line ending with the draw thread's notes for the picture (gs_gles.c g_pic_*): tools/vita/gridblink.py finds the
+   cells that flicker (a picture unlike both its neighbours, which are alike), for the flickers the runner's captures
+   (seconds apart) miss. Read as vitaGL's display thread is about to show the buffer (pace_display_cb: its rendering
+   done, what goes on the screen), or with IW_GRID_AT=swap as before (195d), after the swap: the buffer three swaps
+   old, which a GPU more than two pictures behind (r194x: pictures done up to 110 ms after their swap) has not
+   finished, its bottom tiles still the older picture's. ---- */
+static uint32_t s_buf_frame[8];
+static uint8_t s_buf_set[8];
+static char s_buf_note[8][64];
+static int s_grid_on = -1, s_grid_win, s_grid_cb;
+static uint32_t s_grid_step[2], s_grid_n[2];
+static void grid_init(void) {
+    const char *e = getenv("IW_SCREEN_GRID");
+    unsigned s0 = 0, n0 = 0, s1 = 0, n1 = 0;
+    s_grid_on = e && sscanf(e, "%u,%u,%u,%u", &s0, &n0, &s1, &n1) >= 2;
+    s_grid_step[0] = s0; s_grid_n[0] = n0; s_grid_step[1] = s1; s_grid_n[1] = n1;
+    s_grid_win = 0;
+    s_grid_cb = !(getenv("IW_GRID_AT") && !strcmp(getenv("IW_GRID_AT"), "swap"));
+    if (s_grid_on)
+        rt_log("screen grid: %u pictures from step %u, %u from step %u, read %s", n0, s0, n1, s1,
+               s_grid_cb ? "as each is shown (the display thread)" : "after the swap (IW_GRID_AT=swap)");
+}
+static void grid_sample(const uint32_t *gfb, unsigned b) {
+    extern volatile uint32_t g_task_steps;
+    if (s_grid_win >= 2 || s_grid_n[s_grid_win] == 0 || g_task_steps < s_grid_step[s_grid_win] || !gfb || !s_buf_set[b])
+        return;
+    static char gl[640];
+    const int stride = DISPLAY_STRIDE > 0 ? DISPLAY_STRIDE : 960;
+    static const char hx[] = "0123456789abcdef";
+    int o = 0;
+    for (int cy = 0; cy < 18; cy++) {
+        if (cy == 0 || cy == 9)   /* (two lines of 9 rows: rt_log's lines are at most 1 KB) */
+            o = snprintf(gl, sizeof gl, "grid %u %u %c ", (unsigned)s_buf_frame[b], (unsigned)g_task_steps, cy ? 'b' : 'a');
+        for (int cx = 0; cx < 32; cx++) {
+            uint32_t sum = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                const uint32_t *row = gfb + (size_t)(cy * 30 + 4 + sy * 7) * stride + cx * 30 + 4;
+                for (int sx = 0; sx < 4; sx++) {
+                    uint32_t p = row[sx * 7];
+                    sum += ((p & 0xFF) * 2 + ((p >> 8) & 0xFF) * 5 + ((p >> 16) & 0xFF)) >> 3;
+                }
+            }
+            sum >>= 4;
+            gl[o++] = hx[sum >> 4];
+            gl[o++] = hx[sum & 15];
+        }
+        if (cy == 8 || cy == 17) {
+            gl[o] = 0;
+            if (cy == 17)
+                rt_log("%s %s", gl, s_buf_note[b]);
+            else
+                rt_log("%s", gl);
+        }
+    }
+    if (--s_grid_n[s_grid_win] == 0) s_grid_win++;
+}
 static void pace_display_cb(void *framebuf) {
+    if (s_grid_on > 0 && s_grid_cb)   /* (IW_SCREEN_GRID: the picture as it goes on the screen) */
+        for (int i = 0; i < gxm_display_buffer_count && i < 8; i++)
+            if (gxm_color_surfaces_addr[i] == framebuf)
+                grid_sample((const uint32_t *)framebuf, (unsigned)i);
     static int on = -1, dmax, decay;
     static uint64_t prev_nom, prev_show;
     if (on < 0) {
@@ -709,65 +771,29 @@ void plat_gl_present(int w, int h) {
     static int left = -1;
     if (left < 0)
         left = getenv("IW_SCREEN_LOG") ? atoi(getenv("IW_SCREEN_LOG")) : 5000;
-    static uint32_t buf_frame[8];
-    static uint8_t buf_set[8];
     unsigned b = gxm_back_buffer_index & 7;   /* (the buffer this picture was drawn into) */
-    buf_frame[b] = g_present_frame;
-    buf_set[b] = 1;
+    if (s_grid_on < 0)
+        grid_init();
+    s_buf_frame[b] = g_present_frame;
+    {   /* (IW_SCREEN_GRID: what the draw thread did for this picture, gs_gles.c g_pic_*) */
+        extern volatile uint32_t g_pic_lists, g_pic_scenes, g_pic_zload70, g_pic_flush, g_pic_noop, g_pic_zclr;
+        extern volatile uint32_t g_task_steps;
+        snprintf(s_buf_note[b], sizeof s_buf_note[b], "l%u s%u z%u f%u n%u c%u t%u", g_pic_lists, g_pic_scenes, g_pic_zload70,
+                 g_pic_flush, g_pic_noop, g_pic_zclr, g_task_steps);
+        g_pic_lists = g_pic_scenes = g_pic_zload70 = g_pic_flush = g_pic_noop = g_pic_zclr = 0;
+    }
+    __atomic_store_n(&s_buf_set[b], 1, __ATOMIC_RELEASE);
     s_swap_us[b] = rt_now_us();
     vglSwapBuffers(GL_FALSE);
-    {   /* IW_SCREEN_GRID=step,n[,step,n]: from that logic step on, n pictures each logged as the mean brightness of
-           a 32 x 18 grid of the screen (cells of 30 x 30, 16 samples each; a byte per cell in hex, two lines of 288):
-           tools/vita/gridblink.py finds the cells that flicker (a picture unlike both its neighbours, which are
-           alike), for the flickers the runner's captures (seconds apart) miss. The buffer read is three swaps old,
-           finished and shown, as IW_SCREEN_LOG's. */
-        static int gon = -1, gwin;
-        static uint32_t gstep[2], gn[2];
-        if (gon < 0) {
-            const char *e = getenv("IW_SCREEN_GRID");
-            unsigned s0 = 0, n0 = 0, s1 = 0, n1 = 0;
-            gon = e && sscanf(e, "%u,%u,%u,%u", &s0, &n0, &s1, &n1) >= 2;
-            gstep[0] = s0; gn[0] = n0; gstep[1] = s1; gn[1] = n1;
-            gwin = 0;
-            if (gon) rt_log("screen grid: %u pictures from step %u, %u from step %u", n0, s0, n1, s1);
-        }
-        extern volatile uint32_t g_task_steps;
+    if (s_grid_on > 0 && !s_grid_cb) {   /* (IW_GRID_AT=swap: the buffer three swaps old, as in 195d) */
         unsigned gb = gxm_back_buffer_index & 7;
-        const uint32_t *gfb = (const uint32_t *)gxm_color_surfaces_addr[gb];
-        if (gon && gwin < 2 && gn[gwin] > 0 && g_task_steps >= gstep[gwin] && gfb && buf_set[gb]) {
-            static char gl[640];
-            const int stride = DISPLAY_STRIDE > 0 ? DISPLAY_STRIDE : 960;
-            static const char hx[] = "0123456789abcdef";
-            int o = 0;
-            for (int cy = 0; cy < 18; cy++) {
-                if (cy == 0 || cy == 9)   /* (two lines of 9 rows: rt_log's lines are at most 1 KB) */
-                    o = snprintf(gl, sizeof gl, "grid %u %u %c ", (unsigned)buf_frame[gb], (unsigned)g_task_steps, cy ? 'b' : 'a');
-                for (int cx = 0; cx < 32; cx++) {
-                    uint32_t sum = 0;
-                    for (int sy = 0; sy < 4; sy++) {
-                        const uint32_t *row = gfb + (size_t)(cy * 30 + 4 + sy * 7) * stride + cx * 30 + 4;
-                        for (int sx = 0; sx < 4; sx++) {
-                            uint32_t p = row[sx * 7];
-                            sum += ((p & 0xFF) * 2 + ((p >> 8) & 0xFF) * 5 + ((p >> 16) & 0xFF)) >> 3;
-                        }
-                    }
-                    sum >>= 4;
-                    gl[o++] = hx[sum >> 4];
-                    gl[o++] = hx[sum & 15];
-                }
-                if (cy == 8 || cy == 17) {
-                    gl[o] = 0;
-                    rt_log("%s", gl);
-                }
-            }
-            if (--gn[gwin] == 0) gwin++;
-        }
+        grid_sample((const uint32_t *)gxm_color_surfaces_addr[gb], gb);
     }
     if (left <= 0)
         return;
     unsigned nb = gxm_back_buffer_index & 7;
     const uint32_t *fb = (const uint32_t *)gxm_color_surfaces_addr[nb];
-    if (!fb || !buf_set[nb])
+    if (!fb || !s_buf_set[nb])
         return;
     left--;
     uint32_t sum = 0;
@@ -783,7 +809,7 @@ void plat_gl_present(int w, int h) {
     static int n, o;
     if (n == 0)
         o = snprintf(line, sizeof line, "screen:");
-    o += snprintf(line + o, sizeof line - o, " %u:%.1f", (unsigned)buf_frame[nb], sum / 512.0);
+    o += snprintf(line + o, sizeof line - o, " %u:%.1f", (unsigned)s_buf_frame[nb], sum / 512.0);
     if (++n == 16 || left == 0) {
         rt_log("%s", line);
         n = 0;

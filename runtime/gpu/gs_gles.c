@@ -3528,6 +3528,10 @@ static void tgt_half(List *L) {
    IW_SCENE_PLAN=0: the region the most ever reached and depth loaded whenever used, as before. IW_DEPTH_KEEP=1:
    depth always loaded and stored. */
 volatile uint32_t g_rt_nodepth_load;
+/* (IW_SCREEN_GRID's per-picture notes, plat_vita.c: since the last picture shown, the lists drawn, the target scenes
+   begun (and of those, the frame 070's with its depth loaded), the open scenes ended for the arena, the draws left
+   out as changing nothing, the depth clears) */
+volatile uint32_t g_pic_lists, g_pic_scenes, g_pic_zload70, g_pic_flush, g_pic_noop, g_pic_zclr;
 static void scene_plan(const List *L, uint32_t i, RTgt *t) {
     static int plan = -1, zkeep = -1;
     if (plan < 0) {
@@ -3586,6 +3590,8 @@ static void scene_plan(const List *L, uint32_t i, RTgt *t) {
     }
     if (!zuse) g_rt_nodepth++;
     else if (!zload) g_rt_nodepth_load++;
+    g_pic_scenes++;
+    if (fbp == 0x070 && zuse && zload) g_pic_zload70++;
 #ifdef IW_PC_DEBUG
     {   /* (IW_ZPLAN_LOG=lo-hi: each scene's depth plan in those lists: target, first op, depth used / loaded, cover) */
         static int zl = -1, zlo, zhi;
@@ -4835,6 +4841,7 @@ static void draw_list(List *L) {
         }
         if (noop_draw(L, i)) {
             g_rt_noop++;
+            g_pic_noop++;
             continue;
         }
         float zclear_v = 0.0f;
@@ -5054,6 +5061,7 @@ static void draw_list(List *L) {
             glClearDepthf(zclear_v);
             glClear(GL_DEPTH_BUFFER_BIT);
             g_rt_zclears++;
+            g_pic_zclr++;
         } else {
             DRAW_OP();
         }
@@ -5730,6 +5738,7 @@ static void render_thread(void *arg) {
             plat_cond_timedwait_us(s_cv, s_mx, s_arena && (s_fq_r != s_fq_w || s_arena_flush) ? 2000 : 100000);
             if (s_arena_flush) {   /* (the GS thread waits for arena space the open scene holds: ended now) */
                 s_arena_flush = 0;
+                g_pic_flush++;
                 plat_mutex_unlock(s_mx);
 #ifdef PLATFORM_VITA
                 vglEndOpenScene();   /* (vitagl-iw.patch: glFlush would begin another at once, on the display after a swap) */
@@ -5762,6 +5771,7 @@ static void render_thread(void *arg) {
             draw_list(L);
         }
         g_rt_draw_us += rt_now_us() - t0;
+        g_pic_lists++;
 #ifdef IW_PC_DEBUG
         {   /* IW_OPS_DUMP=n (PC): the draws of the first list from the game's n-th step on, each with its depth test and the box its vertices cover */
             static long od = -2;
