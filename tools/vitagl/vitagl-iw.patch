@@ -54,10 +54,92 @@ index 15e59ea..2f13208 100644
  	default:
  		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
 diff --git a/source/gxm.c b/source/gxm.c
-index 7bcce62..4c2bdbe 100644
+index 7bcce62..0977a98 100644
 --- a/source/gxm.c
 +++ b/source/gxm.c
-@@ -566,14 +566,81 @@ void start_shader_patcher(void) {
+@@ -236,6 +236,81 @@ static void shader_patcher_host_free_cb(void *user_data, void *mem) {
+ 	vgl_free(mem);
+ }
+ 
++/* (IW port) the GXM state calls left out when they change nothing (shared.h) */
++int vgl_iw_gxm_cache = 1;
++unsigned vgl_iw_gxm_calls[2];
++static int iw_known;
++static const void *iw_vp, *iw_fp, *iw_stream[16];
++static SceGxmTexture iw_tex[16];
++static uint32_t iw_tex_ok;
++void vgliw_GxmSceneBegun(void) {
++	iw_known = 0;
++}
++static inline int iw_on(SceGxmContext *c) {
++	if (!vgl_iw_gxm_cache || c != gxm_context)
++		return 0;
++	if (!iw_known) {
++		iw_known = 1;
++		iw_vp = iw_fp = NULL;
++		for (int i = 0; i < 16; i++)
++			iw_stream[i] = NULL;
++		iw_tex_ok = 0;
++	}
++	return 1;
++}
++void vgliw_SetVertexProgram(SceGxmContext *c, const SceGxmVertexProgram *p) {
++	if (iw_on(c)) {
++		if (iw_vp == p) {
++			vgl_iw_gxm_calls[0]++;
++			return;
++		}
++		iw_vp = p;
++	}
++	vgl_iw_gxm_calls[1]++;
++	(sceGxmSetVertexProgram)(c, p);
++}
++void vgliw_SetFragmentProgram(SceGxmContext *c, const SceGxmFragmentProgram *p) {
++	if (iw_on(c)) {
++		if (iw_fp == p) {
++			vgl_iw_gxm_calls[0]++;
++			return;
++		}
++		iw_fp = p;
++	}
++	vgl_iw_gxm_calls[1]++;
++	(sceGxmSetFragmentProgram)(c, p);
++}
++int vgliw_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture *t) {
++	if (i < 16 && iw_on(c)) {
++		if ((iw_tex_ok & (1u << i)) && memcmp(&iw_tex[i], t, sizeof(*t)) == 0) {
++			vgl_iw_gxm_calls[0]++;
++			return 0;
++		}
++		int r = (sceGxmSetFragmentTexture)(c, i, t);
++		if (r == 0) {
++			iw_tex[i] = *t;
++			iw_tex_ok |= 1u << i;
++		} else {
++			iw_tex_ok &= ~(1u << i);
++		}
++		vgl_iw_gxm_calls[1]++;
++		return r;
++	}
++	vgl_iw_gxm_calls[1]++;
++	return (sceGxmSetFragmentTexture)(c, i, t);
++}
++int vgliw_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p) {
++	if (i < 16 && iw_on(c)) {
++		if (iw_stream[i] == p && p != NULL) {
++			vgl_iw_gxm_calls[0]++;
++			return 0;
++		}
++		iw_stream[i] = p;
++	}
++	vgl_iw_gxm_calls[1]++;
++	return (sceGxmSetVertexStream)(c, i, p);
++}
++
+ // sceDisplay callback
+ static void display_queue_callback(const void *callbackData) {
+ 	// Populating sceDisplay framebuffer parameters
+@@ -566,14 +641,81 @@ void start_shader_patcher(void) {
  #endif
  }
  
@@ -139,15 +221,16 @@ index 7bcce62..4c2bdbe 100644
  void scene_reset(void) {
  	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
  		dirty_framebuffer = GL_FALSE;
-@@ -621,6 +688,7 @@ void scene_reset(void) {
+@@ -621,6 +763,8 @@ void scene_reset(void) {
  				gxm_sync_objects[gxm_back_buffer_index],
  				&gxm_color_surfaces[gxm_back_buffer_index],
  				&gxm_depth_stencil_surface);
++			vgliw_GxmSceneBegun();
 +			vgl_scene_fb = NULL;
  #ifdef LOG_ERRORS
  			if (r) {
  				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on display.\n", __FILE__, __LINE__, get_gxm_error_literal(r));
-@@ -637,8 +705,27 @@ void scene_reset(void) {
+@@ -637,7 +781,26 @@ void scene_reset(void) {
  				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
  				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
  				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
@@ -163,19 +246,18 @@ index 7bcce62..4c2bdbe 100644
 +					sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
 +				}
 +#endif
- 			}
- 
++			}
++
 +#if !defined(STORE_DEPTH_STENCIL) && !defined(DEPTH_STENCIL_HACK)
 +			if (active_write_fb->keep_depth && active_write_fb->depthbuffer_ptr) { // (IW port) vglFramebufferDepthMode
 +				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer, active_write_fb->depth_load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
 +				sceGxmDepthStencilSurfaceSetForceStoreMode(&active_write_fb->depthbuffer, active_write_fb->depth_store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
-+			}
+ 			}
 +#endif
-+
+ 
  			// If a rendertarget is not bound to the in use framebuffer, we get one for it
  			if (!active_write_fb->target) {
- #ifdef HAVE_SHARED_RENDERTARGETS
-@@ -670,9 +757,10 @@ void scene_reset(void) {
+@@ -670,9 +833,11 @@ void scene_reset(void) {
  #else
  			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
  #endif
@@ -183,11 +265,12 @@ index 7bcce62..4c2bdbe 100644
 +					fb_valid_region(active_write_fb), NULL, NULL,
  					&active_write_fb->colorbuffer,
  					active_write_fb->depthbuffer_ptr);
++			vgliw_GxmSceneBegun();
 +			vgl_scene_fb = active_write_fb;
  #ifdef LOG_ERRORS
  			if (r)
  				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on framebuffer 0x%08X.\n", __FILE__, __LINE__, get_gxm_error_literal(r), active_write_fb);
-@@ -992,6 +1080,19 @@ void glFlush(void) {
+@@ -992,6 +1157,19 @@ void glFlush(void) {
  	scene_reset();
  }
  
@@ -208,10 +291,32 @@ index 7bcce62..4c2bdbe 100644
  	vgl_display_cb = cb;
  }
 diff --git a/source/shared.h b/source/shared.h
-index 6954fa3..f39739c 100644
+index 6954fa3..ad49aeb 100644
 --- a/source/shared.h
 +++ b/source/shared.h
-@@ -596,6 +596,9 @@ typedef struct {
+@@ -297,6 +297,21 @@ extern int NEW_DISPLAY_HEIGHT; // Requested new display height in pixels
+ 
+ #include "texture_callbacks.h"
+ 
++/* (IW port, after manumastro's for the BT3 port) the GXM state calls a draw makes, left out when they set what is set
++   already (the same program, the same texture words, the same stream); everything is set again after a scene begins.
++   vgl_iw_gxm_cache 0: every call made, as before. */
++extern int vgl_iw_gxm_cache;
++extern unsigned vgl_iw_gxm_calls[2]; /* calls left out, calls made */
++void vgliw_SetVertexProgram(SceGxmContext *c, const SceGxmVertexProgram *p);
++void vgliw_SetFragmentProgram(SceGxmContext *c, const SceGxmFragmentProgram *p);
++int vgliw_SetFragmentTexture(SceGxmContext *c, unsigned int i, const SceGxmTexture *t);
++int vgliw_SetVertexStream(SceGxmContext *c, unsigned int i, const void *p);
++void vgliw_GxmSceneBegun(void);
++#define sceGxmSetVertexProgram(c, p) vgliw_SetVertexProgram(c, p)
++#define sceGxmSetFragmentProgram(c, p) vgliw_SetFragmentProgram(c, p)
++#define sceGxmSetFragmentTexture(c, i, t) vgliw_SetFragmentTexture(c, i, t)
++#define sceGxmSetVertexStream(c, i, p) vgliw_SetVertexStream(c, i, p)
++
+ // Fixed-function pipeline shader cache settings
+ #define FFP_SHADER_CACHE_MAGIC 31 // This must be increased whenever ffp shader sources or shader mask/combiner mask changes
+ 
+@@ -596,6 +611,9 @@ typedef struct {
  	GLboolean active;
  	GLboolean is_float;
  	uint8_t depthbuffer_state;

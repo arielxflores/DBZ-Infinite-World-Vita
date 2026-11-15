@@ -1250,6 +1250,18 @@ static void perf_report_fn(void) {
                    (g_rt_deflicker - rf0) / nl, (g_rt_noop - rn0) / nl, (g_rt_zclears - rzc0) / nl, (g_rt_prog_switches - rq0) / nl, (g_rt_qw1 - rw0) / nl, (g_rt_date2 - ra0) / nl, (g_rt_scull_out - rco0) / nl, (g_rt_scull_in - rci0) / nl,
                    (g_rt_tgtsamples - rt0) / nl, (g_rt_uploads - ru0) / nl, (g_rt_mips - rm0) / nl, (g_rt_copies - rc0) / nl, (g_rt_fills - rfl0) / nl,
                    (double)(g_rt_opx_us - rx0) / 1000.0 / nl, (double)(g_rt_present_us - rp0) / 1000.0 / nl, mem);
+#ifdef PLATFORM_VITA
+        {   /* (vitagl-iw.patch's GXM state cache: the calls left out and made, per list) */
+            extern unsigned vgl_iw_gxm_calls[2];
+            static unsigned gc0, gc1;
+            unsigned a = vgl_iw_gxm_calls[0] - gc0, b = vgl_iw_gxm_calls[1] - gc1;
+            if (nl > 0 && a + b)
+                rt_log("render: GXM state calls per list: %.0f left out as changing nothing, %.0f made (%.0f%% left out)", a / nl, b / nl,
+                       100.0 * a / (a + b));
+            gc0 = vgl_iw_gxm_calls[0];
+            gc1 = vgl_iw_gxm_calls[1];
+        }
+#endif
         rd0 = g_rt_draw_us; rp0 = g_rt_present_us; rx0 = g_rt_opx_us;
         rs0 = g_rt_switches; rt0 = g_rt_tgtsamples; ru0 = g_rt_uploads; rc0 = g_rt_copies; rfl0 = g_rt_fills; rq0 = g_rt_prog_switches;
         rz0 = g_rt_nodepth; rf0 = g_rt_deflicker; rn0 = g_rt_noop; ra0 = g_rt_date2; rm0 = g_rt_mips; rh0 = g_rt_hoisted; rl0 = g_rt_nodepth_load; rci0 = g_rt_scull_in; rco0 = g_rt_scull_out; rw0 = g_rt_qw1; rzc0 = g_rt_zclears;

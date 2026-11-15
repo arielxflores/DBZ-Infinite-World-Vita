@@ -635,6 +635,42 @@ static void grid_init(void) {
         rt_log("screen grid: %u pictures from step %u, %u from step %u, read %s", n0, s0, n1, s1,
                s_grid_cb ? "as each is shown (the display thread)" : "after the swap (IW_GRID_AT=swap)");
 }
+/* IW_GRID_DUMP=n (195f, with IW_SCREEN_GRID): in each window, after its 20th picture, the first n pictures whose
+   bottom row of cells changed from the picture before by more than 14 in a cell are logged with that picture before
+   them: the screen's bottom 112 rows, columns 0-719, every other pixel each way (360 x 56), as "gdump <picture>
+   <0 before / 1 it> <line> <hex RGB>" lines (tools/vita/gdump.py makes PNGs of them) */
+#define GD_W 360
+#define GD_H 56
+static uint8_t s_gd_prev[GD_W * GD_H * 3], s_gd_cur[GD_W * GD_H * 3];
+static int s_gd_n = -1, s_gd_left[2], s_gd_pics, s_gd_have;
+static uint8_t s_gd_prev_row[32];
+static uint32_t s_gd_prev_frame;
+static void gd_crop(const uint32_t *gfb, int stride, uint8_t *out) {
+    for (int y = 0; y < GD_H; y++) {
+        const uint32_t *row = gfb + (size_t)(432 + y * 2) * stride;
+        for (int x = 0; x < GD_W; x++) {
+            uint32_t p = row[x * 2];
+            uint8_t *q = out + (y * GD_W + x) * 3;
+            q[0] = (uint8_t)p; q[1] = (uint8_t)(p >> 8); q[2] = (uint8_t)(p >> 16);
+        }
+    }
+}
+static void gd_log(const uint8_t *img, uint32_t frame, int which) {
+    static const char hx[] = "0123456789abcdef";
+    static char line[1100];
+    int o = 0, ln = 0;
+    for (int i = 0; i < GD_W * GD_H * 3; i++) {
+        if (o == 0) o = snprintf(line, sizeof line, "gdump %u %d %d ", (unsigned)frame, which, ln);
+        line[o++] = hx[img[i] >> 4];
+        line[o++] = hx[img[i] & 15];
+        if (o >= 1000 || i == GD_W * GD_H * 3 - 1) {
+            line[o] = 0;
+            rt_log("%s", line);
+            o = 0;
+            ln++;
+        }
+    }
+}
 static void grid_sample(const uint32_t *gfb, unsigned b) {
     extern volatile uint32_t g_task_steps;
     if (s_grid_win >= 2 || s_grid_n[s_grid_win] == 0 || g_task_steps < s_grid_step[s_grid_win] || !gfb || !s_buf_set[b])
@@ -643,6 +679,11 @@ static void grid_sample(const uint32_t *gfb, unsigned b) {
     const int stride = DISPLAY_STRIDE > 0 ? DISPLAY_STRIDE : 960;
     static const char hx[] = "0123456789abcdef";
     int o = 0;
+    if (s_gd_n < 0) {
+        s_gd_n = getenv("IW_GRID_DUMP") ? atoi(getenv("IW_GRID_DUMP")) : 0;
+        s_gd_left[0] = s_gd_left[1] = s_gd_n;
+    }
+    uint8_t row17[32];
     for (int cy = 0; cy < 18; cy++) {
         if (cy == 0 || cy == 9)   /* (two lines of 9 rows: rt_log's lines are at most 1 KB) */
             o = snprintf(gl, sizeof gl, "grid %u %u %c ", (unsigned)s_buf_frame[b], (unsigned)g_task_steps, cy ? 'b' : 'a');
@@ -656,6 +697,7 @@ static void grid_sample(const uint32_t *gfb, unsigned b) {
                 }
             }
             sum >>= 4;
+            if (cy == 17) row17[cx] = (uint8_t)sum;
             gl[o++] = hx[sum >> 4];
             gl[o++] = hx[sum & 15];
         }
@@ -666,6 +708,26 @@ static void grid_sample(const uint32_t *gfb, unsigned b) {
             else
                 rt_log("%s", gl);
         }
+    }
+    if (s_gd_n > 0) {   /* (IW_GRID_DUMP) */
+        static int gd_win = -1;
+        if (gd_win != s_grid_win) { gd_win = s_grid_win; s_gd_pics = 0; s_gd_have = 0; }
+        gd_crop(gfb, stride, s_gd_cur);
+        int jump = 0;
+        for (int cx = 0; cx < 24 && s_gd_have; cx++) {
+            int d = (int)row17[cx] - (int)s_gd_prev_row[cx];
+            if (d > 14 || d < -14) jump = 1;
+        }
+        if (jump && s_gd_pics >= 20 && s_gd_left[s_grid_win] > 0) {
+            s_gd_left[s_grid_win]--;
+            gd_log(s_gd_prev, s_gd_prev_frame, 0);
+            gd_log(s_gd_cur, s_buf_frame[b], 1);
+        }
+        memcpy(s_gd_prev, s_gd_cur, sizeof s_gd_prev);
+        memcpy(s_gd_prev_row, row17, sizeof s_gd_prev_row);
+        s_gd_prev_frame = s_buf_frame[b];
+        s_gd_have = 1;
+        s_gd_pics++;
     }
     if (--s_grid_n[s_grid_win] == 0) s_grid_win++;
 }
@@ -775,7 +837,7 @@ void plat_gl_present(int w, int h) {
     if (s_grid_on < 0)
         grid_init();
     s_buf_frame[b] = g_present_frame;
-    {   /* (IW_SCREEN_GRID: what the draw thread did for this picture, gs_gles.c g_pic_*) */
+    if (s_grid_on > 0) {   /* (IW_SCREEN_GRID: what the draw thread did for this picture, gs_gles.c g_pic_*) */
         extern volatile uint32_t g_pic_lists, g_pic_scenes, g_pic_zload70, g_pic_flush, g_pic_noop, g_pic_zclr;
         extern volatile uint32_t g_task_steps;
         snprintf(s_buf_note[b], sizeof s_buf_note[b], "l%u s%u z%u f%u n%u c%u t%u", g_pic_lists, g_pic_scenes, g_pic_zload70,

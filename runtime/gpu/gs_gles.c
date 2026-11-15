@@ -1647,6 +1647,71 @@ static int fb_blur_draw(int ctx, const GsVertex *gv) {
    180's box still flat on its left, the user: "still cut off"). Only a picture uploaded whole into the texture's
    corner (Slot pw / ph), the whole of it drawn: pieces of a picture (a label drawn in two halves) are left as they
    are. IW_SPRITE_WHOLE=0: not. */
+/* A sprite's two triangles cut to its target and scissor on the CPU (build 195g): the GS draws a sprite's pixels and
+   no further; the GL's two triangles reached past the target's edges (the clouds at the bottom of character and stage
+   select: five 485-pixel sprites of one picture scrolling across, from x -438 to 946 on a 512-pixel target, one of
+   them 4 rows below it), and the GPU cut them there itself. The five are at one depth, GEQUAL and written: each one
+   drawn over another must pass where the other wrote that same depth. On the Vita at some of their positions a sprite
+   did not (r194t, r194xe: one sprite's span missing from single pictures at the same states in run after run, not
+   the PC, not Vita3K; nothing in the list's drawing different, r194xd's notes), the picture there darker: the
+   flicker. Cut here, along x and y at the box of the target and the scissor (a GS pixel past the scissor, which the
+   GL scissor then trims as before), the coordinates and colours moved in proportion: no vertex beyond the target,
+   the same pixels drawn. IW_SPRITE_CLIP=0: not. */
+volatile uint32_t g_sprite_clips;
+static void sprite_clip(V *q, const DState *d) {
+    static int on = -1;
+    if (on < 0)
+        on = !(getenv("IW_SPRITE_CLIP") && atoi(getenv("IW_SPRITE_CLIP")) == 0);
+    if (!on)
+        return;
+    float bx0 = d->sx0 > 0 ? (float)d->sx0 - 1.0f : 0.0f, by0 = d->sy0 > 0 ? (float)d->sy0 - 1.0f : 0.0f;
+    float bx1 = (float)d->sx1 + 2.0f, by1 = (float)d->sy1 + 2.0f;
+    float tw = (float)target_width(d->fbw), th = (float)TGT_H;
+    if (bx1 > tw) bx1 = tw;
+    if (by1 > th) by1 = th;
+    if (bx1 <= bx0 || by1 <= by0)
+        return;
+    float x0 = q[0].x, x1 = q[2].x, y0 = q[0].y, y1 = q[2].y;
+    int cut = 0;
+    if (x1 != x0) {
+        float lo = x0 < x1 ? x0 : x1, hi = x0 < x1 ? x1 : x0;
+        if (lo < bx0 || hi > bx1) {
+            float nlo = lo < bx0 ? bx0 : lo, nhi = hi > bx1 ? bx1 : hi;
+            if (nhi <= nlo)
+                return;   /* (nothing of it inside: left for the scissor) */
+            float nx0 = x0 < x1 ? nlo : nhi, nx1 = x0 < x1 ? nhi : nlo;
+            float k = 1.0f / (x1 - x0), a0 = (nx0 - x0) * k, a1 = (nx1 - x0) * k;
+            float s0 = q[0].s, s1 = q[2].s, qq0 = q[0].q, qq1 = q[2].q;
+            float ns0 = s0 + (s1 - s0) * a0, ns1 = s0 + (s1 - s0) * a1, nq0 = qq0 + (qq1 - qq0) * a0, nq1 = qq0 + (qq1 - qq0) * a1;
+            for (int j = 0; j < 6; j++) {
+                int at0 = q[j].x == x0;
+                q[j].x = at0 ? nx0 : nx1;
+                q[j].s = at0 ? ns0 : ns1;
+                q[j].q = at0 ? nq0 : nq1;
+            }
+            cut = 1;
+        }
+    }
+    if (y1 != y0) {
+        float lo = y0 < y1 ? y0 : y1, hi = y0 < y1 ? y1 : y0;
+        if (lo < by0 || hi > by1) {
+            float nlo = lo < by0 ? by0 : lo, nhi = hi > by1 ? by1 : hi;
+            if (nhi <= nlo)
+                return;
+            float ny0 = y0 < y1 ? nlo : nhi, ny1 = y0 < y1 ? nhi : nlo;
+            float k = 1.0f / (y1 - y0), a0 = (ny0 - y0) * k, a1 = (ny1 - y0) * k;
+            float t0 = q[0].t, t1 = q[2].t;
+            float nt0 = t0 + (t1 - t0) * a0, nt1 = t0 + (t1 - t0) * a1;
+            for (int j = 0; j < 6; j++) {
+                int at0 = q[j].y == y0;
+                q[j].y = at0 ? ny0 : ny1;
+                q[j].t = at0 ? nt0 : nt1;
+            }
+            cut = 1;
+        }
+    }
+    g_sprite_clips += (uint32_t)cut;
+}
 static void sprite_whole(V *q, const DrawCtx *dc, const GsVertex *a, const GsVertex *b, int fst) {
     static int on = -1;
     if (on < 0)
@@ -1840,6 +1905,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *gv) {
             sprite_whole(q, &dc, &gv[0], &gv[1], fst);
             sprite_bake_box(q, &dc);
         }
+        sprite_clip(q, &L->st[o->state]);
         o->count += 6;
         break;
     }
@@ -5116,7 +5182,7 @@ static void draw_list(List *L) {
                        s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe,
                        d->ba, d->bb, d->bc, d->bd, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->afail, d->ztst, d->zmsk,
                        d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a, d->linear, d->wrap_s, d->wrap_t, d->date, sharp);
-                if (getenv("IW_GPU_AREA_V"))
+                if (getenv("IW_GPU_AREA_V") && (atoi(getenv("IW_GPU_AREA_V")) <= 1 || atoi(getenv("IW_GPU_AREA_V")) == d->tex))   /* (=n > 1: only texture slot n's) */
                     for (uint32_t k = 0; k < n && k < 96; k++) {
                         const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
                         rt_log("  v%u: %.3f %.3f  st %.5f %.5f q %.3f box%s %.5f %.5f %.5f %.5f", k, v->x, v->y, v->s, v->t, v->q,
@@ -5729,6 +5795,14 @@ static void render_thread(void *arg) {
     glBindTexture(GL_TEXTURE_2D, s_black);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &black);
     s_init_stage = "ready";
+#ifdef PLATFORM_VITA
+    {   /* (vitagl-iw.patch, after manumastro's for the BT3 port: a draw's GXM state calls that set what is set already
+           left out; IW_GXM_CACHE=0: every one made) */
+        extern int vgl_iw_gxm_cache;
+        vgl_iw_gxm_cache = !(getenv("IW_GXM_CACHE") && atoi(getenv("IW_GXM_CACHE")) == 0);
+        rt_log("GPU: GXM state calls that change nothing %s", vgl_iw_gxm_cache ? "left out (IW_GXM_CACHE=0: made)" : "made (IW_GXM_CACHE=0)");
+    }
+#endif
     rt_log("GPU: render thread ready");
     plat_mutex_lock(s_mx);
     s_ready = 1;
