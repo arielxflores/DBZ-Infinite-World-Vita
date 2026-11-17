@@ -325,6 +325,11 @@ static void movie_stop(const char *why) {
     s_tags_len = 0;
 }
 
+/* (build 198) a movies/hd copy the player could not play (r197e: no memory for its pictures): from then on the
+   512 x 448 copies, and the one that failed plays as its 512 x 448 copy at once (game_stat) */
+static int s_hd_bad;
+static char s_path[256];
+static int s_path_loop, s_path_retried;
 /* the MP4 copy for this file and the handle's audio channel, if there is one and the player can stand in */
 static int movie_find(uint32_t h, const char *base, const char *what, char *path, int n) {
     static int enabled = -1;
@@ -342,7 +347,7 @@ static int movie_find(uint32_t h, const char *base, const char *what, char *path
         const char *e = getenv("IW_MOVIES_HD");
         hd = !(e && *e == '0');
     }
-    if (hd) {
+    if (hd && !s_hd_bad) {
         if (ch > 0) {
             snprintf(path, n, "%s/hd/%s_%d.mp4", movies_dir(), base, ch);
             if (file_exists(path))
@@ -396,6 +401,9 @@ static void start_player(CPU *c, uint8_t *m, uint32_t h, const char *path, const
     int i = handle_info(h, 1);
     g_movie.volume = publish_volume(s_hn[i].vol);
     request(1, path, loop);
+    snprintf(s_path, sizeof s_path, "%s", path);
+    s_path_loop = loop;
+    s_path_retried = 0;
     s_h = h;
     s_slot = 0;
     s_slot_buf = 0;
@@ -444,6 +452,26 @@ static uint32_t game_stat(void) {
     if (g_movie.done_seq != s_my_seq)
         return 2;
     int st = g_movie.state;
+    if (st == MV_FAILED && !s_path_retried && strstr(s_path, "/hd/")) {
+        /* the HD copy could not be played: its 512 x 448 copy, at once (the game still told it is playing) */
+        char sd[256];
+        const char *q = strstr(s_path, "/hd/");
+        snprintf(sd, sizeof sd, "%.*s/%s", (int)(q - s_path), s_path, q + 4);
+        s_hd_bad = 1;
+        s_path_retried = 1;
+        if (file_exists(sd)) {
+            rt_log("movie: %s: the HD copy could not be played after %.1f s: %s instead", s_name,
+                   (double)(rt_now_us() - s_started_us) / 1e6, sd);
+            int w = 512, hh = 448;
+            if (mp4_size(sd, &w, &hh) == 0) {
+                g_movie_pw = w;
+                g_movie_ph = hh;
+            }
+            snprintf(s_path, sizeof s_path, "%s", sd);
+            request(1, sd, s_path_loop);
+            return 2;
+        }
+    }
     if (st == MV_ENDED || st == MV_FAILED) {
         static unsigned told;
         if (told != s_my_seq) {

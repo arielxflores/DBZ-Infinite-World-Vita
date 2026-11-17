@@ -678,8 +678,10 @@ int plat_gl_init(void) {
             rt_log("vitaGL: GXM parameter buffer %d MB (IW_VGL_PARAM_MB)", mb);
         }
     }
-    /* (as vglInitExtended, but leaving 16 MB of physically contiguous memory to the movie player's pictures) */
-    GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 16 * 1024 * 1024,
+    /* (as vglInitExtended, but leaving the physically contiguous memory to the movie player's pictures: all of it since
+       build 198 (an app has 18 MB; vitaGL took 2, which it used only once its main memory was full, and a movies/hd
+       copy's player asks for 18: r197e's opening showed nothing); vitaGL's pool of it none) */
+    GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 256 * 1024 * 1024,
                                              SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, msaa);
     /* shaders compiled in glCompileShader (in pairs, as the back end does), so that a failure shows there with its
        log instead of inside glLinkProgram (the default, postponed mode, crashes linking a shader that failed) */

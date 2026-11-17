@@ -34,7 +34,8 @@ static uint64_t s_open_us;        /* when the current player was opened */
 
 #ifdef PLATFORM_VITA
 /* ------------------------------------------------------------------------------------------------ Vita */
-#define FRAMES 5                  /* the player's picture buffers */
+#define FRAMES 4                  /* the player's picture buffers (4 since build 198: a movies/hd copy's 4 fit 3 MB of
+                                     physically contiguous memory, 5 took 4; at least COPIES: s_tex / s_gxm) */
 #define COPIES 4                  /* our copies of its pictures (the GPU may still read the last few) */
 static uint8_t *s_copy[COPIES];
 static uint32_t s_copy_size;
@@ -73,23 +74,43 @@ static void *mem_alloc(void *p, uint32_t align, uint32_t size) {
     return r;
 }
 static void mem_free(void *p, void *ptr) { (void)p; free(ptr); }
+/* (build 198) the player's picture memory: physically contiguous memory first (vitaGL leaves all of it to the player,
+   plat_vita.c); when there is not enough (a movies/hd copy, 960 x 544: 3.7 MB of pictures, 14 MB for the decoder, 1
+   more; r197e: 18 MB in all to be had, the 14 failed and the movie showed nothing for 8 s), vitaGL's own GPU memory
+   (CDRAM, already mapped for the GPU), and if that fails too the movie fails at once (s_alloc_fail) and movie.c
+   plays the 512 x 448 copy instead. */
+extern void *vgl_memalign(size_t alignment, size_t size, vglMemType type);
+extern void vgl_free(void *ptr);
+static uint8_t s_blk_vgl[32];
+static volatile int s_alloc_fail;
 static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     (void)p;
     uint32_t req = size;
     size = (size + PHY_ALIGN - 1) & ~(uint32_t)(PHY_ALIGN - 1);
     SceUID blk = sceKernelAllocMemBlock("iw_movie", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, NULL);
-    if (blk < 0) {
-        rt_log("movie: no physically contiguous memory for the player (%u bytes: %08x)", size, blk);
-        return NULL;
-    }
     void *res = NULL;
-    sceKernelGetMemBlockBase(blk, &res);
-    sceGxmMapMemory(res, size, SCE_GXM_MEMORY_ATTRIB_RW);
-    if (s_nlog++ < 24)
-        rt_log("movie: player picture memory %u bytes asked (alignment %u), %u given at %p", req, align, size, res);
+    int vgl = 0;
+    if (blk < 0) {
+        uint32_t a = align < 256u * 1024u ? 256u * 1024u : align;
+        res = vgl_memalign(a, (req + a - 1) & ~(a - 1), VGL_MEM_VRAM);
+        if (!res) {
+            rt_log("movie: no physically contiguous memory for the player (%u bytes: %08x), nor GPU memory", size, blk);
+            s_alloc_fail = 1;
+            return NULL;
+        }
+        vgl = 1;
+        rt_log("movie: player picture memory %u bytes asked (alignment %u): no physically contiguous memory (%08x), "
+               "%u bytes of vitaGL's GPU memory at %p", req, align, blk, (req + a - 1) & ~(a - 1), res);
+    } else {
+        sceKernelGetMemBlockBase(blk, &res);
+        sceGxmMapMemory(res, size, SCE_GXM_MEMORY_ATTRIB_RW);
+        if (s_nlog++ < 24)
+            rt_log("movie: player picture memory %u bytes asked (alignment %u), %u given at %p", req, align, size, res);
+    }
     if (s_nblk < 32) {
         s_blk[s_nblk].base = (uintptr_t)res;
         s_blk[s_nblk].size = size;
+        s_blk_vgl[s_nblk] = (uint8_t)vgl;
         s_nblk++;
     }
     return res;
@@ -97,12 +118,21 @@ static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
 static void gpu_free(void *p, void *addr) {
     (void)p;
     glFinish();   /* the GPU is done with it (this runs on the render thread: the player is closed there) */
+    int vgl = 0;
+    for (int i = 0; i < s_nblk; i++)
+        if (s_blk[i].base == (uintptr_t)addr) {
+            vgl = s_blk_vgl[i];
+            s_blk[i] = s_blk[--s_nblk];
+            s_blk_vgl[i] = s_blk_vgl[s_nblk];
+            break;
+        }
+    if (vgl) {
+        vgl_free(addr);
+        return;
+    }
     SceUID blk = sceKernelFindMemBlockByAddr(addr, 0);
     sceGxmUnmapMemory(addr);
     sceKernelFreeMemBlock(blk);
-    for (int i = 0; i < s_nblk; i++)
-        if (s_blk[i].base == (uintptr_t)addr)
-            s_blk[i] = s_blk[--s_nblk];
 }
 
 static void audio_thread(void *arg) {
@@ -315,6 +345,10 @@ void movie_render_begin(void) {
         }
         g_movie.state = MV_ENDED;
     }
+    if (g_movie.state == MV_LOADING && s_alloc_fail) {
+        rt_log("movie: the player has no memory for its pictures: giving up on it");
+        g_movie.state = MV_FAILED;
+    }
     if (g_movie.state == MV_LOADING && rt_now_us() - s_open_us > 8000000) {
         rt_log("movie: no picture after 8 s: giving up on it");
         g_movie.state = MV_FAILED;
@@ -363,6 +397,11 @@ static void player_close(void) {
 }
 
 static int player_open(const char *path, int loop) {
+    /* (IW_MOVIE_HD_FAIL=1, a test: a movies/hd copy cannot be played, as the Vita's r197e) */
+    if (strstr(path, "/hd/") && getenv("IW_MOVIE_HD_FAIL") && atoi(getenv("IW_MOVIE_HD_FAIL"))) {
+        rt_log("movie: %s: not played (IW_MOVIE_HD_FAIL)", path);
+        return -1;
+    }
     s_dur_ms = mp4_duration_ms(path);
     if (!s_dur_ms) {
         rt_log("movie: %s: no duration found", path);
@@ -446,6 +485,9 @@ void movie_render_end(unsigned list_frame) {
     }
     if (play) {
         s_open_us = rt_now_us();
+#ifdef PLATFORM_VITA
+        s_alloc_fail = 0;
+#endif
         g_movie.state = MV_LOADING;
         if (player_open(path, loop) != 0)
             g_movie.state = MV_FAILED;
