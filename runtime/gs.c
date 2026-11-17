@@ -2389,12 +2389,15 @@ static uint32_t disp_fbp_draw(void) {   /* (the draw thread: the displayed buffe
 static int s_pic_end;                                    /* the displayed buffer drawn into: the picture's last pass */
 static struct { uint32_t left, nreg, flg, reg, total; uint64_t regs; } s_gscan;   /* the GIF tag being walked */
 static uint32_t s_draw_fbp = ~0u;                        /* where the game draws now (FRAME_1's FBP) */
-static void gif_scan(const uint8_t *p, uint32_t qwc) {
+static uint32_t gif_scan(const uint8_t *p, uint32_t qwc) {   /* (returns the IMAGE quadwords passed over) */
+    uint32_t img = 0;
     for (uint32_t q = 0; q < qwc; q++, p += 16) {
         if (s_gscan.left && s_gscan.flg != 0) {   /* (REGLIST / IMAGE data: no A+D in it, passed over at once: character
                                                      select's pictures, 1.8 MB of them a picture, were walked a quadword
                                                      at a time) */
             uint32_t n = s_gscan.left < qwc - q ? s_gscan.left : qwc - q;
+            if (s_gscan.flg == 2)
+                img += n;
             s_gscan.left -= n;
             q += n - 1;
             p += (n - 1) * 16;
@@ -2451,6 +2454,7 @@ static void gif_scan(const uint8_t *p, uint32_t qwc) {
         }
         s_gscan.left--;
     }
+    return img;
 }
 
 /* GIF packets for the GS: to the GS thread, or straight to the GS */
@@ -2545,7 +2549,7 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
 }
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     struct { uint32_t left, flg, total; } st = {s_gscan.left, s_gscan.flg, s_gscan.total};   /* (the walk before this run) */
-    gif_scan(p, qwc);
+    uint32_t img = gif_scan(p, qwc);
     if (!g_gs_split) {
         Gs_Gif(p, qwc);
         return;
@@ -2553,6 +2557,23 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     if (s_tok_on < 0) {
         s_tok_on = !(getenv("IW_GS_TOKENS") && atoi(getenv("IW_GS_TOKENS")) == 0);
         rt_log("GS: repeated uploads %s", s_tok_on ? "sent as tokens (IW_GS_TOKENS=0: not)" : "sent whole (IW_GS_TOKENS=0)");
+    }
+    if (qwc < TOK_MIN_QW && s_tok_on && !(g_ab_mask & 4) && !(g_ab_mask2 & (1u << 29))) {
+        /* (build 197: a run too short to hold a picture of a token's size, nearly every one in a fight (the VU1's
+           DIRECT packets of a few quadwords, ~1000 a picture): what the walk below would do, without it: the
+           pictures' bytes counted, the run sent as it is. IW_AB=gsmall: the walk by turns) */
+        extern uint8_t *g_cpool;
+        extern uint32_t g_cpool_size;
+        int still = (p >= g_ram && p + qwc * 16 <= g_ram + IW_RAM_SIZE) ||
+                    (g_cpool && p >= g_cpool && p + qwc * 16 <= g_cpool + g_cpool_size) ||
+                    (s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE);
+        stage_raw(p, qwc);
+        if (!still) {
+            if (st.flg == 2 || s_gscan.flg == 2)
+                s_tok_sent += qwc * 16;
+        } else
+            s_tok_sent += img * 16;
+        return;
     }
     extern uint8_t *g_cpool;
     extern uint32_t g_cpool_size;
@@ -2683,11 +2704,21 @@ void gs_stage_drain(void) {
     }
 }
 
+#ifdef IW_PC_DEBUG
+static int gs_debug_entry(const QHead *h);   /* (IW_GSHASH, IW_DQPLAY: below) */
+static void dqrec_setup(void);
+#endif
 static void gs_thread(void *arg) {
     (void)arg;
     for (;;) {
         g_gs_where = GSW_IDLE_;
         const QHead *h = ring_next(&s_gq);
+#ifdef IW_PC_DEBUG
+        if (gs_debug_entry(h)) {
+            ring_done(&s_gq, h, h->kind == G_FRAME);
+            continue;
+        }
+#endif
         g_gs_where = GSW_GIF_;
         static unsigned n;
         int timed = (n++ & 63) == 0 || h->kind != G_GIF;   /* (packets: one in 64 timed) */
@@ -3094,6 +3125,9 @@ void gs_imgset_forget(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
 #endif
 
 void gs_init(void) {
+#ifdef IW_PC_DEBUG
+    dqrec_setup();
+#endif
 #ifdef IW_GSREF
     s_ref = GsRef_On();
     {
@@ -3162,3 +3196,341 @@ void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path) {
         i += n;
     }
 }
+
+#ifdef IW_PC_DEBUG
+/* ---- The draw thread's work recorded and replayed (PC, build 197): a virtual test of the Vita's bottleneck.
+   IW_DQREC=file:from:n[:any]: in a fight (or anywhere: any), from its `from`th drawn picture on, n pictures of what the draw thread is given
+   (each GsRef_Vif1 / GsRef_Gif run with its data and its place in the game's memory, each picture's end with the
+   display registers) after a snapshot of the VU1 (gVu1) and of the picture tracking here. IW_DQPLAY=file[:loops]
+   (main.c, instead of the game): the same calls on the main thread, `loops` times (the snapshot restored each time),
+   the GS thread throwing its queue away (IW_DQPLAY_GS=1: working it), the time a picture logged ("dqplay:"); under
+   valgrind --tool=callgrind --toggle-collect=dqplay_pass the draw thread's instructions alone. IW_GSHASH=file: a hash
+   of each picture's GS stream as the GS thread gets it (an upload sent whole or as a token the same), recorded and
+   replayed alike, to check the replay does what the game did. ---- */
+#include <stdio.h>
+int g_dqrec;                       /* (gs_core.c's hooks: on when IW_DQREC is set) */
+static FILE *s_dqf;
+static int s_dq_from, s_dq_n, s_dq_pics, s_dq_arm, s_dq_on, s_dq_any;   /* (s_dq_any: IW_DQREC=file:from:n:any, any
+                                                                         picture counted, not a fight's only) */
+static uint32_t s_dq_fightpics;
+enum { DQR_VIF1 = 1, DQR_GIF, DQR_FRAME };
+typedef struct DqRec { uint32_t op, n, ramoff, flags; } DqRec;   /* (then the data, 16-byte aligned) */
+typedef struct DqSnap {
+    char magic[8];
+    uint32_t vusz, gs_frames;
+    struct { uint32_t left, nreg, flg, reg, total; uint64_t regs; } gscan;
+    uint32_t draw_fbp;
+    int pic_end;
+    uint64_t disp[0x100 / 8];
+} DqSnap;
+static int s_gs_sink;
+static FILE *s_gsh_f;
+static uint64_t s_gsh;
+static uint32_t s_gsh_bytes, s_gsh_skip, s_gsh_pics;
+extern int g_vu_skip_unpack, g_in_fight;
+static void dq_write(const void *p, size_t n) {
+    if (s_dqf && fwrite(p, 1, n, s_dqf) != n) {
+        rt_log("dqrec: write failed: recording stopped");
+        fclose(s_dqf);
+        s_dqf = NULL;
+        g_dqrec = 0;
+    }
+}
+static void dq_snapshot(void) {
+    DqSnap s;
+    memset(&s, 0, sizeof s);
+    memcpy(s.magic, "IWDQREC1", 8);
+    s.vusz = sizeof(VuState);
+    s.gs_frames = s_gq.frames_in;
+    memcpy(&s.gscan, &s_gscan, sizeof s.gscan);
+    s.draw_fbp = s_draw_fbp;
+    s.pic_end = s_pic_end;
+    memcpy(s.disp, s_disp, sizeof s.disp);
+    dq_write(&s, sizeof s);
+    dq_write(&gVu1, sizeof gVu1);
+    rt_log("dqrec: recording from the fight's picture %u (the GS's frame %u), the VIF %s", s_dq_fightpics, s.gs_frames,
+           GsRef_Vif1Idle() ? "idle" : "NOT IDLE (the replay will differ)");
+}
+void dqrec_note(int op, const void *p, uint32_t n) {
+    if (op == DQR_FRAME) {
+        if (g_in_fight || s_dq_any)
+            s_dq_fightpics++;
+        if (s_dq_on) {
+            DqRec r = {DQR_FRAME, sizeof s_disp, ~0u, (uint32_t)gVuSkipFrame | (uint32_t)g_vu_skip_unpack << 1 | (uint32_t)g_in_fight << 2};
+            dq_write(&r, sizeof r);
+            dq_write(s_disp, sizeof s_disp);
+            if (++s_dq_pics >= s_dq_n) {
+                rt_log("dqrec: %d pictures recorded", s_dq_pics);
+                fclose(s_dqf);
+                s_dqf = NULL;
+                g_dqrec = 0;
+                s_dq_on = 0;
+            }
+        } else if ((g_in_fight || s_dq_any) && s_dq_fightpics >= (uint32_t)s_dq_from)
+            s_dq_arm = 1;
+        return;
+    }
+    if (!s_dq_on) {
+        if (!s_dq_arm)
+            return;
+        dq_snapshot();
+        s_dq_on = 1;
+    }
+    uint32_t bytes = op == DQR_VIF1 ? n * 4 : n * 16, off = ~0u;
+    if (!gs_ram_offset(p, bytes, &off))
+        off = ~0u;
+    DqRec r = {(uint32_t)op, n, off, (uint32_t)gVuSkipFrame | (uint32_t)g_vu_skip_unpack << 1 | (uint32_t)g_in_fight << 2};
+    static const uint8_t zero[16];
+    dq_write(&r, sizeof r);
+    dq_write(p, bytes);
+    if (bytes & 15)
+        dq_write(zero, 16 - (bytes & 15));
+}
+static void dqrec_setup(void) {
+    const char *e = getenv("IW_DQREC");
+    if (e && *e) {
+        char path[512];
+        snprintf(path, sizeof path, "%s", e);
+        char *c = strchr(path, ':');
+        s_dq_from = 300;
+        s_dq_n = 60;
+        if (c) {
+            *c++ = 0;
+            s_dq_from = atoi(c);
+            char *c2 = strchr(c, ':');
+            if (c2) {
+                s_dq_n = atoi(c2 + 1);
+                s_dq_any = strstr(c2 + 1, ":any") != NULL;
+            }
+        }
+        s_dqf = fopen(path, "wb");
+        if (s_dqf) {
+            g_dqrec = 1;
+            rt_log("dqrec: %d pictures of the fight from its %dth into %s", s_dq_n, s_dq_from, path);
+        } else
+            rt_log("dqrec: cannot write %s", path);
+    }
+    e = getenv("IW_GSHASH");
+    if (e && *e)
+        s_gsh_f = fopen(e, "w");
+}
+/* (the GS thread, each entry: the hash of what it means, walked as the GS walks it: the fast path's blocks by their
+   vertices, not their padding or the lanes past their last vertex, which hold whatever was there; an upload sent
+   whole or as a token alike; 1: the entry thrown away, the replay's sink) */
+#ifndef IW_HV_MAGIC_LO   /* (gs_internal.h's) */
+#define IW_HV_MAGIC_LO 0x00002B5AA5B40000ull
+#define IW_HV_MAGIC_HI 0x48565F424C4F434Bull
+#endif
+static uint32_t s_gw_left;   /* (quadwords of the packet being walked still to come) */
+static inline void gsh_add(const void *p, uint32_t n) {
+    const uint8_t *d = (const uint8_t *)p;
+    for (uint32_t i = 0; i < n; i++)
+        s_gsh = (s_gsh ^ d[i]) * 0x100000001b3ull;
+}
+static void gsh_walk(const uint8_t *p, uint32_t qwc) {
+    uint32_t q = 0;
+    while (q < qwc) {
+        if (s_gw_left) {
+            uint32_t k = s_gw_left < qwc - q ? s_gw_left : qwc - q;
+            if (s_gsh_skip) {   /* (an upload's bytes after its hint: not hashed, as with a token) */
+                uint32_t sk = s_gsh_skip / 16 < k ? s_gsh_skip / 16 : k;
+                s_gsh_skip -= sk * 16;
+                q += sk;
+                s_gw_left -= sk;
+                continue;
+            }
+            gsh_add(p + q * 16, k * 16);
+            s_gsh_bytes += k * 16;
+            q += k;
+            s_gw_left -= k;
+            continue;
+        }
+        uint64_t lo, hi;
+        memcpy(&lo, p + q * 16, 8);
+        memcpy(&hi, p + q * 16 + 8, 8);
+        if (lo == IW_HV_MAGIC_LO && hi == IW_HV_MAGIC_HI && q + 3 <= qwc) {
+            uint32_t hdr[4];
+            memcpy(hdr, p + (q + 2) * 16, 16);
+            gsh_add(p + (q + 1) * 16, 16);
+            gsh_add(hdr, 12);
+            const uint8_t *data = p + (q + 3) * 16;
+            if (q + 3 + hdr[1] <= qwc && !(hdr[2] & HV_ARENA))
+                for (uint32_t v = 0; v < hdr[0]; v++) {
+                    uint32_t w[9];
+                    hv_vertex(data, hdr[2], v, w);
+                    gsh_add(w, 36);
+                }
+            s_gsh_bytes += hdr[0] * 36;
+            q += 3 + hdr[1];
+            continue;
+        }
+        gsh_add(&lo, 8);
+        gsh_add(&hi, 8);
+        s_gsh_bytes += 16;
+        uint32_t nloop = (uint32_t)(lo & 0x7FFF), flg = (uint32_t)((lo >> 58) & 3), nreg = (uint32_t)((lo >> 60) & 15);
+        if (!nreg) nreg = 16;
+        s_gw_left = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        q++;
+    }
+}
+static int gs_debug_entry(const QHead *h) {
+    if (s_gsh_f) {
+        if (h->kind == G_GIF)
+            gsh_walk((const uint8_t *)(h + 1), h->bytes / 16);
+        else if (h->kind == G_GIFTOK || h->kind == G_GIFHINT) {
+            GTok t;
+            memcpy(&t, h + 1, sizeof t);
+            gsh_add(&t.h, 8);
+            gsh_add(&t.len, 4);
+            if (h->kind == G_GIFHINT)
+                s_gsh_skip = t.len;   /* (the picture's bytes follow: as a token, they are not hashed) */
+            else
+                s_gw_left = s_gw_left > t.len / 16 ? s_gw_left - t.len / 16 : 0;
+        } else if (h->kind == G_FRAME) {
+            fprintf(s_gsh_f, "%u %016llx %u%s\n", s_gsh_pics++, (unsigned long long)s_gsh, s_gsh_bytes, h->pad ? " skipped" : "");
+            fflush(s_gsh_f);
+            s_gsh = 0xcbf29ce484222325ull;
+            s_gsh_bytes = 0;
+        }
+    }
+    return s_gs_sink;
+}
+
+typedef struct DqPic { const uint8_t *beg, *end; } DqPic;
+static const uint8_t *s_dqp_buf;
+static uint8_t *s_dqp_snapvu;
+static DqSnap s_dqp_snap;
+static DqPic *s_dqp_pics;
+static uint32_t s_dqp_npics;
+static uint64_t *s_dqp_us;
+/* one picture of the recording (callgrind's toggle: --toggle-collect=dqplay_pic, the draw thread's work alone) */
+__attribute__((noinline)) void dqplay_pic(uint32_t k) {
+    for (const uint8_t *q = s_dqp_pics[k].beg; q < s_dqp_pics[k].end;) {
+        const DqRec *r = (const DqRec *)q;
+        uint32_t bytes = r->op == DQR_VIF1 ? r->n * 4 : r->op == DQR_GIF ? r->n * 16 : r->n;
+        const uint8_t *d = r->ramoff != ~0u && r->op != DQR_FRAME ? g_ram + r->ramoff : (const uint8_t *)(r + 1);
+        gVuSkipFrame = (int)(r->flags & 1);
+        g_vu_skip_unpack = (int)((r->flags >> 1) & 1);
+        g_in_fight = (int)((r->flags >> 2) & 1);
+        if (r->op == DQR_VIF1)
+            GsRef_Vif1((const uint32_t *)d, r->n);
+        else if (r->op == DQR_GIF)
+            GsRef_Gif(d, r->n);
+        else {
+            memcpy(s_disp, d, sizeof s_disp);
+            GsRef_FrameEnd();
+            gs_stage_frame(gVuSkipFrame);
+        }
+        q += sizeof *r + ((bytes + 15) & ~15u);
+    }
+}
+static uint8_t *s_dqp_flush;   /* (read through between pictures: the caches emptied of the data, as on the Vita, where
+                                  the game wrote it a picture's work earlier; IW_DQPLAY_WARM=1: not) */
+void dqplay_pass(int pass) {
+    static int warm = -1;
+    if (warm < 0) {
+        warm = getenv("IW_DQPLAY_WARM") && atoi(getenv("IW_DQPLAY_WARM"));
+        if (!warm)
+            s_dqp_flush = calloc(8u << 20, 1);
+    }
+    for (uint32_t k = 0; k < s_dqp_npics; k++) {
+        /* (the picture's data into the game's memory where it was first, as the game had written it before the draw
+           thread got to it) */
+        for (const uint8_t *q = s_dqp_pics[k].beg; q < s_dqp_pics[k].end;) {
+            const DqRec *r = (const DqRec *)q;
+            uint32_t bytes = r->op == DQR_VIF1 ? r->n * 4 : r->op == DQR_GIF ? r->n * 16 : r->n;
+            if (r->op != DQR_FRAME && r->ramoff != ~0u && r->ramoff + bytes <= IW_RAM_SIZE)
+                memcpy(g_ram + r->ramoff, r + 1, bytes);
+            q += sizeof *r + ((bytes + 15) & ~15u);
+        }
+        if (s_dqp_flush) {
+            volatile uint8_t sink = 0;
+            for (uint32_t i = 0; i < (8u << 20); i += 32)
+                sink += s_dqp_flush[i];
+            (void)sink;
+        }
+        uint64_t t0 = rt_now_us();
+        dqplay_pic(k);
+        s_dqp_us[(size_t)pass * s_dqp_npics + k] = rt_now_us() - t0;
+    }
+}
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+int gs_dqplay(void) {
+    char path[512];
+    snprintf(path, sizeof path, "%s", getenv("IW_DQPLAY"));
+    int loops = 3;
+    char *c = strchr(path, ':');
+    if (c) {
+        *c++ = 0;
+        loops = atoi(c) > 0 ? atoi(c) : 1;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        rt_log("dqplay: cannot read %s", path);
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = plat_alloc_ram((uint32_t)sz + 64);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        rt_log("dqplay: cannot read %s (%ld bytes)", path, sz);
+        return 1;
+    }
+    fclose(f);
+    memcpy(&s_dqp_snap, buf, sizeof s_dqp_snap);
+    if (memcmp(s_dqp_snap.magic, "IWDQREC1", 8) || s_dqp_snap.vusz != sizeof(VuState)) {
+        rt_log("dqplay: %s is not a recording of this build's kind", path);
+        return 1;
+    }
+    s_dqp_snapvu = buf + sizeof s_dqp_snap;
+    s_dqp_buf = s_dqp_snapvu + sizeof(VuState);
+    /* the pictures */
+    uint32_t cap = 64;
+    s_dqp_pics = malloc(cap * sizeof *s_dqp_pics);
+    const uint8_t *q = s_dqp_buf, *beg = q, *end = buf + sz;
+    uint64_t vbytes = 0, gbytes = 0, nvif = 0;
+    while (q + sizeof(DqRec) <= end) {
+        const DqRec *r = (const DqRec *)q;
+        uint32_t bytes = r->op == DQR_VIF1 ? r->n * 4 : r->op == DQR_GIF ? r->n * 16 : r->n;
+        q += sizeof *r + ((bytes + 15) & ~15u);
+        if (r->op == DQR_VIF1) { vbytes += bytes; nvif++; }
+        if (r->op == DQR_GIF) gbytes += bytes;
+        if (r->op == DQR_FRAME) {
+            if (s_dqp_npics == cap)
+                s_dqp_pics = realloc(s_dqp_pics, (cap *= 2) * sizeof *s_dqp_pics);
+            s_dqp_pics[s_dqp_npics].beg = beg;
+            s_dqp_pics[s_dqp_npics].end = q;
+            s_dqp_npics++;
+            beg = q;
+        }
+    }
+    rt_log("dqplay: %s: %u pictures, VIF1 %llu KB in %llu runs, GIF %llu KB; %d passes", path, s_dqp_npics,
+           (unsigned long long)(vbytes >> 10), (unsigned long long)nvif, (unsigned long long)(gbytes >> 10), loops);
+    s_gs_sink = !(getenv("IW_DQPLAY_GS") && atoi(getenv("IW_DQPLAY_GS")));
+    s_dqp_us = calloc((size_t)loops * s_dqp_npics, sizeof *s_dqp_us);
+    for (int pass = 0; pass < loops; pass++) {
+        memcpy(&gVu1, s_dqp_snapvu, sizeof(VuState));
+        memcpy(&s_gscan, &s_dqp_snap.gscan, sizeof s_gscan);
+        s_draw_fbp = s_dqp_snap.draw_fbp;
+        s_pic_end = s_dqp_snap.pic_end;
+        memcpy(s_disp, s_dqp_snap.disp, sizeof s_disp);
+        uint64_t t0 = rt_now_us();
+        dqplay_pass(pass);
+        gq_flush();
+        ring_drain(&s_gq);
+        uint64_t t = rt_now_us() - t0;
+        uint64_t *v = malloc(s_dqp_npics * sizeof *v);
+        memcpy(v, &s_dqp_us[(size_t)pass * s_dqp_npics], s_dqp_npics * sizeof *v);
+        qsort(v, s_dqp_npics, sizeof *v, cmp_u64);
+        rt_log("dqplay: pass %d: %llu ms, a picture %llu us on average, median %llu, fastest %llu, slowest %llu", pass,
+               (unsigned long long)(t / 1000), (unsigned long long)(t / (s_dqp_npics ? s_dqp_npics : 1)),
+               (unsigned long long)v[s_dqp_npics / 2], (unsigned long long)v[0], (unsigned long long)v[s_dqp_npics - 1]);
+        free(v);
+    }
+    return 0;
+}
+#endif

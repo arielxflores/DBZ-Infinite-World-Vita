@@ -2036,6 +2036,19 @@ static int co_block_ok(uint32_t ka, uint32_t n, uint32_t *tat, uint32_t *tlen) {
 static uint8_t s_co_tmp[(CO_MAXV + 8u) * 36u];
 /* (src: the batch's quadwords where the UNPACK before its MSCNT has them, cnt of them, not in VU memory:
    GsVu1_UnpackCont below; NULL: in VU memory) */
+/* (build 197) the fast path's checks and vertices in one (np->ffn, tools/vu/vuhfp.py vf_) for the batches read where
+   their unpack has them; IW_VU_FUSED=0: the two as before (vd_, then its job's loop); IW_AB=vfused: by turns */
+static int s_vf_on = -1;
+static inline int vf_on(void) {
+    if (__builtin_expect(s_vf_on < 0, 0)) {
+        const char *e = getenv("IW_VU_FUSED");
+        s_vf_on = !(e && atoi(e) == 0);
+        rt_log("VU1: a batch read where its unpack has it %s", s_vf_on ? "checked and drawn in one function (IW_VU_FUSED=0: two)" :
+               "checked, then drawn (IW_VU_FUSED=0)");
+    }
+    extern volatile uint32_t g_ab_mask2;
+    return s_vf_on && !(g_ab_mask2 & (1u << 30));
+}
 static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
     g_draw_where = DRW_HFPSET;
     uint32_t top = vu.top & 0x3FF, n;
@@ -2113,16 +2126,24 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
         static unsigned wtick;
         if (src) {
             /* (vd_: the checks, the registers and the stores after the vertices, as vk_; then the vertices read from
-               the unpack's data) */
+               the unpack's data; build 197: vf_, the two in one, when there is one) */
             static VuJob jd;
             aos = hv_aos_want();
-            r = np->dfn(&jd, src, cnt);
-            if (r == 0xFFFFFFFFu)
-                r = 0;
-            if (r) {
+            if (np->ffn && vf_on()) {
                 g_hv_aos = aos;
-                jd.loop(&jd, out);
+                r = np->ffn(src, cnt, out);
                 g_hv_aos = 0;
+                if (r == 0xFFFFFFFFu)
+                    r = 0;
+            } else {
+                r = np->dfn(&jd, src, cnt);
+                if (r == 0xFFFFFFFFu)
+                    r = 0;
+                if (r) {
+                    g_hv_aos = aos;
+                    jd.loop(&jd, out);
+                    g_hv_aos = 0;
+                }
             }
         } else if (warm > 0 && (++wtick % (unsigned)warm) == 0) {
             /* IW_VU_WARM=n (a test): one batch in n run twice from the same state, each timed: as it comes (its code
@@ -2325,6 +2346,116 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
 }
 
 static int hfp_call(const VuNativeProg *np) { return hfp_call_x(np, NULL, 0); }
+
+/* (build 197, a run of strips: GsVu1_StripNext) hfp_call_x for a batch read where its unpack has it when a block of
+   strips of the same program is open: its vertices straight after the block's, the checks hfp_call_x makes once
+   for any batch left out; the same result. -1: not such a batch (nothing done: hfp_call_x then), 0: the fast path
+   does not take it (nothing changed), 1: done */
+static int hfp_strip_append(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
+    uint32_t top = vu.top & 0x3FF, n;
+    memcpy(&n, src + 4, 4);
+    n &= 0xFFFF;
+    if (n < 1 || n > 96 || n + 4 > CO_MAXV || s_co.n + 1 + n + 4 > CO_MAXV)
+        return -1;
+    uint32_t pad = s_co.n & 1;
+    uint8_t *out = s_co.d + 48 + 36u * (s_co.n + pad);
+    static VuJob jd;
+    g_draw_where = DRW_HFP;
+    uint32_t r;
+    if (np->ffn && vf_on()) {
+        g_hv_aos = 1;
+        r = np->ffn(src, cnt, out);
+        g_hv_aos = 0;
+        if (r == 0 || r == 0xFFFFFFFFu) {
+            g_draw_where = DRW_VU;
+            return 0;
+        }
+    } else {
+        r = np->dfn(&jd, src, cnt);
+        if (r == 0 || r == 0xFFFFFFFFu) {
+            g_draw_where = DRW_VU;
+            return 0;
+        }
+        g_hv_aos = 1;
+        jd.loop(&jd, out);
+        g_hv_aos = 0;
+    }
+    g_draw_where = DRW_HFPPOST;
+    uint32_t flags = hv_aos_fix(out, n, hv_flags(r));
+    uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0, tat = 0;
+    int ok = !(flags & HV_SOA) && co_block_ok(ka, n, &tat, &tlen);
+    if (ok && flags == s_co.flags && !memcmp(&vu.mem[ka * 16] + 2, s_co.tag + 2, 14) &&
+        ((vu.mem[ka * 16 + 1] ^ s_co.tag[1]) & 0x80) == 0) {
+        /* the same program's next strip: on in the open block */
+        uint8_t *base = s_co.d + 48;
+        if (pad) {
+            memcpy(base + 36u * s_co.n, base + 36u * (s_co.n - 1), 36);
+            base[36u * s_co.n + 33] = 1;
+        }
+        out[33] = 1;
+        if (n > 1) out[36 + 33] = 1;
+        s_co.n += pad + n;
+        qcopy(s_co.tail, &vu.mem[tat], tlen / 16);
+        s_co.tail_len = tlen;
+        sStatKicks++;
+        sKickInline++;
+        sCoBatches++;
+        sHfpCalls++;
+        vu.pc = r & 0x7FF;
+        g_draw_where = DRW_VU;
+        return 1;
+    }
+    /* (not the open block's: it is finished, this batch's vertices go to a block of their own, as hfp_call_x) */
+    memcpy(s_co_tmp, out, 36u * n);
+    hv_co_close();
+    uint8_t *d = gs_stage_reserve(CO_ROOM);
+    out = d + 48;
+    memcpy(out, s_co_tmp, 36u * n);
+    if (ok) {   /* a block opened with this batch */
+        s_co.d = d;
+        s_co.np = np;
+        s_co.n = n;
+        s_co.flags = flags;
+        memcpy(s_co.tag, &vu.mem[ka * 16], 16);
+        qcopy(s_co.tail, &vu.mem[tat], tlen / 16);
+        s_co.tail_len = tlen;
+        sStatKicks++;
+        sKickInline++;
+        g_hv_co_open = 1;
+        sCoBatches++;
+        sHfpCalls++;
+        vu.pc = r & 0x7FF;
+        g_draw_where = DRW_VU;
+        return 1;
+    }
+    uint32_t data = hv_bytes(n, flags);
+    static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
+    memcpy(d, magic, 16);
+    memcpy(d + 16, &vu.mem[ka * 16], 16);
+    uint32_t hdr[4] = {n, data / 16, flags, 1};
+    memcpy(d + 32, hdr, 16);
+    uint64_t lo;
+    memcpy(&lo, &vu.mem[ka * 16], 8);
+    if (!((lo >> 15) & 1)) {
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t extra = 0;
+        extern volatile uint32_t g_ab_mask2;
+        if (!(g_ab_mask2 & 131072u))
+            extra = kick_inline(ka + 1 + n * nreg, d + 48 + data);
+        if (extra)
+            gs_stage_commit_bytes(48 + data + extra);
+        else {
+            gs_stage_commit_bytes(48 + data);
+            GsVu1_Kick(ka + 1 + n * nreg);
+        }
+    } else
+        gs_stage_commit_bytes(48 + data);
+    sHfpCalls++;
+    vu.pc = r & 0x7FF;
+    g_draw_where = DRW_VU;
+    return 1;
+}
 
 /* the same with the vertices left to the VU worker: 1 posted, 0 the batch is the fast path's but not the
    worker's (hfp_call takes it), -1 not the fast path's at all (nothing changed either way) */
@@ -2671,7 +2802,8 @@ static int nat_call(uint32_t pc) {
    in VU memory's quadwords of it), then done the usual way; =2: then done this way, VU memory's quadwords of it
    poisoned (0x7FBADBAD) and the kicks and the fast path's blocks scanned for it as IW_VU_POISON=2 does. ---- */
 static int s_dsrc = -1, s_dsrc_chk;
-static uint64_t sDsrcBatches, sDsrcRefused, sDsrcPoisonIn;
+static uint64_t sDsrcBatches, sDsrcRefused, sDsrcPoisonIn, sStripBatches;
+static int s_strip_lean = -1;
 int gs_vif_src_ok(const void *p, uint32_t bytes);   /* (gs.c: memory that can be read that far: the game's, the draw queue's) */
 static inline void call_tops(void) {   /* (a call's registers: GsVu1_Call's) */
     vu.top = vu.tops;
@@ -2822,6 +2954,57 @@ int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at) {
     }
     vu.top = top0; vu.itop = itop0; vu.tops = tops0; vu.dbf = dbf0; vu.pc = pc0;
     sDsrcRefused++;
+    g_draw_where = was;
+    return 0;
+}
+
+/* (gs_core.c's run of strips) the next batch of a run whose first went through GsVu1_UnpackCont just before, nothing
+   between them but NOPs: the checks that hold for the whole run (the settings, the VIF's mode, the picture skip,
+   the compiled programs' state, no worker) are that batch's; 0: not taken, nothing changed */
+int GsVu1_StripNext(const uint32_t *data, uint32_t num, uint32_t imm) {
+    extern volatile uint32_t g_perf_vu1_calls;
+    (void)imm;
+    if (__builtin_expect(s_strip_lean < 0, 0)) {   /* (IW_STRIP_LEAN=0: the run's batches through hfp_call_x) */
+        const char *e = getenv("IW_STRIP_LEAN");
+        s_strip_lean = !(e && atoi(e) == 0);
+    }
+    if (!(g_perf_vu1_calls & 63) || sRecDirty)
+        return 0;
+    uint32_t pc = vu.pc;
+    int i = sNatAt[pc & 0x7FF];
+    if (i < 0)
+        return 0;
+    const VuNativeProg *np = &gVu1Native[i];
+    uint32_t cnt = num ? num : 256, top = vu.tops & 0x3FF;
+    if (!np->hfn || !np->dfn || top + cnt > 0x400u || !gs_vif_src_ok(data, (cnt + 16u) * 16u))
+        return 0;
+#ifdef IW_PC_DEBUG
+    if (s_dsrc_chk)
+        return 0;
+#endif
+    uint32_t top0 = vu.top, itop0 = vu.itop, tops0 = vu.tops, dbf0 = vu.dbf, nv = data[1] & 0xFFFFu;
+    uint8_t was = g_draw_where;
+    call_tops();
+    g_draw_where = DRW_VU;
+    sVsCur = VSTAT_N - 1;
+    int k = -1;
+    if (g_hv_co_open && s_co.np == np && s_strip_lean && hv_co_want())
+        k = hfp_strip_append(np, (const uint8_t *)data, cnt);
+    if (k < 0)
+        k = hfp_call_x(np, (const uint8_t *)data, cnt);
+    if (k) {
+        g_perf_vu1_calls++;
+        sNatLast = i & 255;
+        sNatPCalls[i & 255]++;
+        sNatPVerts[i & 255] += nv;
+        sNatCalls++;
+        sVsCalls[VSTAT_N - 3]++;
+        sDsrcBatches++;
+        sStripBatches++;
+        g_draw_where = was;
+        return 1;
+    }
+    vu.top = top0; vu.itop = itop0; vu.tops = tops0; vu.dbf = dbf0; vu.pc = pc;
     g_draw_where = was;
     return 0;
 }
@@ -3059,7 +3242,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }
@@ -3135,11 +3318,11 @@ int GsVu1_Report(char *buf, int n, double secs) {
             len += snprintf(buf + len, (size_t)(n - len), " [strips run together: %.0f batches/s in %.0f blocks/s]", (sCoBatches - co0) / secs,
                             (sCoBlocks - ck0) / secs);
         co0 = sCoBatches; ck0 = sCoBlocks;
-        static uint64_t db0, dr0;
-        if (len < n - 90)
-            len += snprintf(buf + len, (size_t)(n - len), " [batches read where their unpack has them: %.0f/s, %.0f/s refused]",
-                            (double)(sDsrcBatches - db0) / secs, (double)(sDsrcRefused - dr0) / secs);
-        db0 = sDsrcBatches; dr0 = sDsrcRefused;
+        static uint64_t db0, dr0, ds0;
+        if (len < n - 120)
+            len += snprintf(buf + len, (size_t)(n - len), " [batches read where their unpack has them: %.0f/s, %.0f/s refused; %.0f/s of them in runs of strips]",
+                            (double)(sDsrcBatches - db0) / secs, (double)(sDsrcRefused - dr0) / secs, (double)(sStripBatches - ds0) / secs);
+        db0 = sDsrcBatches; dr0 = sDsrcRefused; ds0 = sStripBatches;
         static uint64_t wc0, ww0, wn0, wv0;
         if (sWarmN != wn0 && len < n - 120)
             len += snprintf(buf + len, (size_t)(n - len), " [IW_VU_WARM: %.2f us a batch as it came, %.2f us again at once (%llu batches, %.1f vertices each)]",

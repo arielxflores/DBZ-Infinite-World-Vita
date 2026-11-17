@@ -687,6 +687,25 @@ def emit_hfp(vn, h, entry, g, suffix=''):
                 w('    ' + tr(l))
             w(ret)
             w('}')
+            # vf_ (build 197, gs_vu1.c's batches read where their unpack has them, on the draw thread): vd_ and its
+            # loop in one: the checks, the vertices from the registers and constants just loaded (no copy of them
+            # into a job and back), then what vd_ stores after them; 0 / 0xFFFFFFFF as vd_'s, nothing written then
+            fname = 'vf' + name[2:]
+            jt = next(k for k, l in enumerate(D) if l.startswith('    j->top = top;'))
+            F = ['static uint32_t %s(const uint8_t *src_, uint32_t cnt_, uint8_t *out) {' % fname] + D[1:jt]
+            w = F.append
+            # (the loop before the closing stores: those come after the vertices in the program too)
+            w('    {')
+            w('    uint8_t *const vb = (uint8_t *)(uintptr_t)src_;')
+            w('    (void)vb;')
+            for l in LB:
+                w(l.replace('VUMEM(top + ', 'VBQ('))
+            w('    }')
+            for l in tail:
+                w('    ' + tr(l))
+            w(ret)
+            w('}')
+            D = D + [''] + F
     return name, L, layout, (kname, K, lname, LL, dname, D)
 
 PRELUDE = r"""

@@ -2736,6 +2736,34 @@ static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, u
 extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture skip) */
 int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n);
 int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at);
+int GsVu1_StripNext(const uint32_t *data, uint32_t num, uint32_t imm);
+/* (build 197) A run of strips: after a batch the fast path took where its unpack had it (GsVu1_UnpackCont, MSCNT),
+   the batches that follow it the same way, each a few NOPs, an UNPACK V4-32 with the same immediate, its data and
+   an MSCNT (a character's mesh: ~10 vertices a batch, ~70% of a fight's batches), go straight to the fast path
+   (GsVu1_StripNext) without the VIF's loop and the batch's checks that hold for the whole run; anything else, or a
+   batch the fast path does not take (nothing changed then), back to the loop. IW_STRIP_RUN=0: not. */
+static int s_strip_on = -1;
+static uint32_t vif_strip_run(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm) {
+    const uint32_t want = 0x6C000000u | imm;
+    for (;;) {
+        uint32_t j = i;
+        while (j < count && w[j] == 0 && j - i < 4)
+            j++;
+        if (j >= count)
+            return i;
+        uint32_t code = w[j];
+        if ((code & 0x7F00FFFFu) != want)
+            return i;
+        uint32_t num = (code >> 16) & 0xFF, need = (num ? num : 256) * 4u, m = j + 1 + need;
+        if (m >= count || ((w[m] >> 24) & 0x7Fu) != 0x17u)
+            return i;
+        if (s_vif_pf && !(g_ab_mask & 2)) vif_prefetch(w, m + 1, count, vif_pf_ahead());
+        if (!GsVu1_StripNext(&w[j + 1], num, imm))
+            return i;
+        sStat[1] += 2;
+        i = m + 1;
+    }
+}
 static uint32_t s_vif_direct;   /* (vif_body) quadwords of GIF data still to come */
 static uint32_t s_vif_need;     /* (vif_body) words of data the command waiting for them needs */
 static uint8_t s_vif_wlgt;      /* (vif_body) the last STCYCL's WL above its CL: an unpack's words through GsVu1_UnpackWords */
@@ -2820,6 +2848,14 @@ static void vif_body(const uint32_t *w, uint32_t count) {
                         sStat[1]++;
                         i = nx;
                         s_vif_need = 0;
+                        if (nc == 0x17) {
+                            if (__builtin_expect(s_strip_on < 0, 0)) {
+                                const char *e = getenv("IW_STRIP_RUN");
+                                s_strip_on = !(e && atoi(e) == 0);
+                            }
+                            if (s_strip_on && !(g_ab_mask2 & (1u << 28)) && !s_vif_wlgt)   /* (IW_AB=strip: by turns) */
+                                i = vif_strip_run(w, i, count, pend & 0xFFFF);
+                        }
                         continue;
                     }
                 }
@@ -3454,9 +3490,17 @@ void Gs_StoreImage(unsigned bp, unsigned w, unsigned h, unsigned char *rgb) {
 
 /* ------------------------------------------------------------------------------------------------ Infinite World runtime */
 /* VIF1 data as the runtime's DMA engine delivers it */
+#ifdef IW_PC_DEBUG
+extern int g_dqrec;   /* (gs.c: IW_DQREC, the draw thread's work recorded) */
+void dqrec_note(int op, const void *p, uint32_t n);
+#endif
 void GsRef_Vif1(const uint32_t *w, uint32_t count) {
     if (!gs_on())
         return;
+#ifdef IW_PC_DEBUG
+    if (g_dqrec)
+        dqrec_note(1, w, count);
+#endif
     vif(w, count);
 }
 /* (gs.c: the VIF waiting for no data, so that a DMA tag's two NOP codes may be passed over unseen: ~4 tags without
@@ -3469,6 +3513,10 @@ int GsRef_Vif1Idle(void) {
 void GsRef_Gif(const uint8_t *p, uint32_t qwc) {
     if (!gs_on())
         return;
+#ifdef IW_PC_DEBUG
+    if (g_dqrec)
+        dqrec_note(2, p, qwc);
+#endif
     gs_stage_gif(p, qwc);
 }
 /* the picture on screen: the frame buffer DISPFB points at, as RGBA, w x h (from the display registers) */
@@ -3504,6 +3552,10 @@ static void show_display(void) {
 void GsRef_FrameEnd(void) {
     if (!gs_on())
         return;
+#ifdef IW_PC_DEBUG
+    if (g_dqrec)
+        dqrec_note(3, NULL, 0);
+#endif
     GsVu1_FrameEnd();
 }
 void GsRef_FrameEndGs(void) {

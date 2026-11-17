@@ -4,6 +4,11 @@
 #include <strings.h>
 #include "rt.h"
 #include "target.h"   /* generated: which executable the code was recompiled from */
+#include "pc_debug.h"
+#ifdef IW_PC_DEBUG
+#include <stdio.h>
+#include <unistd.h>
+#endif
 
 uint8_t *g_ram;
 uint8_t g_spr[0x4000] __attribute__((aligned(64)));
@@ -372,6 +377,14 @@ int iw_main(int argc, char **argv) {
         selftest_run();
         return 0;
     }
+#ifdef IW_PC_DEBUG
+    if (getenv("IW_DQPLAY")) {   /* (gs.c: the draw thread's recorded work replayed, instead of the game) */
+        int gs_dqplay(void);
+        int r = gs_dqplay();
+        fflush(NULL);
+        _exit(r);
+    }
+#endif
 #endif
     audio_init();
     kernel_init();

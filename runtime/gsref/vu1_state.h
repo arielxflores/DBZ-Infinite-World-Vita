@@ -134,6 +134,9 @@ typedef struct VuNativeProg {
     uint32_t (*dfn)(VuJob *j, const uint8_t *src, uint32_t cnt);   /* kfn for a batch whose quadwords are still
                                         where the UNPACK before its MSCNT has them (cnt of them at src), not in VU
                                         memory (gs_vu1.c's GsVu1_UnpackCont), or NULL; the job's loop reads them there */
+    uint32_t (*ffn)(const uint8_t *src, uint32_t cnt, uint8_t *out);   /* (build 197) dfn and the job's loop in one,
+                                        the vertices into out: what hfp_call_x does with them on the draw thread,
+                                        without the job; or NULL */
 } VuNativeProg;
 extern const VuNativeProg gVu1Native[];
 
