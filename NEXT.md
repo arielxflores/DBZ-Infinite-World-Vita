@@ -1,6 +1,25 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 198.
+Updated 2026-11-17, build 199.
+
+## Build 199 (2026-11-17): the HD cutscenes did not play on the Vita
+
+r197e / r197f (197c, the movies/hd copies on the Vita at last): the opening "plays from movies/hd/OPENING2.mp4", the
+player gets its 3.7 MB of pictures (4 MB, physically contiguous memory comes by the MB) and then asks for 14 MB for
+the decoder: "no physically contiguous memory for the player (14680064 bytes: 80024302)", no picture, given up after
+8 s, the game told it ended. Every HD cutscene would have been 8 s of nothing. The 512 x 448 copies take 2 + 10 + 1
+MB; an HD one 4 + 14 + 1. The app has 18 MB of that memory; vitaGL took 2 of it (vglInitWithCustomThreshold left
+16), a pool it uses only once its main memory is full (gpu_utils.c: RAM before PHYCONT).
+- plat_vita.c: vitaGL takes none of it now (the threshold 256 MB): 18 MB for the player.
+- movie_gl.c: 4 picture buffers instead of 5 (an HD copy's 4 in 3 MB: 3 + 14 + 1 = 18); when the memory is short
+  anyway, vitaGL's own CDRAM (vgl_memalign VGL_MEM_VRAM, already mapped; freed by vgl_free); when that fails too, the
+  movie fails at once (no 8 s wait).
+- movie.c: an HD copy that fails plays its 512 x 448 copy at once (the game still told it is playing), and the HD
+  copies are not tried again that session. Host: IW_MOVIE_HD_FAIL=1 (a test) makes every HD copy fail: the opening
+  went to movies/OPENING2.mp4 in the same step.
+- r199a (199c, 150 s, no pad sequence: the opening at ~37 s) says whether the HD opening plays now, and how long its
+  copies take. The counter rounds moved onto 199c (r199b-d IW_PMON=1, 2, 3, r199e IW_PMON=1 with IW_AB=vifpf);
+  r198a-d cancelled before they ran.
 
 ## Build 198 (2026-11-17): what r197 said; the vertex loops' NEON-to-core moves; the ARM counters (IW_PMON)
 
