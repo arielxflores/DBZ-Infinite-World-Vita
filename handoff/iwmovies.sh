@@ -41,11 +41,16 @@ for f in "${todo[@]}"; do
   # (sent from a copy in WSL's /tmp: OneDrive can touch files in its folders while they are read)
   cp -f "$f" /tmp/iwmovie.mp4 || { echo "cannot copy $name"; failed=$((failed + 1)); continue; }
   ok=0
+  # (the client wants a transfer state: the same one for the first two tries, which resume, a fresh one after)
+  ST=/tmp/iwmovie-st-$$.json
+  rm -f "$ST"
   for try in 1 2 3; do
-    $VA fs upload --overwrite --yes /tmp/iwmovie.mp4 "ux0:data/iw/movies/$name" > /tmp/iwmovie.json 2>&1
+    [ "$try" = 3 ] && rm -f "$ST"
+    $VA fs upload --overwrite --yes --transfer-state "$ST" /tmp/iwmovie.mp4 "ux0:data/iw/movies/$name" > /tmp/iwmovie.json 2>&1
     if grep -Eq '"status": *"ok"|"complete": *true' /tmp/iwmovie.json; then ok=1; break; fi
     $VA session recover >/dev/null 2>&1
   done
+  rm -f "$ST"
   if [ "$ok" = 1 ]; then
     grep -v "^$name " "$SENT" > "$SENT.tmp"; echo "$name $size" >> "$SENT.tmp"; mv -f "$SENT.tmp" "$SENT"
     sent=$((sent + 1))
