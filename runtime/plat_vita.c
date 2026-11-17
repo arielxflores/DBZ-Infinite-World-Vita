@@ -184,6 +184,59 @@ void plat_thread_pin(const char *role) {
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), role_mask(role));
 }
 
+/* (build 200) the physically contiguous memory there is to be had (the movie player's pictures and decoder need it:
+   r199a, an HD copy's 14 MB block refused after 3 MB were given): its largest block and its total in MB, found by
+   asking for blocks and giving them back; logged at vitaGL's start and at each movie's (movie_gl.c) */
+void plat_phycont_probe(const char *when) {
+    int largest = 0, total = 0;
+    for (int mb = 32; mb >= 1; mb--) {
+        SceUID b = sceKernelAllocMemBlock("iw_probe", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, (SceSize)mb << 20, NULL);
+        if (b >= 0) {
+            sceKernelFreeMemBlock(b);
+            largest = mb;
+            break;
+        }
+    }
+    SceUID held[64];
+    int n = 0;
+    while (n < 64) {
+        SceUID b = sceKernelAllocMemBlock("iw_probe", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, 1u << 20, NULL);
+        if (b < 0) break;
+        held[n++] = b;
+    }
+    total = n;
+    while (n > 0) sceKernelFreeMemBlock(held[--n]);
+    SceKernelFreeMemorySizeInfo fi;
+    memset(&fi, 0, sizeof fi);
+    fi.size = sizeof fi;
+    int r = sceKernelGetFreeMemorySize(&fi);
+    rt_log("phycont (%s): largest block %d MB, %d MB in 1 MB blocks; free memory (%08x): main %u KB, CDRAM %u KB, "
+           "phycont %u KB", when, largest, total, (unsigned)r, (unsigned)(fi.size_user >> 10), (unsigned)(fi.size_cdram >> 10),
+           (unsigned)(fi.size_phycont >> 10));
+}
+
+/* (build 200) the movie player's block of physically contiguous memory, kept from the start (before anything else can
+   break that memory up): 18 MB, a movies/hd copy's pictures and decoder, when a block that big is there
+   (IW_MOVIE_KEEP_MB=n: that many instead, 0 none); movie_gl.c hands it out. Mapped for the GPU once. */
+#include <psp2/gxm.h>
+static uint8_t *s_keep;
+static uint32_t s_keep_size;
+void *plat_phycont_kept(uint32_t *size) { *size = s_keep_size; return s_keep; }
+static void phycont_keep(void) {
+    const char *e = getenv("IW_MOVIE_KEEP_MB");
+    int mb = e ? atoi(e) : 18;
+    if (mb <= 0 || mb > 64)
+        return;
+    SceUID b = sceKernelAllocMemBlock("iw_movie_keep", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, (SceSize)mb << 20, NULL);
+    void *base = NULL;
+    if (b >= 0 && sceKernelGetMemBlockBase(b, &base) >= 0 && sceGxmMapMemory(base, (SceSize)mb << 20, SCE_GXM_MEMORY_ATTRIB_RW) >= 0) {
+        s_keep = (uint8_t *)base;
+        s_keep_size = (uint32_t)mb << 20;
+    } else if (b >= 0)
+        sceKernelFreeMemBlock(b);
+    rt_log("phycont: %d MB kept for the movie player: %s (%08x)", mb, s_keep ? "yes" : "no", (unsigned)b);
+}
+
 /* ---- IW_PMON (a test): the Cortex-A9's performance monitor, through the system's ScePerf (libperf, loaded here
    when asked for): six events counted for one thread alone (the system keeps them per thread), read on that thread
    once a picture, their rates in the perf report ("pmon draw:" / "pmon gs:"), per period, so IW_AB's periods compare
@@ -681,11 +734,15 @@ int plat_gl_init(void) {
     /* (as vglInitExtended, but leaving the physically contiguous memory to the movie player's pictures: all of it since
        build 198 (an app has 18 MB; vitaGL took 2, which it used only once its main memory was full, and a movies/hd
        copy's player asks for 18: r197e's opening showed nothing); vitaGL's pool of it none) */
+    plat_phycont_probe("before vitaGL");
     GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 256 * 1024 * 1024,
                                              SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, msaa);
     /* shaders compiled in glCompileShader (in pairs, as the back end does), so that a failure shows there with its
        log instead of inside glLinkProgram (the default, postponed mode, crashes linking a shader that failed) */
     vglSetSemanticBindingMode(VGL_MODE_SHADER_PAIR);
+    plat_phycont_probe("after vitaGL");
+    phycont_keep();
+    plat_phycont_probe("the movie block kept");
     const char *ren = (const char *)glGetString(GL_RENDERER);
     rt_log("vitaGL: up (%d), renderer %s", (int)r, ren ? ren : "?");
     return 0;

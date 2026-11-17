@@ -74,34 +74,47 @@ static void *mem_alloc(void *p, uint32_t align, uint32_t size) {
     return r;
 }
 static void mem_free(void *p, void *ptr) { (void)p; free(ptr); }
-/* (build 198) the player's picture memory: physically contiguous memory first (vitaGL leaves all of it to the player,
-   plat_vita.c); when there is not enough (a movies/hd copy, 960 x 544: 3.7 MB of pictures, 14 MB for the decoder, 1
-   more; r197e: 18 MB in all to be had, the 14 failed and the movie showed nothing for 8 s), vitaGL's own GPU memory
-   (CDRAM, already mapped for the GPU), and if that fails too the movie fails at once (s_alloc_fail) and movie.c
-   plays the 512 x 448 copy instead. */
-extern void *vgl_memalign(size_t alignment, size_t size, vglMemType type);
-extern void vgl_free(void *ptr);
-static uint8_t s_blk_vgl[32];
+/* The player's picture memory (its pictures, its decoder's memory): physically contiguous memory, mapped for the GPU.
+   (build 200) From a block of it kept from the start (plat_vita.c plat_phycont_keep, 18 MB when there is a block that
+   big: a movies/hd copy, 960 x 544, takes 3 MB of pictures, 14 MB for the decoder and 1 more; r197e / r199a: that
+   14 MB block was refused once the 3 were given, the movie showed nothing for 8 s), handed out in order and taken
+   back all at once when the player has given it all back; otherwise a block of its own each. When there is none,
+   the movie fails at once (s_alloc_fail: movie.c plays the 512 x 448 copy instead; r199a: the decoder given
+   vitaGL's CDRAM never made a picture). */
 static volatile int s_alloc_fail;
+static uint8_t s_blk_kept[32];
+static uint32_t s_keep_used;   /* (bytes handed out of the kept block) */
+static int s_keep_live;        /* (pieces of it the player holds) */
 static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     (void)p;
-    uint32_t req = size;
-    size = (size + PHY_ALIGN - 1) & ~(uint32_t)(PHY_ALIGN - 1);
-    SceUID blk = sceKernelAllocMemBlock("iw_movie", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, NULL);
+    extern void *plat_phycont_kept(uint32_t *size);
+    extern void plat_phycont_probe(const char *when);
+    uint32_t req = size, ksize = 0;
+    uint8_t *kb = (uint8_t *)plat_phycont_kept(&ksize);
     void *res = NULL;
-    int vgl = 0;
-    if (blk < 0) {
-        uint32_t a = align < 256u * 1024u ? 256u * 1024u : align;
-        res = vgl_memalign(a, (req + a - 1) & ~(a - 1), VGL_MEM_VRAM);
-        if (!res) {
-            rt_log("movie: no physically contiguous memory for the player (%u bytes: %08x), nor GPU memory", size, blk);
+    int kept = 0;
+    if (kb) {
+        uint32_t a = align < 128 ? 128 : align;
+        uint32_t at = (s_keep_used + a - 1) & ~(a - 1);
+        if (at + req <= ksize) {
+            res = kb + at;
+            s_keep_used = at + req;
+            s_keep_live++;
+            kept = 1;
+            if (s_nlog++ < 24)
+                rt_log("movie: player picture memory %u bytes asked (alignment %u), from the kept block at %p (%u of %u KB used)",
+                       req, align, res, s_keep_used >> 10, ksize >> 10);
+        }
+    }
+    if (!res) {
+        size = (size + PHY_ALIGN - 1) & ~(uint32_t)(PHY_ALIGN - 1);
+        SceUID blk = sceKernelAllocMemBlock("iw_movie", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, NULL);
+        if (blk < 0) {
+            rt_log("movie: no physically contiguous memory for the player (%u bytes asked, alignment %u: %08x)", req, align, blk);
+            plat_phycont_probe("the player refused");
             s_alloc_fail = 1;
             return NULL;
         }
-        vgl = 1;
-        rt_log("movie: player picture memory %u bytes asked (alignment %u): no physically contiguous memory (%08x), "
-               "%u bytes of vitaGL's GPU memory at %p", req, align, blk, (req + a - 1) & ~(a - 1), res);
-    } else {
         sceKernelGetMemBlockBase(blk, &res);
         sceGxmMapMemory(res, size, SCE_GXM_MEMORY_ATTRIB_RW);
         if (s_nlog++ < 24)
@@ -110,7 +123,7 @@ static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     if (s_nblk < 32) {
         s_blk[s_nblk].base = (uintptr_t)res;
         s_blk[s_nblk].size = size;
-        s_blk_vgl[s_nblk] = (uint8_t)vgl;
+        s_blk_kept[s_nblk] = (uint8_t)kept;
         s_nblk++;
     }
     return res;
@@ -118,16 +131,19 @@ static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
 static void gpu_free(void *p, void *addr) {
     (void)p;
     glFinish();   /* the GPU is done with it (this runs on the render thread: the player is closed there) */
-    int vgl = 0;
+    int kept = 0;
     for (int i = 0; i < s_nblk; i++)
         if (s_blk[i].base == (uintptr_t)addr) {
-            vgl = s_blk_vgl[i];
+            kept = s_blk_kept[i];
             s_blk[i] = s_blk[--s_nblk];
-            s_blk_vgl[i] = s_blk_vgl[s_nblk];
+            s_blk_kept[i] = s_blk_kept[s_nblk];
             break;
         }
-    if (vgl) {
-        vgl_free(addr);
+    if (kept) {
+        if (--s_keep_live <= 0) {
+            s_keep_live = 0;
+            s_keep_used = 0;
+        }
         return;
     }
     SceUID blk = sceKernelFindMemBlockByAddr(addr, 0);
@@ -196,6 +212,10 @@ static void player_close(void) {
 }
 
 static int player_open(const char *path, int loop) {
+    {
+        extern void plat_phycont_probe(const char *when);
+        plat_phycont_probe(path);
+    }
     static int init;
     if (!init) {
         init = 1;
