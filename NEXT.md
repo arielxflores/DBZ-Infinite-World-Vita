@@ -1,6 +1,38 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 197.
+Updated 2026-11-17, build 198.
+
+## Build 198 (2026-11-17): what r197 said; the vertex loops' NEON-to-core moves; the ARM counters (IW_PMON)
+
+The user freed the Vita and asked for psp2prof rounds until the game runs as fast as it can (never cores 0xF).
+- r197a (IW_AB=strip) and r197b (IW_AB=vfused), by tools/prof/abparse.py: on and off the same (strip: 26.2 / 24.7
+  pictures a second on / off, 40.9 / 41.9 ms a drawn picture, the paired per-KB median +0.2%; vfused -0.1%). The PC's
+  -9.4% of instructions does not show on the Vita: its draw thread waits, it does not count. r197c (IW_VU_WORKER=2):
+  11.4 pictures a second with the worker against 22.2 without (keep it off). r197d (197c as it comes): the fight's
+  median 25.7 pictures a second, 41.8 ms a drawn picture, the draw thread 98% busy.
+- r197d's own numbers say where: the strips' loops 0.9-1.35 us a vertex (6fcc31fd_150 13839 calls a second of 9
+  vertices, 10.8 us a call) against the start-up bench's 53 ns a vertex transform; the long batches 0.68-0.83 us. A
+  call is ~2500 cycles of overhead and ~250 a vertex: memory, not arithmetic (the start-up bench: reading memory not
+  in a cache 101 MB/s, 251 with a read-ahead; the L2 536; dq3's 3.4 MB of VIF data a picture, ~1.5 MB of it from
+  memory). The draw thread, sampled: the fast path's loops 44%, VIF commands 27%, handed on 8%.
+- r194l's profile at the instruction: GsRef_Vif1's hottest a PLD (vif_prefetch, 9.6%), gs_stage_gif 43% on one PLD
+  (the token hash's read-ahead), the long-batch loop 83% on one `vmov lr, sl, d17` (a NEON-to-core move waits for
+  the NEON queue to drain: the samples pile up there).
+- The generated loops (tools/vu/vunative.py VUNEON_SPLAT, vuhfp.py): a lane of a NEON register masked and splatted
+  back (SPLU(VLANEU(x, n) & m), through a core register) is now done in NEON (vdup lane, vand); hv_tag_okm reads the
+  tag from memory as words (a volatile read) instead of out of the NEON register the vertex loads had. The replays
+  (dq3, dq4, dq5) hash the same. A few moves are left per function (the one-vertex tail, stack spills).
+- IW_PMON (plat_vita.c, a test): the Cortex-A9's performance monitor through the system's ScePerf (libperf, loaded
+  only when asked for; its calls made only if it loads): six events counted for the draw thread and the GS thread
+  alone, read at each picture's end, rates in the perf report ("pmon draw:", "pmon gs:"). IW_PMON=1: cycles, data
+  cache stall cycles, PLD stall cycles, write stall cycles, data cache refills, instructions; 2: cycles, issue empty,
+  no dispatch, NEON instructions, coherent linefills missed / hit; 3: cycles, NEON clock, FP, load-store, main and
+  second pipe; or six hex codes. tools/prof/pmonparse.py LOG [parity] reads them (the fight's periods, per picture
+  and as a share of the cycles). Whether a retail Vita lets a homebrew count is what r198a says first.
+- The HD cutscenes went on the Vita over USB at last (iw-movies-usb.sh, 46 files, 200 s): the Wi-Fi uploads timed
+  out in their verify for the 43 MB and 60 MB files, then the agent's server stopped answering.
+- Rounds: r198a-c 198c's fight with IW_PMON=1, 2, 3 (r198a against r197d as well), r198d IW_PMON=1 with IW_AB=vifpf
+  (vif_prefetch by turns: its PLD stalls against what it saves).
 
 ## Build 197 (2026-11-17): the draw thread replayed on the PC; runs of strips; checks and vertices in one
 
