@@ -1,6 +1,34 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 201.
+Updated 2026-11-17, build 202.
+
+## Build 202 (2026-11-17): the vertex arena uncached; the HD cutscenes made to fit
+
+- r199g / r199h (199c, the same fight sequence, IW_ARENA_CACHED=0 against the cached default): the fight's pictures
+  26.5 a second against 24.5 (medians; means the same), the draw thread 38.8 against 44.9 ms a drawn picture, its
+  strips' vertex loops 0.82-1.11 us a vertex against 0.99-1.35; the same in the menus and the intro; the GS thread
+  a few points busier (68-70%). Period by period with the same batch counts, uncached 2-4 pictures a second ahead
+  throughout the fight. Why: the GS thread copies the fast path's ~1.9 MB of vertices a picture into the arena;
+  cached, they went through the 2 MB L2 the four cores share and pushed out the draw thread's VIF data (dq3: 3.4 MB
+  a picture, the four passes of each strip reading the same data) and the game's. Build 202: uncached by default
+  (gs_gles.c; IW_ARENA_CACHED=1 the old way). The arena's records are not read back by the CPU (the ADC bits come
+  from the block), so nothing reads that memory slowly. r199h against r197d: 198's NEON-to-core changes ~0 (24.5
+  against 25.2 means, within run-to-run noise).
+- The decoder's memory measured (201t, 12 s clips of the opening in the package): 960 x 544 with one reference
+  picture and no B-pictures 11 MB (r199i: 3 + 11 + 1 = 15 of the 16 MB; played, 360 pictures, first after 0.93 s),
+  B-pictures without a pyramid 13 MB (r199j: refused), as made (3 references, pyramid) 14 MB (r199k: refused).
+  The 46 HD files made again by conv_hd.py with X264P=ref=1:bframes=0 (its default now) from the user's recording on
+  the PC (work4 with work3's align.json and maps: no matching again; ~13 minutes on the PC's two cores): the same
+  picture and sound frame counts, 957 MB (828 before). movies/hd is the new set; the old one movies/hd-196.superseded.
+  They go to the Vita by USB (iw-movies-usb.sh); iwmovies.sh (the runner's Wi-Fi step) leaves movies/hd alone now
+  and says how many are missing (IW_MOVIES_WIFI_HD=1 sends them over Wi-Fi as before).
+- The copy of an HD picture into its 1024 x 1024 texture planes: 8.9 ms on the render thread (r199i, 360 pictures,
+  at most 10.3; the 512 x 448 ones 0.6 ms): reading the player's uncached memory (183 MB/s) row by row. Fine for a
+  30-a-second movie with the game idle; IW_MOVIE_ROWDMA=1 (the rows by DMA) not measured yet.
+- The link to the Vita broke at ~17:37 (r199l's settings upload: "An uncertain command is pending"; r199l-n got
+  nothing); r202a (the HD opening), r202e (202c's fight), r202f (IW_HV_DIRECT=1 with the uncached arena: the draw
+  thread writing the vertices into the arena itself, no GS ring copy), r202g (IW_PMON=1, the counters read directly)
+  wait for it, after r199o.
 
 ## Builds 200-201 (2026-11-17): the movie player's memory measured; the counters read directly
 
