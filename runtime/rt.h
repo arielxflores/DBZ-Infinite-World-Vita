@@ -128,6 +128,11 @@ typedef struct PlatCond PlatCond;
 PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, int stack_kb, int core);
 void plat_ab_apply(uint32_t mask2);   /* (IW_AB=gs0 / gsalone: the threads' cores as g_ab_mask2 says, Vita) */
 void plat_thread_pin(const char *role);   /* the calling thread onto the core for its role (Vita) */
+/* IW_PMON (a test, Vita): the ARM performance monitor's counters for a thread (0 the draw thread, 1 the GS thread),
+   started on that thread, read on it (a picture's end), reported by the perf thread ("pmon draw:") */
+void plat_pmon_thread(int who);
+void plat_pmon_tick(int who);
+void plat_pmon_report(double secs);
 PlatMutex *plat_mutex_create(void);
 void plat_mutex_lock(PlatMutex *m);
 void plat_mutex_unlock(PlatMutex *m);

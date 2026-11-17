@@ -48,7 +48,7 @@ VITA_OBJS := $(patsubst %.c,$(VITA_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_v
 # errors reach glGetShaderInfoLog): tools/vitagl/build.sh puts it in build/vitagl; without it the SDK's copy is used
 VITAGL_DIR := build/vitagl
 VITA_LIBS := $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub \
-             -lSceKernelDmacMgr_stub -lSceIme_stub -lSceDisplay_stub -lSceGxm_stub -lSceSysmodule_stub -lSceCtrl_stub -lSceCommonDialog_stub \
+             -lSceKernelDmacMgr_stub -lSceIme_stub -lSceDisplay_stub -lSceGxm_stub -lSceSysmodule_stub -lScePerf_stub_weak -lSceCtrl_stub -lSceCommonDialog_stub \
              -lSceAppUtil_stub -lSceAppMgr_stub -lScePower_stub -lSceKernelThreadMgr_stub -lSceLibKernel_stub \
              -lSceIofilemgr_stub -lSceAudio_stub -lSceAvPlayer_stub -lSceTouch_stub -lSceProcessmgr_stub -lstdc++ -lpthread -lz -lm -lc
 
@@ -80,7 +80,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 01.97
+APP_VER ?= 01.98
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)

@@ -184,6 +184,108 @@ void plat_thread_pin(const char *role) {
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), role_mask(role));
 }
 
+/* ---- IW_PMON (a test): the Cortex-A9's performance monitor, through the system's ScePerf (libperf, loaded here
+   when asked for): six events counted for one thread alone (the system keeps them per thread), read on that thread
+   once a picture, their rates in the perf report ("pmon draw:" / "pmon gs:"), per period, so IW_AB's periods compare
+   them. IW_PMON=1: cycles, data cache stall cycles, PLD stall cycles, write stall cycles, data cache refills,
+   instructions renamed; 2: cycles, issue empty, issue without dispatch, NEON instructions, coherent linefills missed /
+   hit (another core's L1 had the line); 3: cycles, NEON clock on, floating point, load-store, main and second pipe
+   instructions; or six hex event codes, "11,61,80,81,3,68". Calls that fail (the module not there, a retail unit
+   refusing) say so in the log once, and nothing more is done. ---- */
+#include <psp2/perf.h>
+#include <psp2/sysmodule.h>
+static int s_pm_on = -1;
+static uint8_t s_pm_ev[6];
+static int s_pm_ok[2];
+static uint32_t s_pm_last[2][6];
+static volatile uint64_t s_pm_acc[2][6];
+static volatile uint32_t s_pm_ticks[2];
+static int pmon_init(void) {
+    if (s_pm_on >= 0)
+        return s_pm_on;
+    const char *e = getenv("IW_PMON");
+    s_pm_on = 0;
+    if (!e || !*e || (e[0] == '0' && !e[1]))
+        return 0;
+    static const uint8_t sets[3][6] = {{0x11, 0x61, 0x80, 0x81, 0x03, 0x68}, {0x11, 0x67, 0x66, 0x74, 0x50, 0x51},
+                                       {0x11, 0x8B, 0x73, 0x72, 0x70, 0x71}};
+    if (!e[1] && e[0] >= '1' && e[0] <= '3')
+        memcpy(s_pm_ev, sets[e[0] - '1'], 6);
+    else {
+        memcpy(s_pm_ev, sets[0], 6);
+        const char *q = e;
+        for (int i = 0; i < 6 && *q; i++) {
+            char *end;
+            unsigned long v = strtoul(q, &end, 16);
+            if (end == q) break;
+            s_pm_ev[i] = (uint8_t)v;
+            q = *end ? end + 1 : end;
+        }
+    }
+    int r = sceSysmoduleLoadModule(SCE_SYSMODULE_PERF);
+    rt_log("pmon: libperf loaded %08x; events %02x %02x %02x %02x %02x %02x", (unsigned)r, s_pm_ev[0], s_pm_ev[1],
+           s_pm_ev[2], s_pm_ev[3], s_pm_ev[4], s_pm_ev[5]);
+    s_pm_on = r >= 0;   /* (its functions are called only once it is there: unresolved imports otherwise) */
+    return s_pm_on;
+}
+void plat_pmon_thread(int who) {
+    if (who < 0 || who > 1 || !pmon_init())
+        return;
+    int r0 = scePerfArmPmonReset(SCE_PERF_ARM_PMON_THREAD_ID_SELF), r1 = 0;
+    for (int i = 0; i < 6; i++) {
+        int r = scePerfArmPmonSelectEvent(SCE_PERF_ARM_PMON_THREAD_ID_SELF, (SceUInt32)i, s_pm_ev[i]);
+        if (r < 0 && !r1) r1 = r;
+    }
+    int r2 = scePerfArmPmonStart(SCE_PERF_ARM_PMON_THREAD_ID_SELF);
+    uint32_t v = 0;
+    int r3 = scePerfArmPmonGetCounterValue(SCE_PERF_ARM_PMON_THREAD_ID_SELF, 0, &v);
+    s_pm_ok[who] = r0 >= 0 && r1 >= 0 && r2 >= 0 && r3 >= 0;
+    rt_log("pmon: %s thread: reset %08x, events %08x, start %08x, read %08x (%u)%s", who ? "gs" : "draw", (unsigned)r0,
+           (unsigned)r1, (unsigned)r2, (unsigned)r3, (unsigned)v, s_pm_ok[who] ? "" : ": not counted");
+    for (int i = 0; s_pm_ok[who] && i < 6; i++)
+        scePerfArmPmonGetCounterValue(SCE_PERF_ARM_PMON_THREAD_ID_SELF, (SceUInt32)i, &s_pm_last[who][i]);
+}
+void plat_pmon_tick(int who) {
+    if (s_pm_on <= 0 || !s_pm_ok[who])
+        return;
+    for (int i = 0; i < 6; i++) {
+        uint32_t v;
+        if (scePerfArmPmonGetCounterValue(SCE_PERF_ARM_PMON_THREAD_ID_SELF, (SceUInt32)i, &v) >= 0) {
+            s_pm_acc[who][i] += (uint32_t)(v - s_pm_last[who][i]);
+            s_pm_last[who][i] = v;
+        }
+    }
+    s_pm_ticks[who]++;
+}
+void plat_pmon_report(double secs) {
+    if (s_pm_on <= 0)
+        return;
+    static uint64_t a0[2][6];
+    static uint32_t t0[2];
+    for (int w = 0; w < 2; w++) {
+        if (!s_pm_ok[w])
+            continue;
+        uint64_t d[6];
+        for (int i = 0; i < 6; i++) {
+            uint64_t a = s_pm_acc[w][i];
+            d[i] = a - a0[w][i];
+            a0[w][i] = a;
+        }
+        uint32_t tk = s_pm_ticks[w] - t0[w];
+        t0[w] = s_pm_ticks[w];
+        char b[512];
+        int o = snprintf(b, sizeof b, "pmon %s: %u reads;", w ? "gs" : "draw", (unsigned)tk);
+        for (int i = 0; i < 6; i++)
+            o += snprintf(b + o, sizeof b - o, " %02x %.2f M/s", s_pm_ev[i], (double)d[i] / 1e6 / (secs > 0 ? secs : 1));
+        if (s_pm_ev[0] == 0x11 && d[0]) {
+            o += snprintf(b + o, sizeof b - o, " | per cycle:");
+            for (int i = 1; i < 6; i++)
+                o += snprintf(b + o, sizeof b - o, " %02x %.3f", s_pm_ev[i], (double)d[i] / (double)d[0]);
+        }
+        rt_log("%s", b);
+    }
+}
+
 PlatMutex *plat_mutex_create(void) {
     PlatMutex *m = memalign(8, sizeof *m);
     sceKernelCreateLwMutex(&m->m, "iw", 0, 0, NULL);

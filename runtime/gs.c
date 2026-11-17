@@ -1095,6 +1095,7 @@ volatile uint32_t g_draw_pic_us;
 volatile uint64_t g_draw_pic_start_us;   /* (tasks.c) when the draw thread began the picture it is on */
 static void draw_thread(void *arg) {
     (void)arg;
+    plat_pmon_thread(0);   /* (IW_PMON) */
     uint64_t pic_t0 = rt_now_us(), pic_idle = 0;
     uint32_t pic_vc0 = 0;
     int pic_new = 1;
@@ -1123,8 +1124,10 @@ static void draw_thread(void *arg) {
            marked done, which is when a game draining the queues goes on to the GS thread's) */
         if (__atomic_load_n(&s_dq.head, __ATOMIC_ACQUIRE) == s_dq.tail + 16 + ((h->bytes + 15) & ~15u))
             gq_flush();
-        if (h->kind == Q_FRAME)
+        if (h->kind == Q_FRAME) {
             pic_new = 1;
+            plat_pmon_tick(0);
+        }
         if (h->kind == Q_FRAME && g_perf_vu1_calls - pic_vc0 > 200) {
             uint64_t now = rt_now_us(), d = now - pic_t0 - (pic_idle < now - pic_t0 ? pic_idle : now - pic_t0);
             uint32_t e = g_draw_pic_us;
@@ -2710,6 +2713,7 @@ static void dqrec_setup(void);
 #endif
 static void gs_thread(void *arg) {
     (void)arg;
+    plat_pmon_thread(1);   /* (IW_PMON) */
     for (;;) {
         g_gs_where = GSW_IDLE_;
         const QHead *h = ring_next(&s_gq);
@@ -2739,6 +2743,7 @@ static void gs_thread(void *arg) {
             memcpy(s_disp_gs, h + 1, sizeof s_disp_gs);
             if (!h->pad)
                 GsRef_FrameEndGs();
+            plat_pmon_tick(1);
         }
         if (timed)
             g_perf_gs_us += (rt_now_us() - t0) * (h->kind == G_GIF ? 64 : 1);

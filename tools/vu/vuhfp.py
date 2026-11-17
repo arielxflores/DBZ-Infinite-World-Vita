@@ -718,10 +718,11 @@ PRELUDE = r"""
 int hv_tag_ok(v4sf tag, uint32_t n, uint32_t layout);   /* gs_vu1.c */
 /* the same for a tag that is quadword q with its first word (NLOOP and the rest) lane0: gs_vu1.c's checks */
 static inline int hv_tag_okm(const uint8_t *q, uint32_t lane0, uint32_t n, uint32_t layout) {
-    uint32_t w1, w2, w3;
-    memcpy(&w1, q + 4, 4);
-    memcpy(&w2, q + 8, 4);
-    memcpy(&w3, q + 12, 4);
+    /* (build 198: read as words, volatile: clang took them from the NEON register it had loaded the same quadword
+       into, a move from NEON to the core's registers, which on the Vita's cores waits for every NEON instruction
+       before it: r194l's samples in the vertex functions sat on such moves) */
+    const volatile uint32_t *qw = (const volatile uint32_t *)(const void *)q;
+    uint32_t w1 = qw[1], w2 = qw[2], w3 = qw[3];
     uint64_t lo = (uint64_t)lane0 | (uint64_t)w1 << 32, hi = (uint64_t)w2 | (uint64_t)w3 << 32;
     if ((lo & 0x7FFF) != n || !((lo >> 46) & 1) || ((lo >> 58) & 3) != 0)
         return 0;

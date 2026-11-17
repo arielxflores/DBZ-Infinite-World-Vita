@@ -439,3 +439,7 @@ void plat_audio_output(const int16_t *frames) {
 /* (the Vita's per-thread CPU report; nothing on the PC) */
 int plat_cpu_report(char *buf, int n, uint64_t wall_us) { (void)buf; (void)n; (void)wall_us; return 0; }
 void plat_ab_apply(uint32_t mask2) { (void)mask2; }
+
+void plat_pmon_thread(int who) { (void)who; }
+void plat_pmon_tick(int who) { (void)who; }
+void plat_pmon_report(double secs) { (void)secs; }

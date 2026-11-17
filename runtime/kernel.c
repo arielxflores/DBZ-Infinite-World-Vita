@@ -1019,6 +1019,7 @@ static void perf_report_fn(void) {
            (gGpuTexDecodes - dec0) / s, (gGpuTexHits - hit0) / s, (gGpuTexById - id0) / s, (gGpuTexHashed - ha0) / s,
            (gGsUploadsSkipped + gGsUploadsWritten - us0 - uw0) / s, pics > 0 ? (double)(gGsUploadBytes - ub0) / 1024.0 / s / pics : 0.0,
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
+    plat_pmon_report(s);   /* (IW_PMON) */
     {   /* the decoded textures kept (gs_gles.c's tex_budget) */
         extern volatile uint32_t g_tex_mb, g_tex_freed;
         extern volatile uint32_t g_arena_waits, g_arena_wait_us, g_arena_lists_off;
