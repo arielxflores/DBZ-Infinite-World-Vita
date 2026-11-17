@@ -3,10 +3,10 @@
 # rate and share of the thread's cycles (event 11, the first), with the period's pictures/s and draw ms/picture;
 # parity: split by the IW_AB period parity (period k even = the feature on, as abparse.py's parity mode).
 import re, sys, statistics as st
-NAMES = {0x11: 'cycles', 0x61: 'dcache stall', 0x80: 'PLD stall', 0x81: 'write stall', 0x03: 'dcache refill',
+NAMES = {0x86: 'DMB stall', 0x11: 'cycles', 0x61: 'dcache stall', 0x80: 'PLD stall', 0x81: 'write stall', 0x03: 'dcache refill',
          0x68: 'instr renamed', 0x67: 'issue empty', 0x66: 'issue no dispatch', 0x74: 'NEON instr', 0x50: 'coh LF miss',
          0x51: 'coh LF hit', 0x8B: 'NEON clock', 0x73: 'FP instr', 0x72: 'LS instr', 0x70: 'main pipe', 0x71: 'second pipe',
-         0x04: 'dcache access', 0x01: 'icache miss', 0x60: 'icache stall', 0x65: 'evictions', 0x10: 'mispredict'}
+         0x04: 'dcache access', 0x01: 'icache miss', 0x60: 'icache stall', 0x65: 'evictions', 0x10: 'mispredict', 0x62: 'main TLB stall', 0x83: 'data TLB stall'}
 L = open(sys.argv[1], errors='replace').read().splitlines()
 mode = sys.argv[2] if len(sys.argv) > 2 else ''
 rows, cur, k = [], None, 0

@@ -237,22 +237,31 @@ static void phycont_keep(void) {
     rt_log("phycont: %d MB kept for the movie player: %s (%08x)", mb, s_keep ? "yes" : "no", (unsigned)b);
 }
 
-/* ---- IW_PMON (a test): the Cortex-A9's performance monitor, through the system's ScePerf (libperf, loaded here
-   when asked for): six events counted for one thread alone (the system keeps them per thread), read on that thread
-   once a picture, their rates in the perf report ("pmon draw:" / "pmon gs:"), per period, so IW_AB's periods compare
-   them. IW_PMON=1: cycles, data cache stall cycles, PLD stall cycles, write stall cycles, data cache refills,
-   instructions renamed; 2: cycles, issue empty, issue without dispatch, NEON instructions, coherent linefills missed /
-   hit (another core's L1 had the line); 3: cycles, NEON clock on, floating point, load-store, main and second pipe
-   instructions; or six hex event codes, "11,61,80,81,3,68". Calls that fail (the module not there, a retail unit
-   refusing) say so in the log once, and nothing more is done. ---- */
-#include <psp2/perf.h>
-#include <psp2/sysmodule.h>
+/* ---- IW_PMON (a test): the Cortex-A9's performance monitor, read by the thread itself on its own core (the draw
+   thread on core 1, the GS thread on core 3: each pinned there), its registers straight (CP15 c9), when the system
+   lets user code at them: PMUSERENR (readable from user code always) says so; otherwise nothing is touched and the
+   log says so. (Build 198 went through the system's ScePerf instead: loading libperf hung the game at its start,
+   r199b.) Six events and the cycle counter, read at each picture's end, their rates in the perf report ("pmon
+   draw:" / "pmon gs:"), per period, so IW_AB's periods compare them; what else runs on the core counts too.
+   IW_PMON=1: data cache stall cycles, PLD stall cycles, write stall cycles, data cache refills, instructions renamed,
+   instruction cache stall cycles; 2: issue empty, issue without dispatch, NEON instructions, coherent linefills
+   missed / hit (another core's L1 had the line), data evictions; 3: instruction cache misses, main TLB stall,
+   branch mispredicts, NEON clock on, load-store instructions, DMB stalls; or six hex event codes "61,80,81,3,68,60".
+   Event 11 (cycles) is the cycle counter's, always first in the report. ---- */
 static int s_pm_on = -1;
-static uint8_t s_pm_ev[6];
+static uint8_t s_pm_ev[7];   /* [0] 0x11: the cycle counter */
 static int s_pm_ok[2];
-static uint32_t s_pm_last[2][6];
-static volatile uint64_t s_pm_acc[2][6];
+static uint32_t s_pm_last[2][7];
+static volatile uint64_t s_pm_acc[2][7];
 static volatile uint32_t s_pm_ticks[2];
+static inline uint32_t pmu_userenr(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c9, c14, 0" : "=r"(v)); return v; }
+static inline uint32_t pmu_pmcr(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(v)); return v; }
+static inline void pmu_set_pmcr(uint32_t v) { __asm__ volatile("mcr p15, 0, %0, c9, c12, 0" ::"r"(v)); }
+static inline void pmu_cnten(uint32_t m) { __asm__ volatile("mcr p15, 0, %0, c9, c12, 1" ::"r"(m)); }
+static inline void pmu_sel(uint32_t i) { __asm__ volatile("mcr p15, 0, %0, c9, c12, 5" ::"r"(i)); __asm__ volatile("isb"); }
+static inline void pmu_evtype(uint32_t e) { __asm__ volatile("mcr p15, 0, %0, c9, c13, 1" ::"r"(e)); }
+static inline uint32_t pmu_evcnt(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c9, c13, 2" : "=r"(v)); return v; }
+static inline uint32_t pmu_ccnt(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(v)); return v; }
 static int pmon_init(void) {
     if (s_pm_on >= 0)
         return s_pm_on;
@@ -260,14 +269,15 @@ static int pmon_init(void) {
     s_pm_on = 0;
     if (!e || !*e || (e[0] == '0' && !e[1]))
         return 0;
-    static const uint8_t sets[3][6] = {{0x11, 0x61, 0x80, 0x81, 0x03, 0x68}, {0x11, 0x67, 0x66, 0x74, 0x50, 0x51},
-                                       {0x11, 0x8B, 0x73, 0x72, 0x70, 0x71}};
+    static const uint8_t sets[3][6] = {{0x61, 0x80, 0x81, 0x03, 0x68, 0x60}, {0x67, 0x66, 0x74, 0x50, 0x51, 0x65},
+                                       {0x01, 0x62, 0x10, 0x8B, 0x72, 0x86}};
+    s_pm_ev[0] = 0x11;
     if (!e[1] && e[0] >= '1' && e[0] <= '3')
-        memcpy(s_pm_ev, sets[e[0] - '1'], 6);
+        memcpy(s_pm_ev + 1, sets[e[0] - '1'], 6);
     else {
-        memcpy(s_pm_ev, sets[0], 6);
+        memcpy(s_pm_ev + 1, sets[0], 6);
         const char *q = e;
-        for (int i = 0; i < 6 && *q; i++) {
+        for (int i = 1; i < 7 && *q; i++) {
             char *end;
             unsigned long v = strtoul(q, &end, 16);
             if (end == q) break;
@@ -275,51 +285,61 @@ static int pmon_init(void) {
             q = *end ? end + 1 : end;
         }
     }
-    int r = sceSysmoduleLoadModule(SCE_SYSMODULE_PERF);
-    rt_log("pmon: libperf loaded %08x; events %02x %02x %02x %02x %02x %02x", (unsigned)r, s_pm_ev[0], s_pm_ev[1],
-           s_pm_ev[2], s_pm_ev[3], s_pm_ev[4], s_pm_ev[5]);
-    s_pm_on = r >= 0;   /* (its functions are called only once it is there: unresolved imports otherwise) */
-    return s_pm_on;
+    s_pm_on = 1;
+    return 1;
 }
 void plat_pmon_thread(int who) {
     if (who < 0 || who > 1 || !pmon_init())
         return;
-    int r0 = scePerfArmPmonReset(SCE_PERF_ARM_PMON_THREAD_ID_SELF), r1 = 0;
-    for (int i = 0; i < 6; i++) {
-        int r = scePerfArmPmonSelectEvent(SCE_PERF_ARM_PMON_THREAD_ID_SELF, (SceUInt32)i, s_pm_ev[i]);
-        if (r < 0 && !r1) r1 = r;
+    uint32_t ue = pmu_userenr();
+    if (!(ue & 1)) {
+        rt_log("pmon: %s thread: the performance monitor is closed to user code (PMUSERENR %08x): not counted",
+               who ? "gs" : "draw", (unsigned)ue);
+        return;
     }
-    int r2 = scePerfArmPmonStart(SCE_PERF_ARM_PMON_THREAD_ID_SELF);
-    uint32_t v = 0;
-    int r3 = scePerfArmPmonGetCounterValue(SCE_PERF_ARM_PMON_THREAD_ID_SELF, 0, &v);
-    s_pm_ok[who] = r0 >= 0 && r1 >= 0 && r2 >= 0 && r3 >= 0;
-    rt_log("pmon: %s thread: reset %08x, events %08x, start %08x, read %08x (%u)%s", who ? "gs" : "draw", (unsigned)r0,
-           (unsigned)r1, (unsigned)r2, (unsigned)r3, (unsigned)v, s_pm_ok[who] ? "" : ": not counted");
-    for (int i = 0; s_pm_ok[who] && i < 6; i++)
-        scePerfArmPmonGetCounterValue(SCE_PERF_ARM_PMON_THREAD_ID_SELF, (SceUInt32)i, &s_pm_last[who][i]);
+    uint32_t pmcr = pmu_pmcr();
+    int ncnt = (int)((pmcr >> 11) & 31);
+    /* (E on, the cycle counter every cycle (D off); the counters are not reset: other users of the monitor keep theirs) */
+    pmu_set_pmcr((pmcr | 1u) & ~8u);
+    for (int i = 0; i < 6 && i < ncnt; i++) {
+        pmu_sel((uint32_t)i);
+        pmu_evtype(s_pm_ev[i + 1]);
+    }
+    pmu_cnten(0x8000003Fu);
+    s_pm_last[who][0] = pmu_ccnt();
+    for (int i = 0; i < 6; i++) {
+        pmu_sel((uint32_t)i);
+        s_pm_last[who][i + 1] = pmu_evcnt();
+    }
+    s_pm_ok[who] = ncnt >= 6;
+    rt_log("pmon: %s thread: PMUSERENR %08x, PMCR %08x (%d counters)%s; events 11 %02x %02x %02x %02x %02x %02x", who ? "gs" : "draw",
+           (unsigned)ue, (unsigned)pmcr, ncnt, s_pm_ok[who] ? "" : ": too few, not counted", s_pm_ev[1], s_pm_ev[2],
+           s_pm_ev[3], s_pm_ev[4], s_pm_ev[5], s_pm_ev[6]);
 }
 void plat_pmon_tick(int who) {
     if (s_pm_on <= 0 || !s_pm_ok[who])
         return;
+    uint32_t v = pmu_ccnt();
+    s_pm_acc[who][0] += (uint32_t)(v - s_pm_last[who][0]);
+    s_pm_last[who][0] = v;
     for (int i = 0; i < 6; i++) {
-        uint32_t v;
-        if (scePerfArmPmonGetCounterValue(SCE_PERF_ARM_PMON_THREAD_ID_SELF, (SceUInt32)i, &v) >= 0) {
-            s_pm_acc[who][i] += (uint32_t)(v - s_pm_last[who][i]);
-            s_pm_last[who][i] = v;
-        }
+        pmu_sel((uint32_t)i);
+        v = pmu_evcnt();
+        s_pm_acc[who][i + 1] += (uint32_t)(v - s_pm_last[who][i + 1]);
+        s_pm_last[who][i + 1] = v;
     }
     s_pm_ticks[who]++;
 }
 void plat_pmon_report(double secs) {
     if (s_pm_on <= 0)
         return;
-    static uint64_t a0[2][6];
+    static uint64_t a0[2][7];
     static uint32_t t0[2];
     for (int w = 0; w < 2; w++) {
         if (!s_pm_ok[w])
             continue;
-        uint64_t d[6];
-        for (int i = 0; i < 6; i++) {
+        uint64_t d[7];
+        for (int i = 0; i < 7; i++) {
             uint64_t a = s_pm_acc[w][i];
             d[i] = a - a0[w][i];
             a0[w][i] = a;
@@ -328,11 +348,11 @@ void plat_pmon_report(double secs) {
         t0[w] = s_pm_ticks[w];
         char b[512];
         int o = snprintf(b, sizeof b, "pmon %s: %u reads;", w ? "gs" : "draw", (unsigned)tk);
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < 7; i++)
             o += snprintf(b + o, sizeof b - o, " %02x %.2f M/s", s_pm_ev[i], (double)d[i] / 1e6 / (secs > 0 ? secs : 1));
-        if (s_pm_ev[0] == 0x11 && d[0]) {
+        if (d[0]) {
             o += snprintf(b + o, sizeof b - o, " | per cycle:");
-            for (int i = 1; i < 6; i++)
+            for (int i = 1; i < 7; i++)
                 o += snprintf(b + o, sizeof b - o, " %02x %.3f", s_pm_ev[i], (double)d[i] / (double)d[0]);
         }
         rt_log("%s", b);
