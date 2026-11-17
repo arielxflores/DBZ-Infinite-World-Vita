@@ -4,6 +4,15 @@ Updated 2026-11-15, build 195h.
 
 ## The clouds' flicker found (r194v2-r194xh, 2026-11-15) and fixed (195g); manumastro's BT3 work looked at (195h)
 
+Resumed 2026-11-17: r194xi (195h): the GXM cache leaves out 70% of the draws' state calls (~1950 a list in a fight,
+~800 made), the render thread's time a list unchanged (14-16 ms either way, fights of 55-65k vertices a picture at
+16-23 pictures, the draw thread 92-99% busy: it is what holds a fight); kept, harmless. Character select's bottom row
+no blinks again, stage select 77. r195c (195c, the sequence of r194c): the Plains intro's cross fade (1ddea0) at 43.7,
+43.2 and 53.2 pictures a second (r194c: 14.1), 111-114 uploads a second of one colour kept as fills, 0-10 KB/s copied.
+r195x's settings were not sent (the agent's uncertain command): no A/B; r195s's profile request not taken (the
+connection lost). Build 195 (p, m) made from 0638c74: 194's start, skips, bubble and leg fixes, the intro's fills,
+the sprite clip, the GXM cache. Vita3K: 195p boots, its logos and the opening movie play.
+
 Paused here (the user, 05:56): queued on the PC when paused: r194xi (195h: the GXM cache's calls and the render
 thread per list, the flicker windows), r195c / r195x (195c, IW_UNI_UPLOAD on / off: the Plains intro's pictures a
 second against r194c's 14.1), r195s (the GS thread's profile on core 0). Next: read those; then the release build
