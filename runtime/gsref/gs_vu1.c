@@ -206,18 +206,33 @@ static void nat_match(void) {
     }
     for (int k = 0; k < sNatNSet; k++)
         sNatAt[sNatSet[k]] = -1;
+    /* (build 197: each compiled program's native entries listed once, not looked for among all of them at every
+       match: ~11000 matches a minute of fight) */
+    static int16_t *byrec;     /* the native entries of compiled program r: byrec[byrec_at[r] .. byrec_at[r + 1]) */
+    static uint16_t byrec_at[257];
+    if (!byrec) {
+        int nr = gVu1RecCount < 256 ? gVu1RecCount : 256, tot = 0;
+        byrec = malloc(sizeof(int16_t) * (size_t)(gVu1NativeCount + 1));
+        for (int r = 0; r < nr; r++) {
+            byrec_at[r] = (uint16_t)tot;
+            for (int i = 0; i < gVu1NativeCount && byrec; i++)
+                if (gVu1Native[i].hash == gVu1Rec[r].hash && gVu1Native[i].start == gVu1Rec[r].start && tot < gVu1NativeCount)
+                    byrec[tot++] = (int16_t)i;
+        }
+        byrec_at[nr] = (uint16_t)tot;
+    }
     int n = 0, over = 0;
     for (int v = 0; v < sRecNValid; v++) {
-        const VuRecProg *p = &gVu1Rec[sRecValid[v]];
-        for (int i = 0; i < gVu1NativeCount; i++)
-            if (gVu1Native[i].hash == p->hash && gVu1Native[i].start == p->start) {
-                uint16_t e = (uint16_t)(gVu1Native[i].entry & 0x7FF);
-                sNatAt[e] = (int16_t)i;
-                if (n < 256)
-                    sNatSet[n++] = e;
-                else
-                    over = 1;
-            }
+        int r = sRecValid[v];
+        for (int k = byrec_at[r]; k < byrec_at[r + 1]; k++) {
+            int i = byrec[k];
+            uint16_t e = (uint16_t)(gVu1Native[i].entry & 0x7FF);
+            sNatAt[e] = (int16_t)i;
+            if (n < 256)
+                sNatSet[n++] = e;
+            else
+                over = 1;
+        }
     }
     sNatNSet = over ? -1 : n;   /* (too many to track: all cleared next time) */
 }
@@ -243,7 +258,8 @@ static Span sSpan[SPAN_N];   /* (sorted, not overlapping, all of micro memory) *
 static int sSpanN = -1, sSpanUnknown;   /* (sSpanN -1: not set up; sSpanUnknown: stretches with key 0, or too many) */
 static int sSigOn = -1;
 #define SIGM_N 128
-static struct { uint64_t sig; uint64_t is[4]; } sSigMemo[SIGM_N];
+static struct { uint64_t sig; uint64_t is[4]; uint8_t nv, v[64]; } sSigMemo[SIGM_N];   /* (nv, v: the programs found,
+                                                         in order, when 64 or fewer: build 197; nv 255 otherwise) */
 static unsigned sSigHits, sSigMiss, sSigNone, sUpcHits, sUpcMiss;
 static inline uint64_t blk_mix(uint32_t b, uint64_t k) {
     uint64_t x = k ^ (0x9E3779B97F4A7C15ull * (b + 1));
@@ -391,6 +407,15 @@ static void rec_match(void) {
                 sSigHits++;
                 sMemoHits++;
                 int nrec_ = gVu1RecCount < 256 ? gVu1RecCount : 256;
+                if (sSigMemo[h].nv <= 64) {   /* (the list as it was made: the programs in order) */
+                    memset(sRecIs, 0, (size_t)nrec_);
+                    sRecNValid = sSigMemo[h].nv;
+                    for (int k = 0; k < sRecNValid; k++) {
+                        sRecValid[k] = sSigMemo[h].v[k];
+                        sRecIs[sSigMemo[h].v[k]] = 1;
+                    }
+                    goto matched_list;
+                }
                 for (int k = 0; k < nrec_; k++)
                     sRecIs[k] = (uint8_t)((sSigMemo[h].is[k >> 6] >> (k & 63)) & 1);
                 goto matched;
@@ -445,15 +470,22 @@ static void rec_match(void) {
 #endif
         sSigMemo[sig_slot].sig = msig;
         memset(sSigMemo[sig_slot].is, 0, sizeof sSigMemo[sig_slot].is);
+        int nv = 0;
         for (int k = 0; k < gVu1RecCount && k < 256; k++)
-            if (sRecIs[k])
+            if (sRecIs[k]) {
                 sSigMemo[sig_slot].is[k >> 6] |= 1ull << (k & 63);
+                if (nv < 64)
+                    sSigMemo[sig_slot].v[nv] = (uint8_t)k;
+                nv++;
+            }
+        sSigMemo[sig_slot].nv = (uint8_t)(nv <= 64 ? nv : 255);
     }
 matched:
     sRecNValid = 0;
     for (i = 0; i < gVu1RecCount && i < 256; i++)
         if (sRecIs[i] && sRecNValid < 64)
             sRecValid[sRecNValid++] = i;
+matched_list:
     sRecDirty = 0;
     sDirtyLo = 0x4000;
     sDirtyHi = 0;

@@ -1,6 +1,53 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 196.
+Updated 2026-11-17, build 197.
+
+## Build 197 (2026-11-17): the draw thread replayed on the PC; runs of strips; checks and vertices in one
+
+The user (Vita away): keep running virtual tests and rewriting for speed. The fight is held by the draw thread
+(r194c: 95-100% busy, ~40 ms a drawn picture, 24-26 pictures a second; the game thread 77-80% + 9% of its helpers,
+the GS thread ~60%, render ~32%).
+- A virtual test of the draw thread (gs.c, PC only, IW_PC_DEBUG): IW_DQREC=file:from:n[:any] records, from a fight's
+  `from`th drawn picture (any picture with :any), n pictures of what the draw thread is given (each GsRef_Vif1 /
+  GsRef_Gif run with its data and its place in the game's memory, each picture's end with the display registers)
+  after a snapshot of the VU1 and the picture tracking; IW_DQPLAY=file[:passes] (main.c, instead of the game)
+  replays it on the main thread, the GS thread throwing its queue away (IW_DQPLAY_GS=1: working it), the caches read
+  through between pictures (the game wrote the data a picture earlier; IW_DQPLAY_WARM=1: not). IW_GSHASH=file: each
+  picture's GS stream hashed as the GS thread walks it (the fast path's blocks by their vertices, not their padding;
+  an upload whole or as a token alike), so a replay is checked against the recording's own run. tools/prof/
+  dqbench.sh DIR: time a picture (5 passes), the hash per pass against the recording, callgrind's instructions (2
+  passes, --toggle-collect=dqplay_pic, caches like the Vita's: 32 KB L1, 2 MB L2) and the top functions. Recordings
+  in the scratchpad: dq3 (a fight, its 2400th picture on, 60 pictures, 3.4 MB of VIF data a picture), dq4 (the
+  stage loading), dq5 (character select), dq1 (the Plains intro, byte hash: compare builds with each other).
+- What a fight picture's draw thread does (dq3, x86 instructions): ~2900 batches, ~2000 of them a character mesh's
+  strips (~9 vertices: four programs, 19b3e9d3_160, d8bfbb85_180, 9d7b9307_150, 6fcc31fd_150, the same strips drawn
+  by each: the passes of the cel look and the shadow map), the vertex loops a third, the rest the runtime around
+  each batch (VIF commands, checks, staging) and ~9900 NOP words, ~1050 DIRECT packets of 2-7 quadwords, ~270
+  program uploads. The shadows' receivers (DATE, 97a70143) only ~1% of the batches here (build 171's 20% was a
+  count by target elsewhere). LL misses ~47k lines a picture (~1.5 MB): the strips' data repeats hit the L2.
+- Runs of strips (gs_core.c vif_strip_run, gs_vu1.c GsVu1_StripNext / hfp_strip_append): after a batch the fast
+  path took where its unpack has it (MSCNT), the batches that follow, each a few NOPs, an UNPACK V4-32 with the same
+  immediate, its data and an MSCNT, go straight to the fast path without the VIF loop and the checks that hold for
+  the run; one appended to the open block of strips of the same program skips hfp_call_x's general checks. Anything
+  else back to the loop. IW_STRIP_RUN=0 / IW_STRIP_LEAN=0 / IW_AB=strip (g_ab_mask2 bit 28). -5.3% then -1.6%.
+- Checks and vertices in one (tools/vu/vuhfp.py vf_, VuNativeProg.ffn): vd_'s checks, the vertex loop on the
+  registers and constants it just loaded (no copy into a job and back: 8-13 NEON stores and loads a batch, and an
+  indirect call), then vd_'s closing stores; generated for every vd_ (333). The generator reproduces gen-usa's
+  other functions byte for byte (checked). IW_VU_FUSED=0 / IW_AB=vfused (bit 30). -1.1% on the PC (more on the
+  Vita: a NEON load right after a store of the same quadword).
+- Short GIF runs (gs.c gs_stage_gif): a run shorter than a token's picture skips the token walk (the same
+  accounting). IW_AB=gsmall (bit 29). ~0.
+- The compiled programs' match (gs_vu1.c): each compiled program's native entries listed once (nat_match walked all
+  ~450 for each program found, ~11000 matches a minute), and the signature memo keeps the list of programs found in
+  order (rec_match's two walks of all 74 on a hit). -0.7% each.
+- In all: 912 -> 826 M instructions for 120 replayed fight pictures (-9.4%), the GS stream the same as the
+  recording's on dq3, dq4 and dq5 (and with the new paths off); a live PC fight 300 s fine. What is left is spread
+  thin: the strips' vertex loops (vf_), the first batch of each run and the other programs (UnpackCont 22%
+  inclusive), DIRECT packets 9%, MSCAL batches 7%, program uploads 4%.
+- PGO profile retaken on 197's sources (pgorun2.sh: the fight loop 900 s, character select 420 s).
+- Vita rounds (queue/*.hold until the user frees the Vita): r197a fight IW_AB=strip, r197b IW_AB=vfused, r197c
+  IW_VU_WORKER=2 (the VU worker by turns: not measured since r115j, the render thread lighter now), r197d the fight
+  as it comes (against r194c), r197e / r197f the opening movie from movies/hd (copy time; IW_MOVIE_ROWDMA=1).
 
 ## The cutscenes at 960 x 544 (build 196, 2026-11-17)
 
