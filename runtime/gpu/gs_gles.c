@@ -5728,16 +5728,20 @@ static void render_thread(void *arg) {
                is done (the user side has none): right only if the GPU's reads see the CPU's caches, as vitaGL's own
                cached mode (vglUseCachedMem) assumes. */
             {
-                /* (cached by default (r102b: the GS thread 6 points less busy, a fight's pictures ~10% more often, no
-                   glitch in its captures); 256 K records then, room for the draw thread's stack) */
+                /* (cached by default from build 108 (r102b: the GS thread 6 points less busy, a fight's pictures ~10%
+                   more often) to 201; uncached again since build 202 (r199g / r199h: the GS thread's 1.9 MB of vertices
+                   a picture went through the 2 MB L2 the four cores share and pushed the draw thread's VIF data out of
+                   it: the fight's pictures 24.5 -> 26.5 a second, the draw thread 45 -> 39 ms a picture, its vertex
+                   loops ~18% quicker a vertex; the GS thread, which only writes them, a few points busier). 256 K
+                   records when cached, room for the draw thread's stack) */
                 const char *ek = getenv("IW_ARENA_KREC"), *ec0 = getenv("IW_ARENA_CACHED");
-                uint32_t k = ek ? (uint32_t)atoi(ek) : (!ec0 || atoi(ec0) != 0) ? 256u : 0u;
+                uint32_t k = ek ? (uint32_t)atoi(ek) : (ec0 && atoi(ec0) != 0) ? 256u : 0u;
                 while (k & (k - 1)) k &= k - 1;
                 if (k >= 64 && k <= 1024)
                     s_arena_recs = k << 10;
             }
             const char *ec = getenv("IW_ARENA_CACHED");
-            if (!ec || atoi(ec) != 0) {   /* (IW_ARENA_CACHED=0: vitaGL's uncached memory, as before build 108) */
+            if (ec && atoi(ec) != 0) {   /* (IW_ARENA_CACHED=1: cached memory, as builds 108-201) */
                 uint32_t sz = (ARENA_RECS * (uint32_t)sizeof(HV) + 0xFFFFFu) & ~0xFFFFFu;
                 SceUID blk = sceKernelAllocMemBlock("iw_arena", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, sz, NULL);
                 void *base = NULL;

@@ -21,8 +21,13 @@ NAMES = ('OPENING2 FD01A FD01B FD02 FD03 FD04 FD05 FD06 FD07 FD08A FD08B FD09 FD
 PART = 2400
 OW, OH = 960, 544
 CRF = os.environ.get('CRF', '21')
+# (build 202) one reference picture and no B-pictures: the Vita's movie player then asks 3 + 11 + 1 MB of physically
+# contiguous memory for a 960 x 544 movie, within the app's 16 MB (r199i); as made in build 196 (x264 medium: 3
+# references, B-pictures in a pyramid) 3 + 14 + 1, refused (r199bz), and with B-pictures but no pyramid 3 + 13 + 1
+# (r199j). X264P= the x264 options instead.
+X264P = os.environ.get('X264P', 'ref=1:bframes=0')
 V = ['-c:v', 'libx264', '-preset', 'medium', '-crf', CRF, '-maxrate', '5000k', '-bufsize', '10000k', '-pix_fmt',
-     'yuv420p', '-profile:v', 'main', '-level', '3.1', '-r', '30']
+     'yuv420p', '-profile:v', 'main', '-level', '3.1', '-r', '30'] + (['-x264-params', X264P] if X264P else [])
 TW, TH = 96, 72      # the pictures compared at this size
 BAND = 24            # the video's frames either side of the path the sound puts a movie frame at
 STEP_COST = 2.5      # a step other than two of the video's frames, against the pictures' difference (0-255)

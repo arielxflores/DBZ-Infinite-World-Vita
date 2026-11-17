@@ -16,9 +16,19 @@ VA="python3 client/vita_agent.py"
 SENT=~/iwmovies-sent.txt
 touch "$SENT"
 todo=()
+# (build 202) the HD ones (movies/hd) only over USB, iw-movies-usb.sh: over Wi-Fi the big ones time out in their
+# verify (r197e); IW_MOVIES_WIFI_HD=1 sends them here too
+hdw=()
+[ "${IW_MOVIES_WIFI_HD:-0}" = 1 ] && hdw=("$M"/hd/*.mp4)
+hdmiss=0
+for f in "$M"/hd/*.mp4; do
+  [ -f "$f" ] || continue
+  grep -qx "${f#$M/} $(stat -c %s "$f")" "$SENT" || hdmiss=$((hdmiss + 1))
+done
+[ "$hdmiss" -gt 0 ] && [ ${#hdw[@]} -eq 0 ] && echo "movies: $hdmiss HD cutscenes not on the Vita yet (not sent over Wi-Fi): bash iw-movies-usb.sh"
 # the opening first (it is the one seen at every start), then the rest
 for pass in first rest; do
-  for f in "$M"/*.mp4 "$M"/hd/*.mp4; do
+  for f in "$M"/*.mp4 "${hdw[@]}"; do
     [ -f "$f" ] || continue
     name=${f#$M/}
     case "$pass:$name" in first:OPENING*|first:hd/OPENING*|rest:*) ;; *) continue ;; esac
