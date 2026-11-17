@@ -48,7 +48,7 @@ extern unsigned gGsStateSerial;
 
 MovieShared g_movie;
 uint32_t g_movie_tbp = ~0u;
-int g_movie_w = 512, g_movie_h = 448;
+int g_movie_w = 512, g_movie_h = 448, g_movie_pw = 512, g_movie_ph = 448;
 
 static uint32_t s_h;              /* the Sofdec handle the player stands in for (0: none) */
 static unsigned s_my_seq;         /* the request this handle's play is */
@@ -335,6 +335,23 @@ static int movie_find(uint32_t h, const char *base, const char *what, char *path
     if (!enabled || !GsGpu_Ready() || !base[0])
         return -1;
     int i = handle_info(h, 0), ch = i >= 0 ? s_hn[i].ch : 0;
+    /* (build 196) the sharper copies first: movies/hd (tools/movies/conv_hd.py: the cutscenes at 960 x 544 from a
+       recording of them upscaled, with the movie's own sound); IW_MOVIES_HD=0: not */
+    static int hd = -1;
+    if (hd < 0) {
+        const char *e = getenv("IW_MOVIES_HD");
+        hd = !(e && *e == '0');
+    }
+    if (hd) {
+        if (ch > 0) {
+            snprintf(path, n, "%s/hd/%s_%d.mp4", movies_dir(), base, ch);
+            if (file_exists(path))
+                return 0;
+        }
+        snprintf(path, n, "%s/hd/%s.mp4", movies_dir(), base);
+        if (file_exists(path))
+            return 0;
+    }
     if (ch > 0) {
         snprintf(path, n, "%s/%s_%d.mp4", movies_dir(), base, ch);
         if (file_exists(path))
@@ -359,6 +376,14 @@ static void start_player(CPU *c, uint8_t *m, uint32_t h, const char *path, const
     int w = 512, hh = 448;
     if (mp4_size(path, &w, &hh) != 0)
         rt_log("movie: %s: no picture size found in it, taking 512x448", path);
+    g_movie_pw = w;
+    g_movie_ph = hh;
+    /* a picture larger than the PS2's (a movies/hd copy) stands in for the disc's 512 x 448: the game is told that
+       size, as the disc's movie has it, and draws its sprite so; the picture fills it */
+    if (w > 640 || hh > 512) {
+        w = 512;
+        hh = 448;
+    }
     g_movie_w = w;
     g_movie_h = hh;
     if (sfd)
@@ -377,7 +402,7 @@ static void start_player(CPU *c, uint8_t *m, uint32_t h, const char *path, const
     s_last_sub = -1;
     s_started_us = rt_now_us();
     set_tbp(~0u);
-    rt_log("movie: %s plays from %s (%dx%d%s, audio channel %d%s)", what, path, w, hh, loop ? ", looping" : "",
+    rt_log("movie: %s plays from %s (%dx%d%s, audio channel %d%s)", what, path, g_movie_pw, g_movie_ph, loop ? ", looping" : "",
            s_hn[i].ch, s_tags ? ", subtitles" : "");
 }
 

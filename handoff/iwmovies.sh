@@ -3,6 +3,8 @@
 #     bash iwmovies.sh
 # They are the game's SFD movies converted to MP4 (iw-results/movies), which the Vita's hardware video decoder
 # plays; they go to ux0:data/iw/movies. A movie the game cannot find there plays the old, slow way.
+# movies/hd (build 196, tools/conv_hd.py: the cutscenes at 960 x 544 from a sharper recording, with the game's own
+# sound) go to ux0:data/iw/movies/hd; the game plays those first.
 # What was sent is recorded (name and size in ~/iwmovies-sent.txt): running it again sends only what is missing
 # or changed. iwtest.sh runs it before each test.
 set -u
@@ -16,10 +18,11 @@ touch "$SENT"
 todo=()
 # the opening first (it is the one seen at every start), then the rest
 for pass in first rest; do
-  for f in "$M"/*.mp4; do
-    name=$(basename "$f")
-    case "$pass:$name" in first:OPENING*|rest:*) ;; *) continue ;; esac
-    [ "$pass" = rest ] && case "$name" in OPENING*) continue ;; esac
+  for f in "$M"/*.mp4 "$M"/hd/*.mp4; do
+    [ -f "$f" ] || continue
+    name=${f#$M/}
+    case "$pass:$name" in first:OPENING*|first:hd/OPENING*|rest:*) ;; *) continue ;; esac
+    [ "$pass" = rest ] && case "$name" in OPENING*|hd/OPENING*) continue ;; esac
     grep -qx "$name $(stat -c %s "$f")" "$SENT" || todo+=("$f")
   done
 done
@@ -29,10 +32,11 @@ for f in "${todo[@]}"; do mb=$((mb + $(stat -c %s "$f") / 1048576)); done
 echo "movies: sending ${#todo[@]} files ($mb MB) to ux0:data/iw/movies"
 $VA fs mkdir --yes ux0:data/iw >/dev/null 2>&1
 $VA fs mkdir --yes ux0:data/iw/movies >/dev/null 2>&1
+$VA fs mkdir --yes ux0:data/iw/movies/hd >/dev/null 2>&1
 sent=0
 failed=0
 for f in "${todo[@]}"; do
-  name=$(basename "$f")
+  name=${f#$M/}
   size=$(stat -c %s "$f")
   # (sent from a copy in WSL's /tmp: OneDrive can touch files in its folders while they are read)
   cp -f "$f" /tmp/iwmovie.mp4 || { echo "cannot copy $name"; failed=$((failed + 1)); continue; }

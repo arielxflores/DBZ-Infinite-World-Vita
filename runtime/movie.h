@@ -44,6 +44,12 @@ int movie_gl_fullscreen(void);    /* a full-screen movie (4:3) is playing (rende
    stands in (~0 none), and its size */
 extern uint32_t g_movie_tbp;
 extern int g_movie_w, g_movie_h;
+/* the picture's own size (the MP4's): the game's size above for the disc's movies' copies, larger for the movies/hd
+   ones (build 196: the cutscenes at 960 x 544), whose pictures stand in for the game's 512 x 448 */
+extern int g_movie_pw, g_movie_ph;
+/* (the draw caches' keys: both sizes) */
+static inline uint32_t movie_key_w(void) { return (uint32_t)g_movie_w | (uint32_t)g_movie_pw << 16; }
+static inline uint32_t movie_key_h(void) { return (uint32_t)g_movie_h | (uint32_t)g_movie_ph << 16; }
 /* the movie texture's size: the picture's, rounded up to powers of two (the picture is in its top-left corner) */
 static inline uint32_t movie_pot(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 unsigned GsGpu_Frame(void);       /* the number of the list being recorded */

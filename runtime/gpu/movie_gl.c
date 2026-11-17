@@ -47,6 +47,18 @@ static GLuint s_tex[FRAMES];
 static SceGxmTexture *s_gxm[FRAMES];
 static int s_idx = -1;            /* the texture with the current picture (-1 none) */
 static int s_frames_seen;
+/* (build 196: the time the copies take, logged when the player stops; IW_MOVIE_ROWDMA=1: a picture narrower than its
+   copy (the 960-wide movies/hd ones in 1024) copied row by row with the DMA controller, not the CPU) */
+static uint64_t s_copy_us, s_copy_max_us;
+static unsigned s_copy_n;
+static int s_row_dma = -1;
+static void copy_stats(const char *when) {
+    if (s_copy_n)
+        rt_log("movie: %s: %u pictures copied, %u us each on average, %u at most%s", when, s_copy_n,
+               (unsigned)(s_copy_us / s_copy_n), (unsigned)s_copy_max_us, s_row_dma > 0 ? " (rows by DMA)" : "");
+    s_copy_us = s_copy_max_us = 0;
+    s_copy_n = 0;
+}
 static volatile int s_audio_run, s_audio_busy;
 static int s_audio_vol = -1;
 
@@ -141,6 +153,7 @@ static void audio_thread(void *arg) {
 static void player_close(void) {
     if (!s_open)
         return;
+    copy_stats("closed");
     s_audio_run = 0;
     __sync_synchronize();
     for (int i = 0; i < 200 && s_audio_busy; i++)
@@ -247,17 +260,34 @@ void movie_render_begin(void) {
             uint32_t gw = (uint32_t)w, gh = (uint32_t)h;
             if (s_copy_size == size) {
                 uint8_t *dst = s_copy[k];
+                uint64_t t0 = rt_now_us();
+                if (s_row_dma < 0) {
+                    const char *e = getenv("IW_MOVIE_ROWDMA");
+                    s_row_dma = e && *e == '1';
+                }
                 if (tw == (uint32_t)w) {   /* rows the same width: each plane in one go */
                     if (sceDmacMemcpy(dst, src, (uint32_t)w * h) < 0)
                         memcpy(dst, src, (size_t)w * h);
                     if (sceDmacMemcpy(dst + tw * th, src + w * h, (uint32_t)w * h / 2) < 0)
                         memcpy(dst + tw * th, src + w * h, (size_t)w * h / 2);
+                } else if (s_row_dma) {
+                    for (int y = 0; y < h; y++)
+                        if (sceDmacMemcpy(dst + (uint32_t)y * tw, src + (size_t)y * w, (uint32_t)w) < 0)
+                            memcpy(dst + (uint32_t)y * tw, src + (size_t)y * w, (size_t)w);
+                    for (int y = 0; y < h / 2; y++)
+                        if (sceDmacMemcpy(dst + tw * th + (uint32_t)y * tw, src + (size_t)w * h + (size_t)y * w, (uint32_t)w) < 0)
+                            memcpy(dst + tw * th + (uint32_t)y * tw, src + (size_t)w * h + (size_t)y * w, (size_t)w);
                 } else {
                     for (int y = 0; y < h; y++)
                         memcpy(dst + (uint32_t)y * tw, src + (size_t)y * w, (size_t)w);
                     for (int y = 0; y < h / 2; y++)
                         memcpy(dst + tw * th + (uint32_t)y * tw, src + (size_t)w * h + (size_t)y * w, (size_t)w);
                 }
+                uint64_t dt = rt_now_us() - t0;
+                s_copy_us += dt;
+                if (dt > s_copy_max_us)
+                    s_copy_max_us = dt;
+                s_copy_n++;
                 pic = dst;
                 gw = tw;
                 gh = th;
@@ -279,8 +309,10 @@ void movie_render_begin(void) {
         if (t)
             g_movie.time_ms = (uint32_t)t;
     } else if (s_frames_seen && !s_loop) {
-        if (g_movie.state != MV_ENDED)
+        if (g_movie.state != MV_ENDED) {
             rt_log("movie: the player finished (%d pictures)", s_frames_seen);
+            copy_stats("finished");
+        }
         g_movie.state = MV_ENDED;
     }
     if (g_movie.state == MV_LOADING && rt_now_us() - s_open_us > 8000000) {

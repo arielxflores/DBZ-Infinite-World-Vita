@@ -789,8 +789,10 @@ static void state_for(int ctx, DState *d) {
             t = 0;
             d->tex = TEX_MOVIE;
 #ifdef PLATFORM_VITA
-            d->tsu = (float)tw / (float)movie_pot((uint32_t)g_movie_w);   /* (the copy's power-of-two planes) */
-            d->tsv = (float)th / (float)movie_pot((uint32_t)g_movie_h);
+            /* (the copy's power-of-two planes, the picture in their corner; the game's sprite reaches its g_movie_w x h,
+               the picture's own size may be larger: movies/hd) */
+            d->tsu = (float)tw / (float)g_movie_w * (float)g_movie_pw / (float)movie_pot((uint32_t)g_movie_pw);
+            d->tsv = (float)th / (float)g_movie_h * (float)g_movie_ph / (float)movie_pot((uint32_t)g_movie_ph);
 #else
             d->tsu = (float)tw / (float)g_movie_w;
             d->tsv = (float)th / (float)g_movie_h;
@@ -932,7 +934,7 @@ static void state_for_cached(int ctx, DState *d) {
     k.prim = gGs.prim; k.frame = gGs.frame[ctx]; k.zbuf = gGs.zbuf[ctx]; k.test = gGs.test[ctx]; k.alpha = gGs.alpha[ctx];
     k.tex0 = gGs.tex0[ctx]; k.tex1 = gGs.tex1[ctx]; k.clamp = gGs.clamp[ctx]; k.sc = gGs.scissor[ctx];
     k.texa = gGs.texa; k.fogcol = gGs.fogcol; k.ctx = (uint32_t)ctx; k.tgen = s_tgt_gen;
-    k.mtbp = (uint32_t)g_movie_tbp; k.mw = (uint32_t)g_movie_w; k.mh = (uint32_t)g_movie_h;
+    k.mtbp = (uint32_t)g_movie_tbp; k.mw = movie_key_w(); k.mh = movie_key_h();
     /* (only the bits state_for reads: character select's sprites each come with their own region clamp (CLAMP's
        MINU..MAXV, which the state does not use) and TEST's upper word holds whatever the game left there; each such
        draw's state was worked out again, ~200 a picture. IW_SCACHE_FULLKEY=1: the whole registers, as before;
@@ -1147,8 +1149,8 @@ static int dsig_find(int ctx, DState *d) {
     DSig *t = s_dsig[ctx & 1];
     for (int k = 0; k < 4; k++) {
         DSig *e = &t[k];
-        if (e->sig != sig || !e->valid || e->tgen != s_tgt_gen || e->mtbp != (uint32_t)g_movie_tbp || e->mw != (uint32_t)g_movie_w ||
-            e->mh != (uint32_t)g_movie_h)
+        if (e->sig != sig || !e->valid || e->tgen != s_tgt_gen || e->mtbp != (uint32_t)g_movie_tbp || e->mw != movie_key_w() ||
+            e->mh != movie_key_h())
             continue;
         *d = e->d;
         if (d->tex >= 0) {
@@ -1199,8 +1201,8 @@ static void dsig_put(int ctx, const DState *d) {
     e->d = *d;
     e->tgen = s_tgt_gen;
     e->mtbp = (uint32_t)g_movie_tbp;
-    e->mw = (uint32_t)g_movie_w;
-    e->mh = (uint32_t)g_movie_h;
+    e->mw = movie_key_w();
+    e->mh = movie_key_h();
     e->slot = d->tex >= 0 ? d->tex : -1;
     e->useq = gGsUploadSeq;
     e->sseq = s_slot_seq;
@@ -1232,8 +1234,8 @@ static void cached_mark(int cx) {
     s_cached_gen[cx][1] = s_slot_seq;
     s_cached_gen[cx][2] = s_tgt_gen;
     s_cached_gen[cx][3] = (uint32_t)g_movie_tbp;
-    s_cached_gen[cx][4] = (uint32_t)g_movie_w;
-    s_cached_gen[cx][5] = (uint32_t)g_movie_h;
+    s_cached_gen[cx][4] = movie_key_w();
+    s_cached_gen[cx][5] = movie_key_h();
 }
 static int cached_still(int cx) {
     extern uint64_t gGsRegSig;
@@ -1242,7 +1244,7 @@ static int cached_still(int cx) {
     if (keep_on < 0) keep_on = !(getenv("IW_GS_KEEP") && atoi(getenv("IW_GS_KEEP")) == 0);
     if (!keep_on || s_dsig_on <= 0 || (g_ab_mask2 & 65536u) || gGsRegSig != s_cached_sig[cx] || s_cached_gen[cx][0] != gGsUploadSeq ||
         s_cached_gen[cx][1] != s_slot_seq || s_cached_gen[cx][2] != s_tgt_gen || s_cached_gen[cx][3] != (uint32_t)g_movie_tbp ||
-        s_cached_gen[cx][4] != (uint32_t)g_movie_w || s_cached_gen[cx][5] != (uint32_t)g_movie_h)
+        s_cached_gen[cx][4] != movie_key_w() || s_cached_gen[cx][5] != movie_key_h())
         return 0;
 #ifdef IW_PC_DEBUG
     {
@@ -5057,7 +5059,7 @@ static void draw_list(List *L) {
                     if (k < 1.0f) {
                         /* the middle k of the picture's height across the game's whole sprite */
 #ifdef PLATFORM_VITA
-                        float vh = (float)g_movie_h / (float)movie_pot((uint32_t)g_movie_h);
+                        float vh = (float)g_movie_ph / (float)movie_pot((uint32_t)g_movie_ph);
 #else
                         float vh = 1.0f;
 #endif

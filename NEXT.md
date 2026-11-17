@@ -1,6 +1,26 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-15, build 195h.
+Updated 2026-11-17, build 196.
+
+## The cutscenes at 960 x 544 (build 196, 2026-11-17)
+
+- What: the user's recording of the 24 cutscenes (one 1920 x 1080 file, AI-upscaled and made 60 pictures a second
+  by drawing pictures in between) made into movies/hd/NAME.mp4 and NAME_1.mp4 (OPENING2, FD01A-FD20, ENDING; 46
+  files, 828 MB) by tools/movies/conv_hd.py: each movie found in it by its sound (4 kHz, FFT cross-correlation,
+  0.78-0.99), each of the disc movie's pictures matched to one of the recording's (a band DP on 96 x 72 grey
+  thumbnails, the step between two pictures 0-4 of the recording's, 2 the usual; the in-between pictures lose small
+  fast things, rocks, and the recording drops a picture now and then), 960 x 544 lanczos, x264 medium CRF 21 at
+  most 5 Mb/s, main 3.1, 30 pictures a second, the disc movie's own sound copied (NAME: channel 0, NAME_1:
+  channel 1, English for the FD movies). Durations and picture counts the same as the 512 x 448 copies'; match
+  differences 4.4-8.1 on average. Not shipped (a third party's upscale of the game's movies): the user's own.
+- The port (movie.c): movies/hd/NAME[_ch].mp4 played first (IW_MOVIES_HD=0: not); the game told 512 x 448 as for the
+  disc's movie (g_movie_w/h) and the picture's own size kept apart (g_movie_pw/ph), the texture coordinates and the
+  draw caches' keys from both (gs_gles.c). movie_gl.c: copied into 1024 x 1024 planes row by row (960 < 1024); the
+  copies' time logged when a player finishes or closes (IW_MOVIE_ROWDMA=1: the rows by DMA, to compare).
+- iwmovies.sh (handoff/) sends movies/hd to ux0:data/iw/movies/hd too (OPENING2 first, then the rest).
+- Vita3K (196c, v196hd-1): OPENING2 from movies/hd, 960x544, first picture after 91 ms, colours right, fills the
+  screen. On the Vita: to see the copies' time ("movie: finished: N pictures copied, X us each"), whether the
+  player's 5 pictures of 960 x 544 (~4 MB of physically contiguous memory) are given, and the movie's smoothness.
 
 ## The clouds' flicker found (r194v2-r194xh, 2026-11-15) and fixed (195g); manumastro's BT3 work looked at (195h)
 
