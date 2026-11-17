@@ -1,6 +1,31 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 199.
+Updated 2026-11-17, build 201.
+
+## Builds 200-201 (2026-11-17): the movie player's memory measured; the counters read directly
+
+- r199a (199c): with vitaGL leaving it all, the HD opening's player still got its 3 MB and was refused the 14 MB
+  block; vitaGL's CDRAM given to the decoder instead made no picture in 8 s; the 512 x 448 copy then played. Build
+  200 probes the memory (plat_phycont_probe: the largest block and the total, at vitaGL's start and at each movie)
+  and tries to keep an 18 MB block from the start for the player. r199bz (200c): the app has 16 MB of physically
+  contiguous memory in all, before vitaGL as after ("largest block 16 MB, 16 MB in 1 MB blocks"); the 18 MB block
+  cannot be kept; the HD copy refused, its 512 x 448 copy played 1.1 s later (first picture at 2.0 s, 98.5 s, 2881
+  pictures, 615 us a copy). So an HD copy as made (960 x 544, x264 medium: ref 3, B-frames 3, pyramid) needs 3 + 14
+  + 1 = 18 MB and cannot play on the Vita at all; the 512 x 448 one needs 2 + 10 + 1. r199i-l (201t: the build with
+  four 12 s clips of the opening in the package, app0:mtest/vN, IW_MOVIES=app0:mtest/vN) measure what the decoder asks
+  for: v1 960 x 544 ref 1 no B-frames, v2 960 x 544 ref 1 B-frames without pyramid, v3 960 x 544 as made, v4 768 x 432
+  as made. The fit wanted: pictures + decoder + 1 <= 16 MB.
+- (Files sent to the PC through the device bridge come out with a C2PA "uuid" box (5875 bytes) added to MP4s, the
+  chunk offsets moved to match: the same pictures decoded (frame MD5s equal), but not the same bytes. The .bin name
+  does not stop it.)
+- IW_PMON through ScePerf (198, 199): loading libperf hung the game at its start (r199b: no log after the first
+  shaders, the same black capture for 6 minutes). Build 201 reads the Cortex-A9's monitor registers itself (CP15
+  c9: PMCR, PMSELR, PMXEVTYPER / PMXEVCNTR, PMCCNTR) on the draw thread (core 1) and the GS thread (core 3), only
+  when PMUSERENR (readable from user code) says user code may: otherwise it logs that and touches nothing. r199m.
+- r199g (199c, IW_ARENA_CACHED=0: the vertex arena in vitaGL's uncached memory, so that the GS thread's 1.9 MB of
+  vertices a picture do not go through the shared 2 MB L2 and push the draw thread's VIF data and the game's out of
+  it): the fight 26.5 pictures a second (median and mean; r197d 25.7 / 25.2), 38.8 ms a drawn picture (41.8). r199h
+  (199c as it comes) separates that from 198's NEON changes.
 
 ## Build 199 (2026-11-17): the HD cutscenes did not play on the Vita
 
