@@ -45,6 +45,10 @@ the GS thread ~60%, render ~32%).
   thin: the strips' vertex loops (vf_), the first batch of each run and the other programs (UnpackCont 22%
   inclusive), DIRECT packets 9%, MSCAL batches 7%, program uploads 4%.
 - PGO profile retaken on 197's sources (pgorun2.sh: the fight loop 900 s, character select 420 s).
+- Vita3K (197c, v197fight-1, the r195c fight sequence): character select's models, the Plains intro, READY, the
+  fight with SSJ Goku and his aura drawn right; on the emulated ARM code the runs of strips take ~72% of the batches
+  read in place ("of them in runs of strips"), the fused function on. Character select's replay (dq5) is light
+  (0.5 M instructions a picture, its uploads' tokens): not where the time goes.
 - Vita rounds (queue/*.hold until the user frees the Vita): r197a fight IW_AB=strip, r197b IW_AB=vfused, r197c
   IW_VU_WORKER=2 (the VU worker by turns: not measured since r115j, the render thread lighter now), r197d the fight
   as it comes (against r194c), r197e / r197f the opening movie from movies/hd (copy time; IW_MOVIE_ROWDMA=1).
