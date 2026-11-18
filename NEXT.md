@@ -1,6 +1,24 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 202.
+Updated 2026-11-17, build 203.
+
+## Build 203 (2026-11-17): stage select stuck on builds 200-202 (the kept movie block)
+
+- r199o (201c, the fight sequence, with the new HD cutscenes on the Vita): this time the app had 18 MB of physically
+  contiguous memory and build 200's 18 MB block was kept. The HD opening (skipped by the sequence's START 0.2 s in,
+  the player still starting) took 3 + 11 MB of it and the block was never handed out from its start again; every
+  later movie, stage select's looping previews (224 x 224, 0.3 + 4 MB), was refused, failed, was opened again, over
+  and over: stage select stuck (the user saw it frozen), the sequence never got to the fight. r202a (202c, the
+  opening left to play): the HD opening given 3 + 11 MB from the kept block never asked for its last 1 MB nor made a
+  picture (in r199i, each piece a memory block of its own, it did): the decoder seems to want blocks of its own,
+  not pieces of one. Builds 200-202: not to be played.
+- Build 203: no kept block (IW_MOVIE_KEEP_MB=n still makes one, a test); each piece its own block, as r199i played;
+  memory asked for while the player closes refused; what a closed player still holds taken back ("the player
+  closed holding N pieces"); the memory probed at vitaGL's start and when the player is refused, not at every movie.
+- The app's physically contiguous memory differs from run to run: 16 MB (r199bz) or 18 (r199o, r202a). An HD copy
+  now needs 15.
+- Rounds: r203a (the fight sequence: stage select, the uncached arena's fight), r203b (the HD opening played), r203c
+  (IW_HV_DIRECT=1), r203d (IW_PMON=1), r203e (the opening with IW_MOVIE_ROWDMA=1).
 
 ## Build 202 (2026-11-17): the vertex arena uncached; the HD cutscenes made to fit
 
