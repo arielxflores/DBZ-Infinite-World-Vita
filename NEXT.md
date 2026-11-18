@@ -17,8 +17,19 @@ Updated 2026-11-17, build 203.
   closed holding N pieces"); the memory probed at vitaGL's start and when the player is refused, not at every movie.
 - The app's physically contiguous memory differs from run to run: 16 MB (r199bz) or 18 (r199o, r202a). An HD copy
   now needs 15.
-- Rounds: r203a (the fight sequence: stage select, the uncached arena's fight), r203b (the HD opening played), r203c
-  (IW_HV_DIRECT=1), r203d (IW_PMON=1), r203e (the opening with IW_MOVIE_ROWDMA=1).
+- r203a (203c, the fight sequence): past stage select into the fight (the previews 0.3 + 4 MB each, given back);
+  the HD opening's first picture at 0.96 s before the sequence's START; the fight 25.4 / 25.5 pictures a second, the
+  draw thread 39.4 ms a picture (the uncached arena's gain held: r199h 45.0), waiting for the GS thread ~90 ms/s.
+- r203b: the HD opening whole on the Vita: 960 x 544, first picture 0.63 s, 2881 pictures, ended after 97.1 s (its
+  length), each copied in 9.2 ms (at most 10.8) on the render thread. 203p: the build to play.
+- r203c (IW_HV_DIRECT=1 with the uncached arena): 21.9 pictures a second against 25.5: off as it was (the draw
+  thread's unpacks 12%, other VU1 calls 22%: the direct path leaves the strips' fast paths).
+- r203d (IW_PMON=1): "the performance monitor is closed to user code (PMUSERENR 00000000)" on both threads: no
+  counters for an app on this Vita (a kernel plugin could open them: not done).
+- r203e (IW_MOVIE_ROWDMA=1): the rows by DMA 44.5 ms a picture (2043 of 2881 pictures copied): a DMA call per row
+  costs far more than the CPU's copy. The CPU's stays.
+- Next: r203f (the GS queue 256 / 512 KB by turns), r203g (the draw queue 256 / 512 KB by turns; tools/prof/
+  abqueue.py reads both), r203h (psp2prof, core 1 = the draw thread, 4 s from 170 s: where its time goes now).
 
 ## Build 202 (2026-11-17): the vertex arena uncached; the HD cutscenes made to fit
 
