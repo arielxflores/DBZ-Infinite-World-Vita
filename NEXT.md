@@ -27,6 +27,16 @@ Updated 2026-11-17, build 204.
   count now that the L2 is the draw thread's and the byte loads are gone?), r204g / r204h (IW_L2PF=1 on core 0 / on
   the game's core, IW_AB=l2pf: the L2 prefetcher (off since build 117: no gain then, with the cached arena filling
   the L2 every picture)).
+- dq3's VIF data (tools: /tmp dqreuse.py on fight.dq): 3.4 MB a picture read from main memory, 1.49 MB of it unique
+  lines: each line read ~2.3 times (the four passes over the strips); the reuse distance (accesses between, an upper
+  bound of the unique lines): median 236 KB, 75% 529 KB, 90% 1.24 MB: past the L1, within the 2 MB L2 only if the
+  other cores leave it there (why the uncached arena paid). The replay on 204's host build: the GS stream the same as
+  the recording's (passes 1 and 2, 0 of 60 pictures differ).
+- IW_HV_DIRECT looked at again: it refuses in-place sources (hfp_call_x: src with the direct arena returns 0) and
+  writes through a scratch block, so the strips leave their fast paths; making it keep them would move the GS
+  thread's copy onto the draw thread, the limit: left.
+- Also held: r204i-l (IW_AB=mixpf / dqpf / gqpf / upld: the other read-aheads by turns), r204m (the draw queue
+  256 / 512 KB by turns again: r203g's +2% to confirm), r204n (the GS queue 128 / 256 KB by turns).
 
 ## Build 203 (2026-11-17): stage select stuck on builds 200-202 (the kept movie block)
 
