@@ -16,6 +16,17 @@ Updated 2026-11-17, build 204.
   the VU1 native code, the runtime's memcpy loads, the hashes. GCC (the VitaSDK's, ARMv7-A) allows unaligned access
   by default, and the port ran on GCC builds for months: the Vita allows it on normal memory (cached or not). 203c:
   188k ldrb and 147k strb in the code. Build 204: -munaligned-access for clang (the Makefile). Every object rebuilt.
+- 204c: ldrb 188k -> 13k, strb 147k -> 12k; the game's packet builder F_00132c18 18.9 -> 17.0 KB with no byte
+  operations left (190 before), dma_kick 221 -> 47 (its DMA tag read had been 16 byte loads: r197h's hottest spot
+  in it), gs_stage_gif's token hash a word at a time. Vita3K (v204fight-2, the r195c fight sequence): through
+  character select and stage select into the Plains fight, drawn right; no errors in the game's log.
+- The XY offset and UV registers made 32-bit before their float conversions in GsGpu_HV / GsGpu_Packed (a 64-bit
+  integer to float is __aeabi_ul2f, a library call on the A9: 4 a block).
+- Rounds: r204a (204c's fight) and r204b (203c's, the same sequence, after it), r204c (204c, the opening and
+  menus); held until the Vita is free: r204d-f (204c, IW_AB=vifpf / strip / vfused again: do the instruction cuts
+  count now that the L2 is the draw thread's and the byte loads are gone?), r204g / r204h (IW_L2PF=1 on core 0 / on
+  the game's core, IW_AB=l2pf: the L2 prefetcher (off since build 117: no gain then, with the cached arena filling
+  the L2 every picture)).
 
 ## Build 203 (2026-11-17): stage select stuck on builds 200-202 (the kept movie block)
 
