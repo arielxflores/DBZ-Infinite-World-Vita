@@ -223,8 +223,12 @@ static uint8_t *s_keep;
 static uint32_t s_keep_size;
 void *plat_phycont_kept(uint32_t *size) { *size = s_keep_size; return s_keep; }
 static void phycont_keep(void) {
+    /* (off by default since build 203: r199o kept it and the player, stopped while it was still starting the HD
+       opening, never gave all of its pieces back; the block was never handed out from its start again, and every
+       later movie (stage select's looping previews) was refused, opened again and again: stage select stuck. Each
+       piece a block of its own (as before 200) fits: 3 + 11 + 1 MB for an HD copy now) */
     const char *e = getenv("IW_MOVIE_KEEP_MB");
-    int mb = e ? atoi(e) : 18;
+    int mb = e ? atoi(e) : 0;
     if (mb <= 0 || mb > 64)
         return;
     SceUID b = sceKernelAllocMemBlock("iw_movie_keep", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, (SceSize)mb << 20, NULL);
@@ -754,7 +758,6 @@ int plat_gl_init(void) {
     /* (as vglInitExtended, but leaving the physically contiguous memory to the movie player's pictures: all of it since
        build 198 (an app has 18 MB; vitaGL took 2, which it used only once its main memory was full, and a movies/hd
        copy's player asks for 18: r197e's opening showed nothing); vitaGL's pool of it none) */
-    plat_phycont_probe("before vitaGL");
     GLboolean r = vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 256 * 1024 * 1024,
                                              SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE, msaa);
     /* shaders compiled in glCompileShader (in pairs, as the back end does), so that a failure shows there with its
@@ -762,7 +765,8 @@ int plat_gl_init(void) {
     vglSetSemanticBindingMode(VGL_MODE_SHADER_PAIR);
     plat_phycont_probe("after vitaGL");
     phycont_keep();
-    plat_phycont_probe("the movie block kept");
+    if (s_keep)
+        plat_phycont_probe("the movie block kept");
     const char *ren = (const char *)glGetString(GL_RENDERER);
     rt_log("vitaGL: up (%d), renderer %s", (int)r, ren ? ren : "?");
     return 0;

@@ -82,6 +82,7 @@ static void mem_free(void *p, void *ptr) { (void)p; free(ptr); }
    the movie fails at once (s_alloc_fail: movie.c plays the 512 x 448 copy instead; r199a: the decoder given
    vitaGL's CDRAM never made a picture). */
 static volatile int s_alloc_fail;
+static volatile int s_closing;   /* (player_close under way: no more memory handed out) */
 static uint8_t s_blk_kept[32];
 static uint32_t s_keep_used;   /* (bytes handed out of the kept block) */
 static int s_keep_live;        /* (pieces of it the player holds) */
@@ -90,6 +91,10 @@ static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     extern void *plat_phycont_kept(uint32_t *size);
     extern void plat_phycont_probe(const char *when);
     uint32_t req = size, ksize = 0;
+    if (s_closing) {
+        rt_log("movie: player picture memory %u bytes asked while the player closes: refused", req);
+        return NULL;
+    }
     uint8_t *kb = (uint8_t *)plat_phycont_kept(&ksize);
     void *res = NULL;
     int kept = 0;
@@ -204,18 +209,24 @@ static void player_close(void) {
     __sync_synchronize();
     for (int i = 0; i < 200 && s_audio_busy; i++)
         sceKernelDelayThread(1000);
+    s_closing = 1;   /* (no more memory for it: one asked for while it closes would be kept, r199o) */
     sceAvPlayerStop(s_pl);
     sceAvPlayerClose(s_pl);
+    if (s_nblk > 0) {   /* (build 203) what it did not give back, taken back here */
+        uint32_t kb = 0;
+        for (int i = 0; i < s_nblk; i++) kb += s_blk[i].size >> 10;
+        rt_log("movie: the player closed holding %d pieces of its picture memory (%u KB): taken back", s_nblk, kb);
+        while (s_nblk > 0)
+            gpu_free(NULL, (void *)s_blk[s_nblk - 1].base);
+    }
+    s_keep_used = 0;
+    s_keep_live = 0;
     s_open = 0;
     s_idx = -1;
     g_movie.have_frame = 0;
 }
 
 static int player_open(const char *path, int loop) {
-    {
-        extern void plat_phycont_probe(const char *when);
-        plat_phycont_probe(path);
-    }
     static int init;
     if (!init) {
         init = 1;
@@ -507,6 +518,7 @@ void movie_render_end(unsigned list_frame) {
         s_open_us = rt_now_us();
 #ifdef PLATFORM_VITA
         s_alloc_fail = 0;
+        s_closing = 0;
 #endif
         g_movie.state = MV_LOADING;
         if (player_open(path, loop) != 0)
