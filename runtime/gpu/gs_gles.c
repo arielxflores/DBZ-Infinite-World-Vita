@@ -2019,7 +2019,7 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     DrawCtx dc;
     if (!draw_begin(3, ctx, 2, &dc))
         return 0;
-    float xo = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f, yo = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+    float xo = (float)(uint32_t)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f, yo = (float)(uint32_t)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
     float zs = 2.0f * dc.zscale * (float)zfac;
     /* draw_begin made (or found) an op of the general vertices: one of the homogeneous ones instead */
     Op *o = dc.o;
@@ -2095,8 +2095,8 @@ int GsGpu_HV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         /* texture coordinates from the registers: UV (fst), or ST / Q as they are */
         float cs, ct, cq = 1.0f;
         if (dc.fst) {
-            cs = (float)(gGs.uv & 0x3FFF) / 16.0f / dc.tw;
-            ct = (float)((gGs.uv >> 16) & 0x3FFF) / 16.0f / dc.th;
+            cs = (float)(uint32_t)(gGs.uv & 0x3FFF) / 16.0f / dc.tw;
+            ct = (float)(uint32_t)((gGs.uv >> 16) & 0x3FFF) / 16.0f / dc.th;
         } else {
             uint32_t s32 = (uint32_t)gGs.st, t32 = (uint32_t)(gGs.st >> 32);
             memcpy(&cs, &s32, 4);
@@ -2194,7 +2194,7 @@ int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs
         g_gs_begin_us += (rt_now_us() - tb0) * 64;
     if (!ib)
         return 0;   /* (not gouraud after all) */
-    float xo = (float)(gGs.xyoffset[ctx] & 0xFFFF), yo = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF);
+    float xo = (float)(uint32_t)(gGs.xyoffset[ctx] & 0xFFFF), yo = (float)(uint32_t)((gGs.xyoffset[ctx] >> 32) & 0xFFFF);   /* (32-bit: a 64-bit one is a library call on the A9) */
     uint64_t rgbaq = gGs.rgbaq, st = gGs.st, uv = gGs.uv, fog = gGs.fog;
     float qv = gGs.q;
     /* the queue so far, as indices (the general path's vertices, found or made through their ids) */
