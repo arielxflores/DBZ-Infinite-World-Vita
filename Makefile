@@ -35,6 +35,11 @@ ifeq ($(VITA_TC),clang)
 VITA_CLANG ?= clang-18
 VITA_CC_C := $(VITA_CLANG) --target=armv7a-none-eabihf --sysroot=$(VITASDK)/arm-vita-eabi -fno-pic -fno-pie -D__vita__=1 -D__VITA__=1
 VITA_CFLAGS += -Wno-everything
+# (build 204) unaligned word loads and stores allowed (the Cortex-A9 and the Vita allow them on normal memory; GCC's
+# default for ARMv7-A): clang's bare-metal target defaulted to strict alignment, so every memcpy of 4 or 8 bytes from
+# an address it could not prove aligned (the game's ld / sd, ld32, the hashes' words) became byte loads and stores,
+# 16 instructions for a 64-bit one
+VITA_CFLAGS += -munaligned-access
 ifneq ($(VITA_PGO),)
 VITA_CFLAGS += -fprofile-instr-use=$(abspath $(VITA_PGO))
 endif
@@ -80,7 +85,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 02.03
+APP_VER ?= 02.04
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)

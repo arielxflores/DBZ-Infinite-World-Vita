@@ -1,6 +1,21 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 203.
+Updated 2026-11-17, build 204.
+
+## Build 204 (2026-11-17): unaligned loads allowed (clang had made byte loads of them)
+
+- r203f (the GS queue 256 / 512 KB by turns): 512 KB, the draw thread waiting for the GS thread 36 ms/s against 85,
+  but the pictures the same (25.95 / 25.96 a second; draw 41.0 / 40.3 ms a picture): 256 kept. r203g (the draw queue
+  256 / 512 KB by turns): 25.92 / 25.42 pictures a second, draw 39.5 / 40.6 ms: within the noise; 512 kept.
+- r203h (psp2prof, the draw thread, 203c): GsRef_Vif1 12.7% of the core (r197g 15.8), vf_5108cf4a54c9c88b_78 3.4%
+  (8.2: the long batches gained most from the L2 left to them), gs_stage_gif 5.6%: half of its samples in tok_fp,
+  the upload tokens' sampled hash, which the compiler had made into byte loads (ldrb x 32 for each 32-byte block).
+- Why: clang's target here (armv7a-none-eabihf, bare metal) defaults to strict alignment, so every memcpy of a word
+  or two from an address it cannot prove aligned is done a byte at a time: the game's ld / sd (iwcpu.h LD / SD,
+  memcpy of 8 bytes: 16 byte loads and stores each, the packet builders' GS register writes among them), ld32 in
+  the VU1 native code, the runtime's memcpy loads, the hashes. GCC (the VitaSDK's, ARMv7-A) allows unaligned access
+  by default, and the port ran on GCC builds for months: the Vita allows it on normal memory (cached or not). 203c:
+  188k ldrb and 147k strb in the code. Build 204: -munaligned-access for clang (the Makefile). Every object rebuilt.
 
 ## Build 203 (2026-11-17): stage select stuck on builds 200-202 (the kept movie block)
 
