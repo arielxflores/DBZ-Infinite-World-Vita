@@ -1002,8 +1002,19 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
         static struct { uint32_t key; unsigned calls, vecs; } t[64];
         static int nt;
         static unsigned tot;
-        if (on < 0) on = getenv("IW_UNPACK_STATS") != NULL;
-        if (on) {
+        if (on < 0) on = getenv("IW_UNPACK_STATS") ? atoi(getenv("IW_UNPACK_STATS")) : 0;
+        if (on == 2) {   /* (2: by where they go, the immediate's address and FLG, and their count) */
+            uint32_t key = (imm & 0x83FFu) | (num & 0xFFu) << 16 | (cmd & 0x1Fu) << 24;
+            int i;
+            for (i = 0; i < nt && t[i].key != key; i++) {}
+            if (i == nt && nt < 64) { t[nt].key = key; nt++; }
+            if (i < 64) { t[i].calls++; t[i].vecs += num ? num : 256; }
+            if (++tot % 10000 == 0)
+                for (int j = 0; j < nt; j++)
+                    if (t[j].calls > 100)
+                        rt_log("unpacks to: cmd %02x addr %03x%s num %u: %u calls, %u vectors", t[j].key >> 24, t[j].key & 0x3FF, (t[j].key >> 15) & 1 ? " +TOPS" : "",
+                               (t[j].key >> 16) & 0xFF, t[j].calls, t[j].vecs);
+        } else if (on) {
             uint32_t key = (cmd & 0x1F) | (vu.mode & 3) << 5 | (vu.cl & 0xFF) << 8 | (vu.wl & 0xFF) << 16;
             int i;
             for (i = 0; i < nt && t[i].key != key; i++) {}

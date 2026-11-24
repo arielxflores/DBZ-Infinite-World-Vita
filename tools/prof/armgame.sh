@@ -16,7 +16,7 @@ ON=$($NM "$BIN" | awk '$3 == "armrep_on" {print "0x" $1}'); OFF=$($NM "$BIN" | a
 : > "$DATA/log.txt"
 env "${E[@]}" BT3_GS=gpu IW_DATA=$DATA IW_GPU_NULL=1 IW_DMA_COPY=2 IW_DEC_MIN_GAP=1 IW_ARMGATE=$RANGE IW_ARMGATE_WHICH=$WHICH "$@" \
   timeout ${SECS:-5400} "$QEMU" \
-  -plugin "$PLUG,lazy=1,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1" \
+  -plugin "$PLUG,lazy=1,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$D/addrs-$TAG.txt}" \
   -d plugin -D "$D/cache-$TAG.log" "$BIN" > "$D/run-$TAG.out" 2>&1
 cp "$DATA/log.txt" "$D/log-$TAG.txt"
 N=$(grep -a "armgate: measured" "$D/log-$TAG.txt" | sed -E 's/.*measured ([0-9]+) drawn and ([0-9]+) undrawn.*/\1 \2/')
@@ -41,3 +41,5 @@ for line in sec[:60]:
     c = e + 20 * (dd + ii - ll) + 120 * ll
     print(f"{c/n/444e3:7.3f} ms {e/n/1e3:9.1f} k instr {dd/n/1e3:6.2f} k L1D {ii/n/1e3:6.2f} k L1I {ll/n/1e3:6.2f} k L2  {sym} {names.get(sym.split('.')[0], '')}")
 PY
+# (ADDRS=1, a build with -g: by source line, tools/prof/armlines.py)
+[ -n "${ADDRS:-}" ] && python3 /root/iwport/tools/prof/armlines.py "$BIN" "$D/addrs-$TAG.txt" 50 > "$D/lines-$TAG.txt"

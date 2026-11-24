@@ -30,6 +30,15 @@ Updated 2026-11-24, build 207.
 - The ARM model of the draw thread (armbench, the replay): 30.5 ms a picture -> 25.3 (7.45 M instructions -> 6.18 M,
   L1 data misses 167 k -> 115 k). Left: GsRef_Vif1 (the VIF's codes, the runs of strips) 1.8 M instructions a
   picture, hfp_call_x with nv_call 0.8 M, gs_stage_gif 0.56 M, the raw copies 0.44 M, the programs' vd_ ~0.4 M.
+- GsVu1_NativeNext (gs_core.c's run of strips, a native block open): the run's next batch straight into the block
+  without StripNext's and hfp_call_x's layers; a mesh's entry-8 batch and its strips in one block (by the program's
+  hash: entry 8 and 150 are two VuNativeProg entries of one program); the replay's blocks 34152 -> 20013.
+- The model by source line (build 207): iwcache's addrs=FILE (every instruction's counts), tools/prof/armlines.py
+  (llvm-symbolizer-18 over a -g build: make armrep ARM_EXTRA=-g; armbench.sh / armgame.sh ADDRS=1 write
+  lines-TAG.txt). 207's draw thread (5.97 M instructions, 25.5 ms modelled a picture): the C library (memcpy: the
+  raw vertices) 29%, vif_body 8%, the constants' unpacks (28 quadwords to 0 and 11 to 0x30 a mesh pass, ~370 a
+  picture, IW_UNPACK_STATS=2) 6%, gif_scan + tok_fp (the uploads' hashing) 7%, NativeNext 3.5%, vif_strip_run and
+  vif_prefetch 5%, the vd_ functions ~2%, hv_tag_okm 1.7%, nv_strip_ref 1.6%, co_block_ok 1%.
 - IW_NATIVE=0: as 206; IW_AB=native: by turns (bit 31 of the second mask); IW_NATIVE_DEDUP=0: strips sent in full
   every pass; IW_NATIVE_GPU=0: the GS thread makes fast-path vertices of the native blocks (nv_block).
 - Vita3K (v207fight, 207c, the r195c sequence): the 17 native programs built by the Vita's shader compiler (0.2-1.2 s
