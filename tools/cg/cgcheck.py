@@ -44,6 +44,11 @@ for key in range(64):
         for box, sharp in ((1, 0), (1, 1), (2, 0), (3, 0)):
             jobs.append(('var %02x b%d%s' % (key, box, 's' if sharp else ''), False,
                          d + '#define BOX %d\n#define HALF 1\n#define SHARP %d\n#define PREMUL %d\n#define MIPB %d\n#define MIPBIAS -1.00\n' % (box, sharp, box == 2, box == 2) + cstr('k_fs_var')))
+# the native draws' vertex programs (build 207: prog_for_nat), each kind, textured with fog, with and without the box
+for natk in range(1, 6):
+    for vtex, vfog, vbox in ((1, 1, 0), (1, 1, 1), (0, 0, 0)):
+        jobs.append(('nat %d %d%d%d' % (natk, vtex, vfog, vbox), True,
+                     '#define VTEX %d\n#define VFOG %d\n#define VBOX %d\n#define NATK %d\n' % (vtex, vfog, vbox, natk) + cstr('k_vs_nat')))
 for name, vertex, glsl in jobs:
         cg = to_cg(glsl, vertex)
         with tempfile.NamedTemporaryFile('w', suffix='.cg', delete=False) as f:

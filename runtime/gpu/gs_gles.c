@@ -136,9 +136,13 @@ typedef struct Op {
     uint32_t state;          /* index into states */
     uint32_t first, count;   /* vertices */
     uint8_t indexed;         /* triangles through indices (shared vertices of strips): ifirst / icount */
-    uint8_t hv;              /* homogeneous vertices: 1 in the GPU arena (or hv without one), 2 in the list's hv */
+    uint8_t hv;              /* homogeneous vertices: 1 in the GPU arena (or hv without one), 2 in the list's hv; native
+                                ones (raw, 48 bytes each, GsGpu_NV): 3 in the arena, 4 in the list's raw */
     uint8_t cull;            /* hv: triangles wound clockwise not drawn (the outlines' facing test) */
     uint8_t stu;             /* hv: s t q not divided by w (the GPU interpolates them as they are) */
+    uint8_t nk;              /* hv 3 / 4 (native: GsGpu_NV): the program's kind (hv_block.h's NV_); 0 otherwise */
+    uint8_t q1;              /* native: q is 1 at every vertex (the texture read without a division, PV_BOX3) */
+    uint32_t nat;            /* native: its constants (List.nu) */
     uint32_t ifirst, icount;
     float xo, yo, zs;        /* hv: the GS's XYOFFSET / 16 and the depth scale (times 2), uniforms */
     /* uploads: a texture slot gets new pixels; copies: pixels drawn into a render target */
@@ -161,6 +165,10 @@ typedef struct List {
     uint32_t nop, cap_op;
     uint32_t *ix;            /* indices of the indexed draws */
     uint32_t nix, cap_ix;
+    uint8_t *raw;            /* native draws' vertices not in the arena (48 bytes each) */
+    uint32_t nraw, cap_raw;
+    NvHead *nu;              /* native draws' constants, one set an op */
+    uint32_t nnu, cap_nu;
     uint32_t disp_fbp, disp_fbw, disp_w, disp_h, disp_dbx, disp_dby;
     int has_display;
     int present;             /* show the display buffer after this list (it was drawn into) */
@@ -2156,6 +2164,232 @@ hv_indexed:
     return 1;
 }
 
+/* ---- The native strips sent in full this picture (hv_block.h: numbered from 0 at each picture, by the draw thread and
+   here alike), where their vertices are: 3 the arena, 4 the list's raw, 5 the fallback's (gs_core.c's nv_block,
+   s_nvfb), 0 not kept (a skipped picture's) ---- */
+typedef struct NvSeg { uint32_t base, n; uint8_t where, q1; } NvSeg;
+static NvSeg s_nvseg[NV_IDS];
+static uint32_t s_nvseg_n;
+static uint8_t *s_nvfb;
+static uint32_t s_nvfb_n, s_nvfb_cap;   /* (vertices) */
+void nv_gs_frame(void) { s_nvseg_n = 0; s_nvfb_n = 0; }   /* (gs.c: each G_FRAME) */
+static inline void nv_seg_add(uint32_t base, uint32_t n, uint8_t where, uint8_t q1) {
+    uint32_t id = s_nvseg_n++;
+    if (id < NV_IDS) {
+        s_nvseg[id].base = base;
+        s_nvseg[id].n = n;
+        s_nvseg[id].where = where;
+        s_nvseg[id].q1 = q1;
+    }
+}
+/* strip id's n vertices for the CPU, or NULL (not kept, or not that strip) */
+const uint8_t *nv_seg_cpu(uint32_t id, uint32_t n) {
+    if (id >= s_nvseg_n || id >= NV_IDS || s_nvseg[id].n != n)
+        return NULL;
+    const NvSeg *g = &s_nvseg[id];
+    if (g->where == 3)
+        return s_arena ? (const uint8_t *)s_arena + 48u * g->base : NULL;
+    if (g->where == 4)
+        return s_lists[s_fill].raw + 48u * g->base;
+    if (g->where == 5)
+        return s_nvfb + 48u * g->base;
+    return NULL;
+}
+/* (gs_core.c's nv_block) a strip sent in full that its fallback took: its vertices kept for the picture */
+void nv_seg_keep(const uint8_t *v, uint32_t n) {
+    if (s_nvseg_n >= NV_IDS) {
+        s_nvseg_n++;
+        return;
+    }
+    while (s_nvfb_cap < s_nvfb_n + n) { s_nvfb_cap = s_nvfb_cap ? s_nvfb_cap * 2 : 4096; s_nvfb = realloc(s_nvfb, 48u * s_nvfb_cap); }
+    memcpy(s_nvfb + 48u * s_nvfb_n, v, 48u * n);
+    nv_seg_add(s_nvfb_n, n, 5, 0);
+    s_nvfb_n += n;
+}
+/* q 1 at all n vertices at v (s t q as they are: quadword 3's, 0 made 1) */
+static inline uint8_t nv_q1(const uint8_t *v, uint32_t n) {
+    for (uint32_t k = 0; k < n; k++) {
+        float q;
+        memcpy(&q, v + 48u * k + 40u, 4);
+        if (!(q == 0.0f || (q > 0.99998f && q < 1.00002f)))
+            return 0;
+    }
+    return 1;
+}
+
+/* (gs_core.c) a native block (hv_block.h): 0 not taken (the GS thread then makes the fast path's vertices of it).
+   One op a mesh's pass (its constants the op's: List.nu), its raw vertices into the arena or the list, its strips'
+   triangles as indices; the render thread draws it with the kind's vertex program (k_vs_nat). IW_NATIVE_GPU=0: all
+   through the fast path's vertices (the GS thread making them as the GPU's programs would: nv_vertex). */
+static int s_nv_gpu = -1;
+volatile uint32_t g_gs_nv_blocks, g_gs_nv_refs;
+int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
+    if (s_nv_gpu < 0) {
+        s_nv_gpu = !(getenv("IW_NATIVE_GPU") && atoi(getenv("IW_NATIVE_GPU")) == 0);
+        rt_log("GPU: native blocks %s", s_nv_gpu ? "drawn by the GPU's native vertex programs" : "made into the fast path's vertices by the GS thread (IW_NATIVE_GPU=0)");
+    }
+    if (!s_nv_gpu)
+        return 0;
+    const NvHead *u = (const NvHead *)data;
+    const uint8_t *vx = data + NV_HEAD;
+    const uint32_t *st = (const uint32_t *)(vx + 48u * u->ni);
+    if (gsSkipFrame) {   /* (taken, not drawn: its strips sent in full not kept) */
+        for (uint32_t s = 0; s < u->ns; s++)
+            if ((st[s] >> 16) == NV_INLINE)
+                nv_seg_add(0, 0, 0, 0);
+        return 1;
+    }
+    uint32_t type = (uint32_t)(gGs.prim & 7);
+    if (!s_ready || n == 0 || n > 4096 || type < 3 || type > 4 || ((gGs.prim >> 8) & 1))
+        return 0;   /* (triangles or strips, with s t q only) */
+    uint32_t nreg = (uint32_t)(tag_lo >> 60) & 15, has_st = 0, zfac = 1;
+    if (!nreg) nreg = 16;
+    for (uint32_t r = 0; r < nreg; r++) {
+        uint32_t id = (uint32_t)(tag_hi >> (4 * r)) & 15;
+        if (id == 2) has_st = 1;
+        if (id == 5) zfac = 16;
+    }
+    if (!has_st || u->kind < NV_FLAT || u->kind >= NV_KINDS || u->n != n || u->ns == 0 || u->ni > n)
+        return 0;
+    int ctx = (int)((gGs.prim >> 9) & 1);
+    List *L = &s_lists[s_fill];
+    DrawCtx dc;
+    if (!draw_begin(3, ctx, 2, &dc))
+        return 0;
+    float xo = (float)(uint32_t)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f, yo = (float)(uint32_t)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+    float zs = 2.0f * dc.zscale * (float)zfac;
+    uint8_t cull = (uint8_t)(flags & HV_CULL), stu = (uint8_t)((flags & HV_STU) != 0);
+    Op *o = dc.o;
+    /* where this block's vertices go: the GPU arena (four records hold three of them, the first at a multiple of four),
+       or the list's own; then how many go there: its strips sent in full, and those sent before that are elsewhere */
+    uint8_t where;
+    if (s_arena && !direct_on() && !L->arena_off && s_arena_head + (n * 4u + 2u) / 3u + 8 + 96 - s_arena_list0 > ARENA_RECS / 2) {
+        L->arena_off = 1;
+        g_arena_lists_off++;
+    }
+    where = s_arena && !direct_on() && !L->arena_off ? 3 : 4;
+    uint32_t need = 0;
+    for (uint32_t s = 0; s < u->ns; s++) {
+        uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu;
+        if (ref == NV_INLINE || ref >= s_nvseg_n || ref >= NV_IDS || s_nvseg[ref].where != where || s_nvseg[ref].n != c)
+            need += c;
+    }
+    uint32_t base = 0;
+    uint8_t *dst = NULL;
+    if (need) {
+        if (where == 3) {
+            uint32_t recs = ((need * 4u + 2u) / 3u + 3u) & ~3u;
+            uint32_t at = (arena_reserve(recs + 3) + 3u) & ~3u;
+            dst = (uint8_t *)&s_arena[at];
+            base = at / 4u * 3u;
+            L->narena += recs + 3;
+        } else {
+            while (L->cap_raw < L->nraw + need) { L->cap_raw = L->cap_raw ? L->cap_raw * 2 : 8192; L->raw = realloc(L->raw, 48u * L->cap_raw); }
+            base = L->nraw;
+            dst = L->raw + 48u * base;
+            L->nraw += need;
+        }
+    }
+    /* (as GsGpu_HV: the block goes on with the op before when nothing differs, its constants too) */
+#define NV_SAME(p) ((p)->hv == where && (p)->nk == u->kind && (p)->xo == xo && (p)->yo == yo && (p)->zs == zs && (p)->cull == cull && \
+                    (p)->stu == stu && (p)->ifirst + (p)->icount == L->nix && !memcmp(&L->nu[(p)->nat], u, NV_UCMP))
+    if (L->nop >= 2 && o == &L->op[L->nop - 1] && o->kind == OP_DRAW && !o->count && !o->icount && !o->hv && hv_merge_on()) {
+        Op *p = o - 1;
+        const DState *ps = &L->st[p->state];
+        if (p->kind == OP_DRAW && p->state == o->state && p->indexed && NV_SAME(p) && !ps->date && !(ps->ate && ps->afail && ps->atst > 1)) {
+            L->nop--;
+            o = p;
+            s_vc_op = ~0u;
+            g_hv_merged++;
+        }
+    }
+    if (!(o == &L->op[L->nop - 1] && NV_SAME(o))) {
+        if (o->count || o->icount || o->hv) {
+            GROW(L->op, L->nop, L->cap_op, Op);
+            o = &L->op[L->nop++];
+            memset(o, 0, sizeof *o);
+            o->kind = OP_DRAW;
+            o->prim = (uint8_t)GL_TRIANGLES;
+            o->state = L->nst - 1;
+        }
+        GROW(L->nu, L->nnu, L->cap_nu, NvHead);
+        memcpy(&L->nu[L->nnu], u, sizeof *u);
+        o->nat = L->nnu++;
+        o->hv = where;
+        o->nk = (uint8_t)u->kind;
+        o->q1 = stu ? 1 : 0;   /* (q times w 1: only with s t q as they are) */
+        o->indexed = 1;
+        o->first = base;
+        o->count = 0;
+        o->ifirst = L->nix;
+        o->icount = 0;
+        o->xo = xo; o->yo = yo; o->zs = zs;
+        o->cull = cull;
+        o->stu = stu;
+        s_vc_op = ~0u;
+    }
+#undef NV_SAME
+    /* the strips: their vertices (copied here, or where they went before) and triangles, each its own (a strip's
+       every other one turned round when culling); none with the ADC bit */
+    while (L->cap_ix < L->nix + 3 * n) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
+    uint32_t *ix = &L->ix[L->nix], ni = 0, put = 0, inl = 0;
+    int adc = (u->fog >> 15) & 1, cel = u->kind == NV_CEL;
+    for (uint32_t s = 0; s < u->ns; s++) {
+        uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu, sb;
+        uint8_t q1 = 1;
+        if (ref == NV_INLINE) {
+            const uint8_t *v = vx + 48u * inl;
+            inl += c;
+            memcpy(dst + 48u * put, v, 48u * c);
+            if (!cel && o->q1)
+                q1 = nv_q1(v, c);
+            sb = base + put;
+            put += c;
+            nv_seg_add(sb, c, where, q1);
+        } else if (ref < s_nvseg_n && ref < NV_IDS && s_nvseg[ref].where == where && s_nvseg[ref].n == c) {
+            sb = s_nvseg[ref].base;
+            q1 = s_nvseg[ref].q1;
+            g_gs_nv_refs++;
+        } else {
+            const uint8_t *v = nv_seg_cpu(ref, c);
+            if (!v) {   /* (not kept: not drawn) */
+                put += c;
+                continue;
+            }
+            memcpy(dst + 48u * put, v, 48u * c);
+            if (!cel && o->q1)
+                q1 = nv_q1(dst + 48u * put, c);
+            sb = base + put;
+            put += c;
+        }
+        if (!cel)
+            o->q1 &= q1;
+        if (adc)
+            continue;
+        if (type == 4)
+            for (uint32_t k = 0; k + 3 <= c; k++) {
+                uint32_t sw = cull & k;
+                ix[ni] = sb + k + sw; ix[ni + 1] = sb + k + 1 - sw; ix[ni + 2] = sb + k + 2; ni += 3;
+            }
+        else
+            for (uint32_t k = 0; k + 3 <= c; k += 3) {
+                ix[ni] = sb + k; ix[ni + 1] = sb + k + 1; ix[ni + 2] = sb + k + 2; ni += 3;
+            }
+    }
+    L->nix += ni;
+    if (need) {   /* (the span of the op's own copies: the PC's arena upload, IW_ARENA_HOST) */
+        if (!o->count)
+            o->first = base;
+        if (base >= o->first && base + need - o->first > o->count)
+            o->count = base + need - o->first;
+    }
+    o->icount += ni;
+    g_gs_hv_verts += n;
+    g_gs_hv_blocks++;
+    g_gs_nv_blocks++;
+    return 1;
+}
+
 int GsGpu_Packed(const uint64_t *q, uint32_t loops, uint32_t nreg, uint64_t regs, uint32_t qwc) {
     if (!s_ready || (uint64_t)loops * nreg > qwc || loops == 0 || gsSkipFrame)
         return 0;   /* (skipping: through the registers, the kicks not drawn) */
@@ -2611,6 +2845,77 @@ static const char *k_vs =
     "  vec2 b0 = vec2(a_box.x * u_tscale.x, a_box.y * u_tscale.y + u_tscale.z);\n"
     "  vec2 b1 = vec2(a_box.z * u_tscale.x, a_box.w * u_tscale.y + u_tscale.z);\n"
     "  v_box = a_fog.y > 0.5 ? vec4(min(b0, b1), max(b0, b1)) : vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
+    "#endif\n"
+    "}\n";
+/* The native draws' vertex programs (build 207, GsGpu_NV): the fight's VU programs' arithmetic (hv_block.h's
+   nv_vertex) from the raw vertices (a_pos quadword 1, a_col quadword 2 as floats, a_tc quadword 3) and the op's
+   constants, then k_vs's own formula. NATK: 1 flat (the colour a constant), 2 cel (s from the normal: the ramp), 3
+   the stage (the colour quadword 2 times a constant, its integer's low byte as the VU's FTOI0 and the GS have it), 4
+   x and y not divided by w (times w here: the GPU divides them), 5 the outline (pushed out along the normal). */
+static const char *k_vs_nat =
+    "attribute vec4 a_pos;\n"
+    "attribute vec4 a_tc;\n"
+    "attribute vec4 a_col;\n"
+    "#if VTEX\n"
+    "varying vec3 v_tc;\n"
+    "#endif\n"
+    "varying vec4 v_col;\n"
+    "#if VFOG\n"
+    "varying float v_fog;\n"
+    "uniform float u_nfog;\n"
+    "#endif\n"
+    "#if VBOX\n"
+    "varying vec4 v_box;\n"
+    "#endif\n"
+    "uniform vec2 u_xy;\n"
+    "uniform vec3 u_ofs;\n"
+    "uniform float u_hv;\n"
+    "uniform vec3 u_tscale;\n"
+    "uniform vec4 u_cmul;\n"
+    "uniform vec4 u_m0;\n"
+    "uniform vec4 u_m1;\n"
+    "uniform vec4 u_m2;\n"
+    "uniform vec4 u_m3;\n"
+    "uniform vec4 u_nc;\n"
+    "#if NATK == 2\n"
+    "uniform vec4 u_l0;\n"
+    "#endif\n"
+    "#if NATK == 2 || NATK == 5\n"
+    "uniform vec2 u_nk;\n"
+    "#endif\n"
+    "void main() {\n"
+    "#if NATK == 5\n"
+    "  vec3 e = a_pos.xyz + a_col.xyz * u_nk.x;\n"
+    "  vec4 p = u_m3 * a_pos.w + u_m0 * e.x + u_m1 * e.y + u_m2 * e.z;\n"
+    "#else\n"
+    "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
+    "#endif\n"
+    "#if NATK == 4\n"
+    "  p.xy = p.xy * p.w;\n"
+    "#endif\n"
+    "  float w = p.w;\n"
+    "  gl_Position = vec4((p.x - u_ofs.x * w) * u_xy.x - w, (p.y - u_ofs.y * w) * u_xy.y - w, p.z * u_ofs.z - w, w);\n"
+    "  gl_PointSize = 1.0;\n"
+    "#if VTEX\n"
+    "#if NATK == 2\n"
+    "  vec3 q3 = vec3(clamp((dot(u_l0, a_col) + 1.0) * u_nk.x, 0.0, 1.0), u_nk.y, 1.0);\n"
+    "#else\n"
+    "  vec3 q3 = vec3(a_tc.x, a_tc.y, a_tc.z == 0.0 ? 1.0 : a_tc.z);\n"
+    "#endif\n"
+    "  vec3 tc = vec3(q3.x * u_tscale.x, q3.y * u_tscale.y + q3.z * u_tscale.z, q3.z);\n"
+    "  v_tc = u_hv > 1.5 ? tc : tc * w;\n"
+    "#endif\n"
+    "#if NATK == 3\n"
+    "  vec4 c = floor(a_col * u_nc);\n"
+    "  v_col = (c - 256.0 * floor(c / 256.0)) * (1.0 / 255.0) * u_cmul;\n"
+    "#else\n"
+    "  v_col = u_nc * u_cmul;\n"
+    "#endif\n"
+    "#if VFOG\n"
+    "  v_fog = u_nfog;\n"
+    "#endif\n"
+    "#if VBOX\n"
+    "  v_box = vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
     "#endif\n"
     "}\n";
 /* (build 192: k_vs comes with VTEX / VFOG / VBOX defined, vs_for: a variant's vertex program writes only the varyings
@@ -3149,9 +3454,11 @@ static struct {
 
 /* the programs: the general one and the variants (made when first wanted; one that does not build is not tried
    again and the general one stands in), each with its uniforms' locations and the values last given them */
-enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, U_TSZ, U_ATV, NU };
+enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, U_TSZ, U_ATV,
+       U_M0, U_M1, U_M2, U_M3, U_L0, U_NK, U_NC, U_NFOG, NU };
 static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
-                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul", "u_tsz", "u_atv"};
+                                         "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul", "u_tsz", "u_atv",
+                                         "u_m0", "u_m1", "u_m2", "u_m3", "u_l0", "u_nk", "u_nc", "u_nfog"};
 typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
 /* PV_BOX1: every vertex of the draw has its box (2D, q 1: the coordinates clamped, not divided); PV_BOX2: none has
    (divided, not clamped); neither: some have (both, as the general one) */
@@ -3200,6 +3507,47 @@ static const char *vs_for(int key) {
              key < 0 || (tex && (box == 0 || box == 1)) ? 1 : 0, k_vs);
     return vsrc;
 }
+static Prog *prog_for(int key);
+static const char *fs_src_for(int key);
+/* a native kind's program for a draw state (made when first wanted, kept in a small table: the native draws use a few
+   states), or NULL: it does not build (the op then drawn as its kind's vertices could not be: not drawn) */
+static struct { int key, nk; Prog P; } s_nvp[96];
+static int s_nnvp;
+static Prog *prog_for_nat(int nk, int key) {
+    Prog *gen = prog_for(key);   /* (the fragment program variant as the hv draws': the same key's rules applied) */
+    if (gen == &s_uber)
+        key = -1;
+    else
+        key = (int)(gen - s_var);
+    for (int i = 0; i < s_nnvp; i++)
+        if (s_nvp[i].key == key && s_nvp[i].nk == nk)
+            return s_nvp[i].P.st > 0 ? &s_nvp[i].P : NULL;
+    if (s_nnvp == (int)(sizeof s_nvp / sizeof s_nvp[0]))
+        return NULL;
+    static char vsrc[4096];
+    int tex = key < 0 || (key & PV_TEX), fog = key < 0 || (key & PV_FOG);
+    int box = key < 0 ? 0 : (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
+    snprintf(vsrc, sizeof vsrc, "#define VTEX %d\n#define VFOG %d\n#define VBOX %d\n#define NATK %d\n%s", tex ? 1 : 0, fog ? 1 : 0,
+             key < 0 || (tex && (box == 0 || box == 1)) ? 1 : 0, nk, k_vs_nat);
+    int i = s_nnvp++;
+    s_nvp[i].key = key;
+    s_nvp[i].nk = nk;
+    uint64_t t0 = rt_now_us();
+    prog_setup(&s_nvp[i].P, program(vsrc, key < 0 ? k_fs : fs_src_for(key), 0));
+    rt_log("GPU: native vertex program %d with fragment program %03x %s in %u ms", nk, key & 0xFFF, s_nvp[i].P.st > 0 ? "made" : "does not build",
+           (unsigned)((rt_now_us() - t0) / 1000));
+    return s_nvp[i].P.st > 0 ? &s_nvp[i].P : NULL;
+}
+/* the fragment program's source for a variant */
+static const char *fs_src_for(int key) {
+    static char src[4096];
+    int box = (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
+    snprintf(src, sizeof src, "%s#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n#define PREMUL %d\n#define SHARP %d\n#define MIPB %d\n#define MIPBIAS %.2f\n%s",
+             key & PV_SHARP ? k_deriv_ext : "",
+             key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
+             s_fs_half > 0, key & PV_FIX ? 1 : 0, key & PV_PREMUL ? 1 : 0, key & PV_SHARP ? 1 : 0, mip_bias() != 0.0f, mip_bias(), k_fs_var);
+    return src;
+}
 /* the program for a draw state: its variant, or the general one */
 static Prog *prog_for(int key) {
     static int uber = -1;
@@ -3224,14 +3572,9 @@ static Prog *prog_for(int key) {
         key &= ~(PV_BOX1 | PV_BOX2);
     Prog *P = &s_var[key];
     if (P->st == 0) {
-        static char src[4096];
         uint64_t t0 = rt_now_us();
         int box = (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
-        snprintf(src, sizeof src, "%s#define TEX %d\n#define TFX %d\n#define TCC %d\n#define FOG %d\n#define ATE %d\n#define BOX %d\n#define HALF %d\n#define FIX %d\n#define PREMUL %d\n#define SHARP %d\n#define MIPB %d\n#define MIPBIAS %.2f\n%s",
-                 key & PV_SHARP ? k_deriv_ext : "",
-                 key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
-                 s_fs_half > 0, key & PV_FIX ? 1 : 0, key & PV_PREMUL ? 1 : 0, key & PV_SHARP ? 1 : 0, mip_bias() != 0.0f, mip_bias(), k_fs_var);
-        prog_setup(P, program(vs_for(key), src, 0));
+        prog_setup(P, program(vs_for(key), fs_src_for(key), 0));
         rt_log("GPU: fragment program variant %03x (texture %d, function %d, alpha %d, fog %d, alpha test %d, box %d%s%s%s) %s in %u ms", key,
                key & PV_TEX ? 1 : 0, (key / PV_TFX) & 3, key & PV_TCC ? 1 : 0, key & PV_FOG ? 1 : 0, key & PV_ATE ? 1 : 0, box,
                key & PV_FIX ? ", fixed alpha" : key & PV_PREMUL ? ", colour times alpha" : "", key & PV_SHARP ? ", sharp" : "", s_fs_half > 0 ? ", half" : "", P->st > 0 ? "made" : "does not build: the general one instead",
@@ -3279,6 +3622,7 @@ static int hv_mip_sampled(const DState *d) {
     return d->tex >= 0 && d->linear && s_slot_mip[d->tex] && !ate_eff && (blend || !d->abe) && !(g_ab_mask2 & (1u << 19));
 }
 volatile uint32_t g_rt_qw1;   /* (homogeneous draws read without the division: the render line) */
+volatile uint32_t g_rt_nat_draws;   /* (native draws: the render line) */
 static int hv_qw1_on(void) {
     static int on = -1;
     if (on < 0) on = !(getenv("IW_HV_QW1") && atoi(getenv("IW_HV_QW1")) == 0);
@@ -3677,8 +4021,16 @@ static void scene_plan(const List *L, uint32_t i, RTgt *t) {
 #endif
 }
 
+static GLuint s_rawbo;
 static void vertex_format(int hv) {
-    if (hv) {
+    if (hv >= 3) {   /* (native: quadwords 1, 3 and 2 of each raw vertex) */
+        glBindBuffer(GL_ARRAY_BUFFER, hv == 3 ? s_arenabo : s_rawbo);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 48, (void *)0);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 48, (void *)32);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 48, (void *)16);
+        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, 48, (void *)0);    /* (not read) */
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, 48, (void *)0);    /* (not read) */
+    } else if (hv) {
         glBindBuffer(GL_ARRAY_BUFFER, s_arena && hv == 1 ? s_arenabo : s_hvbo);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)0);
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(HV), (void *)16);
@@ -4014,7 +4366,7 @@ static void shadow_cull(List *L) {
         return;
     for (uint32_t i = 0; i < L->nop; i++) {
         Op *o = &L->op[i];
-        if (o->kind != OP_DRAW || !o->hv || !o->indexed || !o->icount)
+        if (o->kind != OP_DRAW || !o->hv || o->hv >= 3 || !o->indexed || !o->icount)
             continue;
         const DState *d = &L->st[o->state];
         if (!d->date || d->tex > -2 || d->tex == TEX_MOVIE || !d->ate)
@@ -4334,6 +4686,9 @@ static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the aren
         if (L->op[i].kind == OP_DRAW && L->op[i].hv == 1 && L->op[i].count)
             glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * sizeof(HV)), (GLsizeiptr)(L->op[i].count * sizeof(HV)),
                             &s_arena[L->op[i].first]);
+        else if (L->op[i].kind == OP_DRAW && L->op[i].hv == 3 && L->op[i].count)
+            glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * 48u), (GLsizeiptr)(L->op[i].count * 48u),
+                            (const uint8_t *)s_arena + L->op[i].first * 48u);
 }
 #endif
 #ifdef PLATFORM_VITA
@@ -4394,7 +4749,7 @@ static void var_stat(const List *L, const Op *o, const DState *d) {
             uint32_t vi = o->indexed ? L->ix[o->ifirst + k + j] : o->first + k + j;
             if (o->hv) {
                 const HV *hv0 = o->hv == 1 && s_arena ? s_arena : L->hv;
-                if (!hv0) return;
+                if (!hv0 || o->hv >= 3) return;
                 const HV *v = &hv0[vi];
                 if (!(v->w > 0.0f)) ok = 0;
                 P[j][0] = v->x / v->w - o->xo;
@@ -4565,7 +4920,7 @@ static void draw_list(List *L) {
                     for (int k = 0; k < 3; k++) {
                         uint32_t vi = o->indexed ? L->ix[o->ifirst + 3 * t + k] : o->first + 3 * t + k;
                         if (o->hv) {
-                            if (o->hv == 1 && s_arena) { bad = 1; break; }
+                            if ((o->hv == 1 && s_arena) || o->hv >= 3) { bad = 1; break; }
                             const HV *v = &L->hv[vi];
                             if (v->w <= 0.0f) { bad = 1; break; }
                             px[k] = v->x / v->w - o->xo;
@@ -4615,7 +4970,7 @@ static void draw_list(List *L) {
 #define TH(p, sz) do { const uint8_t *q_ = (const uint8_t *)(p); for (size_t z_ = 0; z_ < (sz); z_++) h = (h ^ q_[z_]) * 1099511628211ull; } while (0)
             for (uint32_t i = 0; i < L->nop; i++) {
                 const Op *o = &L->op[i];
-                if (o->kind != OP_DRAW || (o->hv == 1 && s_arena))
+                if (o->kind != OP_DRAW || (o->hv == 1 && s_arena) || o->hv >= 3)
                     continue;
                 const DState *d = &L->st[o->state];
                 uint32_t nv = o->indexed ? o->icount : o->count;
@@ -4698,6 +5053,10 @@ static void draw_list(List *L) {
         glBindBuffer(GL_ARRAY_BUFFER, s_hvbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nhv * sizeof(HV)), L->hv, GL_STREAM_DRAW);
     }
+    if (L->nraw) {
+        glBindBuffer(GL_ARRAY_BUFFER, s_rawbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(L->nraw * 48u), L->raw, GL_STREAM_DRAW);
+    }
 #ifndef PLATFORM_VITA
     arena_host_upload(L);
 #endif
@@ -4711,7 +5070,7 @@ static void draw_list(List *L) {
     glActiveTexture(GL_TEXTURE0);
     RTgt *cur = NULL;
     uint32_t cur_state = ~0u;
-    int cur_box = -1;
+    int cur_box = -1, cur_nk = 0, nat_bad = 0;
     int ate_eff = 0, atst_eff = 0, two_pass = 0, date3 = 0, sharp = 0;
     GLboolean d3m[4] = {0};   /* (date3: the colour pass's masks, RGB and depth) */
     for (uint32_t i = 0; i < L->nop; i++) {
@@ -4916,7 +5275,10 @@ static void draw_list(List *L) {
         int zclear = zclear_draw(L, i, &zclear_v);
         {   /* the draw's vertices with and without their box (the fragment program variant, below) */
             int bm = PV_BOX2;
-            if (o->hv && d->tex != -1 && hv_qw1_on() && !hv_mip_sampled(d)) {
+            if (o->hv >= 3) {   /* (native: GsGpu_NV looked at its q's) */
+                if (d->tex != -1 && hv_qw1_on() && !hv_mip_sampled(d) && o->q1)
+                    bm = PV_BOX3, g_rt_qw1++;
+            } else if (o->hv && d->tex != -1 && hv_qw1_on() && !hv_mip_sampled(d)) {
                 /* A homogeneous draw whose q times w is 1 at every vertex (the VU programs' ST * Q with Q = 1 / W: most
                    of them): its interpolated q is 1 everywhere, so the coordinates need no division, and the fragment
                    program reads the texture with them as they come (PV_BOX3: a read the GPU starts before the program
@@ -4946,6 +5308,11 @@ static void draw_list(List *L) {
             if (bm != cur_box) {
                 cur_box = bm;
                 cur_state = ~0u;   /* (another program: the state set again) */
+            }
+            int nk = o->hv >= 3 ? o->nk : 0;
+            if (nk != cur_nk) {
+                cur_nk = nk;
+                cur_state = ~0u;
             }
         }
         if (o->state != cur_state) {
@@ -4985,7 +5352,14 @@ static void draw_list(List *L) {
                     key |= PV_SHARP;
                     sharp = 1;
                 }
-                use_prog(prog_for(key));
+                if (cur_nk) {
+                    Prog *np = prog_for_nat(cur_nk, key);
+                    nat_bad = np == NULL;
+                    use_prog(np ? np : prog_for(key));
+                } else {
+                    nat_bad = 0;
+                    use_prog(prog_for(key));
+                }
 #ifdef IW_PC_DEBUG
                 s_draw_key = key;
 #endif
@@ -5115,6 +5489,31 @@ static void draw_list(List *L) {
             gc_u3(U_OFS, 0.0f, 0.0f, 2.0f);
         gc_u1(U_HV, o->hv ? (o->stu ? 2.0f : 1.0f) : 0.0f);
         gc_cap(GL_CULL_FACE, &G.cull_on, o->hv && o->cull);
+        if (o->hv >= 3) {   /* (native: the op's constants) */
+#ifdef IW_PC_DEBUG
+            static int nv_skip = -1;   /* (IW_NV_SKIP=1, PC: native draws left out, to see that they are drawn) */
+            if (nv_skip < 0) nv_skip = getenv("IW_NV_SKIP") != NULL;
+            if (nv_skip) continue;
+#endif
+            if (nat_bad)
+                continue;
+            const NvHead *nu = &L->nu[o->nat];
+            gc_u4(U_M0, nu->m[0][0], nu->m[0][1], nu->m[0][2], nu->m[0][3]);
+            gc_u4(U_M1, nu->m[1][0], nu->m[1][1], nu->m[1][2], nu->m[1][3]);
+            gc_u4(U_M2, nu->m[2][0], nu->m[2][1], nu->m[2][2], nu->m[2][3]);
+            gc_u4(U_M3, nu->m[3][0], nu->m[3][1], nu->m[3][2], nu->m[3][3]);
+            if (o->nk == NV_STAGE)
+                gc_u4(U_NC, nu->c[0], nu->c[1], nu->c[2], nu->c[3]);
+            else
+                gc_u4(U_NC, (float)((int32_t)nu->c[0] & 0xFF) / 255.0f, (float)((int32_t)nu->c[1] & 0xFF) / 255.0f,
+                      (float)((int32_t)nu->c[2] & 0xFF) / 255.0f, (float)((int32_t)nu->c[3] & 0xFF) / 255.0f);
+            if (o->nk == NV_CEL)
+                gc_u4(U_L0, nu->l[0][0], nu->l[1][0], nu->l[2][0], nu->l[3][0]);
+            if (o->nk == NV_CEL || o->nk == NV_OUTLINE)
+                gc_u2(U_NK, nu->k[0], nu->k[1]);
+            gc_u1(U_NFOG, (float)((nu->fog >> 4) & 0xFFu) / 255.0f);
+            g_rt_nat_draws++;
+        }
 #define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         if (date3) {   /* (date_mode's two passes: the frame's alpha made P * As, then the colour blended by it) */
@@ -5145,7 +5544,7 @@ static void draw_list(List *L) {
                 rt_log("area: list %u op %u: hv%u fbp %03x tex %d count %u icount %u%s abe %u (%u%u%u%u) z %u/%u ate %u/%u/%u/%u tcc %u tfx %u cull %u zs %.6f",
                        s_rframe, i, o->hv, d->fbp, d->tex, o->count, o->icount, o->indexed ? " indexed" : "", d->abe, d->ba, d->bb, d->bc,
                        d->bd, d->ztst, d->zmsk, d->ate, d->atst, d->aref, d->afail, d->tcc, d->tfx, o->cull, o->zs);
-            if (every > 0 && s_rframe % (unsigned)every == 0 && o->hv && vhi && s_area_in && !s_arena && o->count) {   /* (its vertices on the screen, GS pixels; the alpha) */
+            if (every > 0 && s_rframe % (unsigned)every == 0 && o->hv && o->hv < 3 && vhi && s_area_in && !s_arena && o->count) {   /* (its vertices on the screen, GS pixels; the alpha) */
                 float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, s0 = 1e9f, s1 = -1e9f, t0 = 1e9f, t1 = -1e9f;
                 unsigned a0 = 255, a1 = 0;
                 for (uint32_t k = 0; k < o->count; k++) {
@@ -5691,10 +6090,20 @@ static void render_thread(void *arg) {
     static const uint16_t seen[] = {0x009, 0x010, 0x019, 0x0cb, 0x100, 0x249, 0x259, 0x289, 0x2c9};
     for (unsigned i = 0; i < sizeof seen / sizeof seen[0]; i++)
         prog_for(seen[i]);
+    /* (build 207) the native draws' programs: each kind with the fragment programs a fight's draws of it were seen to
+       use, their fog variants too */
+    if (!(getenv("IW_NATIVE") && atoi(getenv("IW_NATIVE")) == 0)) {
+        static const uint16_t nat_seen[][2] = {{1, 0x000}, {1, 0x089}, {1, 0x0c9}, {1, 0x099}, {1, 0x0d9}, {2, 0x2c9}, {2, 0x2d9},
+                                               {2, 0x0c9}, {3, 0x089}, {3, 0x0c9}, {3, 0x0e9}, {3, 0x099}, {3, 0x0d9}, {3, 0x0f9},
+                                               {4, 0x000}, {5, 0x000}, {5, 0x010}};
+        for (unsigned i = 0; i < sizeof nat_seen / sizeof nat_seen[0]; i++)
+            prog_for_nat(nat_seen[i][0], nat_seen[i][1]);
+    }
     }
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_ibo);
     glGenBuffers(1, &s_hvbo);
+    glGenBuffers(1, &s_rawbo);
 #ifdef PLATFORM_VITA
     {   /* the CPU's writes into each kind of GPU memory, measured once (the arena's choice): 512 KB, 64 bytes a step */
         static const struct { int kind; const char *name; } kinds[] = {{VGL_MEM_RAM, "main uncached"}, {VGL_MEM_VRAM, "CDRAM"}};
@@ -5936,7 +6345,7 @@ static void render_thread(void *arg) {
         List shown = *L;
         for (uint32_t i = 0; i < L->nop; i++)
             free(L->op[i].pixels);
-        L->nv = L->nst = L->nop = L->nix = L->nhv = L->narena = 0;
+        L->nv = L->nst = L->nop = L->nix = L->nhv = L->narena = L->nraw = L->nnu = 0;
         L->arena_off = 0;
         plat_mutex_lock(s_mx);
         s_qh = (s_qh + 1) % NLISTS;

@@ -382,7 +382,8 @@ void plat_gl_present(int w, int h) {
     if (dump == 2)
         snprintf(name, sizeof name, "shots/latest.tmp");
     else
-        snprintf(name, sizeof name, "shots/gpu_%05u.ppm", getenv("IW_CLOCK_STEPS") ? ({ extern volatile uint32_t g_task_steps; g_task_steps; }) : g_frame_count);
+        snprintf(name, sizeof name, "shots/gpu_%05u.ppm", getenv("IW_SHOW_SEQ") ? (uint32_t)count - 1 :   /* (IW_SHOW_SEQ: by the shown pictures' count: dqplay) */
+                 getenv("IW_CLOCK_STEPS") ? ({ extern volatile uint32_t g_task_steps; g_task_steps; }) : g_frame_count);
     FILE *f = fopen(name, "wb");
     if (f) {
         fprintf(f, "P6\n%d %d\n255\n", w, h);

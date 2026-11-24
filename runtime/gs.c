@@ -1372,6 +1372,12 @@ static void copier_thread(void *arg) {
 }
 /* (gs_vu1.c's batches read where their unpack has them: can `bytes` from p be read? The game's memory, its mirror, or the
    draw queue's buffer (its entries' data, copied there): a loop reads up to 12 quadwords past its batch's) */
+/* (gs_vu1.c's native strips) whether VIF data at p stays where it is for the picture: the game's memory or its
+   mirror, not the draw queue (used again as it goes) */
+int gs_src_stable(const void *p, uint32_t bytes) {
+    const uint8_t *a = (const uint8_t *)p;
+    return (a >= g_ram && a + bytes <= g_ram + IW_RAM_SIZE) || (s_shadow && a >= s_shadow && a + bytes <= s_shadow + IW_RAM_SIZE);
+}
 int gs_vif_src_ok(const void *p, uint32_t bytes) {
     const uint8_t *a = (const uint8_t *)p;
     if (a >= g_ram && a + bytes <= g_ram + IW_RAM_SIZE)
@@ -2751,13 +2757,20 @@ static void stage_raw(const uint8_t *p, uint32_t qwc) {
 
 /* the GS's part of a frame's end (the picture to the GPU, unless the frame was skipped), with the display
    registers as they were; the draw thread stays at most two frames ahead of the GS thread */
+extern void nv_frame_reset(void);   /* (gs_vu1.c, gs_gles.c: the native strips' ids from 0 again, each picture) */
+extern void nv_gs_frame(void);
 static void gs_stage_frame(int skipped) {
     if (!g_gs_split) {
+        if (__builtin_expect(g_hv_co_open, 0))
+            hv_co_close();
+        nv_frame_reset();
+        nv_gs_frame();
         if (!skipped)
             GsRef_FrameEndGs();
         return;
     }
     gq_flush();
+    nv_frame_reset();
     uint8_t w = g_draw_where;
     g_draw_where = DRW_WAIT_;
     ring_wait_frames(&s_gq, 2);
@@ -2825,6 +2838,7 @@ static void gs_thread(void *arg) {
             gsSkipFrame = (int)h->pad;
         } else {
             tr_ev('G', (uint8_t)h->pad, 0);
+            nv_gs_frame();
             memcpy(s_disp_gs, h + 1, sizeof s_disp_gs);
             if (!h->pad)
                 GsRef_FrameEndGs();
@@ -3446,7 +3460,9 @@ static void gsh_walk(const uint8_t *p, uint32_t qwc) {
             gsh_add(p + (q + 1) * 16, 16);
             gsh_add(hdr, 12);
             const uint8_t *data = p + (q + 3) * 16;
-            if (q + 3 + hdr[1] <= qwc && !(hdr[2] & HV_ARENA))
+            if (q + 3 + hdr[1] <= qwc && (hdr[2] & HV_NATIVE))
+                gsh_add(data, hdr[1] * 16);   /* (a native block: its constants, raw vertices and strips as they are) */
+            else if (q + 3 + hdr[1] <= qwc && !(hdr[2] & HV_ARENA))
                 for (uint32_t v = 0; v < hdr[0]; v++) {
                     uint32_t w[9];
                     hv_vertex(data, hdr[2], v, w);
@@ -3627,6 +3643,10 @@ int gs_dqplay(void) {
         gq_flush();
         ring_drain(&s_gq);
         uint64_t t = rt_now_us() - t0;
+        {
+            extern void nv_stats_log(void);
+            nv_stats_log();
+        }
         uint64_t *v = malloc(s_dqp_npics * sizeof *v);
         memcpy(v, &s_dqp_us[(size_t)pass * s_dqp_npics], s_dqp_npics * sizeof *v);
         qsort(v, s_dqp_npics, sizeof *v, cmp_u64);

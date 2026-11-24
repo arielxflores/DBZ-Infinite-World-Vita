@@ -2422,9 +2422,55 @@ volatile uint8_t g_gs_where, g_draw_where;
    after the GIF tag its packet had (PRE / PRIM written as for that tag). To the GPU as they are; when the GPU's
    path cannot take them (flat shading through PRMODE, a debugging mode), as the packet would have been: divided
    here, through the registers. */
+int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags);
+static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags);
+/* A native block (hv_block.h) the GPU's native path does not take: each strip's vertices made as the GPU's programs
+   would make them (nv_vertex), a fast-path block of its own (PRIM written before each, as its batch's tag did) */
+static void nv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags) {
+    extern const uint8_t *nv_seg_cpu(uint32_t id, uint32_t n);
+    extern void nv_seg_keep(const uint8_t *v, uint32_t n);
+    NvHead u;
+    memcpy(&u, data, sizeof u);
+    const uint8_t *vx = data + NV_HEAD;
+    const uint32_t *st = (const uint32_t *)(vx + 48u * u.ni);
+    static uint8_t rec[96 * 36];
+    uint32_t inl = 0;
+    (void)n;
+    for (uint32_t s = 0; s < u.ns; s++) {
+        uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu;
+        const uint8_t *v;
+        if (ref == NV_INLINE) {   /* (its vertices kept for the strips that refer to them later in the picture) */
+            v = vx + 48u * inl;
+            inl += c;
+            nv_seg_keep(v, c);
+        } else
+            v = nv_seg_cpu(ref, c);
+        if (!v || c > 96)
+            continue;
+        for (uint32_t k = 0; k < c; k++) {
+            float q[12];
+            uint32_t w[9];
+            memcpy(q, v + 48u * k, 48);
+            nv_vertex(&u, q, w);
+            memcpy(rec + 36u * k, w, 36);
+        }
+        hv_block((rlo & ~0x7FFFull) | c, rhi, rec, c, flags & (HV_CULL | HV_STU));
+    }
+}
 static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags) {
     if (((rlo >> 46) & 1) && ((rlo >> 58) & 3) == 0)
         reg_write(0, (rlo >> 47) & 0x7FF);
+    if (flags & HV_NATIVE) {
+        if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE) {
+            g_gs_where = GSW_HV;
+            int ok = GsGpu_NV(rlo, rhi, data, n, flags);
+            g_gs_where = GSW_GIF;
+            if (ok)
+                return;
+        }
+        nv_block(rlo, rhi, data, n, flags);
+        return;
+    }
     if (sGpu && sDrawFrom == 0 && !DUMPING && !GS_NO_PICTURE) {
         g_gs_where = GSW_HV;
         int ok = GsGpu_HV(rlo, rhi, data, n, flags);

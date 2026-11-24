@@ -2024,9 +2024,14 @@ static int hv_co_want(void) {
     extern volatile uint32_t g_ab_mask2;
     return s_co_on && !(g_ab_mask2 & (1u << 25)) && hv_aos_want() && !(g_ab_mask2 & 131072u);
 }
+void nv_close(void);
 void hv_co_close(void) {
     if (!g_hv_co_open)
         return;
+    if (g_hv_co_open == 2) {   /* (a native block: nv_call below) */
+        nv_close();
+        return;
+    }
     g_hv_co_open = 0;
     uint8_t *d = s_co.d;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
@@ -2081,72 +2086,78 @@ static inline int vf_on(void) {
     extern volatile uint32_t g_ab_mask2;
     return s_vf_on && !(g_ab_mask2 & (1u << 30));
 }
-/* ---- Native draws (build 207, the 60 fps work: NEXT.md "Native draws, the design"). The fight's five programs'
-   arithmetic is a matrix times the position and a few constants: done by the GPU's vertex programs from the batch's
-   raw vertices (quadwords 1-3 of each) and the constants, instead of here a vertex at a time. Kinds: ---- */
-enum { NK_NONE, NK_FLAT, NK_CEL, NK_STAGE };   /* 6fcc31fd_150, 19b3e9d3_160, 5108cf4a_78 (its first variant) */
-typedef struct NatU {   /* a batch's constants, as the vertex programs take them */
-    float m[4][4];      /* VF1-4: the position's matrix (columns) */
-    float l[4][4];      /* VF5-8: the cel ramp's (NK_CEL) */
-    float k[4];         /* M155.w (the ramp's scale), M72.w (its t), M73 for NK_STAGE's colour (x y z w: k[] not enough: col) */
-    float c[4];         /* M73: the colour (NK_STAGE: the factor for quadword 2) */
-    uint32_t fog;       /* M70.x & 0xFFFF: the fog word (fog bits 4-11, ADC bit 15) */
-    uint32_t kind;
-} NatU;
+/* ---- Native draws (build 207, the 60 fps work: NEXT.md "Native draws, the design"). The fight's programs whose
+   arithmetic is a matrix times the position and a few constants (hv_block.h's NV_ kinds): done by the GPU's vertex
+   programs from the batch's raw vertices (quadwords 1-3 of each) and the constants, instead of here a vertex at a
+   time. ---- */
+#define NK_NONE NV_NONE
+#define NK_CEL NV_CEL
+typedef NvHead NatU;
+/* (each program's entries: 8 the mesh's first batch, which copies its constants from 48-52 to 70-74 and 155 as well;
+   then 150 / 160 / 153 / 150 / 180 its strips, 76 / 83 / 78 / 76 / 93 its other primitives, by VI13) */
 static inline int native_kind(const VuNativeProg *np) {
-    if (np->hash == 0x6fcc31fd650f610full && np->entry == 150) return NK_FLAT;
-    if (np->hash == 0x19b3e9d376c7abb6ull && np->entry == 160) return NK_CEL;
-    if (np->hash == 0x5108cf4a54c9c88bull && np->entry == 78 && vu.vi[13] == 3) return NK_STAGE;
-    return NK_NONE;
+    switch (np->hash) {
+    case 0x6fcc31fd650f610full: return NV_FLAT;
+    case 0x19b3e9d376c7abb6ull: return NV_CEL;
+    case 0x5108cf4a54c9c88bull: return NV_STAGE;
+    case 0x9d7b9307e4522116ull: return NV_SCALED;
+    case 0xd8bfbb855cbaed9cull: return NV_OUTLINE;
+    default: return NV_NONE;
+    }
+}
+/* the constants its kind reads (the rest 0, so that batches of one mesh compare equal), as the batch has left them
+   (word by word: the C library's memcpy and memset for these small pieces were most of the native path's cost on
+   the draw thread, the ARM model's count) */
+static inline void nv_qcopy(uint32_t *d, const void *s, int nq) {
+    const uint32_t *w = (const uint32_t *)s;
+    for (int i = 0; i < 4 * nq; i++)
+        d[i] = w[i];
 }
 static void native_consts(int kind, NatU *u) {
-    memcpy(u->m, &vu.vf[1], 64);
-    memcpy(u->l, &vu.vf[5], 64);
-    float m72[4], m73[4], m155[4];
-    memcpy(m72, &vu.mem[72 * 16], 16);
-    memcpy(m73, &vu.mem[73 * 16], 16);
-    memcpy(m155, &vu.mem[155 * 16], 16);
-    u->k[0] = m155[3]; u->k[1] = m72[3]; u->k[2] = 0; u->k[3] = 0;
-    memcpy(u->c, m73, 16);
-    uint32_t f;
-    memcpy(&f, &vu.mem[70 * 16], 4);
-    u->fog = f & 0xFFFFu;
+    uint32_t *uw = (uint32_t *)u;
+    nv_qcopy(uw, &vu.vf[1], 4);                 /* m */
+    if (kind == NV_CEL)
+        nv_qcopy(uw + 16, &vu.vf[5], 4);        /* l */
+    else
+        for (int i = 16; i < 32; i++) uw[i] = 0;
+    nv_qcopy(uw + 32, &vu.mem[73 * 16], 1);     /* c */
+    const uint32_t *m72 = (const uint32_t *)&vu.mem[72 * 16], *m155 = (const uint32_t *)&vu.mem[155 * 16];
+    uw[36] = kind == NV_CEL ? m155[3] : kind == NV_OUTLINE ? m72[3] : 0u;   /* k[0] */
+    uw[37] = kind == NV_CEL ? m72[3] : 0u;                                  /* k[1] */
+    uint32_t f = *(const uint32_t *)&vu.mem[70 * 16] & 0xFFFFu;
+    if (kind == NV_OUTLINE)   /* (its fog word: 70.x + 1 and 70.x by turns, no ADC; nv_ok: only when the two give one fog byte) */
+        f &= 0x7FFFu;
+    u->fog = f;
     u->kind = (uint32_t)kind;
+    u->ns = u->n = u->ni = u->pad = 0;
 }
-/* the vertex as the GPU's program will make it from the raw quadwords (q: quadwords 1-3), into the fast path's
-   9 words (hv_block.h); the reference for the PC's check and for the GPU programs' arithmetic */
-static void native_vertex(const NatU *u, const float *q, uint32_t w[9]) {
-    float p[4], st[3];
-    for (int i = 0; i < 4; i++)
-        p[i] = u->m[0][i] * q[0] + u->m[1][i] * q[1] + u->m[2][i] * q[2] + u->m[3][i] * q[3];
-    uint32_t col;
-    if (u->kind == NK_CEL) {
-        float t = u->l[0][0] * q[4] + u->l[1][0] * q[5] + u->l[2][0] * q[6] + u->l[3][0] * q[7];
-        t = (t + 1.0f) * u->k[0];
-        st[0] = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-        st[1] = u->k[1];
-        st[2] = 1.0f;
-    } else {
-        st[0] = q[8]; st[1] = q[9]; st[2] = q[10];
-    }
-    if (st[2] == 0.0f) st[2] = 1.0f;
-    uint8_t cb[4];
-    for (int i = 0; i < 4; i++) {
-        float c = u->kind == NK_STAGE ? q[4 + i] * u->c[i] : u->c[i];
-        cb[i] = (uint8_t)((int32_t)c & 0xFF);
-    }
-    memcpy(&col, cb, 4);
-    memcpy(&w[0], p, 16);
-    memcpy(&w[4], st, 12);
-    w[7] = col;
-    w[8] = ((u->fog >> 4) & 0xFFu) | ((u->fog >> 15) & 1u) << 8;
+/* the GPU's constants of two batches the same (NV_UCMP bytes, 40 words) */
+static inline int nv_same_consts(const NatU *a, const NatU *b) {
+    const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+    uint32_t d = 0;
+    for (int i = 0; i < (int)(NV_UCMP / 4); i++)
+        d |= x[i] ^ y[i];
+    return d == 0;
 }
+/* two GIF tags the same but for NLOOP */
+static inline int nv_same_tag(const uint8_t *a, const uint8_t *b) {
+    uint64_t al, ah, bl, bh;
+    memcpy(&al, a, 8); memcpy(&ah, a + 8, 8);
+    memcpy(&bl, b, 8); memcpy(&bh, b + 8, 8);
+    return ((al ^ bl) >> 15) == 0 && ah == bh;
+}
+/* whether the GPU's programs make the batch as the fast path does (its constants as the batch left them) */
+static inline int nv_ok(const NatU *u) {
+    if (u->kind == NV_OUTLINE)
+        return (u->fog & 0xFu) != 0xFu;
+    return 1;
+}
+#define native_vertex nv_vertex
 #ifdef IW_PC_DEBUG
 /* IW_NATIVE_CHECK=1 (PC): each fast-path batch of a native kind made again from its raw vertices and constants and
    compared with what the fast path wrote */
 static void native_check(int kind, const NatU *u, const uint8_t *raw, uint32_t n, const uint8_t *out, uint32_t flags) {
     static uint64_t nb, nv, bad[4], nlog;
-    (void)kind;
     for (uint32_t v = 0; v < n; v++) {
         float q[12];
         memcpy(q, raw + 16u * (1 + 3 * v), 48);
@@ -2175,8 +2186,11 @@ static void native_check(int kind, const NatU *u, const uint8_t *raw, uint32_t n
         }
     }
     nv += n;
+    static uint64_t bk[NV_KINDS];
+    bk[kind % NV_KINDS]++;
     if ((++nb & 0x3FFF) == 0)
-        rt_log("native check: %llu batches, %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
+        rt_log("native check: %llu batches (by kind %llu %llu %llu %llu %llu), %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
+               (unsigned long long)bk[1], (unsigned long long)bk[2], (unsigned long long)bk[3], (unsigned long long)bk[4], (unsigned long long)bk[5],
                (unsigned long long)nv, (unsigned long long)bad[0], (unsigned long long)bad[1], (unsigned long long)bad[2], (unsigned long long)bad[3]);
 }
 static int native_check_on(void) {
@@ -2185,6 +2199,243 @@ static int native_check_on(void) {
     return on;
 }
 #endif
+/* IW_NATIVE=1: the native kinds' batches as native blocks (hv_block.h) instead of the fast path's vertices: the
+   checks, the registers and the stores after the vertices as the fast path makes them (the program's vd_ / vk_), the
+   vertices left to the GPU; the batches of one mesh (one program, the same constants, tags but for the vertex count,
+   nothing between them in the GS stream) in one block, at most NV_MAXV vertices. IW_AB=native: not by turns.
+   A character's mesh is drawn by four of these programs a picture (its cel shading, colour, outline and shadow), each
+   pass the same strips from the same place: a strip whose vertices went to the GS thread earlier in the picture is
+   sent as a reference to them (nv_strip_ref; IW_NATIVE_DEDUP=0: not). */
+#define NV_MAXV 480u
+#define NV_MAXS 160u
+#define NV_ROOM (48u + NV_HEAD + NV_MAXV * 48u + NV_MAXS * 4u + 16u + KICK_INLINE_MAX)
+static struct {
+    uint8_t *d;                 /* the open block (its header, constants and strip table written at the close) */
+    const VuNativeProg *np;
+    uint32_t n, ni, ns, flags, tail_len;
+    uint8_t tag[16];            /* the first batch's GIF tag */
+    NvHead u;
+    uint32_t st[NV_MAXS];       /* the strips (hv_block.h: count | reference << 16) */
+    uint8_t tail[KICK_INLINE_MAX];   /* the last batch's tail packet (none: its tag had EOP) */
+} s_nv;
+/* the strips sent this picture by where their vertices were (the game's memory or its mirror only: the queues' are
+   used again), their ids (both threads number the strips sent in full the same way, from 0 at each picture) */
+#define NV_IDTAB 4096u
+static struct { const uint8_t *p; uint32_t n, gen, id; } s_nvid[NV_IDTAB];
+static uint32_t s_nv_gen = 1, s_nv_nextid;
+static int s_nv_dedup = -1;
+static unsigned sNvRefs, sNvRefVerts;
+void nv_frame_reset(void) {   /* (gs.c: each picture's end, before its G_FRAME) */
+    s_nv_gen++;
+    s_nv_nextid = 0;
+}
+/* the strip's reference (an earlier strip's id) when its vertices went out already this picture, else NV_INLINE
+   (an id given to it, remembered if it can be) */
+static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
+    uint32_t id = s_nv_nextid;
+    if (s_nv_dedup && id < NV_IDS) {
+        uint32_t h = (uint32_t)(((uintptr_t)raw >> 4) * 2654435761u) >> 20;   /* (12 bits) */
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t i = (h + k) & (NV_IDTAB - 1);
+            if (s_nvid[i].gen != s_nv_gen) {
+                extern int gs_src_stable(const void *p, uint32_t bytes);
+                if (gs_src_stable(raw, 48u * n)) {
+                    s_nvid[i].gen = s_nv_gen;
+                    s_nvid[i].p = raw;
+                    s_nvid[i].n = n;
+                    s_nvid[i].id = id;
+                }
+                break;
+            }
+            if (s_nvid[i].p == raw && s_nvid[i].n == n) {
+                sNvRefs++;
+                sNvRefVerts += n;
+                return s_nvid[i].id;
+            }
+        }
+    }
+    s_nv_nextid = id + 1;
+    return NV_INLINE;
+}
+/* a strip into the open block: its vertices, or the reference to them */
+static inline void nv_strip_put(const uint8_t *raw, uint32_t n) {
+    uint32_t ref = nv_strip_ref(raw, n);
+    if (ref == NV_INLINE) {
+        memcpy(s_nv.d + 48 + NV_HEAD + 48u * s_nv.ni, raw, 48u * n);
+        s_nv.ni += n;
+    }
+    s_nv.st[s_nv.ns++] = n | ref << 16;
+    s_nv.n += n;
+}
+static unsigned sNvBatches, sNvBlocks, sNvVerts, sNvPlain, sNvNoSrc, sNvRun;
+static inline int lo_eop(const uint8_t *tag) { return (tag[1] >> 7) & 1; }
+static int s_nv_on = -1;
+int g_nv_want;   /* (gs_gles.c's report) */
+static inline int nv_want(void) {
+    if (__builtin_expect(s_nv_on < 0, 0)) {
+        const char *e = getenv("IW_NATIVE");
+        s_nv_on = e ? atoi(e) : 1;
+        rt_log("VU1: the fight's five programs (the characters, their outlines and shadows, the stage) %s",
+               s_nv_on ? "drawn by the GPU's own vertex programs (IW_NATIVE=0: through the fast path's vertices)" :
+                         "drawn through the fast path's vertices (IW_NATIVE=0)");
+        g_nv_want = s_nv_on;
+    }
+    extern volatile uint32_t g_ab_mask2;
+    return s_nv_on && !(g_ab_mask2 & (1u << 31));
+}
+void nv_close(void) {
+    g_hv_co_open = 0;
+    uint8_t *d = s_nv.d;
+    static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
+    memcpy(d, magic, 16);
+    memcpy(d + 16, s_nv.tag, 16);
+    uint32_t sb = (4u * s_nv.ns + 15u) & ~15u, vb = 48u * s_nv.ni;
+    uint32_t data = NV_HEAD + vb + sb;
+    uint32_t hdr[4] = {s_nv.n, data / 16, s_nv.flags | HV_NATIVE, 1};
+    memcpy(d + 32, hdr, 16);
+    s_nv.u.ns = s_nv.ns;
+    s_nv.u.n = s_nv.n;
+    s_nv.u.ni = s_nv.ni;
+    memcpy(d + 48, &s_nv.u, NV_HEAD);
+    uint8_t *st = d + 48 + NV_HEAD + vb;
+    memcpy(st, s_nv.st, 4u * s_nv.ns);
+    memset(st + 4u * s_nv.ns, 0, sb - 4u * s_nv.ns);
+    if (s_nv.tail_len)
+        memcpy(d + 48 + data, s_nv.tail, s_nv.tail_len);
+    sNvBlocks++;
+    gs_stage_commit_bytes(48 + data + s_nv.tail_len);
+}
+/* the batch's tag at VU address ka (n vertices): a PACKED tag with PRE, triangles or a strip; with EOP (no tail), or
+   followed by a tail packet of NOP registers with EOP (its place in *tat, its length in *tlen) */
+static int nv_tag_ok(uint32_t ka, uint32_t n, uint32_t *tat, uint32_t *tlen) {
+    uint64_t lo;
+    memcpy(&lo, &vu.mem[ka * 16], 8);
+    if (!((lo >> 46) & 1) || ((lo >> 58) & 3) != 0 || ((lo >> 47) & 7) < 3 || ((lo >> 47) & 7) > 4 || (lo & 0x7FFF) != n)
+        return 0;
+    if ((lo >> 15) & 1) {
+        *tat = 0;
+        *tlen = 0;
+        return 1;
+    }
+    return co_block_ok(ka, n, tat, tlen);
+}
+/* a batch of a native kind: -1 not taken (nothing changed: the fast path then), 0 the fast path would not take
+   it either, 1 done */
+int g_nv_inrun;   /* (GsVu1_StripNext: the batch is the next of a run of strips, nothing between it and the last one) */
+static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_t cnt, uint32_t n) {
+    static VuJob jd;
+    uint32_t top = vu.top & 0x3FF;
+    NvHead u;
+    g_draw_where = DRW_HFP;
+    uint32_t r = src ? np->dfn(&jd, src, cnt) : np->kfn(&jd);
+    g_draw_where = DRW_HFPPOST;
+    if (r == 0 || r == 0xFFFFFFFFu) {
+        g_draw_where = DRW_VU;
+        return r == 0 || src ? 0 : -1;   /* (kfn's 0xFFFFFFFF: only the fast path's hfn may take it) */
+    }
+    uint32_t flags = hv_flags(r) & (HV_CULL | HV_STU);
+    uint32_t ka = (top + np->hkick) & 0x3FF, tat = 0, tlen = 0;
+    const uint8_t *raw = src ? src + 16 : &vu.mem[(top + 1) * 16];
+    if (g_nv_inrun && g_hv_co_open == 2 && s_nv.np == np && s_nv.flags == flags && s_nv.n + n <= NV_MAXV && s_nv.ns < NV_MAXS &&
+        nv_same_tag(&vu.mem[ka * 16], s_nv.tag) && (lo_eop(s_nv.tag) || co_block_ok(ka, n, &tat, &tlen))) {
+        /* (the next strip of a run whose last went into the open block: its constants are that one's, nothing but
+           the strip itself came between; its tag as the block's, its tail as the last one's) */
+        nv_strip_put(raw, n);
+        if (tlen)
+            qcopy(s_nv.tail, &vu.mem[tat], tlen / 16);
+        s_nv.tail_len = tlen;
+        sStatKicks++;
+        sKickInline++;
+        sNvBatches++;
+        sNvRun++;
+        sNvVerts += n;
+        sHfpCalls++;
+        vu.pc = r & 0x7FF;
+        g_draw_where = DRW_VU;
+        return 1;
+    }
+    native_consts(kind, &u);
+    if (!nv_tag_ok(ka, n, &tat, &tlen) || !nv_ok(&u)) {
+#ifdef IW_PC_DEBUG
+        {
+            static int nl;
+            uint64_t lo, hi;
+            memcpy(&lo, &vu.mem[ka * 16], 8);
+            memcpy(&hi, &vu.mem[ka * 16 + 8], 8);
+            if (nl++ < 6)
+                rt_log("native: kind %d, n %u: not a strip's tag: %016llx %016llx", kind, n, (unsigned long long)lo, (unsigned long long)hi);
+        }
+#endif
+        /* (not a strip as the native blocks have them: its vertices as the fast path makes them, a block as hfp_call_x's) */
+        uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
+        uint8_t *d = gs_stage_reserve(48 + (room > room4 ? room : room4) + KICK_INLINE_MAX);
+        int aos = hv_aos_want();
+        g_hv_aos = aos;
+        jd.loop(&jd, d + 48);
+        g_hv_aos = 0;
+        uint32_t f = hv_flags(r);
+        if (aos)
+            f = hv_aos_fix(d + 48, n, f);
+        uint32_t data = hv_bytes(n, f);
+        static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
+        memcpy(d, magic, 16);
+        memcpy(d + 16, &vu.mem[ka * 16], 16);
+        uint32_t hdr[4] = {n, data / 16, f, 1};
+        memcpy(d + 32, hdr, 16);
+        uint64_t lo;
+        memcpy(&lo, &vu.mem[ka * 16], 8);
+        if (!((lo >> 15) & 1)) {
+            uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+            if (!nreg) nreg = 16;
+            uint32_t extra = kick_inline(ka + 1 + n * nreg, d + 48 + data);
+            if (extra)
+                gs_stage_commit_bytes(48 + data + extra);
+            else {
+                gs_stage_commit_bytes(48 + data);
+                GsVu1_Kick(ka + 1 + n * nreg);
+            }
+        } else
+            gs_stage_commit_bytes(48 + data);
+        sNvPlain++;
+        sHfpCalls++;
+        vu.pc = r & 0x7FF;
+        g_draw_where = DRW_VU;
+        return 1;
+    }
+    const uint8_t *tag = &vu.mem[ka * 16];
+    if (g_hv_co_open == 2 && s_nv.np == np && s_nv.flags == flags && s_nv.n + n <= NV_MAXV && s_nv.ns < NV_MAXS &&
+        nv_same_tag(tag, s_nv.tag) && nv_same_consts(&u, &s_nv.u)) {
+        /* the same mesh's next strip: on in the open block */
+        nv_strip_put(raw, n);
+    } else {
+        uint8_t *d = gs_stage_reserve(NV_ROOM);   /* (the block open before, if any, finished first) */
+        s_nv.d = d;
+        s_nv.np = np;
+        s_nv.n = s_nv.ni = s_nv.ns = 0;
+        s_nv.flags = flags;
+        memcpy(s_nv.tag, tag, 16);
+        s_nv.u = u;
+        if (s_nv_dedup < 0) {
+            s_nv_dedup = !(getenv("IW_NATIVE_DEDUP") && atoi(getenv("IW_NATIVE_DEDUP")) == 0);
+            rt_log("VU1: native strips drawn again in a picture %s", s_nv_dedup ? "sent as references to their vertices (IW_NATIVE_DEDUP=0: in full)" :
+                   "sent in full (IW_NATIVE_DEDUP=0)");
+        }
+        nv_strip_put(raw, n);
+        g_hv_co_open = 2;
+    }
+    if (tlen)
+        qcopy(s_nv.tail, &vu.mem[tat], tlen / 16);
+    s_nv.tail_len = tlen;
+    sStatKicks++;
+    sKickInline++;
+    sNvBatches++;
+    sNvVerts += n;
+    sNvNoSrc += !src;
+    sHfpCalls++;
+    vu.pc = r & 0x7FF;
+    g_draw_where = DRW_VU;
+    return 1;
+}
 static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
     g_draw_where = DRW_HFPSET;
 #ifdef IW_PC_DEBUG
@@ -2195,6 +2446,15 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
     n &= 0xFFFF;
     if (n < 1 || n > 96)
         return 0;
+    if (nv_want() && !gpu_arena_direct()) {
+        /* (not from VU memory: some of the loops write there, the cel program's its ramp's coordinate) */
+        int nk = native_kind(np);
+        if (nk && src) {
+            int x = nv_call(np, nk, src, cnt, n);
+            if (x >= 0)
+                return x;
+        }
+    }
     uint8_t *d;
     uint32_t r, flags, data;
     if (src && gpu_arena_direct())
@@ -2248,7 +2508,7 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
         uint32_t room = (n * 36 + 15) & ~15u, room4 = (n + 6) / 4 * 144;
         int aos = 0;
         int co = hv_co_want() && n + 4 <= CO_MAXV;   /* (strips run together: above) */
-        int append = co && g_hv_co_open && s_co.np == np && s_co.n + 1 + n + 4 <= CO_MAXV;
+        int append = co && g_hv_co_open == 1 && s_co.np == np && s_co.n + 1 + n + 4 <= CO_MAXV;
         uint32_t pad = append ? (s_co.n & 1) : 0;
         uint8_t *out;
         if (append) {
@@ -2386,8 +2646,7 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
         if (co) {
             uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0, tat = 0;
             int ok = aos && !(flags & HV_SOA) && co_block_ok(ka, n, &tat, &tlen);
-            if (append && ok && flags == s_co.flags && !memcmp(&vu.mem[ka * 16] + 2, s_co.tag + 2, 14) &&
-                ((vu.mem[ka * 16 + 1] ^ s_co.tag[1]) & 0x80) == 0) {
+            if (append && ok && flags == s_co.flags && nv_same_tag(&vu.mem[ka * 16], s_co.tag)) {
                 /* the same program's next strip: on in the open block */
                 uint8_t *base = s_co.d + 48;
                 if (pad) {
@@ -2528,8 +2787,7 @@ static int hfp_strip_append(const VuNativeProg *np, const uint8_t *src, uint32_t
     uint32_t flags = hv_aos_fix(out, n, hv_flags(r));
     uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0, tat = 0;
     int ok = !(flags & HV_SOA) && co_block_ok(ka, n, &tat, &tlen);
-    if (ok && flags == s_co.flags && !memcmp(&vu.mem[ka * 16] + 2, s_co.tag + 2, 14) &&
-        ((vu.mem[ka * 16 + 1] ^ s_co.tag[1]) & 0x80) == 0) {
+    if (ok && flags == s_co.flags && nv_same_tag(&vu.mem[ka * 16], s_co.tag)) {
         /* the same program's next strip: on in the open block */
         uint8_t *base = s_co.d + 48;
         if (pad) {
@@ -3132,10 +3390,13 @@ int GsVu1_StripNext(const uint32_t *data, uint32_t num, uint32_t imm) {
     g_draw_where = DRW_VU;
     sVsCur = VSTAT_N - 1;
     int k = -1;
-    if (g_hv_co_open && s_co.np == np && s_strip_lean && hv_co_want())
+    if (g_hv_co_open == 1 && s_co.np == np && s_strip_lean && hv_co_want())
         k = hfp_strip_append(np, (const uint8_t *)data, cnt);
-    if (k < 0)
+    if (k < 0) {
+        g_nv_inrun = 1;
         k = hfp_call_x(np, (const uint8_t *)data, cnt);
+        g_nv_inrun = 0;
+    }
     if (k) {
         g_perf_vu1_calls++;
         sNatLast = i & 255;
@@ -3386,7 +3647,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_bit = 0;
         for (int k = 0; e && k < 32; k++)
             if (!strcmp(e, names[k])) ab_bit = (int)(1u << k);
-        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused"};   /* (g_ab_mask2) */
+        static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
     }
@@ -3462,6 +3723,12 @@ int GsVu1_Report(char *buf, int n, double secs) {
             len += snprintf(buf + len, (size_t)(n - len), " [strips run together: %.0f batches/s in %.0f blocks/s]", (sCoBatches - co0) / secs,
                             (sCoBlocks - ck0) / secs);
         co0 = sCoBatches; ck0 = sCoBlocks;
+        static unsigned nb0, nk0, nv0, np0, ns0;
+        static unsigned nr0;
+        if (len < n - 160 && s_nv_on > 0)
+            len += snprintf(buf + len, (size_t)(n - len), " [native: %.0f batches/s, %.0f vertices/s (%.0f/s of them references), in %.0f blocks/s; %.0f/s not strips]",
+                            (sNvBatches - nb0) / secs, (sNvVerts - nv0) / secs, (sNvRefVerts - nr0) / secs, (sNvBlocks - nk0) / secs, (sNvPlain - np0) / secs);
+        nb0 = sNvBatches; nk0 = sNvBlocks; nv0 = sNvVerts; np0 = sNvPlain; ns0 = sNvNoSrc; nr0 = sNvRefVerts;
         static uint64_t db0, dr0, ds0;
         if (len < n - 120)
             len += snprintf(buf + len, (size_t)(n - len), " [batches read where their unpack has them: %.0f/s, %.0f/s refused; %.0f/s of them in runs of strips]",
@@ -3569,4 +3836,17 @@ void GsVu1_FrameEnd(void) {
             }
         }
     }
+}
+
+/* (gs.c's dqplay: what the native draws took, after each pass, and the programs' batches so far) */
+void nv_stats_log(void) {
+    rt_log("native: %u batches (%u from VU memory, %u in runs), %u vertices, in %u blocks; %u not strips; %u strips (%u vertices) sent as references",
+           sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts);
+    uint64_t tot = 0;
+    for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
+        tot += sNatPCalls[j];
+    for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
+        if (sNatPCalls[j] * 100 >= tot && tot)
+            rt_log("native: program %016llx entry %u: %u batches (%.1f%%), %u vertices", (unsigned long long)gVu1Native[j].hash, gVu1Native[j].entry,
+                   sNatPCalls[j], sNatPCalls[j] * 100.0 / tot, sNatPVerts[j]);
 }
