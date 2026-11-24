@@ -2081,8 +2081,115 @@ static inline int vf_on(void) {
     extern volatile uint32_t g_ab_mask2;
     return s_vf_on && !(g_ab_mask2 & (1u << 30));
 }
+/* ---- Native draws (build 207, the 60 fps work: NEXT.md "Native draws, the design"). The fight's five programs'
+   arithmetic is a matrix times the position and a few constants: done by the GPU's vertex programs from the batch's
+   raw vertices (quadwords 1-3 of each) and the constants, instead of here a vertex at a time. Kinds: ---- */
+enum { NK_NONE, NK_FLAT, NK_CEL, NK_STAGE };   /* 6fcc31fd_150, 19b3e9d3_160, 5108cf4a_78 (its first variant) */
+typedef struct NatU {   /* a batch's constants, as the vertex programs take them */
+    float m[4][4];      /* VF1-4: the position's matrix (columns) */
+    float l[4][4];      /* VF5-8: the cel ramp's (NK_CEL) */
+    float k[4];         /* M155.w (the ramp's scale), M72.w (its t), M73 for NK_STAGE's colour (x y z w: k[] not enough: col) */
+    float c[4];         /* M73: the colour (NK_STAGE: the factor for quadword 2) */
+    uint32_t fog;       /* M70.x & 0xFFFF: the fog word (fog bits 4-11, ADC bit 15) */
+    uint32_t kind;
+} NatU;
+static inline int native_kind(const VuNativeProg *np) {
+    if (np->hash == 0x6fcc31fd650f610full && np->entry == 150) return NK_FLAT;
+    if (np->hash == 0x19b3e9d376c7abb6ull && np->entry == 160) return NK_CEL;
+    if (np->hash == 0x5108cf4a54c9c88bull && np->entry == 78 && vu.vi[13] == 3) return NK_STAGE;
+    return NK_NONE;
+}
+static void native_consts(int kind, NatU *u) {
+    memcpy(u->m, &vu.vf[1], 64);
+    memcpy(u->l, &vu.vf[5], 64);
+    float m72[4], m73[4], m155[4];
+    memcpy(m72, &vu.mem[72 * 16], 16);
+    memcpy(m73, &vu.mem[73 * 16], 16);
+    memcpy(m155, &vu.mem[155 * 16], 16);
+    u->k[0] = m155[3]; u->k[1] = m72[3]; u->k[2] = 0; u->k[3] = 0;
+    memcpy(u->c, m73, 16);
+    uint32_t f;
+    memcpy(&f, &vu.mem[70 * 16], 4);
+    u->fog = f & 0xFFFFu;
+    u->kind = (uint32_t)kind;
+}
+/* the vertex as the GPU's program will make it from the raw quadwords (q: quadwords 1-3), into the fast path's
+   9 words (hv_block.h); the reference for the PC's check and for the GPU programs' arithmetic */
+static void native_vertex(const NatU *u, const float *q, uint32_t w[9]) {
+    float p[4], st[3];
+    for (int i = 0; i < 4; i++)
+        p[i] = u->m[0][i] * q[0] + u->m[1][i] * q[1] + u->m[2][i] * q[2] + u->m[3][i] * q[3];
+    uint32_t col;
+    if (u->kind == NK_CEL) {
+        float t = u->l[0][0] * q[4] + u->l[1][0] * q[5] + u->l[2][0] * q[6] + u->l[3][0] * q[7];
+        t = (t + 1.0f) * u->k[0];
+        st[0] = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+        st[1] = u->k[1];
+        st[2] = 1.0f;
+    } else {
+        st[0] = q[8]; st[1] = q[9]; st[2] = q[10];
+    }
+    if (st[2] == 0.0f) st[2] = 1.0f;
+    uint8_t cb[4];
+    for (int i = 0; i < 4; i++) {
+        float c = u->kind == NK_STAGE ? q[4 + i] * u->c[i] : u->c[i];
+        cb[i] = (uint8_t)((int32_t)c & 0xFF);
+    }
+    memcpy(&col, cb, 4);
+    memcpy(&w[0], p, 16);
+    memcpy(&w[4], st, 12);
+    w[7] = col;
+    w[8] = ((u->fog >> 4) & 0xFFu) | ((u->fog >> 15) & 1u) << 8;
+}
+#ifdef IW_PC_DEBUG
+/* IW_NATIVE_CHECK=1 (PC): each fast-path batch of a native kind made again from its raw vertices and constants and
+   compared with what the fast path wrote */
+static void native_check(int kind, const NatU *u, const uint8_t *raw, uint32_t n, const uint8_t *out, uint32_t flags) {
+    static uint64_t nb, nv, bad[4], nlog;
+    (void)kind;
+    for (uint32_t v = 0; v < n; v++) {
+        float q[12];
+        memcpy(q, raw + 16u * (1 + 3 * v), 48);
+        uint32_t a[9], b[9];
+        native_vertex(u, q, a);
+        hv_vertex(out, flags, v, b);
+        int which = -1;
+        for (int i = 0; i < 7 && which < 0; i++) {
+            float x, y;
+            memcpy(&x, &a[i], 4); memcpy(&y, &b[i], 4);
+            float d = x - y, m = (x < 0 ? -x : x) + (y < 0 ? -y : y);
+            if (d < 0) d = -d;
+            if (d > 1e-4f * m + 1e-6f) which = i < 4 ? 0 : 1;
+        }
+        if (which < 0 && a[7] != b[7]) which = 2;
+        if (which < 0 && (a[8] & 0x1FF) != (b[8] & 0x1FF)) which = 3;
+        if (which >= 0) {
+            bad[which]++;
+            if (nlog++ < 30) {
+                float fa[7], fb[7];
+                memcpy(fa, a, 28); memcpy(fb, b, 28);
+                rt_log("native check: kind %u vertex %u of %u (%s): native %g %g %g %g / %g %g %g %08x %03x; fast path %g %g %g %g / %g %g %g %08x %03x",
+                       u->kind, v, n, which == 0 ? "position" : which == 1 ? "s t q" : which == 2 ? "colour" : "fog", fa[0], fa[1], fa[2], fa[3],
+                       fa[4], fa[5], fa[6], a[7], a[8] & 0x1FF, fb[0], fb[1], fb[2], fb[3], fb[4], fb[5], fb[6], b[7], b[8] & 0x1FF);
+            }
+        }
+    }
+    nv += n;
+    if ((++nb & 0x3FFF) == 0)
+        rt_log("native check: %llu batches, %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
+               (unsigned long long)nv, (unsigned long long)bad[0], (unsigned long long)bad[1], (unsigned long long)bad[2], (unsigned long long)bad[3]);
+}
+static int native_check_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("IW_NATIVE_CHECK") && atoi(getenv("IW_NATIVE_CHECK"));
+    return on;
+}
+#endif
 static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
     g_draw_where = DRW_HFPSET;
+#ifdef IW_PC_DEBUG
+    int nk_pre = native_check_on() ? native_kind(np) : NK_NONE;
+#endif
     uint32_t top = vu.top & 0x3FF, n;
     memcpy(&n, src ? src + 4 : &vu.mem[top * 16 + 4], 4);
     n &= 0xFFFF;
@@ -2270,6 +2377,11 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
 #ifdef IW_PC_DEBUG
         if (g_vu_poison > 0)
             poison_scan_hv(out, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
+        if (native_check_on() && nk_pre) {
+            NatU u;
+            native_consts(nk_pre, &u);
+            native_check(nk_pre, &u, src ? src : &vu.mem[top * 16], n, out, flags);
+        }
 #endif
         if (co) {
             uint32_t ka = (top + np->hkick) & 0x3FF, tlen = 0, tat = 0;
