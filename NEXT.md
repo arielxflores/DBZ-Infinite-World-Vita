@@ -39,6 +39,14 @@ Updated 2026-11-24, build 207.
   raw vertices) 29%, vif_body 8%, the constants' unpacks (28 quadwords to 0 and 11 to 0x30 a mesh pass, ~370 a
   picture, IW_UNPACK_STATS=2) 6%, gif_scan + tok_fp (the uploads' hashing) 7%, NativeNext 3.5%, vif_strip_run and
   vif_prefetch 5%, the vd_ functions ~2%, hv_tag_okm 1.7%, nv_strip_ref 1.6%, co_block_ok 1%.
+- The GS thread's model (armbench.sh GS=1: armrep_gs_on / off around each entry the GS thread works, IW_DQPLAY_GS=1,
+  IW_ARENA_HOST=1; its misses on what the draw thread wrote are counted as main memory's, so it reads high): 207's
+  27.6 ms a picture, 5.0 M instructions; the C library (the raw vertices' copies into the arena) 44%, GsGpu_NV 14%
+  (two thirds of it the indices: 3 a triangle, ~444 KB a picture), Gs_Gif 4.5%, the texture uploads' bookkeeping
+  (pend_write, rect_blocks, Gs_PagesHash, Gs_DecodeTexture) ~13%, the Square button painted into the HUD's picture
+  each time it was decoded 2%, nv_q1 2%. Then: native strips as one indexed triangle strip an op (degenerate joins:
+  ~half the indices; the GPU turns every other triangle for the culling itself), the button painted once and kept,
+  nv_q1 by the bits. Pictures the same (8 pixels in 58).
 - IW_NATIVE=0: as 206; IW_AB=native: by turns (bit 31 of the second mask); IW_NATIVE_DEDUP=0: strips sent in full
   every pass; IW_NATIVE_GPU=0: the GS thread makes fast-path vertices of the native blocks (nv_block).
 - Vita3K (v207fight, 207c, the r195c sequence): the 17 native programs built by the Vita's shader compiler (0.2-1.2 s
