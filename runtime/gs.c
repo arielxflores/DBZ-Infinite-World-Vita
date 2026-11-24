@@ -576,6 +576,7 @@ static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
    so the game need not wait for the draw thread: it draws while the draw thread finishes the picture before. ---- */
 static uint8_t *s_shadow;                  /* the mirror (32 MB, made when first wanted) */
 static uint32_t s_mix_pk_lo, s_mix_pk_hi;  /* (the game's packet buffer: gs_vif1_mix_on below) */
+uint32_t g_elf_lo, g_elf_hi;                /* (main.c) the executable's image in main memory */
 /* ---- (the mirror's) stretches of main memory the draw thread found to be pictures' bytes alone (GIF IMAGE data and
    their tags), 4 KB or more, as a whole reference: the game's textures, uploaded again every picture from where
    they lie. The mirror does not copy such a reference (it marks it to be read from main memory): a picture's bytes
@@ -886,9 +887,18 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
                     static unsigned nb, npk, nother;
                     int inpk = sg->off < s_mix_pk_hi && sg->off + sg->bytes > s_mix_pk_lo;
                     if (inpk) npk++; else nother++;
-                    if (nb++ < 20 || (nb & 1023) == 0)
+                    if (nb++ < 20 || (nb & 1023) == 0) {
                         rt_log("DMA check: changed (mixed entry): %08x, %u bytes%s (so far %u in the packet buffer, %u elsewhere)", sg->off, sg->bytes,
                                inpk ? ", the game's packet buffer" : "", npk, nother);
+                        char b[400];
+                        int o = 0;
+                        for (uint32_t k = 0; k < sg->bytes && k < 96 && o < 380; k += 4) {
+                            uint32_t w;
+                            memcpy(&w, d + k, 4);
+                            o += snprintf(b + o, sizeof b - o, "%08x%s", w, (k & 15) == 12 ? " | " : " ");
+                        }
+                        rt_log("DMA check:   now: %s", b);
+                    }
                 }
             }
             GsRef_Vif1((const uint32_t *)d, sg->bytes / 4);
@@ -1870,8 +1880,8 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
                 rt_log("DMA: the decimation copies what lies in the game's packet buffer, %08x-%08x; the rest by reference", pk_lo, pk_hi);
             }
             uint32_t off = (uint32_t)(p - g_ram);
-            if ((off < pk_hi && off + bytes > pk_lo) || bytes < (uint32_t)dmin)
-                return 0;
+            if ((off < pk_hi && off + bytes > pk_lo) || bytes < (uint32_t)dmin || (bytes <= 1024 && off >= g_elf_lo && off < g_elf_hi))
+                return 0;   /* (build 207: the executable's own small packets copied too: gs_vif1_mix_tag's comment) */
         } else if (!(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4) || bytes < (uint32_t)hmin)
             return 0;
     }
@@ -2022,7 +2032,11 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     int in_ram = p >= g_ram && p + bytes <= g_ram + IW_RAM_SIZE;
     static int pk_ref = -1;   /* (IW_MIX_PK_REF=1, a test: the packet buffer's pieces by reference too, IW_DMA_CHECK to see them change) */
     if (pk_ref < 0) pk_ref = getenv("IW_MIX_PK_REF") && atoi(getenv("IW_MIX_PK_REF")) != 0;
-    int copy = !in_ram || bytes < 64 || (!pk_ref && off < s_mix_pk_hi && off + bytes > s_mix_pk_lo);
+    /* (build 207: and the executable's own small packets, its templates, which it writes again for the next use as soon as
+       a transfer is kicked: a fight's picture read back, 0x486460, 80 bytes, BITBLTBUF / TRXPOS / TRXREG / TRXDIR, had
+       its source buffer changed from 070 to 000 before the draw thread got to it, IW_DMA_CHECK=1 on the PC) */
+    int copy = !in_ram || bytes < 64 || (!pk_ref && off < s_mix_pk_hi && off + bytes > s_mix_pk_lo) ||
+               (bytes <= 1024 && off >= g_elf_lo && off < g_elf_hi);
     g_mix_segs++;
     if (copy) {
         uint32_t pad = (bytes + 15) & ~15u, lead = tte ? 16u : 0u;
@@ -2046,6 +2060,22 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     } else {
         QHead *h = mix_open(sizeof(MixSeg));
         MixSeg sg = {MIX_REF, bytes, off, tte ? 1u : 0u, {tte ? tte[0] : 0, tte ? tte[1] : 0}, s_dma_check ? dma_sum(p, bytes) : 0, 0};
+#ifdef IW_PC_DEBUG
+        if (s_dma_check && off == 0x486460u) {   /* (the reference that changes: what it was when queued, and who) */
+            static unsigned nq;
+            if (nq++ < 6) {
+                char b[400];
+                int o = 0;
+                for (uint32_t k = 0; k < bytes && k < 96 && o < 380; k += 4) {
+                    uint32_t w;
+                    memcpy(&w, p + k, 4);
+                    o += snprintf(b + o, sizeof b - o, "%08x%s", w, (k & 15) == 12 ? " | " : " ");
+                }
+                extern uint32_t g_cur_task;
+                rt_log("DMA check: queued %08x (%u bytes, task %08x, tte %08x %08x): %s", off, bytes, g_cur_task, tte ? tte[0] : 0, tte ? tte[1] : 0, b);
+            }
+        }
+#endif
         rblk_note(off, bytes);
         memcpy((uint8_t *)(h + 1) + h->bytes, &sg, sizeof sg);
         h->bytes += sizeof(MixSeg);
@@ -2829,6 +2859,10 @@ void gs_stage_drain(void) {
 static int gs_debug_entry(const QHead *h);   /* (IW_GSHASH, IW_DQPLAY: below) */
 static void dqrec_setup(void);
 #endif
+#if defined(IW_DQPLAY_BUILD)
+void armrep_gs_on(void);
+void armrep_gs_off(void);
+#endif
 static void gs_thread(void *arg) {
     (void)arg;
     plat_pmon_thread(1);   /* (IW_PMON) */
@@ -2842,6 +2876,9 @@ static void gs_thread(void *arg) {
         }
 #endif
         g_gs_where = GSW_GIF_;
+#if defined(IW_DQPLAY_BUILD)
+        armrep_gs_on();   /* (armbench.sh GS=1: the GS thread's entries counted) */
+#endif
         static unsigned n;
         int timed = (n++ & 63) == 0 || h->kind != G_GIF;   /* (packets: one in 64 timed) */
         uint64_t t0 = timed ? rt_now_us() : 0;
@@ -2866,6 +2903,9 @@ static void gs_thread(void *arg) {
         }
         if (timed)
             g_perf_gs_us += (rt_now_us() - t0) * (h->kind == G_GIF ? 64 : 1);
+#if defined(IW_DQPLAY_BUILD)
+        armrep_gs_off();
+#endif
         ring_done(&s_gq, h, h->kind == G_FRAME);
     }
 }
@@ -3552,9 +3592,12 @@ __attribute__((noinline)) void dqplay_pic(uint32_t k) {
         q += sizeof *r + ((bytes + 15) & ~15u);
     }
 }
-/* (make armrep, tools/prof/armbench.sh: QEMU's iwcache plugin counts only between these two calls) */
+/* (make armrep, tools/prof/armbench.sh: QEMU's iwcache plugin counts only between these two calls; the GS thread's
+   pair, GS=1: each entry it works) */
 __attribute__((noinline)) void armrep_on(void) { __asm__ volatile("" ::: "memory"); }
 __attribute__((noinline)) void armrep_off(void) { __asm__ volatile("" ::: "memory"); }
+__attribute__((noinline)) void armrep_gs_on(void) { __asm__ volatile("" ::: "memory"); }
+__attribute__((noinline)) void armrep_gs_off(void) { __asm__ volatile("" ::: "memory"); }
 static uint8_t *s_dqp_flush;   /* (read through between pictures: the caches emptied of the data, as on the Vita, where
                                   the game wrote it a picture's work earlier; IW_DQPLAY_WARM=1: not) */
 void dqplay_pass(int pass) {

@@ -245,6 +245,11 @@ static int load_elf_image(const uint8_t *elf, size_t size, uint32_t *entry) {
         if (memsz > filesz)
             memset(g_ram + vaddr + filesz, 0, memsz - filesz);
         rt_log("ELF: segment %08x size %x (file %x)", vaddr, memsz, filesz);
+        {   /* (gs.c: where the executable's own data lies, its packet templates among it) */
+            extern uint32_t g_elf_lo, g_elf_hi;
+            if (memsz && (!g_elf_hi || vaddr < g_elf_lo)) g_elf_lo = vaddr;
+            if (vaddr + memsz > g_elf_hi) g_elf_hi = vaddr + memsz;
+        }
     }
     *entry = e_entry;
     return 0;

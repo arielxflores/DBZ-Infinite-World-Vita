@@ -30,6 +30,11 @@ if [ -n "${REF_GSH:-}" ]; then   # (another ARM run's hashes: what this one chan
   echo "GS stream: $bad2 of $N pictures differ from $(basename $REF_GSH) (pass 2)" >> "$OUT"
 fi
 ON=$($NM "$BIN" | awk '$3 == "armrep_on" {print "0x" $1}'); OFF=$($NM "$BIN" | awk '$3 == "armrep_off" {print "0x" $1}')
+# (GS=1, build 207: the GS thread's work instead, each entry of the replay's GS stream; IW_DQPLAY_GS=1 then)
+if [ -n "${GS:-}" ]; then
+  ON=$($NM "$BIN" | awk '$3 == "armrep_gs_on" {print "0x" $1}'); OFF=$($NM "$BIN" | awk '$3 == "armrep_gs_off" {print "0x" $1}')
+  E="$E IW_DQPLAY_GS=1"
+fi
 : > "$DATA/log.txt"
 env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
   -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}" \

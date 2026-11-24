@@ -108,9 +108,12 @@ Updated 2026-11-24, build 207.
   thread behind, as the Vita's) the buffer's first pieces (0x7afbb0, 368 bytes) changed before the draw thread read
   them: the step after a drawn one writes there before its first draw task, where the mirror is taken. Guarding it
   would mean the mirror at every step's start, copying more than the packets do now: left as it is.
-- Elsewhere: a mixed entry's reference at 0x486460 (80 bytes, the game's data) changed before the draw thread read it
-  in the PC's fight, the draw thread keeping up (IW_DMA_CHECK=1, without the test): a few times a minute. To look
-  at: what it is (a GS register packet the game writes again after its kick?), and copy it if it matters.
+- Elsewhere: a mixed entry's reference at 0x486460 (80 bytes, in the executable's own data) changed before the draw
+  thread read it in the PC's fight, the draw thread keeping up (IW_DMA_CHECK=1): a few times a minute. It is a
+  picture read back's setup (task 0x1ddea0: DIRECT 5, A+D BITBLTBUF / TRXPOS / TRXREG 512 x 448 / TRXDIR 1), its
+  source buffer written from 0x0e00 (070, the picture just drawn) to 0 (000) right after the kick, so the draw thread
+  read back 000 instead of 070. Fixed (207): the executable's own pieces of 1 KB or less are copied into the queue
+  (gs_vif1_mix_tag, dma_ref; main.c notes the image's place, g_elf_lo / g_elf_hi), as the packet buffer's are.
 
 ## 60 pictures a second in fights: what it takes (2026-11-24, the user: "rewrite how the game draws as much as necessary")
 

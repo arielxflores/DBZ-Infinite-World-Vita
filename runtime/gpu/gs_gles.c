@@ -2206,15 +2206,15 @@ void nv_seg_keep(const uint8_t *v, uint32_t n) {
     nv_seg_add(s_nvfb_n, n, 5, 0);
     s_nvfb_n += n;
 }
-/* q 1 at all n vertices at v (s t q as they are: quadword 3's, 0 made 1) */
+/* q 1 at all n vertices at v (s t q as they are: quadword 3's, 0 made 1; exactly: the game's data has 1.0) */
 static inline uint8_t nv_q1(const uint8_t *v, uint32_t n) {
+    uint32_t bad = 0;
     for (uint32_t k = 0; k < n; k++) {
-        float q;
+        uint32_t q;
         memcpy(&q, v + 48u * k + 40u, 4);
-        if (!(q == 0.0f || (q > 0.99998f && q < 1.00002f)))
-            return 0;
+        bad |= (q != 0x3f800000u) & ((q & 0x7fffffffu) != 0u);
     }
-    return 1;
+    return !bad;
 }
 
 /* (gs_core.c) a native block (hv_block.h): 0 not taken (the GS thread then makes the fast path's vertices of it).
@@ -2291,8 +2291,11 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         }
     }
     /* (as GsGpu_HV: the block goes on with the op before when nothing differs, its constants too) */
-#define NV_SAME(p) ((p)->hv == where && (p)->nk == u->kind && (p)->xo == xo && (p)->yo == yo && (p)->zs == zs && (p)->cull == cull && \
-                    (p)->stu == stu && (p)->ifirst + (p)->icount == L->nix && !memcmp(&L->nu[(p)->nat], u, NV_UCMP))
+    /* (strips drawn as one indexed triangle strip an op, joined by degenerate triangles: half the indices of the triangles
+       one by one, which the GS thread wrote and the render thread handed to the GPU; lists as triangles) */
+    uint8_t prim = (uint8_t)(type == 4 ? GL_TRIANGLE_STRIP : GL_TRIANGLES);
+#define NV_SAME(p) ((p)->hv == where && (p)->nk == u->kind && (p)->prim == prim && (p)->xo == xo && (p)->yo == yo && (p)->zs == zs && \
+                    (p)->cull == cull && (p)->stu == stu && (p)->ifirst + (p)->icount == L->nix && !memcmp(&L->nu[(p)->nat], u, NV_UCMP))
     if (L->nop >= 2 && o == &L->op[L->nop - 1] && o->kind == OP_DRAW && !o->count && !o->icount && !o->hv && hv_merge_on()) {
         Op *p = o - 1;
         const DState *ps = &L->st[p->state];
@@ -2309,9 +2312,9 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
             o = &L->op[L->nop++];
             memset(o, 0, sizeof *o);
             o->kind = OP_DRAW;
-            o->prim = (uint8_t)GL_TRIANGLES;
             o->state = L->nst - 1;
         }
+        o->prim = prim;
         GROW(L->nu, L->nnu, L->cap_nu, NvHead);
         memcpy(&L->nu[L->nnu], u, sizeof *u);
         o->nat = L->nnu++;
@@ -2331,8 +2334,9 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
 #undef NV_SAME
     /* the strips: their vertices (copied here, or where they went before) and triangles, each its own (a strip's
        every other one turned round when culling); none with the ADC bit */
-    while (L->cap_ix < L->nix + 3 * n) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
+    while (L->cap_ix < L->nix + 3 * n + 4 * u->ns) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
     uint32_t *ix = &L->ix[L->nix], ni = 0, put = 0, inl = 0;
+    uint32_t opn = o->icount;   /* (the op's indices before this block's: a strip's place in the op's strip) */
     int adc = (u->fog >> 15) & 1, cel = u->kind == NV_CEL;
     for (uint32_t s = 0; s < u->ns; s++) {
         uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu, sb;
@@ -2364,14 +2368,23 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         }
         if (!cel)
             o->q1 &= q1;
-        if (adc)
+        if (adc || c < 3)
             continue;
-        if (type == 4)
-            for (uint32_t k = 0; k + 3 <= c; k++) {
-                uint32_t sw = cull & k;
-                ix[ni] = sb + k + sw; ix[ni + 1] = sb + k + 1 - sw; ix[ni + 2] = sb + k + 2; ni += 3;
+        if (type == 4) {
+            /* (joined to the op's strip before it by repeating its last index and this one's first, and once more when
+               this one would begin at an odd place: its first triangle wound as a strip's first; the triangles with
+               a repeated index have no area. Culling: the GPU turns every other triangle of a strip itself, as the
+               GS did) */
+            if (opn + ni) {
+                uint32_t last = ni ? ix[ni - 1] : L->ix[L->nix - 1];
+                ix[ni++] = last;
+                ix[ni++] = sb;
+                if ((opn + ni) & 1)
+                    ix[ni++] = sb;
             }
-        else
+            for (uint32_t k = 0; k < c; k++)
+                ix[ni++] = sb + k;
+        } else
             for (uint32_t k = 0; k + 3 <= c; k += 3) {
                 ix[ni] = sb + k; ix[ni + 1] = sb + k + 1; ix[ni + 2] = sb + k + 2; ni += 3;
             }
@@ -5514,7 +5527,7 @@ static void draw_list(List *L) {
             gc_u1(U_NFOG, (float)((nu->fog >> 4) & 0xFFu) / 255.0f);
             g_rt_nat_draws++;
         }
-#define DRAW_OP() (o->indexed ? glDrawElements(GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
+#define DRAW_OP() (o->indexed ? glDrawElements(o->prim == (uint8_t)GL_TRIANGLE_STRIP ? GL_TRIANGLE_STRIP : GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         if (date3) {   /* (date_mode's two passes: the frame's alpha made P * As, then the colour blended by it) */
             gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);

@@ -128,9 +128,19 @@ int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th) {
 #endif
         if (hh != t->hash)
             continue;
-        if (qte_square_shown())   /* (the cells in turn up and pressed: the turning's frames a mashing) */
-            for (uint32_t k = 0; k < t->cells; k++)
-                paint_button(px, tw, (k % t->cols) * t->cw, (k / t->cols) * t->ch, t->cw, t->ch, k_press[k & 7]);
+        if (qte_square_shown()) {   /* (the cells in turn up and pressed: the turning's frames a mashing) */
+            /* (build 207: painted once, kept: each cell is cleared first, so the painting is the same every time; the
+               HUD's picture is decoded again for every fight picture it is uploaded in, and the painting was 2% of the
+               GS thread's work in the ARM model of a fight) */
+            static uint32_t *cells;
+            uint32_t cw = (uint32_t)t->cols * t->cw, chh = (uint32_t)((t->cells + t->cols - 1) / t->cols) * t->ch;
+            if (!cells && (cells = calloc((size_t)tw * chh, 4)) != NULL)
+                for (uint32_t k = 0; k < t->cells; k++)
+                    paint_button(cells, tw, (k % t->cols) * t->cw, (k / t->cols) * t->ch, t->cw, t->ch, k_press[k & 7]);
+            if (cells)
+                for (uint32_t y = 0; y < chh && y < th; y++)
+                    memcpy(&px[y * tw], &cells[y * tw], cw * 4);
+        }
         return 1;
     }
     return 0;
