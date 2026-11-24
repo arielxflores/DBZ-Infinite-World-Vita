@@ -4,6 +4,7 @@
  * VIF / GIF / IPU) and the GS's privileged registers. DMA transfers run to completion when started.
  */
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "rt.h"
 #include "pc_debug.h"
@@ -720,6 +721,21 @@ static void dma_kick_body(int ch) {
                 break;
             case 7: data_addr = tadr + 16; end = 1; break;                  /* end */
             }
+#ifdef IW_PC_DEBUG
+            {   /* IW_CHAIN_LOG=step (PC, build 206): that logic step's VIF1 chains, tag by tag (stderr, "CL" lines) */
+                static int cl_step = -2, cl_end;
+                if (cl_step == -2) { cl_step = -1; if (getenv("IW_CHAIN_LOG")) { cl_end = cl_step = atoi(getenv("IW_CHAIN_LOG")); const char *e = strchr(getenv("IW_CHAIN_LOG"), '-'); if (e) cl_end = atoi(e + 1); } }
+                extern volatile uint32_t g_task_steps;
+                if (cl_step >= 0 && ch == 1 && (int)g_task_steps >= cl_step && (int)g_task_steps <= cl_end) {
+                    uint32_t w0 = 0, w1 = 0, d0 = 0, d1 = 0;
+                    memcpy(&w0, tp + 8, 4); memcpy(&w1, tp + 12, 4);
+                    const uint8_t *dp = tqwc ? dma_ptr(data_addr, 1) : NULL;
+                    if (dp) { memcpy(&d0, dp, 4); memcpy(&d1, dp + 4, 4); }
+                    fprintf(stderr, "CL tag %08x id %u qwc %u addr %08x data %08x tte %08x %08x data0 %08x %08x%s\n", tadr, id, tqwc, addr,
+                            data_addr, w0, w1, d0, d1, drop ? " dropped" : "");
+                }
+            }
+#endif
             if (tqwc && drop)
                 drop_scan(ch, dma_ptr(data_addr, tqwc), tqwc);
             if (tqwc && !drop) {

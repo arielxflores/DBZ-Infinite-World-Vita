@@ -82,6 +82,32 @@ So every stage must roughly halve: tuning the emulation will not do it. The plan
    models skipped), the skinning on the GPU, and every step drawn with an even pace.
 Each step checked picture by picture against the emulated path on the PC (IW_TWICE-style, the GS stream hashes).
 
+### Native draws, the design (from the PC's chain log: make host, IW_CHAIN_LOG=step[-step], "CL" lines on stderr)
+
+A fight list's VIF1 chain, mesh by mesh (hw.c's tags): REF 30 quadwords from the game's packet buffer (the constants:
+UNPACK 28 to VU address 0, MSCAL 0 ...), CALL a 3-quadword DIRECT (the material: GS registers), CALL 19 quadwords
+(STCYCL, UNPACK 11 constants to 0x30, ...), CALL the mesh's strip stream (one CALL, e.g. 0xe03c20, 142 quadwords
+for a stage piece; 0x1d551d0, 1479 quadwords for a character's body part: each strip's UNPACK V4-32 to TOPS of 1 + 3n
+quadwords and MSCNT, its vertices between the codes), NEXT. A character's part is drawn twice: its program uploaded
+(CALL 0x3ab4b0, 297 quadwords of MPG), constants, the stream; the other program (CALL 0x384750, 304), the constants
+again, the same stream again (the cel pass and the outline). Its textures go up in the same chain (CNT DIRECT 5 + REF
+2050 quadwords of IMAGE + CNT 2). The streams are model data: the stage's static (0xe0xxxx), the characters' written by
+the skinning every step at their vertices' places (hle_skin.c: each vertex to the address its position's w holds),
+the VIF codes between them never changing.
+1. The draw thread meets a strip stream as one queue segment (one tag's data). A cache by (address, length) of its
+   parse: the strips' places and vertex counts, checked by its code words (one per strip). A stream drawn by a
+   program the GPU can run (6fcc31fd_150, 19b3e9d3_160, 5108cf4a_78 / _8 / _153 to begin; 9d7b9307 and d8bfbb85 after)
+   goes as: its vertices copied once a picture into a raw arena (48 bytes each: quadwords 1-3), and each pass one
+   block to the GS thread: the program's kind, its constants from VU memory (the matrix columns R_V1-4, for the
+   cel ramp R_V5-8, M155.w, M72.w; colour M73, fog M70), the arena's place, the strip table.
+2. The GS thread: one op a pass (its state as the fast path's block sets it: the same tag), indices from the strip
+   table (each strip's triangles, every other one turned when culling), the constants as the op's uniforms.
+3. The render thread: vertex programs for those kinds: the position the matrix times quadword 1, then the hv path's
+   own formula (u_xy, u_ofs, the GPU dividing); s t q quadword 3, or the ramp (clamp(((R_V5-8 x quadword 2).x + 1)
+   x M155.w, 0, 1), M72.w, 1); colour the constant (the stage: quadword 2 times it); fog the constant. The fragment
+   programs as they are.
+On the PC first, each kind checked picture by picture against the fast path (IW_SHOW frames), then the Vita's Cg.
+
 ## A model of the Vita's draw thread on the PC (build 206, 2026-11-24): make armrep, tools/prof/armbench.sh
 
 - make armrep: the PC build's program compiled as the Vita's code is (clang, Cortex-A9, NEON, -munaligned-access,
