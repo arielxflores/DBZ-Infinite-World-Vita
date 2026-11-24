@@ -2211,7 +2211,7 @@ static int native_check_on(void) {
 #define NV_ROOM (48u + NV_HEAD + NV_MAXV * 48u + NV_MAXS * 4u + 16u + KICK_INLINE_MAX)
 static struct {
     uint8_t *d;                 /* the open block (its header, constants and strip table written at the close) */
-    const VuNativeProg *np;
+    const VuNativeProg *np;     /* (the program's first batch in it: its later ones may be another entry, the same program) */
     uint32_t n, ni, ns, flags, tail_len;
     uint8_t tag[16];            /* the first batch's GIF tag */
     NvHead u;
@@ -2322,6 +2322,7 @@ static int nv_tag_ok(uint32_t ka, uint32_t n, uint32_t *tat, uint32_t *tlen) {
 /* a batch of a native kind: -1 not taken (nothing changed: the fast path then), 0 the fast path would not take
    it either, 1 done */
 int g_nv_inrun;   /* (GsVu1_StripNext: the batch is the next of a run of strips, nothing between it and the last one) */
+static int nv_take(const VuNativeProg *np, int kind, uint32_t r, const uint8_t *src, uint32_t n, VuJob *jdp);
 static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_t cnt, uint32_t n) {
     static VuJob jd;
     uint32_t top = vu.top & 0x3FF;
@@ -2336,7 +2337,7 @@ static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_
     uint32_t flags = hv_flags(r) & (HV_CULL | HV_STU);
     uint32_t ka = (top + np->hkick) & 0x3FF, tat = 0, tlen = 0;
     const uint8_t *raw = src ? src + 16 : &vu.mem[(top + 1) * 16];
-    if (g_nv_inrun && g_hv_co_open == 2 && s_nv.np == np && s_nv.flags == flags && s_nv.n + n <= NV_MAXV && s_nv.ns < NV_MAXS &&
+    if (g_nv_inrun && g_hv_co_open == 2 && s_nv.np->hash == np->hash && s_nv.flags == flags && s_nv.n + n <= NV_MAXV && s_nv.ns < NV_MAXS &&
         nv_same_tag(&vu.mem[ka * 16], s_nv.tag) && (lo_eop(s_nv.tag) || co_block_ok(ka, n, &tat, &tlen))) {
         /* (the next strip of a run whose last went into the open block: its constants are that one's, nothing but
            the strip itself came between; its tag as the block's, its tail as the last one's) */
@@ -2354,6 +2355,18 @@ static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_
         g_draw_where = DRW_VU;
         return 1;
     }
+    return nv_take(np, kind, r, src, n, &jd);
+}
+/* (nv_call, GsVu1_NativeNext) the batch whose vd_ / vk_ returned r: into a native block (the open one if it is its
+   mesh's, else a new one), or a plain one of the fast path's vertices (jd's loop) when it is not such a strip */
+static int nv_take(const VuNativeProg *np, int kind, uint32_t r, const uint8_t *src, uint32_t n, VuJob *jdp) {
+    VuJob jd_ = *jdp;
+    #define jd jd_
+    uint32_t top = vu.top & 0x3FF;
+    NvHead u;
+    uint32_t flags = hv_flags(r) & (HV_CULL | HV_STU);
+    uint32_t ka = (top + np->hkick) & 0x3FF, tat = 0, tlen = 0;
+    const uint8_t *raw = src ? src + 16 : &vu.mem[(top + 1) * 16];
     native_consts(kind, &u);
     if (!nv_tag_ok(ka, n, &tat, &tlen) || !nv_ok(&u)) {
 #ifdef IW_PC_DEBUG
@@ -2403,7 +2416,7 @@ static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_
         return 1;
     }
     const uint8_t *tag = &vu.mem[ka * 16];
-    if (g_hv_co_open == 2 && s_nv.np == np && s_nv.flags == flags && s_nv.n + n <= NV_MAXV && s_nv.ns < NV_MAXS &&
+    if (g_hv_co_open == 2 && s_nv.np->hash == np->hash && s_nv.flags == flags && s_nv.n + n <= NV_MAXV && s_nv.ns < NV_MAXS &&
         nv_same_tag(tag, s_nv.tag) && nv_same_consts(&u, &s_nv.u)) {
         /* the same mesh's next strip: on in the open block */
         nv_strip_put(raw, n);
@@ -2435,6 +2448,7 @@ static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_
     vu.pc = r & 0x7FF;
     g_draw_where = DRW_VU;
     return 1;
+    #undef jd
 }
 static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) {
     g_draw_where = DRW_HFPSET;
@@ -3358,6 +3372,62 @@ int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at) {
     sDsrcRefused++;
     g_draw_where = was;
     return 0;
+}
+
+/* (build 207, gs_core.c's run of strips) the next batch of a run while a native block of its program is open (the
+   run's last batch went into it): GsVu1_StripNext's and hfp_call_x's work for it without their layers, the checks
+   that hold for the run not made again; its checks and stores (the program's vd_), its vertices into the block (or
+   nv_take's way when it is not its mesh's next strip after all). 1: taken; 0: not (nothing changed: StripNext then) */
+int GsVu1_NativeNext(const uint32_t *data, uint32_t num) {
+    extern volatile uint32_t g_perf_vu1_calls;
+    if (g_hv_co_open != 2 || !(g_perf_vu1_calls & 63) || sRecDirty)
+        return 0;
+    int i = sNatAt[vu.pc & 0x7FF];
+    if (i < 0)
+        return 0;
+    const VuNativeProg *np = &gVu1Native[i];
+    uint32_t cnt = num ? num : 256, n = data[1] & 0xFFFFu;
+    if (np->hash != s_nv.np->hash || !np->dfn || n < 1 || n > 96 || (vu.tops & 0x3FF) + cnt > 0x400u || s_nv.n + n > NV_MAXV ||
+        s_nv.ns >= NV_MAXS || !nv_want() || !gs_vif_src_ok(data, (cnt + 16u) * 16u))
+        return 0;
+    uint32_t top0 = vu.top, itop0 = vu.itop, tops0 = vu.tops, dbf0 = vu.dbf;
+    uint8_t was = g_draw_where;
+    call_tops();
+    sVsCur = VSTAT_N - 1;
+    static VuJob jd;
+    g_draw_where = DRW_HFP;
+    uint32_t r = np->dfn(&jd, (const uint8_t *)data, cnt);
+    if (r == 0 || r == 0xFFFFFFFFu) {
+        vu.top = top0; vu.itop = itop0; vu.tops = tops0; vu.dbf = dbf0;
+        g_draw_where = was;
+        return 0;
+    }
+    g_draw_where = DRW_HFPPOST;
+    uint32_t top = vu.top & 0x3FF, flags = hv_flags(r) & (HV_CULL | HV_STU), ka = (top + np->hkick) & 0x3FF, tat = 0, tlen = 0;
+    if (flags == s_nv.flags && nv_same_tag(&vu.mem[ka * 16], s_nv.tag) && (lo_eop(s_nv.tag) || co_block_ok(ka, n, &tat, &tlen))) {
+        nv_strip_put((const uint8_t *)data + 16, n);
+        if (tlen)
+            qcopy(s_nv.tail, &vu.mem[tat], tlen / 16);
+        s_nv.tail_len = tlen;
+        sStatKicks++;
+        sKickInline++;
+        sNvBatches++;
+        sNvRun++;
+        sNvVerts += n;
+        sHfpCalls++;
+        vu.pc = r & 0x7FF;
+    } else
+        nv_take(np, native_kind(np), r, (const uint8_t *)data, n, &jd);
+    g_perf_vu1_calls++;
+    sNatLast = i & 255;
+    sNatPCalls[i & 255]++;
+    sNatPVerts[i & 255] += n;
+    sNatCalls++;
+    sVsCalls[VSTAT_N - 3]++;
+    sDsrcBatches++;
+    sStripBatches++;
+    g_draw_where = was;
+    return 1;
 }
 
 /* (gs_core.c's run of strips) the next batch of a run whose first went through GsVu1_UnpackCont just before, nothing

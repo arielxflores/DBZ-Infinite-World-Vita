@@ -2783,6 +2783,8 @@ extern int g_vu_skip_unpack, gVuSkipFrame, gsSkipFrame;   /* (gs.c's picture ski
 int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t *data, uint32_t n);
 int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at);
 int GsVu1_StripNext(const uint32_t *data, uint32_t num, uint32_t imm);
+int GsVu1_NativeNext(const uint32_t *data, uint32_t num);
+extern volatile int g_hv_co_open;   /* (gs_vu1.c: 2, a native block open) */
 /* (build 197) A run of strips: after a batch the fast path took where its unpack had it (GsVu1_UnpackCont, MSCNT),
    the batches that follow it the same way, each a few NOPs, an UNPACK V4-32 with the same immediate, its data and
    an MSCNT (a character's mesh: ~10 vertices a batch, ~70% of a fight's batches), go straight to the fast path
@@ -2804,7 +2806,7 @@ static uint32_t vif_strip_run(const uint32_t *w, uint32_t i, uint32_t count, uin
         if (m >= count || ((w[m] >> 24) & 0x7Fu) != 0x17u)
             return i;
         if (s_vif_pf && !(g_ab_mask & 2)) vif_prefetch(w, m + 1, count, vif_pf_ahead());
-        if (!GsVu1_StripNext(&w[j + 1], num, imm))
+        if (!(g_hv_co_open == 2 && GsVu1_NativeNext(&w[j + 1], num)) && !GsVu1_StripNext(&w[j + 1], num, imm))
             return i;
         sStat[1] += 2;
         i = m + 1;

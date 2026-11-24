@@ -32,7 +32,7 @@ fi
 ON=$($NM "$BIN" | awk '$3 == "armrep_on" {print "0x" $1}'); OFF=$($NM "$BIN" | awk '$3 == "armrep_off" {print "0x" $1}')
 : > "$DATA/log.txt"
 env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
-  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1" \
+  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}" \
   -d plugin -D "$DQ/armcache-$TAG.log" "$BIN" > /dev/null 2>&1
 python3 - "$DQ/armcache-$TAG.log" "$((N * PASSES))" >> "$OUT" <<'PY'
 import sys, re
@@ -45,4 +45,6 @@ print(f"a picture: {I/n/1e6:.2f} M instructions, L1D misses {d/n/1e3:.1f} k, L1I
 sec = t[t.index("by function"):]
 print("\n".join(sec.splitlines()[:41]))
 PY
+# (ADDRS=1, a build with -g: by source line, tools/prof/armlines.py)
+[ -n "${ADDRS:-}" ] && python3 /root/iwport/tools/prof/armlines.py "$BIN" "$DQ/addrs-$TAG.txt" 40 > "$DQ/lines-$TAG.txt"
 cat "$OUT"

@@ -32,6 +32,15 @@ Updated 2026-11-24, build 207.
   picture, hfp_call_x with nv_call 0.8 M, gs_stage_gif 0.56 M, the raw copies 0.44 M, the programs' vd_ ~0.4 M.
 - IW_NATIVE=0: as 206; IW_AB=native: by turns (bit 31 of the second mask); IW_NATIVE_DEDUP=0: strips sent in full
   every pass; IW_NATIVE_GPU=0: the GS thread makes fast-path vertices of the native blocks (nv_block).
+- Vita3K (v207fight, 207c, the r195c sequence): the 17 native programs built by the Vita's shader compiler (0.2-1.2 s
+  each the first time: now in the bank, vita/shaders, 77 programs), the Plains fight drawn right (Kaioken's red, the
+  outlines, the shadows); "render: native draws per list" ~220-250 from ~630 native blocks.
+- The screen's last pass (the colour grade onto the screen, r203a's "screen" scene 2.2-3.4 ms of the GPU's): not
+  cleared first when the picture covers the screen (IW_SCREEN_CLEAR=1: cleared as before).
+- iw-vita-207c.vpk (test), 207p (play), 207m (play, 4x multisampling); pgo/iw-mix205.profdata still (206a's Vita
+  profile not taken yet). APP_VER 02.07. Rounds (held): r207a (207c's fight, IW_GPU_PROF=120), r207b (the same with
+  IW_AB=native: native and not by turns in one run). r206c / r206e cancelled; r206a (206g's profile), r206b (206c's
+  fight: the baseline), r206d (the multisampling's cost) kept.
 
 ## Build 206 (2026-11-24): the attract fight's hang in Vita3K (references overwritten by a load); kept uploads
 
@@ -73,6 +82,14 @@ Updated 2026-11-24, build 207.
   profile, 480 s, the profile fetched as test-r206a/iw-r206a.profraw), r206b (206c's fight), r206c (205c's: clang 21
   with the PC's profile), r206d (206c with IW_MSAA=4: what the multisampling costs a fight), r206e (206c again).
   r204b / r204c, r205g-m cancelled (superseded). Next: build 207 with the Vita's profile mixed in.
+
+### The GPU's fixed costs a fight picture (r203a's gpu lines; the replay's ops, IW_GPU_AREA=20 on the PC)
+- A fight list's scenes: 11500 (the shadow's map, ~1.2 ms), 150 (~1.1), 070 (the picture, 6-12 ms), 000 (1.5-2 ms),
+  screen (2.2-3.4 ms). The 000 scene is the game's flip: eight sprites 64 x 448 copying 070 into 000 (no blend, the
+  depth test always, linear, 1:1), the vertical blank handler's copy of the drawn picture into the displayed buffer;
+  the screen scene shows 000 with the colour grade. Two full-screen copies a picture. To do: the flip's copy left
+  out (the list shown from 070 itself) when nothing else draws into 000 in the list and nothing reads 000 before the
+  next flip (or the copy made when something does): ~1.5-2 ms of the GPU's ~15 a picture.
 
 ## 60 pictures a second in fights: what it takes (2026-11-24, the user: "rewrite how the game draws as much as necessary")
 

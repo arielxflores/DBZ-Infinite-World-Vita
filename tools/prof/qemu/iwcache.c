@@ -794,10 +794,34 @@ static void log_by_symbol(void)
     g_list_free(sums);
 }
 
+/* (build 207) addrs=FILE: every instruction executed in the counted windows, "addr execs l1d l1i l2" a line, for
+   tools/prof/armlines.py (llvm-symbolizer: by source line, inlined frames included) */
+static char *addrs_file;
+static void log_addrs(void)
+{
+    if (!addrs_file) {
+        return;
+    }
+    FILE *f = fopen(addrs_file, "w");
+    if (!f) {
+        return;
+    }
+    GList *vals = g_hash_table_get_values(miss_ht);
+    for (GList *l = vals; l; l = l->next) {
+        InsnData *d = l->data;
+        if (d->execs || d->l1_dmisses || d->l1_imisses || d->l2_misses) {
+            fprintf(f, "%" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", d->addr, d->execs, d->l1_dmisses, d->l1_imisses, d->l2_misses);
+        }
+    }
+    g_list_free(vals);
+    fclose(f);
+}
+
 static void plugin_exit(qemu_plugin_id_t id, void *p)
 {
     log_stats();
     log_by_symbol();
+    log_addrs();
 
     caches_free(l1_dcaches);
     caches_free(l1_icaches);
@@ -885,6 +909,8 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
             l1_dassoc = STRTOLL(tokens[1]);
         } else if (g_strcmp0(tokens[0], "dcachesize") == 0) {
             l1_dcachesize = STRTOLL(tokens[1]);
+        } else if (g_strcmp0(tokens[0], "addrs") == 0) {
+            addrs_file = g_strdup(tokens[1]);
         } else if (g_strcmp0(tokens[0], "limit") == 0) {
             limit = STRTOLL(tokens[1]);
         } else if (g_strcmp0(tokens[0], "cores") == 0) {

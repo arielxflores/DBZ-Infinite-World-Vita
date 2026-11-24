@@ -1910,6 +1910,19 @@ int gs_vif1_mix_on(void) {   /* (hw.c, at a VIF1 chain's kick) */
         s_mix_pk_hi = hi & (IW_RAM_SIZE - 1u);
         if (s_mix_pk_hi <= s_mix_pk_lo) s_mix_pk_hi = s_mix_pk_lo = 0;
     }
+#ifdef IW_PC_DEBUG
+    {   /* (IW_PK_LOG=n, PC: the game's packet buffer at the first n chains: is it one, or two in turn?) */
+        static int pl = -1;
+        if (pl < 0) pl = getenv("IW_PK_LOG") ? atoi(getenv("IW_PK_LOG")) : 0;
+        static uint32_t last_lo;
+        if (pl > 0 && s_mix_pk_lo != last_lo) {
+            pl--;
+            last_lo = s_mix_pk_lo;
+            extern volatile uint32_t g_task_steps;
+            rt_log("pk: step %u: the packet buffer %08x-%08x (gp %08x)", g_task_steps, s_mix_pk_lo, s_mix_pk_hi, gp);
+        }
+    }
+#endif
     return 1;
 }
 static uint32_t s_mix_lim;   /* (IW_DMA_MIX_KB, 8: a mixed entry handed on once this big, so the draw thread is fed
@@ -2002,7 +2015,9 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     }
     uint32_t off = (uint32_t)(p - g_ram);
     int in_ram = p >= g_ram && p + bytes <= g_ram + IW_RAM_SIZE;
-    int copy = !in_ram || bytes < 64 || (off < s_mix_pk_hi && off + bytes > s_mix_pk_lo);
+    static int pk_ref = -1;   /* (IW_MIX_PK_REF=1, a test: the packet buffer's pieces by reference too, IW_DMA_CHECK to see them change) */
+    if (pk_ref < 0) pk_ref = getenv("IW_MIX_PK_REF") && atoi(getenv("IW_MIX_PK_REF")) != 0;
+    int copy = !in_ram || bytes < 64 || (!pk_ref && off < s_mix_pk_hi && off + bytes > s_mix_pk_lo);
     g_mix_segs++;
     if (copy) {
         uint32_t pad = (bytes + 15) & ~15u, lead = tte ? 16u : 0u;
