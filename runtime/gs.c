@@ -575,6 +575,7 @@ static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
    mirror of main memory first (gs_dq_shadow), and the references in that stretch of the draw queue read the mirror,
    so the game need not wait for the draw thread: it draws while the draw thread finishes the picture before. ---- */
 static uint8_t *s_shadow;                  /* the mirror (32 MB, made when first wanted) */
+static uint32_t s_mix_pk_lo, s_mix_pk_hi;  /* (the game's packet buffer: gs_vif1_mix_on below) */
 /* ---- (the mirror's) stretches of main memory the draw thread found to be pictures' bytes alone (GIF IMAGE data and
    their tags), 4 KB or more, as a whole reference: the game's textures, uploaded again every picture from where
    they lie. The mirror does not copy such a reference (it marks it to be read from main memory): a picture's bytes
@@ -882,8 +883,12 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
                 int changed = dma_sum(d, sg->bytes) != sg->sum;
                 s_chk_bytes[3][changed] += sg->bytes;
                 if (changed) {
-                    static unsigned nb;
-                    if (nb++ < 20) rt_log("DMA check: changed (mixed entry): %08x, %u bytes", sg->off, sg->bytes);
+                    static unsigned nb, npk, nother;
+                    int inpk = sg->off < s_mix_pk_hi && sg->off + sg->bytes > s_mix_pk_lo;
+                    if (inpk) npk++; else nother++;
+                    if (nb++ < 20 || (nb & 1023) == 0)
+                        rt_log("DMA check: changed (mixed entry): %08x, %u bytes%s (so far %u in the packet buffer, %u elsewhere)", sg->off, sg->bytes,
+                               inpk ? ", the game's packet buffer" : "", npk, nother);
                 }
             }
             GsRef_Vif1((const uint32_t *)d, sg->bytes / 4);

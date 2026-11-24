@@ -100,6 +100,18 @@ Updated 2026-11-24, build 207.
   out (the list shown from 070 itself) when nothing else draws into 000 in the list and nothing reads 000 before the
   next flip (or the copy made when something does): ~1.5-2 ms of the GPU's ~15 a picture.
 
+### The game's packet buffer by reference? (IW_MIX_PK_REF=1, PC, build 207: no)
+- The game's DMA packets are built in one 1 MB buffer (0x7af980-0x8af980 in the Plains fight; IW_PK_LOG), rewritten
+  from its start every step; the decimated fight's chains copy what lies there into the draw queue (the game
+  thread's memcpy, ~1.7 ms of a drawn step's 13.5 in the ARM model, tools/prof/armgame.sh ADDRS=1). By reference
+  instead, with IW_DMA_CHECK=1: no change while the PC's draw thread keeps up, but with IW_TEST_DRAW_MS=30 (the draw
+  thread behind, as the Vita's) the buffer's first pieces (0x7afbb0, 368 bytes) changed before the draw thread read
+  them: the step after a drawn one writes there before its first draw task, where the mirror is taken. Guarding it
+  would mean the mirror at every step's start, copying more than the packets do now: left as it is.
+- Elsewhere: a mixed entry's reference at 0x486460 (80 bytes, the game's data) changed before the draw thread read it
+  in the PC's fight, the draw thread keeping up (IW_DMA_CHECK=1, without the test): a few times a minute. To look
+  at: what it is (a GS register packet the game writes again after its kick?), and copy it if it matters.
+
 ## 60 pictures a second in fights: what it takes (2026-11-24, the user: "rewrite how the game draws as much as necessary")
 
 Where a fight's time goes now (r203a on the Vita; the PC models below), against 16.7 ms a step for 60:
