@@ -1,6 +1,41 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-17, build 204.
+Updated 2026-11-24, build 205.
+
+## Build 205 (2026-11-24): clang 21, and a profile taken from the Vita build itself
+
+The user pointed at Grarak's psp2-tooling commit bed2efd ("pgo: LLVM's profile runtime for the Vita, for clang
+profile-guided builds", tested with clang / llvm-profdata 21.1.8). Until now the profile for -fprofile-instr-use came
+from the PC build's runs (make host-pgogen, x86): the same C, but every function whose code differs on the Vita
+(PLATFORM_VITA, the NEON paths, plat_vita.c, the GPU code) had no counts, and the counts were the PC's.
+- clang 21.1.8 (LLVM-21.1.8-Linux-X64 from llvm-project's releases, cut down to clang, lld, llvm-ar / nm / objdump /
+  profdata / cov and lib/clang: /root/llvm21, 692 MB) builds the Vita code (VITA_CLANG=.../clang).
+- LLVM's profile runtime for the Vita: tools/vita/build-profile-rt.sh (Grarak's, plus EXTRA_INC), his
+  InstrProfilingPlatformVita.c and vita_profile_shims.c, and tools/vita/pgo-include/sys/mman.h (the VitaSDK here has
+  none): build/pgo-rt/libclang_rt.profile-vita.a, from compiler-rt 21.1.8's source. Saved on the PC
+  (iw-results/tools/iw-pgo-tools-205.tar.gz).
+- make VITA_PGO_GEN=1 (Makefile): -fprofile-instr-generate (counts only, no value profiles) -DIW_PGO_GEN, the runtime
+  linked (lld, -z nostart-stop-gc). plat_vita.c plat_pgo_tick (the perf thread, every 5 s): from IW_PGO_FIRST (60) s,
+  every IW_PGO_SECS (60) s, the runtime's buffer into a memory block and into ux0:data/iw/iw.profraw (through a .tmp;
+  the system ends an app without an exit, so nothing writes it at exit). The instrumented build: 3.0 MB of counters,
+  0.9 MB of records (build/vita-pgogen, 205g, 27 MB VPK).
+- iwtest.sh: a round with IW_PGO* in its settings gets ux0:data/iw/iw.profraw as test-NAME/iw-NAME.profraw.
+- The profile is taken two ways: in Vita3K (the same ARM code, the same game; its timing is not the Vita's, so the
+  draw thread's share of the steps differs) and on the Vita (rounds r205g, the fight sequence, and r205h, character
+  select, held). llvm-profdata 21 merges them; 205v is built with it, 205c with clang 21 and the PC's profile.
+- (Files over ~20 MB do not go through the device bridge: the 205g VPK went in two parts, joined on the PC.)
+- 205c (build/vita-c21): clang 21.1.8, the PC's profile, ThinLTO: .text 24.43 MB (204c, clang 18: 24.05).
+- The profile in Vita3K (vpgo205: 205g, the r195c fight sequence, 1800 s; at 0.4-0.6 pictures a second, the
+  instrumented build being slow there; written every 120 s; the fight reached): pgo/v3k-205g.profraw, 19669
+  records, 9.0e9 counts. gs.c:ring_spin alone 30% of them and audio.c:audio_thread 3% (how long those threads
+  spun: Vita3K's timing, not the code's). Against the PC's profile (19781 records, 1.64e12): 17254 records the
+  same (name and hash: 73.5% of the PC's counts); 2306 the PC has with another hash (the Vita's code differs
+  there: the VU native code's NEON paths, the GPU's, 8.3%) and 221 the Vita build does not have (18%: the PC's
+  scalar VU helpers, ftoi1 / VLD..., the PC's hottest). Those 26% only raised the profile summary's hot threshold
+  for the Vita build (a function below the 95% cut is optimised for size with instrumented profiles).
+- tools/pgo/pgomix.py mix PC.txt VITA.txt OUT.txt --drop REGEX: the PC's records the Vita build has, plus the
+  Vita's (ring_spin and audio_thread zeroed) scaled to the same total on the common records (x217), summed:
+  pgo/iw-mix205.profdata (19669 records, 2.5e12). 205v (build/vita-v21) is built with it.
 
 ## Build 204 (2026-11-17): unaligned loads allowed (clang had made byte loads of them)
 
