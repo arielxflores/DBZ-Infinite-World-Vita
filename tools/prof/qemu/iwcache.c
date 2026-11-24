@@ -19,7 +19,28 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 static uint64_t gate_on_addr, gate_off_addr;
 static volatile int gate[256];
-static void gate_on_cb(unsigned int vcpu_index, void *u) { (void)u; gate[vcpu_index & 255] = 1; }
+/* (lazy=1: nothing instrumented but the marker until the first armrep_on; then the plugin is reset (QEMU drops its
+   translations) and everything instrumented from there: a whole game run reaches the measured steps at QEMU's full
+   speed) */
+static qemu_plugin_id_t s_id;
+static int lazy, full, reset_asked;
+static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb);
+static void plugin_exit(qemu_plugin_id_t id, void *p);
+static void after_reset(qemu_plugin_id_t id)
+{
+    full = 1;
+    qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
+    qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
+}
+static void gate_on_cb(unsigned int vcpu_index, void *u)
+{
+    (void)u;
+    gate[vcpu_index & 255] = 1;
+    if (lazy && !full && !reset_asked) {
+        reset_asked = 1;
+        qemu_plugin_reset(s_id, after_reset);
+    }
+}
 static void gate_off_cb(unsigned int vcpu_index, void *u) { (void)u; gate[vcpu_index & 255] = 0; }
 
 static enum qemu_plugin_mem_rw rw = QEMU_PLUGIN_MEM_RW;
@@ -484,6 +505,16 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
     InsnData *data;
 
     n_insns = qemu_plugin_tb_n_insns(tb);
+    if (lazy && !full) {
+        for (i = 0; i < n_insns; i++) {
+            struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+            uint64_t a = (uint64_t) qemu_plugin_insn_vaddr(insn) & ~1ull;
+            if (gate_on_addr && a == gate_on_addr) {
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, gate_on_cb, QEMU_PLUGIN_CB_NO_REGS, NULL);
+            }
+        }
+        return;
+    }
     for (i = 0; i < n_insns; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint64_t effective_addr;
@@ -836,7 +867,9 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
         char *opt = argv[i];
         g_auto(GStrv) tokens = g_strsplit(opt, "=", 2);
 
-        if (g_strcmp0(tokens[0], "on") == 0) {
+        if (g_strcmp0(tokens[0], "lazy") == 0) {
+            lazy = atoi(tokens[1]);
+        } else if (g_strcmp0(tokens[0], "on") == 0) {
             gate_on_addr = g_ascii_strtoull(tokens[1], NULL, 0) & ~1ull;
         } else if (g_strcmp0(tokens[0], "off") == 0) {
             gate_off_addr = g_ascii_strtoull(tokens[1], NULL, 0) & ~1ull;
@@ -917,6 +950,7 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
     l1_icache_locks = g_new0(GMutex, cores);
     l2_ucache_locks = use_l2 ? g_new0(GMutex, cores) : NULL;
 
+    s_id = id;
     qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
     qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
 

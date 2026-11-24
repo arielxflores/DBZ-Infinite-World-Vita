@@ -720,6 +720,12 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             }
             s_step_draw = draw;
             g_dec_step_draw = draw;
+#ifdef IW_CALLTRACE
+            { void ct_step(CPU *c, int fight, int drawn); ct_step(c, active, active ? draw : 1); }
+#endif
+#ifdef IW_DQPLAY_BUILD
+            { void armgate_step(int fight, int drawn); armgate_step(active, active ? draw : 1); }
+#endif
             g_dec_drop = active && !draw;
             s_dec_waited = !async;
             if (active) { if (draw) g_dec_drawn++; else g_dec_undrawn++; }

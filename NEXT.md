@@ -43,6 +43,45 @@ Updated 2026-11-24, build 206.
   with the PC's profile), r206d (206c with IW_MSAA=4: what the multisampling costs a fight), r206e (206c again).
   r204b / r204c, r205g-m cancelled (superseded). Next: build 207 with the Vita's profile mixed in.
 
+## 60 pictures a second in fights: what it takes (2026-11-24, the user: "rewrite how the game draws as much as necessary")
+
+Where a fight's time goes now (r203a on the Vita; the PC models below), against 16.7 ms a step for 60:
+- The game's thread: a drawn step 26 ms (22.4 in the tasks), an undrawn one 8.5 (4.3). The ARM model of a drawn step
+  (tools/prof/armgame.sh, 206, the fight's steps 1200+): 3.15 M instructions, 13.1 ms modelled (the Vita's 22.4 adds
+  the mirror's copy and waits, 2.4 ms, and the memory the draw and GS threads share). By function: memcpy 1.64 ms
+  (the packets copied into the queue's mixed entries), gs_vif1_mix_tag 1.12, chain (the skinning's dispatch) 1.04,
+  the game's packet builders F_00132c18 0.76 + F_001327f0 0.73 + F_001324a0 / 1325e0 0.33, dma_kick 0.60, then guest
+  code thin (bone chains, IK, poses, the HUD's sprites). The port's own DMA path is ~3.6 ms of it.
+- The call tree of a step (PC: make host HOST_EXTRA=-DIW_CALLTRACE, IW_CALLTRACE=from:n, tools/prof/ctree.py; x86
+  -O1 times): drawn 2.4 ms against undrawn 1.1. Drawing: Battle_DrawAllCharacters 0.50 (Model_DrawWithFogPasses:
+  FUN_00138900 per character, the node walk 13a620 and the mesh packets: FUN_001324a0+140 x30, FUN_001327f0,
+  gap_00132c00+18 x42 a step; PhysGroup_Update 0.19: hair and cloth), Stage_DrawHookD 0.40 (Task_DrawAnimModelB ->
+  FUN_00138830), the shadow pass 0.22 (Shadow_RenderToTexture_), Aura_DrawAll 0.07; logic:
+  CharacterKibars_MiscPropertiesScript 0.74 (animations, poses, foot IK), the HUD 0.14, the camera 0.10.
+- The draw thread: 35-39 ms a picture (Vita), ~31 modelled; ~3500 VU1 batches a list, 97% of them five programs:
+  the characters' 6fcc31fd (~1150 a list), 19b3e9d3 (~600), d8bfbb85 (~550), 9d7b9307 (~550) and the stage's
+  5108cf4a (~570). Each body part: its program uploaded, 28 quadwords of constants to 0 (MSCAL 0), 11 to 0x30, then
+  one batch a triangle strip (UNPACK V4-32 to TOPS, 1 + 3 quadwords a vertex, from main memory: the skinning's
+  output, ~0x1b4xxxx, rewritten every step; the stage's from its static data, ~0xe0xxxx), 7-51 vertices. The
+  programs: 6fcc31fd_150 a 4x4 matrix times the position (quadword 1), s t q from quadword 3, a constant colour
+  and fog; 19b3e9d3_160 the same plus (a second matrix times quadword 2: the normal) + 1 times a scale, clamped:
+  the cel shading's ramp coordinate (written back to quadword 3 too); 9d7b9307_150 the position and s t q times 1;
+  d8bfbb85_180 a clip test that culls whole strips; 5108cf4a_78 the position, s t q, colour = quadword 2 times a
+  constant.
+- The GS thread 51% busy and the render thread 38% at ~26 pictures a second: at 60 both would be over a core. The
+  GPU 13-22 ms a picture (r203a's gpu lines).
+So every stage must roughly halve: tuning the emulation will not do it. The plan:
+1. Native draws for those five programs (the draw thread): a strip run's raw vertices (or, for the stage's static
+   data, a GPU buffer kept by address and checked) and its constants go to the GPU, whose vertex programs do the
+   programs' arithmetic; no VU work, no 36-byte vertex records, one GPU draw a body part and program instead of one
+   a strip; the GS and render threads handle a draw a run instead of thousands of vertices.
+2. The game's thread: no copies of its packets into the queue (its packet buffer used where it lies, two of them in
+   turn), the mirror not needed once the draw thread keeps up, then the recompiled code's own costs (PS2RC's
+   measured levers: narrower registers, fewer saves).
+3. Then the meshes drawn from the game's own data without their packets (the packet builders and the DMA path for
+   models skipped), the skinning on the GPU, and every step drawn with an even pace.
+Each step checked picture by picture against the emulated path on the PC (IW_TWICE-style, the GS stream hashes).
+
 ## A model of the Vita's draw thread on the PC (build 206, 2026-11-24): make armrep, tools/prof/armbench.sh
 
 - make armrep: the PC build's program compiled as the Vita's code is (clang, Cortex-A9, NEON, -munaligned-access,

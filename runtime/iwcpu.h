@@ -68,7 +68,13 @@ typedef struct CPU {
 #ifndef IW_NO_FNPROF   /* (a release build may leave it out: make VITA_EXTRA=-DIW_NO_FNPROF) */
 #define IW_FNPROF 1
 #endif
-#ifdef IW_FNPROF
+#ifdef IW_CALLTRACE
+/* (PC, build 206: the call tree of chosen steps with each call's time, tasks.c ct_enter / ct_leave; IW_CALLTRACE=from:n) */
+void ct_enter(CPU *c, uint32_t a);
+void ct_leave(CPU *c);
+#define IW_FN_ENTER(c, a) uint32_t fnsave_ = (c)->fn; *(volatile uint32_t *)&(c)->fn = (a); ct_enter((c), (a))
+#define IW_FN_LEAVE(c) (ct_leave(c), *(volatile uint32_t *)&(c)->fn = fnsave_)
+#elif defined(IW_FNPROF)
 /* (volatile: else GCC drops a leaf function's two stores, the second putting back what was there) */
 #ifdef IW_FN_STACK
 #define IW_FN_ENTER(c, a) uint32_t fnsave_ = (c)->fn; *(volatile uint32_t *)&(c)->fn = (a); \
