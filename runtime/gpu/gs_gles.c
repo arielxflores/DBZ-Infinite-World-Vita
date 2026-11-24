@@ -5773,10 +5773,16 @@ static void present(List *L) {
             t = rtarget(last_fbp, 0, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, s_screen_w, s_screen_h);
-        glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
+        int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
+        /* (build 207: not cleared when the picture covers it all, a full-screen pass of the GPU's less a picture;
+           IW_SCREEN_CLEAR=1: always) */
+        static int sclr = -1;
+        if (sclr < 0) sclr = getenv("IW_SCREEN_CLEAR") && atoi(getenv("IW_SCREEN_CLEAR")) != 0;
+        if (!t || !full || sclr) {
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
         if (t) {
-            int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
             float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;
             /* (the target is the same way up as s_shown was: its first row at the bottom of the screen's -1..1) */
             blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, t->tex, -dw, dw, 1, -1, lu0, lu1, lv0, lv1);

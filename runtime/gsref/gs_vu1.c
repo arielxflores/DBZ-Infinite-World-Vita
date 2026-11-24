@@ -3842,6 +3842,8 @@ void GsVu1_FrameEnd(void) {
 void nv_stats_log(void) {
     rt_log("native: %u batches (%u from VU memory, %u in runs), %u vertices, in %u blocks; %u not strips; %u strips (%u vertices) sent as references",
            sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts);
+    extern volatile uint32_t g_rt_nat_draws, g_gs_nv_blocks, g_gs_nv_refs;
+    rt_log("native: the GS thread's blocks %u (%u strips by reference), the render thread's native draws %u", g_gs_nv_blocks, g_gs_nv_refs, g_rt_nat_draws);
     uint64_t tot = 0;
     for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
         tot += sNatPCalls[j];

@@ -1,6 +1,37 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 206.
+Updated 2026-11-24, build 207.
+
+## Build 207 (2026-11-24): native draws, the first step of the 60 fps rewrite
+
+- The fight's five VU1 programs, every entry (6fcc31fd: the characters' colour pass; 19b3e9d3: their cel shading;
+  d8bfbb85: the outline, the position pushed out along the normal by M72.w; 9d7b9307: x and y not divided by w, the
+  shadow's map; 5108cf4a: the stage, colour = quadword 2 times M73), ~88% of a fight's batches, are no longer run a
+  vertex at a time on the draw thread. gs_vu1.c nv_call: the batch's checks, registers and stores (the program's vd_,
+  the fast path's split without its loop), then its quadwords 1-3 (48 bytes a vertex) and the program's constants
+  (hv_block.h NvHead: VF1-4, the ramp's VF5-8, M73, M155.w / M72.w, the fog word) in a native block, one per mesh
+  pass (batches with the same program, tag and constants, nothing between them in the GS stream, up to 480
+  vertices; a run of strips' next batch appended without looking at the constants again). Entry 8 (a mesh's first
+  batch) copies the constants from 48-52 first: they are read after the call. The program's VU-memory loops are left
+  to the fast path (the cel one writes its ramp's coordinate back there).
+- A character's mesh is drawn by four of the programs a picture from the same strips: a strip sent earlier in the
+  picture goes as a reference (its id: the strips sent in full numbered from 0 each picture by the draw and GS
+  threads alike, hv_block.h; only for data in the game's memory or its mirror). The replay: 60% of the vertices.
+- gs_gles.c GsGpu_NV: one op per block, merged with the op before when the constants match (List.nu), the raw
+  vertices into the arena (four records hold three) or the list's own (s_rawbo), each strip's triangles as indices
+  (lists too: the stage's are). The render thread draws it with k_vs_nat's kind (prog_for_nat: the hv draws'
+  fragment programs; 17 made at the start). Anything the GPU path does not take goes through gs_core.c nv_block:
+  each strip's vertices made as the GPU would (hv_block.h nv_vertex), a fast-path block of its own.
+- Checked on the PC: IW_NATIVE_CHECK=1 (with IW_NATIVE=0) makes every fast-path batch of the five again from its raw
+  vertices and constants: 147 k batches, 2.3 M vertices, 0 differ (position, s t q, colour, fog and ADC). The
+  replayed fight (dq3, IW_DQPLAY_GS=1, real GL, IW_SHOW=1 IW_SHOW_SEQ=1, tools: scratchpad nv/run.sh, cmp.py) drawn
+  with and without: 8 pixels differ in 58 pictures (edges, rounding); IW_NV_SKIP=1 (the native draws left out) takes
+  the characters away, so they are drawn. tools/cg/cgcheck.py passes the native programs.
+- The ARM model of the draw thread (armbench, the replay): 30.5 ms a picture -> 25.3 (7.45 M instructions -> 6.18 M,
+  L1 data misses 167 k -> 115 k). Left: GsRef_Vif1 (the VIF's codes, the runs of strips) 1.8 M instructions a
+  picture, hfp_call_x with nv_call 0.8 M, gs_stage_gif 0.56 M, the raw copies 0.44 M, the programs' vd_ ~0.4 M.
+- IW_NATIVE=0: as 206; IW_AB=native: by turns (bit 31 of the second mask); IW_NATIVE_DEDUP=0: strips sent in full
+  every pass; IW_NATIVE_GPU=0: the GS thread makes fast-path vertices of the native blocks (nv_block).
 
 ## Build 206 (2026-11-24): the attract fight's hang in Vita3K (references overwritten by a load); kept uploads
 
