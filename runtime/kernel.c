@@ -1339,11 +1339,16 @@ static void perf_report_fn(void) {
         if (kernel_irq_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
         {
-            extern volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal, g_drop_events;
-            static uint32_t cr0, cf0, cs0, cd0, ce0;
-            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s (%.1f/s at the kick), SIGNAL %.0f/s (%.1f/s from transfers dropped); IMR %04x", (g_csr_reads - cr0) / s,
-                   (g_csr_finish - cf0) / s, (g_finish_early_n - ce0) / s, (g_csr_signal - cs0) / s, (g_drop_events - cd0) / s, (unsigned)kernel_gs_imr());
-            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal; cd0 = g_drop_events; ce0 = g_finish_early_n;
+            extern volatile uint32_t g_csr_reads, g_csr_finish, g_csr_signal, g_drop_events, g_dmp_instr, g_dmp_scanned, g_ramw_waits, g_ramw_late;
+            extern volatile uint64_t g_ramw_us;
+            static uint32_t cr0, cf0, cs0, cd0, ce0, mi0, ms0, rw0;
+            static uint64_t ru0;
+            rt_log("gs csr: the game read it %.0f/s; FINISH %.0f/s (%.1f/s at the kick), SIGNAL %.0f/s (%.1f/s from transfers dropped); IMR %04x; "
+                   "dropped transfers' VU1 program uploads %.0f instructions/s, %.0f/s sent; reads into main memory waiting for the draw thread %.1f/s, %.1f ms/s (%u given up)", (g_csr_reads - cr0) / s,
+                   (g_csr_finish - cf0) / s, (g_finish_early_n - ce0) / s, (g_csr_signal - cs0) / s, (g_drop_events - cd0) / s, (unsigned)kernel_gs_imr(),
+                   (g_dmp_scanned - ms0) / s, (g_dmp_instr - mi0) / s, (g_ramw_waits - rw0) / s, (double)(g_ramw_us - ru0) / 1000.0 / s, g_ramw_late);
+            cr0 = g_csr_reads; cf0 = g_csr_finish; cs0 = g_csr_signal; cd0 = g_drop_events; ce0 = g_finish_early_n; mi0 = g_dmp_instr; ms0 = g_dmp_scanned;
+            rw0 = g_ramw_waits; ru0 = g_ramw_us;
         }
         if (s_main_gp) {   /* the game's flip (its vertical blank handler, 0x142800): every reload + 1 blanks at most */
             uint32_t g = s_main_gp & (IW_RAM_SIZE - 1u);

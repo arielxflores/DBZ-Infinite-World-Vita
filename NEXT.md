@@ -1,6 +1,36 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 205.
+Updated 2026-11-24, build 206.
+
+## Build 206 (2026-11-24): the attract fight's hang in Vita3K (references overwritten by a load); kept uploads
+
+- 205p in Vita3K left idle at the title (v205p: no play build had run past the opening there before): after the
+  HD opening and the title, the attract fight began, "VU1: program at 0 did not end" (a call to address 0 with no
+  program ever uploaded), programs of garbage uploaded and called, the GS thread stuck in garbage textures, the game
+  waiting for room in the draw queue: nothing drawn for the rest of the run. dm193-1 (Dragon Mission, build 193)
+  had the same. 206c's first idle run (v206idle) went through; its second, with IW_DMA_CHECK=1 (v206chk), hung the
+  same way and said why: as the attract fight loaded, six references in the draw queue (1 KB to 268 KB, 0x8f4990 -
+  0xa232e0) changed before the draw thread read them. The decimation's undrawn steps run the game's logic while the
+  draw thread finishes the picture before (hybrid transfers end at once), and that logic loaded the fight's data
+  from the disc over what the queued picture still referred to: the draw thread read the new bytes as the old VIF
+  codes. In Vita3K the draw thread is ~700 ms a picture behind, so it shows every time the timing lines up; on the
+  Vita (35 ms) the window is a step or two, at a fight's loads (a transformation's model, a stage's start).
+- gs.c gs_ram_will_write: every reference notes the 64 KB blocks it reads (s_rblk_xfer: the transfer that made it),
+  each transfer's end the draw queue's position after it; a read into main memory (cdimage.c's disc reads, iop.c's
+  file reads, any thread) first waits for the draw thread to be past the last transfer that referred to the blocks
+  it writes (at most IW_RAMW_MAX_MS, 300; IW_RAMW=0: not). Other writers (the game's own code unpacking what it
+  read) are not seen. On the PC the attract fight's loads never had to wait (the draw thread there is quick); how
+  often a Vita fight's do: the rounds' "gs csr" line.
+- hw.c: an undrawn step's VU1 program uploads (VIF1 MPG in its dropped transfers) are kept: copied into an image of
+  micro memory as the drop scan walks them, the instructions written sent to the draw thread at the transfer's end
+  as MPGs of their own (gs_vif1_keep, copied into the queue). The game uploads a program when it changes programs
+  and calls it later while it holds it is there; dropping the upload with the rest left micro memory without it.
+  The PC's attract fight and Vita3K's had none in dropped transfers (the draw tasks, left out of undrawn steps, are
+  what upload), but a fight's setup task or character select's dropped steps (their tasks all run) could.
+  IW_DROP_MPG=0: dropped as before. The drop scan also reads a tag's two VIF codes as part of a command's data when
+  one is not done (as the VIF does), as the drawn path does.
+- The perf report's "gs csr" line: the kept uploads (instructions scanned, sent) and the guarded reads (waits a
+  second, ms a second, given up).
 
 ## Build 205 (2026-11-24): clang 21, and a profile taken from the Vita build itself
 
@@ -36,6 +66,14 @@ from the PC build's runs (make host-pgogen, x86): the same C, but every function
 - tools/pgo/pgomix.py mix PC.txt VITA.txt OUT.txt --drop REGEX: the PC's records the Vita build has, plus the
   Vita's (ring_spin and audio_thread zeroed) scaled to the same total on the common records (x217), summed:
   pgo/iw-mix205.profdata (19669 records, 2.5e12). 205v (build/vita-v21) is built with it.
+- What the PC's profile left out, weighed by the Vita3K run's counts (ring_spin / audio_thread aside): 14.1% of them
+  in functions with no usable record in it (the Vita build's own hashes), and so below the hot cut: the render
+  thread's draw_list 0.8%, skin_run_jobs, the VU fast path's vf_5108cf4a54c9c88b_78_v0 and other vf_ bodies, the NEON
+  helpers (vu1_native_p*.c bc0-3), qcopy_ahead, __wrap_memcpy. With the mix: 4.0% (functions genuinely cool in both).
+  205v against 205c: .text 24.20 MB (24.43); the hot ones grew (gs_stage_gif 7.0 -> 11.2 KB, GsGpu_HV 11.9 -> 14.1,
+  draw_list 22.0 -> 27.6, GsRef_Vif1 8.8 -> 9.5), the cool ones shrank; vf_5108cf4a54c9c88b_78 keeps _v0 inline and
+  calls _v1-_v3 (rare in the profile). Vita3K (v205v, the r195c fight sequence, 640 s): into the Plains fight, drawn
+  right (the same as v204fight-2's), nothing wrong in the log.
 
 ## Build 204 (2026-11-17): unaligned loads allowed (clang had made byte loads of them)
 

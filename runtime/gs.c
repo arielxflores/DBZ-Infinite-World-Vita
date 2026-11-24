@@ -655,6 +655,31 @@ static int still_ref(uint32_t off, uint32_t bytes) {
     if (still) g_sh_still_bytes += bytes;
     return still && s_sh_still == 1;
 }
+/* ---- New bytes read into main memory while the draw thread may still have to read what was there (build 206). The
+   draw queue's references point into main memory, and a transfer's end does not wait for the draw thread where the
+   decimation runs ahead of it (its undrawn steps go on while the draw thread finishes the picture before; the hybrid
+   transfers end at once): the game's logic in those steps may load a scene's data from the disc over what the queued
+   picture still refers to. The draw thread then read the new bytes as the old VIF codes: Vita3K (206c idle at the
+   title, IW_DMA_CHECK=1): as the attract fight loaded, 6 references of 1-268 KB changed under the draw thread
+   (0x8f4990-0xa232e0), it called a program at 0 never uploaded, uploaded garbage as programs, the GS thread stuck
+   in garbage textures: nothing drawn again. So every reference notes the 64 KB blocks it reads in (the transfer
+   that made it, s_rblk_xfer), each transfer's end the draw queue's position after it (s_xfer_mark); a read into
+   main memory (cdimage.c, iop.c's file reads: any thread) first waits for the draw thread to be past the last
+   transfer that referred to those blocks (at most IW_RAMW_MAX_MS, 300). IW_RAMW=0: not. ---- */
+#define RB_SHIFT 16
+static volatile uint32_t s_rblk_xfer[IW_RAM_SIZE >> RB_SHIFT];
+static volatile uint32_t s_xfer_no, s_xfer_done;
+static volatile uint32_t s_xfer_mark[1024];
+static int s_ramw_on = -1, s_ramw_max_ms = 300;
+static int s_cq_on;   /* (below: the copier, IW_DMA_COPY=6/7: the game's thread writes another queue; not guarded) */
+volatile uint32_t g_ramw_waits, g_ramw_late;   /* (the perf report) reads that waited, waits given up */
+volatile uint64_t g_ramw_us;
+static inline void rblk_note(uint32_t off, uint32_t bytes) {   /* (the game's thread, a reference made) */
+    uint32_t x = s_xfer_no;
+    for (uint32_t b = off >> RB_SHIFT, e = (off + bytes - 1) >> RB_SHIFT; b <= e; b++)
+        s_rblk_xfer[b] = x;
+}
+void gs_ram_will_write(uint32_t off, uint32_t bytes);
 /* (a stretch of main memory the game reads new bytes into: not pictures' bytes any more as far as the mirror knows) */
 void gs_imgset_forget(uint32_t off, uint32_t bytes) {
     for (uint32_t k = 0; k < IMGSET_N; k++) {
@@ -663,6 +688,48 @@ void gs_imgset_forget(uint32_t off, uint32_t bytes) {
         if (v && o < off + bytes && off < o + b)
             __atomic_store_n(&s_imgset[k], 0, __ATOMIC_RELAXED);
     }
+}
+void gs_ram_will_write(uint32_t off, uint32_t bytes) {
+    if (off >= IW_RAM_SIZE || !bytes)
+        return;
+    if (bytes > IW_RAM_SIZE - off)
+        bytes = IW_RAM_SIZE - off;
+    gs_imgset_forget(off, bytes);
+    if (s_ramw_on < 0) {
+        s_ramw_on = !(getenv("IW_RAMW") && atoi(getenv("IW_RAMW")) == 0);
+        if (getenv("IW_RAMW_MAX_MS")) s_ramw_max_ms = atoi(getenv("IW_RAMW_MAX_MS"));
+        rt_log("DMA: reads into main memory %s", s_ramw_on ? "wait for the draw thread to be done with what is there (IW_RAMW=0: not)" :
+               "do not wait for the draw thread (IW_RAMW=0)");
+    }
+    if (s_ramw_on <= 0 || !s_ref || !g_gs_threaded || s_cq_on)
+        return;
+    uint32_t done = __atomic_load_n(&s_xfer_done, __ATOMIC_ACQUIRE), need = 0;
+    int any = 0;
+    for (uint32_t b = off >> RB_SHIFT, e = (off + bytes - 1) >> RB_SHIFT; b <= e; b++) {
+        uint32_t x = s_rblk_xfer[b];
+        if (!x || (int32_t)(x - done) > 0 || done - x >= 1024)
+            continue;   /* (none; a transfer not ended yet: the game's own; long done) */
+        uint32_t mk = __atomic_load_n(&s_xfer_mark[x & 1023], __ATOMIC_ACQUIRE);
+        if ((int32_t)(__atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE) - mk) >= 0)
+            continue;
+        if (!any || (int32_t)(mk - need) > 0)
+            need = mk;
+        any = 1;
+    }
+    if (!any)
+        return;
+    uint64_t t0 = rt_now_us(), lim = (uint64_t)s_ramw_max_ms * 1000u;
+    while ((int32_t)(__atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE) - need) < 0) {
+        if (rt_now_us() - t0 > lim) {
+            g_ramw_late++;
+            rt_log_once("ramw_late", "DMA: a read into main memory at %08x (%u bytes) waited %d ms for the draw thread, went on",
+                        off, bytes, s_ramw_max_ms);
+            break;
+        }
+        plat_sleep_us(200);
+    }
+    g_ramw_waits++;
+    g_ramw_us += rt_now_us() - t0;
 }
 static volatile uint32_t s_sh_lo, s_sh_hi; /* the draw queue's stretch whose references read the mirror */
 static uint32_t s_cur_pos;                 /* (the draw thread) the position of the entry being worked */
@@ -1797,6 +1864,7 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
             return 0;
     }
     DmaRef r = {(uint32_t)(p - g_ram), bytes, s_dma_check ? dma_sum(p, bytes) : 0, (uint32_t)g_dma_tag_id & 7, {0, 0}, {0, 0}};
+    rblk_note(r.off, bytes);
     if (s_tte_pend && kind == Q_VIF1REF) {
         r.pad |= 0x100;
         r.tte[0] = s_tte[0];
@@ -1951,6 +2019,7 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     } else {
         QHead *h = mix_open(sizeof(MixSeg));
         MixSeg sg = {MIX_REF, bytes, off, tte ? 1u : 0u, {tte ? tte[0] : 0, tte ? tte[1] : 0}, s_dma_check ? dma_sum(p, bytes) : 0, 0};
+        rblk_note(off, bytes);
         memcpy((uint8_t *)(h + 1) + h->bytes, &sg, sizeof sg);
         h->bytes += sizeof(MixSeg);
         g_dma_zc_bytes += bytes;
@@ -1971,6 +2040,15 @@ int gs_vif1_tte(const uint32_t *w) {
     s_tte[0] = w[0];
     s_tte[1] = w[1];
     s_tte_pend = 1;
+    return 1;
+}
+/* hw.c (build 206): an undrawn step's VU1 program uploads, gathered from its dropped transfers, to the draw thread
+   as a VIF1 stream of their own, copied into the queue (the frame's bookkeeping left alone: they draw nothing).
+   0: no queue (hw.c gives them to the VIF at once) */
+int gs_vif1_keep(const uint32_t *w, uint32_t nwords) {
+    if (!s_ref)
+        return 0;
+    ref_submit(Q_VIF1, w, nwords * 4);
     return 1;
 }
 int gs_ref_vif1(const uint32_t *w, uint32_t n) {
@@ -2031,6 +2109,7 @@ void gs_dma_begin(int ch) {
     }
     s_dma_ch = ch;
     s_dma_refs = 0;
+    __atomic_store_n(&s_xfer_no, s_xfer_no + 1, __ATOMIC_RELAXED);   /* (gs_ram_will_write) */
     tr_ev('K', (uint8_t)ch, 0);
 }
 int gs_dma_end(int ch) {
@@ -2042,6 +2121,11 @@ int gs_dma_end(int ch) {
     tr_ev('E', (uint8_t)ch, (uint32_t)s_dma_refs);
     if (g_gs_threaded)
         dq_flush();   /* the transfer's data to the draw thread now */
+    if (s_dma_refs && g_gs_threaded && !s_cq_on) {   /* (gs_ram_will_write: where the draw thread is done with this transfer) */
+        ring_flush_lazy(&s_dq);
+        __atomic_store_n(&s_xfer_mark[s_xfer_no & 1023], s_dq.whead, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s_xfer_done, s_xfer_no, __ATOMIC_RELEASE);
     if (s_dma_refs == 0 || s_dma_early || s_dma_hyb)
         return 0;
     __atomic_add_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST);
@@ -3124,9 +3208,11 @@ void gs_dma_begin(int ch) { (void)ch; }
 int gs_dma_end(int ch) { (void)ch; return 0; }
 int gs_vif1_tte(const uint32_t *w) { (void)w; return 0; }
 int gs_ref_vif1(const uint32_t *w, uint32_t n) { (void)w; (void)n; return 0; }
+int gs_vif1_keep(const uint32_t *w, uint32_t nwords) { (void)w; (void)nwords; return 0; }
 static void gs_drain(void) {}
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) { (void)p; (void)qwc; }
 void gs_imgset_forget(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
+void gs_ram_will_write(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
 #endif
 
 void gs_init(void) {

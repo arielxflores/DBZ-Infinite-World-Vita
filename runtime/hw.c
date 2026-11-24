@@ -269,11 +269,65 @@ static uint32_t gif_scan_events(const uint8_t *p, uint32_t bytes) {
     return ev;
 }
 static struct { uint32_t cmd, left, cl, wl; } s_dvif;   /* (a dropped VIF1 stream's state across its tags) */
+/* ---- An undrawn step's VU1 program uploads (build 206). The game uploads a VU1 program (VIF1 MPG) when it changes
+   programs and calls it again in later steps while it holds that the program is there. Dropping an undrawn step's
+   transfers dropped its uploads too: the next drawn step called programs that micro memory never got (Vita3K, the
+   play build idle at the title: the attract fight's programs all uploaded in undrawn steps, its drawn ones calling
+   address 0 with zeros there, "VU1: program at 0 did not end", garbage to the GS, everything stuck; any fight could
+   draw a picture or a few with the wrong program after one). The scan of a dropped transfer copies its MPGs' words
+   into an image of micro memory (s_dmp, the instructions written marked); at the transfer's end those go to the draw
+   thread as MPGs of their own (gs_vif1_keep: copied into the queue, in order with the drawn steps' transfers): what
+   the undrawn step left in micro memory, each instruction once however often the step wrote it. IW_DROP_MPG=0: not
+   (tests). ---- */
+static uint8_t s_dmp[0x4000];
+static uint32_t s_dmp_dirty[0x800 / 32];
+static uint32_t s_dmp_pos;           /* (the byte the MPG being scanned writes next) */
+static int s_dmp_any, s_dmp_on = -1;
+volatile uint32_t g_dmp_instr, g_dmp_scanned;   /* (the perf report: instructions sent, and scanned) */
+static void dmp_write(const uint8_t *p, uint32_t n) {
+    g_dmp_scanned += n >> 3;
+    while (n) {
+        uint32_t a = s_dmp_pos & 0x3FFF, k = 0x4000u - a;
+        if (k > n) k = n;
+        memcpy(s_dmp + a, p, k);
+        for (uint32_t q = a >> 3; q <= (a + k - 1) >> 3; q++)
+            s_dmp_dirty[q >> 5] |= 1u << (q & 31);
+        s_dmp_pos += k;
+        p += k;
+        n -= k;
+    }
+    s_dmp_any = 1;
+}
+static void dmp_flush(void) {
+    if (!s_dmp_any)
+        return;
+    s_dmp_any = 0;
+    int gs_vif1_keep(const uint32_t *w, uint32_t nwords);
+    static uint32_t buf[2 + 256 * 2 + 2];
+    for (uint32_t q = 0; q < 0x800;) {
+        if (!s_dmp_dirty[q >> 5]) { q = (q | 31) + 1; continue; }
+        if (!(s_dmp_dirty[q >> 5] & (1u << (q & 31)))) { q++; continue; }
+        uint32_t s0 = q;
+        while (q < 0x800 && q - s0 < 256 && (s_dmp_dirty[q >> 5] & (1u << (q & 31))))
+            q++;
+        uint32_t n = q - s0, words = 2 + n * 2;
+        buf[0] = 0;                                              /* NOP: the MPG's words begin at a doubleword */
+        buf[1] = (0x4Au << 24) | ((n & 0xFFu) << 16) | s0;      /* MPG n instructions at s0 */
+        memcpy(&buf[2], s_dmp + s0 * 8, n * 8);
+        while (words & 3)
+            buf[words++] = 0;                                    /* NOPs to a whole quadword */
+        if (!gs_vif1_keep(buf, words))
+            vif1_transfer(buf, words / 4);
+        g_dmp_instr += n;
+    }
+    memset(s_dmp_dirty, 0, sizeof s_dmp_dirty);
+}
 static uint32_t vif_scan_events(const uint8_t *p, uint32_t bytes) {
     uint32_t ev = 0, o = 0;
     if (s_dvif.left) {   /* (the rest of a command's data from the last piece) */
         uint32_t n = s_dvif.left < bytes ? s_dvif.left : bytes;
         if (s_dvif.cmd == 0x50 || s_dvif.cmd == 0x51) ev |= gif_scan_events(p, n);
+        else if (s_dvif.cmd == 0x4A && s_dmp_on > 0) dmp_write(p, n);
         s_dvif.left -= n;
         o = n;
     }
@@ -285,7 +339,7 @@ static uint32_t vif_scan_events(const uint8_t *p, uint32_t bytes) {
         if (cmd == 0x01) { s_dvif.cl = imm & 0xFF; s_dvif.wl = (imm >> 8) & 0xFF; }
         else if (cmd == 0x20) len = 4;
         else if (cmd == 0x30 || cmd == 0x31) len = 16;
-        else if (cmd == 0x4A) len = (num ? num : 256) * 8;
+        else if (cmd == 0x4A) { len = (num ? num : 256) * 8; s_dmp_pos = (imm & 0x7FFu) * 8; }
         else if (cmd == 0x50 || cmd == 0x51) len = (imm ? imm : 65536) * 16;
         else if (cmd >= 0x60) {
             uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, cl = s_dvif.cl, wl = s_dvif.wl;
@@ -296,6 +350,7 @@ static uint32_t vif_scan_events(const uint8_t *p, uint32_t bytes) {
         if (!len) continue;
         uint32_t have = bytes - o < len ? bytes - o : len;
         if (cmd == 0x50 || cmd == 0x51) ev |= gif_scan_events(p + o, have);
+        else if (cmd == 0x4A && s_dmp_on > 0 && have) dmp_write(p + o, have);
         o += have;
         if (have < len) { s_dvif.cmd = cmd; s_dvif.left = len - have; }
     }
@@ -310,13 +365,12 @@ static void drop_scan(int ch, const uint8_t *p, uint32_t qwc) {
         gs_csr_event(ev);
     }
 }
-static void drop_scan_tte(const uint32_t *w) {   /* (a tag's two VIF codes) */
+static void drop_scan_tte(const uint32_t *w) {   /* (a tag's two VIF codes: in the stream as the VIF has it, the
+                                                    rest of a command's data if one is not done (build 206)) */
     uint8_t b[8];
     memcpy(b, w, 8);
-    if (!s_dvif.left) {
-        uint32_t ev = vif_scan_events(b, 8);
-        if (ev) { void gs_csr_event(uint32_t bits); g_drop_events++; gs_csr_event(ev); }
-    }
+    uint32_t ev = vif_scan_events(b, 8);
+    if (ev) { void gs_csr_event(uint32_t bits); g_drop_events++; gs_csr_event(ev); }
 }
 /* ---- Reads back, fast (IW_RB_FAST=1, the default with the GPU back end): the game reads GS memory back a few times
    a second (the lens flare: 8x8 of the depth buffer where the sun is, BG PRE DRAW; the fight's end blur: the whole
@@ -498,6 +552,10 @@ static void dma_kick_body(int ch) {
     if (s_dma_depth > 4)
         return;
     int drop = (ch == 1 || ch == 2) && g_dec_drop && (chcr & 1);
+    if (IW_UNLIKELY(s_dmp_on < 0)) {
+        s_dmp_on = !(getenv("IW_DROP_MPG") && atoi(getenv("IW_DROP_MPG")) == 0);
+        rt_log("DMA: an undrawn step's VU1 program uploads %s", s_dmp_on ? "kept (IW_DROP_MPG=0: dropped with the rest)" : "dropped with the rest (IW_DROP_MPG=0)");
+    }
     if (ch == 3 || ch == 4) {   /* the IPU's channels: the IPU moves the data as it goes (ipu.c) */
         ipu_dma_start(ch, chcr, REG(base + D_MADR), REG(base + D_QWC), REG(base + D_TADR));
         return;
@@ -704,6 +762,8 @@ static void dma_kick_body(int ch) {
     } else {
         rt_log_once("dmamode", "DMA %d: mode %u not handled", ch, mode);
     }
+    if (drop && ch == 1)
+        dmp_flush();
     s_dma_depth--;
     {
         EEW_PUSH(EEW_DMAEND);

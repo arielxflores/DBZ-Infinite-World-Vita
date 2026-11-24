@@ -15,6 +15,13 @@ volatile uint64_t g_cd_us, g_cd_max_us;
 int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst) {
     if (!s_iso)
         return -1;
+    {   /* (build 206: into main memory, once the draw thread is done with what is there: gs.c gs_ram_will_write) */
+        extern uint8_t *g_ram;
+        void gs_ram_will_write(uint32_t off, uint32_t bytes);
+        const uint8_t *d = (const uint8_t *)dst;
+        if (g_ram && d >= g_ram && d < g_ram + IW_RAM_SIZE)
+            gs_ram_will_write((uint32_t)(d - g_ram), count * 2048u);
+    }
     plat_mutex_lock(s_lock);
     uint64_t t0 = rt_now_us();
     int ok = plat_file_pread(s_iso, dst, (size_t)count * 2048, (uint64_t)lsn * 2048) == (long)count * 2048;

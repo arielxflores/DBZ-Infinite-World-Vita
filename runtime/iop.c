@@ -499,6 +499,12 @@ HLE(hle_sceRead) {
         n = 0;
     else if (n > f->size - f->pos)
         n = f->size - f->pos;
+    if (n) {   /* (build 206: once the draw thread is done with what is there, gs.c) */
+        void gs_ram_will_write(uint32_t off, uint32_t bytes);
+        extern uint8_t *g_ram;
+        if (p >= g_ram && p < g_ram + IW_RAM_SIZE)
+            gs_ram_will_write((uint32_t)(p - g_ram), n);
+    }
     if (f->kind == 2) {
         memcpy(p, f->rom + f->pos, n);
     } else if (n) {
