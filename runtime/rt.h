@@ -133,6 +133,9 @@ void plat_thread_pin(const char *role);   /* the calling thread onto the core fo
 void plat_pmon_thread(int who);
 void plat_pmon_tick(int who);
 void plat_pmon_report(double secs);
+/* (build 205) IW_PGO_GEN (an instrumented Vita build, make VITA_PGO_GEN=1): the profile's counts written to
+   ux0:data/iw/iw.profraw every IW_PGO_SECS (60) seconds, called by the perf thread */
+void plat_pgo_tick(void);
 PlatMutex *plat_mutex_create(void);
 void plat_mutex_lock(PlatMutex *m);
 void plat_mutex_unlock(PlatMutex *m);

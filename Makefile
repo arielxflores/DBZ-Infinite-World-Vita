@@ -43,6 +43,14 @@ VITA_CFLAGS += -munaligned-access
 ifneq ($(VITA_PGO),)
 VITA_CFLAGS += -fprofile-instr-use=$(abspath $(VITA_PGO))
 endif
+# (build 205) VITA_PGO_GEN=1: an instrumented build for the profile (clang's -fprofile-instr-generate, no value
+# profiles: the counts only), linked with LLVM's profile runtime for the Vita (VITA_PGO_RT, built by Grarak's
+# psp2-tooling pgo/build-profile-rt.sh with the same clang); plat_vita.c writes ux0:data/iw/iw.profraw
+VITA_PGO_RT ?= build/pgo-rt/libclang_rt.profile-vita.a
+ifneq ($(VITA_PGO_GEN),)
+VITA_CFLAGS += -fprofile-instr-generate -mllvm -enable-value-profiling=false -DIW_PGO_GEN
+VITA_PGO_LINK := $(abspath $(VITA_PGO_RT)) -Wl,-z,nostart-stop-gc
+endif
 else
 VITA_CC_C := $(VITA_CC)
 endif
@@ -70,7 +78,7 @@ VITA_LINK = $(VITA_CLANG) --target=armv7a-none-eabihf --sysroot=$(VITASDK)/arm-v
   $(VITA_LTO_LDFLAGS) \
   -o $@ $(VITASDK)/arm-vita-eabi/lib/crt0.o $(VITA_GCCLIB)/crti.o $(VITA_GCCLIB)/crtbegin.o $(VITA_OBJS) \
   $(VITA_GCCLIB)/crtend.o $(VITA_GCCLIB)/crtn.o -T tools/vita/ldscript-lld.ld $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -L$(VITA_GCCLIB) -L$(VITASDK)/arm-vita-eabi/lib \
-  -Wl,--start-group $(VITA_LIBS) -lgcc -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceSysmem_stub -lSceKernelModulemgr_stub -Wl,--end-group
+  -Wl,--start-group $(VITA_PGO_LINK) $(VITA_LIBS) -lgcc -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceSysmem_stub -lSceKernelModulemgr_stub -Wl,--end-group
 else
 VITA_LINK = $(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40,--wrap=F_0027b450,--wrap=F_0013b760 -o $@ $(VITA_OBJS) $(VITA_LIBS)
 endif

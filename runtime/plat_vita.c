@@ -363,6 +363,57 @@ void plat_pmon_report(double secs) {
     }
 }
 
+/* ---- (build 205) the profile of an instrumented Vita build (make VITA_PGO_GEN=1: clang's -fprofile-instr-generate and
+   LLVM's profile runtime for the Vita, Grarak's psp2-tooling pgo/): the system ends an app without an exit, so the
+   counts are written here, by the perf thread, every IW_PGO_SECS seconds (60) from IW_PGO_FIRST (60) after the start:
+   the runtime's buffer into a memory block, then into ux0:data/iw/iw.profraw (through a .tmp: a run cut short keeps
+   the last whole one). llvm-profdata merge on the PC makes the profile for -fprofile-instr-use. ---- */
+#ifdef IW_PGO_GEN
+extern uint64_t __llvm_profile_get_size_for_buffer(void);
+extern int __llvm_profile_write_buffer(char *buf);
+void plat_pgo_tick(void) {
+    static uint64_t t0, last;
+    static int every = -1, first;
+    uint64_t now = rt_now_us();
+    if (every < 0) {
+        const char *e = getenv("IW_PGO_SECS"), *f = getenv("IW_PGO_FIRST");
+        every = e ? atoi(e) : 60;
+        first = f ? atoi(f) : 60;
+        t0 = now;
+        last = 0;
+    }
+    if (every <= 0 || now - t0 < (uint64_t)first * 1000000u || (last && now - last < (uint64_t)every * 1000000u))
+        return;
+    last = now;
+    uint64_t sz = __llvm_profile_get_size_for_buffer();
+    uint32_t blk = (uint32_t)((sz + 0xFFFFF) & ~0xFFFFFull);
+    SceUID b = sceKernelAllocMemBlock("iw_pgo", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, blk, NULL);
+    void *base = NULL;
+    if (b < 0 || sceKernelGetMemBlockBase(b, &base) < 0) {
+        rt_log("pgo: no memory for the profile (%u bytes: %08x)", (unsigned)sz, (unsigned)b);
+        return;
+    }
+    int r = __llvm_profile_write_buffer((char *)base);
+    int wr = -1;
+    if (r == 0) {
+        SceUID fd = sceIoOpen("ux0:data/iw/iw.profraw.tmp", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+        if (fd >= 0) {
+            wr = sceIoWrite(fd, base, (SceSize)sz);
+            sceIoClose(fd);
+            if (wr == (int)sz) {
+                sceIoRemove("ux0:data/iw/iw.profraw");
+                sceIoRename("ux0:data/iw/iw.profraw.tmp", "ux0:data/iw/iw.profraw");
+            }
+        }
+    }
+    sceKernelFreeMemBlock(b);
+    rt_log("pgo: the profile written at %.0f s: %u bytes (%d, %d), %.1f ms", (double)(now - t0) / 1e6, (unsigned)sz, r, wr,
+           (double)(rt_now_us() - now) / 1000.0);
+}
+#else
+void plat_pgo_tick(void) {}
+#endif
+
 PlatMutex *plat_mutex_create(void) {
     PlatMutex *m = memalign(8, sizeof *m);
     sceKernelCreateLwMutex(&m->m, "iw", 0, 0, NULL);

@@ -1020,6 +1020,7 @@ static void perf_report_fn(void) {
            (gGsUploadsSkipped + gGsUploadsWritten - us0 - uw0) / s, pics > 0 ? (double)(gGsUploadBytes - ub0) / 1024.0 / s / pics : 0.0,
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
     plat_pmon_report(s);   /* (IW_PMON) */
+    plat_pgo_tick();       /* (IW_PGO_GEN) */
     {   /* the decoded textures kept (gs_gles.c's tex_budget) */
         extern volatile uint32_t g_tex_mb, g_tex_freed;
         extern volatile uint32_t g_arena_waits, g_arena_wait_us, g_arena_lists_off;

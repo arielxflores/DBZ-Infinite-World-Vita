@@ -443,3 +443,4 @@ void plat_ab_apply(uint32_t mask2) { (void)mask2; }
 void plat_pmon_thread(int who) { (void)who; }
 void plat_pmon_tick(int who) { (void)who; }
 void plat_pmon_report(double secs) { (void)secs; }
+void plat_pgo_tick(void) {}
