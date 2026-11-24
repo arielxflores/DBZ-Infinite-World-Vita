@@ -201,7 +201,11 @@ static void prof_sig(int sig, siginfo_t *si, void *uc) {
     if (!s_prof_on) return;
     int i = __atomic_fetch_add(&s_prof_n, 1, __ATOMIC_RELAXED);
     if (i < PROF_N) {
+#if defined(__arm__)
+        s_prof[i] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.arm_pc - (uintptr_t)&__executable_start;   /* (make armrep) */
+#else
         s_prof[i] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP] - (uintptr_t)&__executable_start;
+#endif
         s_prof_tid[i] = (int)syscall(SYS_gettid);
     }
 }

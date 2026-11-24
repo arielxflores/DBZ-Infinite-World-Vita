@@ -5,7 +5,7 @@
    call does not count in the hash.) */
 #ifndef PC_DEBUG_H
 #define PC_DEBUG_H
-#if !defined(PLATFORM_VITA) && !defined(IW_PGO_GEN)
+#if !defined(PLATFORM_VITA) && !defined(IW_PGO_GEN) && !defined(IW_NO_PC_DEBUG)   /* (IW_NO_PC_DEBUG: make armrep) */
 #define IW_PC_DEBUG 1
 #endif
 #endif

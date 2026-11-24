@@ -1,0 +1,48 @@
+#!/bin/bash
+# armbench.sh BIN TAG [env...] (build 206): the draw thread's recorded fight (fight.dq, IW_DQREC) replayed by an ARM
+# Linux build of the port (make armrep: the Vita's compiler, options and profile) under qemu-arm: first plain, its GS
+# stream hashed against the recording's (the ARM code does what the game did), then under QEMU's cache plugin with a
+# Cortex-A9's caches (32 KB L1 I and D, 4-way, 32-byte lines; the Vita's 2 MB L2, 16-way), counting only inside each
+# picture's replay (armrep_on / armrep_off): instructions and misses a picture, by function. A model, not the Vita's
+# clock: for comparing builds and options before a round on the Vita.
+#   DQ=dir with fight.dq and rec.gsh (default scratchpad dq3); PASSES (2); QEMU (the plugin-enabled qemu-arm)
+set -u
+BIN=$1; TAG=$2; shift 2
+DQ=${DQ:-/tmp/claude-0/-home-claude/9fcb5845-3f1b-5fb8-95e7-b667b2903bb3/scratchpad/dq3}
+DATA=${IW_DATA_DIR:-/tmp/claude-0/-home-claude/9fcb5845-3f1b-5fb8-95e7-b667b2903bb3/scratchpad/hp1}
+QEMU=${QEMU:-/root/src-ext/qemu-8.2.2/build/qemu-arm}
+PLUG=${PLUG:-/root/iwport/tools/prof/qemu/libiwcache.so}
+NM=/root/llvm21/LLVM-21.1.8-Linux-X64/bin/llvm-nm
+PASSES=${PASSES:-2}
+OUT=$DQ/arm-$TAG.txt
+E="BT3_GS=gpu IW_DATA=$DATA IW_VU_WORKER=0 IW_GQ_KB=256 IW_GPU_NULL=1 $*"
+cd "$DQ" || exit 1
+: > "$DATA/log.txt"
+env $E IW_DQPLAY=$DQ/fight.dq:2 IW_GSHASH=$DQ/arm-$TAG.gsh timeout 900 "$QEMU" "$BIN" > arm-$TAG.out 2>&1
+grep -a "dqplay: pass" "$DATA/log.txt" | sed 's/^/qemu (no cache model) /' > "$OUT"
+F=$(grep -a "dqrec: recording" "$DQ/run.out" | sed 's/.*frame \([0-9]*\).*/\1/')
+N=$(grep -a "dqplay: .*pictures" "$DATA/log.txt" | sed 's/.*: \([0-9]*\) pictures.*/\1/')
+sed -n "$((F + 1)),$((F + N))p" "$DQ/rec.gsh" | awk '{print $2, $3}' > "$DQ/.rec.txt"
+bad=$(sed -n "$((N + 1)),$((N + N))p" "$DQ/arm-$TAG.gsh" | awk '{print $2, $3}' | diff - "$DQ/.rec.txt" | grep -c "^>")
+echo "GS stream: $bad of $N pictures differ from the recording (pass 2; the PC's floats are not the ARM's)" >> "$OUT"
+if [ -n "${REF_GSH:-}" ]; then   # (another ARM run's hashes: what this one changes)
+  bad2=$(diff <(sed -n "$((N + 1)),$((N + N))p" "$DQ/arm-$TAG.gsh" | awk '{print $2, $3}') <(sed -n "$((N + 1)),$((N + N))p" "$REF_GSH" | awk '{print $2, $3}') | grep -c "^>")
+  echo "GS stream: $bad2 of $N pictures differ from $(basename $REF_GSH) (pass 2)" >> "$OUT"
+fi
+ON=$($NM "$BIN" | awk '$3 == "armrep_on" {print "0x" $1}'); OFF=$($NM "$BIN" | awk '$3 == "armrep_off" {print "0x" $1}')
+: > "$DATA/log.txt"
+env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
+  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1" \
+  -d plugin -D "$DQ/armcache-$TAG.log" "$BIN" > /dev/null 2>&1
+python3 - "$DQ/armcache-$TAG.log" "$((N * PASSES))" >> "$OUT" <<'PY'
+import sys, re
+t = open(sys.argv[1]).read(); n = int(sys.argv[2])
+m = re.search(r"iwcache totals: instructions (\d+), L1D misses (\d+), L1I misses (\d+), L2 misses (\d+)", t)
+I, d, i, l2 = map(int, m.groups())
+est = I + 20 * (d + i - l2) + 120 * l2   # (cycles, roughly: an L2 hit ~20, main memory ~120 at 444 MHz)
+print(f"a picture: {I/n/1e6:.2f} M instructions, L1D misses {d/n/1e3:.1f} k, L1I misses {i/n/1e3:.1f} k, L2 misses {l2/n/1e3:.1f} k; "
+      f"model {est/n/1e6:.2f} M cycles = {est/n/444e3:.1f} ms at 444 MHz")
+sec = t[t.index("by function"):]
+print("\n".join(sec.splitlines()[:41]))
+PY
+cat "$OUT"

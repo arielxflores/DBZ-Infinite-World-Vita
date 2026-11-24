@@ -2792,7 +2792,7 @@ void gs_stage_drain(void) {
     }
 }
 
-#ifdef IW_PC_DEBUG
+#if defined(IW_PC_DEBUG) || defined(IW_DQPLAY_BUILD)
 static int gs_debug_entry(const QHead *h);   /* (IW_GSHASH, IW_DQPLAY: below) */
 static void dqrec_setup(void);
 #endif
@@ -2802,7 +2802,7 @@ static void gs_thread(void *arg) {
     for (;;) {
         g_gs_where = GSW_IDLE_;
         const QHead *h = ring_next(&s_gq);
-#ifdef IW_PC_DEBUG
+#if defined(IW_PC_DEBUG) || defined(IW_DQPLAY_BUILD)
         if (gs_debug_entry(h)) {
             ring_done(&s_gq, h, h->kind == G_FRAME);
             continue;
@@ -3217,7 +3217,7 @@ void gs_ram_will_write(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
 #endif
 
 void gs_init(void) {
-#ifdef IW_PC_DEBUG
+#if defined(IW_PC_DEBUG) || defined(IW_DQPLAY_BUILD)
     dqrec_setup();
 #endif
 #ifdef IW_GSREF
@@ -3289,7 +3289,7 @@ void gs_gif_packet(const uint8_t *data, uint32_t qwc, int path) {
     }
 }
 
-#ifdef IW_PC_DEBUG
+#if defined(IW_PC_DEBUG) || defined(IW_DQPLAY_BUILD)   /* (IW_DQPLAY_BUILD: make armrep, the PC checks left out) */
 /* ---- The draw thread's work recorded and replayed (PC, build 197): a virtual test of the Vita's bottleneck.
    IW_DQREC=file:from:n[:any]: in a fight (or anywhere: any), from its `from`th drawn picture on, n pictures of what the draw thread is given
    (each GsRef_Vif1 / GsRef_Gif run with its data and its place in the game's memory, each picture's end with the
@@ -3516,6 +3516,9 @@ __attribute__((noinline)) void dqplay_pic(uint32_t k) {
         q += sizeof *r + ((bytes + 15) & ~15u);
     }
 }
+/* (make armrep, tools/prof/armbench.sh: QEMU's iwcache plugin counts only between these two calls) */
+__attribute__((noinline)) void armrep_on(void) { __asm__ volatile("" ::: "memory"); }
+__attribute__((noinline)) void armrep_off(void) { __asm__ volatile("" ::: "memory"); }
 static uint8_t *s_dqp_flush;   /* (read through between pictures: the caches emptied of the data, as on the Vita, where
                                   the game wrote it a picture's work earlier; IW_DQPLAY_WARM=1: not) */
 void dqplay_pass(int pass) {
@@ -3542,7 +3545,9 @@ void dqplay_pass(int pass) {
             (void)sink;
         }
         uint64_t t0 = rt_now_us();
+        armrep_on();
         dqplay_pic(k);
+        armrep_off();
         s_dqp_us[(size_t)pass * s_dqp_npics + k] = rt_now_us() - t0;
     }
 }
@@ -3603,6 +3608,13 @@ int gs_dqplay(void) {
     rt_log("dqplay: %s: %u pictures, VIF1 %llu KB in %llu runs, GIF %llu KB; %d passes", path, s_dqp_npics,
            (unsigned long long)(vbytes >> 10), (unsigned long long)nvif, (unsigned long long)(gbytes >> 10), loops);
     s_gs_sink = !(getenv("IW_DQPLAY_GS") && atoi(getenv("IW_DQPLAY_GS")));
+    {   /* (build 206, tools/prof/armbench.sh) IW_AB_MASK / IW_AB_MASK2=hex: features off for the whole replay (the bits
+           IW_AB=name flips every perf period in a game run, gs_vu1.c GsVu1_Report's names) */
+        extern volatile uint32_t g_ab_mask, g_ab_mask2;
+        if (getenv("IW_AB_MASK")) g_ab_mask = (uint32_t)strtoul(getenv("IW_AB_MASK"), NULL, 16);
+        if (getenv("IW_AB_MASK2")) g_ab_mask2 = (uint32_t)strtoul(getenv("IW_AB_MASK2"), NULL, 16);
+        if (g_ab_mask | g_ab_mask2) rt_log("dqplay: features off: IW_AB_MASK %08x, IW_AB_MASK2 %08x", g_ab_mask, g_ab_mask2);
+    }
     s_dqp_us = calloc((size_t)loops * s_dqp_npics, sizeof *s_dqp_us);
     for (int pass = 0; pass < loops; pass++) {
         memcpy(&gVu1, s_dqp_snapvu, sizeof(VuState));

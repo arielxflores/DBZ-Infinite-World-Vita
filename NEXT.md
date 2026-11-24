@@ -43,6 +43,35 @@ Updated 2026-11-24, build 206.
   with the PC's profile), r206d (206c with IW_MSAA=4: what the multisampling costs a fight), r206e (206c again).
   r204b / r204c, r205g-m cancelled (superseded). Next: build 207 with the Vita's profile mixed in.
 
+## A model of the Vita's draw thread on the PC (build 206, 2026-11-24): make armrep, tools/prof/armbench.sh
+
+- make armrep: the PC build's program compiled as the Vita's code is (clang, Cortex-A9, NEON, -munaligned-access,
+  the Vita's profile, ThinLTO; IW_NO_PC_DEBUG: the PC's checks out, IW_DQPLAY_BUILD: the replay in) for ARM Linux,
+  static, GL as nothing (tools/prof/armrep_glstub.c). It runs the draw thread's recorded fight (scratchpad dq3,
+  fight.dq: 60 pictures of the Plains fight, build 197's IW_DQREC) under qemu-arm.
+- QEMU 8.2.2 built with plugins (/root/src-ext/qemu-8.2.2/build/qemu-arm; the system's has none) and
+  tools/prof/qemu/iwcache.c: QEMU's cache plugin counting only between armrep_on / armrep_off (each picture's
+  replay, gs.c dqplay_pass), each instruction's executions too: instructions and misses by function. Caches as the
+  Vita's: L1 I and D 32 KB 4-way 32-byte lines, L2 2 MB 16-way (the draw thread's alone here). Cycles modelled as
+  instructions + 20 an L1 miss + 120 an L2 miss: 206's 30.8 ms a picture against the Vita's 35-39 measured (203c):
+  close enough to rank builds and options. A run ~50 s. The GS stream hashed (IW_GSHASH): the byte counts match the
+  PC's recording, the hashes do not (the NEON paths' floats are not the PC's); REF_GSH=another ARM run's to compare.
+- A picture (7.4 M instructions, 168 k L1 data misses, 37 k instruction misses, 21.6 k L2 misses): GsRef_Vif1 1.6 M
+  instructions (15 k L1D, 6.9 k L2 misses), gs_stage_gif 0.56 M (6.4 k, 3.6 k), the VU programs' bodies ~25% of the
+  instructions and most of the L1 data misses (vf_5108cf4a54c9c88b_78: 15 k L1D), memcpy 0.18 M (14 k L1D).
+- Compilers and profiles (model, ms a picture): clang 18 + the PC's profile (204c) 31.4; clang 21 + the PC's (205c)
+  31.1; clang 21 without a profile 31.6; clang 21 + 205's mix (206c) 30.8: the draw thread gains ~2% from them (the
+  instruction misses 41.6 k -> 36.5 k), the rest is memory. The game thread's share is not in this model.
+- tools/prof/armabsweep.sh BIN TAG name...: each IW_AB feature off for the whole replay (IW_AB_MASK / IW_AB_MASK2,
+  gs.c gs_dqplay) against the build as it is.
+- The sweep on 206 (model, ms a picture; base 31.1): off, these cost: tokens 36.5 (upload tokens), vsig 36.1, vcall
+  35.2, vdsrc 34.6, kinl 34.5, vfused 32.7, vlazy 32.5, upc 32.3, hvaos 32.3, hvco 32.3, strip 31.9: all kept, and
+  r204e / r204f (strip, vfused by turns on the Vita) cancelled as answered. No change (not reached by the replay, or
+  nothing to gain): gqpf, bake, tail, evb, vifpf2, vifnext, vmpgpf, gssig, hvmerge, qw1, dsend, gsmall. vifpf off
+  30.2 (its 0.35 M instructions gone), upld 31.0: QEMU's model does not see a prefetch (PLD) fill a line, so what
+  the read-aheads gain is not in it: those (r204d vifpf, r204g-l the L2 thread and the queues' read-aheads, r204m/n
+  the queues' sizes) stay for the Vita.
+
 ## Build 205 (2026-11-24): clang 21, and a profile taken from the Vita build itself
 
 The user pointed at Grarak's psp2-tooling commit bed2efd ("pgo: LLVM's profile runtime for the Vita, for clang

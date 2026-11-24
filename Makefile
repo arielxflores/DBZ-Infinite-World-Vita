@@ -121,7 +121,36 @@ $(VITA_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h $(VITA_PGO)
 	@mkdir -p $(dir $@)
 	$(VITA_CC_C) $(VITA_CFLAGS) -c $< -o $@
 
-.PHONY: host vita
+# (build 206) make armrep: the PC build's program compiled as the Vita's code is (clang, Cortex-A9, NEON, the Vita's
+# options and profile) for ARM Linux, to run under qemu-arm: the draw thread's recorded fight replayed (IW_DQPLAY)
+# with QEMU's cache plugin counting instructions and misses (tools/prof/armbench.sh): builds and options compared
+# without the Vita. Static; the GL calls left unresolved (IW_GPU_NULL=1 makes none).
+ARM_DIR ?= build/arm-rep
+ARM_CLANG ?= /root/llvm21/LLVM-21.1.8-Linux-X64/bin/clang
+ARM_CFLAGS := --target=arm-linux-gnueabihf -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
+              -munaligned-access -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_NO_PC_DEBUG -DIW_DQPLAY_BUILD -DIW_NO_FNPROF -w -Wno-everything -MMD -MP
+ARM_EXTRA ?=
+ARM_CFLAGS += $(ARM_EXTRA)
+ifneq ($(ARM_PGO),)
+ARM_CFLAGS += -fprofile-instr-use=$(abspath $(ARM_PGO))
+endif
+ifneq ($(ARM_LTO),)
+ARM_CFLAGS += -flto=thin
+ARM_LTO_LDFLAGS := -flto=thin -Wl,--lto-O2 -Wl,--thinlto-jobs=2 -Wl,--thinlto-cache-dir=$(ARM_DIR)/ltocache
+endif
+ARM_OBJS := $(patsubst $(HOST_DIR)/%,$(ARM_DIR)/%,$(HOST_OBJS)) $(ARM_DIR)/tools/prof/armrep_glstub.o
+armrep: $(ARM_DIR)/iw
+$(ARM_DIR)/iw: $(ARM_OBJS)
+	$(ARM_CLANG) --target=arm-linux-gnueabihf -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -static -fuse-ld=lld $(ARM_LTO_LDFLAGS) \
+	  -Wl,--wrap=F_002383a0 -Wl,--wrap=F_00203470 -Wl,--wrap=F_0011def8 -Wl,--wrap=F_0011dd40 -Wl,--wrap=F_0027b450 -Wl,--wrap=F_0013b760 \
+	  -o $@ $^ -lpthread -lm
+$(ARM_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h $(ARM_PGO)
+	@mkdir -p $(dir $@)
+	$(ARM_CLANG) $(ARM_CFLAGS) -c $< -o $@
+$(ARM_DIR)/$(GEN)/vu1_rec.o $(ARM_DIR)/$(GEN)/vu1_native.o: ARM_CFLAGS += -funsafe-math-optimizations
+$(ARM_DIR)/$(GEN)/vu1_native_p%.o: ARM_CFLAGS += -funsafe-math-optimizations
+
+.PHONY: host vita armrep
 # the compiled VU1 programs: NEON for float vectors needs this on ARMv7 (NEON is not IEEE; neither is the VU)
 $(VITA_DIR)/$(GEN)/vu1_rec.o $(VITA_DIR)/$(GEN)/vu1_native.o: VITA_CFLAGS += -funsafe-math-optimizations
 $(VITA_DIR)/$(GEN)/vu1_native_p%.o: VITA_CFLAGS += -funsafe-math-optimizations
