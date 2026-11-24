@@ -665,12 +665,13 @@ static int still_ref(uint32_t off, uint32_t bytes) {
    in garbage textures: nothing drawn again. So every reference notes the 64 KB blocks it reads in (the transfer
    that made it, s_rblk_xfer), each transfer's end the draw queue's position after it (s_xfer_mark); a read into
    main memory (cdimage.c, iop.c's file reads: any thread) first waits for the draw thread to be past the last
-   transfer that referred to those blocks (at most IW_RAMW_MAX_MS, 300). IW_RAMW=0: not. ---- */
+   transfer that referred to those blocks (at most IW_RAMW_MAX_MS, 1000: Vita3K's draw thread can be 700 ms behind; the
+   Vita's a picture, ~35 ms). IW_RAMW=0: not. ---- */
 #define RB_SHIFT 16
 static volatile uint32_t s_rblk_xfer[IW_RAM_SIZE >> RB_SHIFT];
 static volatile uint32_t s_xfer_no, s_xfer_done;
 static volatile uint32_t s_xfer_mark[1024];
-static int s_ramw_on = -1, s_ramw_max_ms = 300;
+static int s_ramw_on = -1, s_ramw_max_ms = 1000;
 static int s_cq_on;   /* (below: the copier, IW_DMA_COPY=6/7: the game's thread writes another queue; not guarded) */
 volatile uint32_t g_ramw_waits, g_ramw_late;   /* (the perf report) reads that waited, waits given up */
 volatile uint64_t g_ramw_us;

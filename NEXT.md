@@ -18,7 +18,7 @@ Updated 2026-11-24, build 206.
 - gs.c gs_ram_will_write: every reference notes the 64 KB blocks it reads (s_rblk_xfer: the transfer that made it),
   each transfer's end the draw queue's position after it; a read into main memory (cdimage.c's disc reads, iop.c's
   file reads, any thread) first waits for the draw thread to be past the last transfer that referred to the blocks
-  it writes (at most IW_RAMW_MAX_MS, 300; IW_RAMW=0: not). Other writers (the game's own code unpacking what it
+  it writes (at most IW_RAMW_MAX_MS, 1000 ms; IW_RAMW=0: not). Other writers (the game's own code unpacking what it
   read) are not seen. On the PC the attract fight's loads never had to wait (the draw thread there is quick); how
   often a Vita fight's do: the rounds' "gs csr" line.
 - hw.c: an undrawn step's VU1 program uploads (VIF1 MPG in its dropped transfers) are kept: copied into an image of
@@ -31,6 +31,17 @@ Updated 2026-11-24, build 206.
   one is not done (as the VIF does), as the drawn path does.
 - The perf report's "gs csr" line: the kept uploads (instructions scanned, sent) and the guarded reads (waits a
   second, ms a second, given up).
+- Vita3K with it (IW_DMA_CHECK=1 for the first two): v206g1 / v206g2 idle into the attract fight, no reference
+  changed under the draw thread, no hang (v206g1: one read waited); v206p (the play build idle) the same; v206fight
+  (the r195c sequence) into the Plains fight drawn right, two reads waited, one past 300 ms (a 512 KB read at
+  0xcd82c0: Vita3K's draw thread ~700 ms behind), so the cap is 1000 ms. Before it: v205p and v206chk hung, v206idle
+  did not (2 of 3).
+- iw-vita-206c.vpk (the test build), 206p (play), 206m (play, 4x multisampling), 206g (instrumented, for the Vita's
+  own profile): clang 21, ThinLTO, pgo/iw-mix205.profdata (205v's). APP_VER 02.06.
+- Rounds (queue, held): r204a (204c's fight: the last baseline, already a request), r206a (206g: the fight sequence's
+  profile, 480 s, the profile fetched as test-r206a/iw-r206a.profraw), r206b (206c's fight), r206c (205c's: clang 21
+  with the PC's profile), r206d (206c with IW_MSAA=4: what the multisampling costs a fight), r206e (206c again).
+  r204b / r204c, r205g-m cancelled (superseded). Next: build 207 with the Vita's profile mixed in.
 
 ## Build 205 (2026-11-24): clang 21, and a profile taken from the Vita build itself
 
