@@ -1,6 +1,42 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 211.
+Updated 2026-11-25, build 212.
+
+## Build 212 (2026-11-25): the lean halves remembered across blocks; the profile retaken on 212's code
+
+- The draw thread's ARM model (the dq3 replay, the raw ring on): 211's 5.19 M instructions a picture -> 5.08 M,
+  modelled 21.4 -> 20.8 ms (mix212's profile; 20.9 with mix210's: the profile about neutral on the draw thread).
+
+- The lean entries' halves remembered across blocks (gs_vu1.c s_lean_hint, nv_lean_note, lean_from_hint): each native
+  block learnt again which halves of VU memory its strip entry's vd_ took strips at, and how many vertices at most,
+  from NativeNext strips (each a vd_ run and its checks: the block's first strip, the first in the other half, every
+  strip longer than the longest yet), though a lean entry's vd_ (6fcc31fd_150, 19b3e9d3_160, 5108cf4a_153,
+  9d7b9307_150, d8bfbb85_180) takes a strip by n and top alone (its span checks) and by M74 (hv_tag_okm, the GIF tag
+  it checks and writes with the count): the halves and their longest strips now kept by entry, and a block's first
+  strip taken lean when its entry's vd_ took strips at this half before with the same M74 and the block's flags, its
+  tag and tail written as the vd_ writes them and checked against the block's as NativeNext checks them (nv_same_tag,
+  co_block_ok). The replay (dq3, 120 pictures): lean strips 171 K -> 202 K, NativeNext's strips 59 K -> 28.5 K (the
+  rest: the stage's entry 78, whose vd_ has four variants, not a lean entry), 15.8 K blocks' first strips lean by
+  the hint, strips taken from the records 108 K -> 128 K; the GS stream the same (IW_GSHASH, 120 of 120). IW_LEAN_HINT=0
+  / IW_AB=lhint (the third mask's bit 9): learnt anew each block.
+- The replay's loop (lr_replay) in one pass with the tags and tails, the halves' values in locals (73 -> ~30
+  instructions a strip).
+- PC: NativeLean's refusals by why, NativeNext's strips by reference or not, the hint's refusals (nv_stats_log).
+- The Square button's patch (tex_patch.c): once its HUD picture has been met, 32 of the box's alphas compared first
+  (spread over it), and only a picture with all 32 the same hashed further: the characters' 256 x 256 textures (~11
+  decoded a fight picture) each had the sparse hash's 5760 alphas read before being turned away. A picture that is
+  the patch's has the same alphas, so none is turned away that the full hash would take.
+- The PGO profile retaken on 212's code (pgo/iw-mix212.profdata, used by 212's Vita builds; 210 and 211 had
+  iw-mix205): 212's instrumented build (build/vita-pgogen212) in Vita3K with the fight sequence (vpgo212, 1800 s,
+  the fight reached), mixed with the PC's profile (tools/pgo/pgomix.py, weight 251; ring_spin and audio_thread
+  dropped: 21.3% of the Vita's counts).
+- Vita3K (v212fight, 212c, the r195c sequence): the Plains fight drawn right (the intro's "Ready?", the characters'
+  cel shading and outlines, the auras, the stage's windmills).
+- iw-vita-212c.vpk (test), 212p (play), 212m (play, 4x multisampling), all with pgo/iw-mix212.profdata. APP_VER 02.12.
+  Rounds (held): r212a-j as r211a-j (r211a-j superseded, not run): r212a (IW_GPU_PROF=120, IW_AB=flip), r212b
+  (IW_AB=lrep), r212c (IW_AB=refpf), r212d (IW_AB=deven), r212e / f / g (psp2prof of cores 1 / 2 / 3), r212h
+  (IW_AB=pkdual), r212i (IW_AB=nvstill), r212j (IW_AB=native).
+
 
 ## Build 211 (2026-11-24): a mesh's later passes replayed; smaller pictures as tokens; the GIF scan's register lists
 
