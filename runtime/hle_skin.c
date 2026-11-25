@@ -242,16 +242,38 @@ typedef struct { Mat M; uint32_t a3; uint32_t pad[3]; } SkinJob;
 static SkinJob s_jobs[SKJ_MAX];
 static uint32_t s_njobs;
 static int s_collect;
-static volatile uint32_t s_jnext, s_jdone, s_jn, s_jgen;
+static volatile uint32_t s_jnext, s_jdone, s_jn, s_jgen;   /* (s_jnext and s_jn: the batch's tag (its generation's low 16
+                                                               bits) above the next group / the groups) */
 static uint8_t *s_jm;
 static PlatMutex *s_jmx;
 static PlatCond *s_jcv;
 volatile uint32_t g_skin_par_calls, g_skin_par_helped;   /* (the report: calls split, groups the helper did) */
-static void skin_take(uint32_t *mine) {
-    uint32_t n = __atomic_load_n(&s_jn, __ATOMIC_ACQUIRE);
+/* (build 213) the groups of batch gen taken one at a time. A group is taken only by a compare-and-swap of the
+   whole tagged counter, so only for the batch the taker knows: before, the helper read the batch's size, could be
+   held off there (core 0's audio and render threads come first), the game's thread meanwhile did that batch alone and
+   began the next, and the helper then counted on in the new batch with the old size: a group it took past the old
+   size it left undone (the game's thread waited for it for ever: a fight frozen in its skinning, Vita3K's 212p
+   attract run at 190 s), or one within the old size but past the new it did from the last batch's notes. */
+static void skin_take(uint32_t gen, uint32_t *mine) {
+    const uint32_t tag = (gen & 0xFFFFu) << 16;
     for (;;) {
-        uint32_t i = __atomic_fetch_add(&s_jnext, 1, __ATOMIC_ACQ_REL);
-        if (i >= n) break;
+        uint32_t v = __atomic_load_n(&s_jnext, __ATOMIC_ACQUIRE), jn = __atomic_load_n(&s_jn, __ATOMIC_ACQUIRE);
+#ifdef IW_PC_DEBUG
+        {   /* IW_SKIN_STRESS=n (PC): the taker held off here now and then (up to n us), as core 0's threads hold the helper
+               off on the Vita: the race above made likely */
+            static int st = -1;
+            if (st < 0) st = getenv("IW_SKIN_STRESS") ? atoi(getenv("IW_SKIN_STRESS")) : 0;
+            static __thread uint32_t r = 12345;
+            r = r * 1103515245u + 12345u;
+            if (st && (r >> 24) < 40)
+                plat_sleep_us((r >> 8) % (uint32_t)st);
+        }
+#endif
+        if ((v & 0xFFFF0000u) != tag || (jn & 0xFFFF0000u) != tag || (v & 0xFFFFu) >= (jn & 0xFFFFu))
+            break;
+        if (!__atomic_compare_exchange_n(&s_jnext, &v, v + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        uint32_t i = v & 0xFFFFu;
         skin_group(s_jm, &s_jobs[i].M, s_jobs[i].a3);
         (*mine)++;
         __atomic_fetch_add(&s_jdone, 1, __ATOMIC_ACQ_REL);
@@ -267,7 +289,7 @@ static void skin_helper(void *arg) {
         seen = __atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE);
         plat_mutex_unlock(s_jmx);
         uint32_t mine = 0;
-        skin_take(&mine);
+        skin_take(seen, &mine);
         __atomic_fetch_add(&g_skin_par_helped, mine, __ATOMIC_RELAXED);
     }
 }
@@ -299,22 +321,23 @@ static void skin_run_jobs(uint8_t *m) {
         return;
     }
     s_jm = m;
+    const uint32_t gen = s_jgen + 1u, tag = (gen & 0xFFFFu) << 16;   /* (only this thread writes s_jgen) */
     __atomic_store_n(&s_jdone, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&s_jnext, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&s_jn, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_jn, tag | n, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_jnext, tag, __ATOMIC_RELEASE);
     plat_mutex_lock(s_jmx);
-    __atomic_fetch_add(&s_jgen, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s_jgen, gen, __ATOMIC_RELEASE);
     plat_cond_signal(s_jcv);
     plat_mutex_unlock(s_jmx);
     uint32_t mine = 0;
-    skin_take(&mine);
+    skin_take(gen, &mine);
     for (int spin = 0; __atomic_load_n(&s_jdone, __ATOMIC_ACQUIRE) < n; spin++) {
 #if defined(__arm__)
         __asm__ volatile("yield");
 #endif
         if (spin > 20000) { plat_sleep_us(20); spin = 0; }
     }
-    __atomic_store_n(&s_jn, 0, __ATOMIC_RELEASE);   /* (a helper late to wake finds nothing) */
+    __atomic_store_n(&s_jn, tag, __ATOMIC_RELEASE);   /* (a helper late to wake finds nothing: no groups) */
     g_skin_par_calls++;
 }
 
