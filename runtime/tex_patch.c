@@ -122,10 +122,23 @@ int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th) {
        the others away first; before, the sparse hashes of the last 64 boxes that were not it) */
     static uint32_t learned_sig[8];
     static uint8_t learned[8];
+    /* (build 212: once learned, 32 of the box's alphas compared first, spread over it: the characters' 256 x 256 textures,
+       ~11 decoded a fight picture, each had the sparse hash's 5760 alphas read to be turned away, ~5% of the GS
+       thread's instructions in the ARM model) */
+    static uint8_t learned_a[8][32];
     for (unsigned i = 0; k_tex_patch[i].w; i++) {
         const TexPatch *t = &k_tex_patch[i];
         if (t->w != tw || t->h != th)
             continue;
+        if (i < 8 && learned[i]) {
+            int same = 1;
+            for (uint32_t k = 0; k < 32 && same; k++) {
+                uint32_t y = (k * 7u) % t->hy1, x = (k * 37u + 3u) % t->hx1;
+                same = (uint8_t)(px[y * tw + x] >> 24) == learned_a[i][k];
+            }
+            if (!same)
+                continue;
+        }
         uint32_t sig = 2166136261u;
         for (uint32_t y = 0; y < t->hy1; y += 2)
             for (uint32_t x = 0; x < t->hx1; x += 2) sig = (sig ^ (px[y * tw + x] >> 24)) * 16777619u;
@@ -151,6 +164,10 @@ int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th) {
         }
         if (i < 8 && !learned[i]) {
             learned_sig[i] = sig;
+            for (uint32_t k = 0; k < 32; k++) {
+                uint32_t y = (k * 7u) % t->hy1, x = (k * 37u + 3u) % t->hx1;
+                learned_a[i][k] = (uint8_t)(px[y * tw + x] >> 24);
+            }
             learned[i] = 1;
         }
         if (qte_square_shown()) {   /* (the cells in turn up and pressed: the turning's frames a mashing) */

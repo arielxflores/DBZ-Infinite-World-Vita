@@ -15,3 +15,7 @@
 - The replay's loop (lr_replay) in one pass with the tags and tails, the halves' values in locals (73 -> ~30
   instructions a strip).
 - PC: NativeLean's refusals by why, NativeNext's strips by reference or not, the hint's refusals (nv_stats_log).
+- The Square button's patch (tex_patch.c): once its HUD picture has been met, 32 of the box's alphas compared first
+  (spread over it), and only a picture with all 32 the same hashed further: the characters' 256 x 256 textures (~11
+  decoded a fight picture) each had the sparse hash's 5760 alphas read before being turned away. A picture that is
+  the patch's has the same alphas, so none is turned away that the full hash would take.
