@@ -5686,6 +5686,15 @@ static void draw_list(List *L) {
                     }
                 } else {
                     g_rt_tgtsamples++;
+#ifdef IW_PC_DEBUG
+                    {   /* (PC: a draw that reads the target it draws into; the GL leaves that undefined) */
+                        static unsigned nself;
+                        extern volatile uint32_t g_task_steps;
+                        if ((uint32_t)(-2 - d->tex) == d->fbp && (nself++ < 40 || nself % 1000 == 0))
+                            rt_log("GPU: a draw reads its own target %03x (%u so far; step %u, op %u, %u vertices, abe %u %u%u%u%u fix %02x)",
+                                   d->fbp, nself, g_task_steps, i, o->count, d->abe, d->ba, d->bb, d->bc, d->bd, d->fix);
+                    }
+#endif
                     RTgt *src = rtarget((uint32_t)(-2 - d->tex), 0, 0);
                     tex = src ? src->tex : s_white;
                     param = src ? &src->param : NULL;

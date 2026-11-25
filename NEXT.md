@@ -24,8 +24,12 @@ Updated 2026-11-25, build 213.
   split on two cores in each, never stuck; 213c's r195c sequence (v213fight, 720 s, the PC busy with the tests
   above): the Plains intro reached.
 - Vita3K's attract fights (212m, now 213p too: 212p never got that far) show large black shapes over some effects
-  (an explosion's dome at 480 s, others at 860-900 s): not yet known whether Vita3K's or the port's; a PC attract run
-  (attr1) to tell. The user's report from the Vita would settle it.
+  (an explosion's dome at 480 s, others at 860-900 s, Super Saiyan Goku's on the island stage). The PC's attract runs
+  (host-212 with the fix, attr1 900 s / attr2 330 s / attr3 420 s: other random fights, auras and beams) show none;
+  the horizontal smears blackshots.py flags there are the opening movie's own wipes. No draw reads the target it
+  draws into (attr3: gs_gles.c now logs any on the PC, "reads its own target"): not the GL's undefined feedback.
+  Likely Vita3K's (its colour surfaces are GL textures, matched to the game's by address and format), not proven:
+  the user's report from the Vita would settle it.
 - iw-vita-213c.vpk (test), 213p (play), 213m (play, 4x multisampling), pgo/iw-mix212.profdata. APP_VER 02.13. Rounds
   (held): r213a / d / e / f / g as r212a / d / e / f / g (r212 superseded): r213a (IW_GPU_PROF=120, IW_AB=flip),
   r213d (IW_AB=deven), r213e / f / g (psp2prof of cores 1 / 2 / 3). The rest of r212's rounds answered by the ARM
