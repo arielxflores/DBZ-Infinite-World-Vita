@@ -1,6 +1,36 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-25, build 212.
+Updated 2026-11-25, build 213.
+
+## Build 213 (2026-11-25): the skinning helper's deadlock fixed
+
+- A fight could freeze for good in its skinning (Vita3K's 212p attract run, vplay212long: the game's pictures 0 a
+  second from 190 s on, the EE thread sampled in the skinning 100%). The skinning's groups are split between the
+  game's thread and a helper (core 0, priority 150, below the audio): the helper read the batch's size, could be held
+  off there (core 0's audio and render threads come first), the game's thread meanwhile did that batch alone and
+  began the next, and the helper then counted on in the new batch with the old size: a group it took past the old
+  size it left undone, and the game's thread waited for it for ever (or one within the old size but past the new it
+  did from the last batch's notes). Not the Vita3K's: on the PC with the helper held off now and then
+  (IW_SKIN_STRESS=200, random sleeps of up to 200 us where it takes a group; IW_PC_DEBUG builds only), 212's code froze
+  the same way (skold, 360 s: 0 pictures a second, the skinning 100%).
+- hle_skin.c skin_take: the batch's counter and size carry its generation's low 16 bits above the index, and a group
+  is taken only by a compare-and-swap of the whole tagged counter, for the batch the taker was woken for: a helper
+  late for a batch finds another tag and goes back to sleep. The PC with the fix (host-212, IW_SKIN_STRESS=200, 600
+  s, sknew): never 0 pictures a second (the slowest report 6/s, the PC's own), the groups still split (35 of 54
+  calls a second on two cores); with every thread on one core (taskset -c 0, IW_SKIN_STRESS=100, 600 s, sk1c) the
+  same, and the split groups' output compared with the groups done in order (IW_SKIN_PAR_CHECK=400): 400 of 400 the
+  same.
+- Vita3K: 213p's attract run (vplay213long, 1200 s, where 212p froze at 190 s): two fights through, the skinning
+  split on two cores in each, never stuck; 213c's r195c sequence (v213fight, 720 s, the PC busy with the tests
+  above): the Plains intro reached.
+- Vita3K's attract fights (212m, now 213p too: 212p never got that far) show large black shapes over some effects
+  (an explosion's dome at 480 s, others at 860-900 s): not yet known whether Vita3K's or the port's; a PC attract run
+  (attr1) to tell. The user's report from the Vita would settle it.
+- iw-vita-213c.vpk (test), 213p (play), 213m (play, 4x multisampling), pgo/iw-mix212.profdata. APP_VER 02.13. Rounds
+  (held): r213a / d / e / f / g as r212a / d / e / f / g (r212 superseded): r213a (IW_GPU_PROF=120, IW_AB=flip),
+  r213d (IW_AB=deven), r213e / f / g (psp2prof of cores 1 / 2 / 3). The rest of r212's rounds answered by the ARM
+  models (build 212's sweep: every feature on).
+
 
 ## Build 212 (2026-11-25): the lean halves remembered across blocks; the profile retaken on 212's code
 
