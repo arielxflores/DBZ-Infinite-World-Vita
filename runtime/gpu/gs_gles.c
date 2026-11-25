@@ -417,6 +417,12 @@ uint8_t *gpu_raw_take(uint32_t n, uint32_t *idx) {
         while (s_raw_head + n - __atomic_load_n(&s_raw_free, __ATOMIC_ACQUIRE) > s_raw_v) {
             s_arena_flush = 1;   /* (the render thread looks every 2 ms) */
             plat_sleep_us(200);
+            if (rt_now_us() - t0 > 2000000u) {   /* (two seconds: what it waits for, once) */
+                static int said;
+                if (!said++)
+                    rt_log("GPU: the draw thread has waited 2 s for the raw ring: head %u, wanted %u, free %u, the GS thread's furthest %u, fences %u-%u",
+                           s_raw_head, n, s_raw_free, s_raw_seen, s_fq_r, s_fq_w);
+            }
         }
         g_raw_wait_us += (uint32_t)(rt_now_us() - t0);
     }
