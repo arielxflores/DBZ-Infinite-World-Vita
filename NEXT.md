@@ -28,6 +28,11 @@ Updated 2026-11-24, build 209.
   all; the dq3 replay's pictures differ from the flip's (its 000 target was made 640 GS pixels wide at the
   recording's start, and the copy into it is stretched there: the replay's, not the game's). tools/cg/cgcheck.py
   passes the two new programs (k_defl_fs, k_defl_grade_fs).
+- Vita3K (v209fight, 209c before the fix below): the Plains fight drawn right (the stage, both characters, the
+  transformation's flash, the aura, the HUD), the game's flip left out 2-3 times a report period there (Vita3K's
+  ~2.4 steps a second), made after all 0 times; two new GPU programs cached (the flip's present), added to
+  vita/shaders. IW_AB=flip did nothing in 209 as first built ("flip" missing from gs_vu1.c's names3): named, and
+  209c built again with it (209p / 209m have it too; only the test rounds use IW_AB).
 - PC debugging: IW_GSH_DUMP=file (the GS stream's hashed bytes), IW_VIF_LOG=n (the first n VIF commands from the 3rd
   picture), IW_FLIP_LOG=1 (flip_detect's verdicts). A mesh pass's VIF commands (the replay): MPG x3 (the program,
   each pass), BASE / OFFSET, FLUSHA, STCYCL, UNPACK 28 to 0, MSCAL 0, DIRECT 3 (the material), STCYCL, UNPACK 11 to
