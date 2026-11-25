@@ -32,9 +32,28 @@ Updated 2026-11-24, build 208.
   against 25.5). The draw thread's model so: 25.4 ms a picture with the GS thread copying (IW_NV_DIRECT=0), 25.9
   with the ring (its uncached stores 0.77 M cycles a picture, 1.7 ms; L1 data misses 115 k -> 88 k: the queue no
   longer written), after the copy and the q 1 test were made one NEON pass (26.5 as two; the same GS stream either
-  way, IW_NV_FUSED=0: 0 of 60 pictures differ). The GS thread's (UNC=1): 17.9 ms with its copies.
+  way, IW_NV_FUSED=0: 0 of 60 pictures differ). The GS thread's (UNC=1): 17.9 ms with its copies, 13.4 with the
+  ring (4.81 M instructions -> 4.21 M, L1 data misses 73.5 k -> 44.3 k, its uncached stores 0.96 M cycles -> 0.18 M).
+- Vita3K (v208fight, 208c): the stage intro and the fight's start drawn right; "[native: ... 14452/s copied into the
+  raw ring ... the ring waited for 0 times/s]", "render: native draws per list" ~343.
 - The model of the draw thread's memcpy by caller (207's 23% "C library"): the native strips' vertices 68%, the
   unpacks' and the GIF data's copies (plat_copy) 18%, nv_take / nv_close the rest.
+- Found on the PC (IW_OPS_DUMP_V): the game's flip (the 000 scene, 1.5-2 ms of the GPU's a picture) is 16 draws,
+  each 64-pixel column of 070 copied into 000 twice: opaque (vertex alpha 0x80), then blended at alpha 0x40 from one
+  row lower (t + 1/1024): the PS2's deflicker, a two-row vertical average. To do, once the Vita's GPU numbers (r208a)
+  say the GPU limits: the screen pass showing 070 itself with the same average (two samples), the flip's draws left
+  out when the next list neither reads 000 nor draws into it before its own flip (the render thread has the whole
+  next list by then; else they are drawn first, 070 still holding the picture).
+- The fight's chain, mesh by mesh (host IW_CHAIN_LOG=4500-4502, hf/chain1): REF 30 quadwords (packet buffer:
+  FLUSHA, the 28 constants' UNPACK to 0, MSCAL), CALL -> RET 3 (DIRECT 3: the material, the game's static data, e.g.
+  0x5dd930), CALL -> RET 19 (packet buffer: STCYCL, the 11 constants' UNPACK to 0x30), CALL -> RET n (the strip stream,
+  e.g. 0xe03c20 142 / 0xe045a0 2346 quadwords for the stage), NEXT: ~240 mesh passes a step in that window.
+  The next step (209): the draw thread's mesh passes without the VIF and VU emulation where it is not needed: the
+  strip stream's parse kept by (address, length), checked by its code words, its strips straight into the open native
+  block (the last one through NativeNext for the VU state it leaves); then the constants' unpacks and entry 8's run
+  skipped for a native program's pass (its NvHead made from the copied constants), the VU memory made as they would
+  have left it only when something emulated comes next. The model's draw thread: the strips' per-strip work ~10%, the
+  constants' unpacks and entry 8 ~10%.
 - tex_patch.c: every 256 x 256 texture decoded hashed the Square button patch's whole box (240 x 96 alphas: 5% of the
   GS thread's instructions in the model); a sparse hash learned from the patch's texture turns the others away.
 - IW_DEC_EVEN=1 (off by default; IW_AB=deven by turns): an even pace in fights (tasks.c): the drawn steps the same
