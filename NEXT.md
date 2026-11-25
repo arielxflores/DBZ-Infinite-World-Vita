@@ -30,6 +30,15 @@ Updated 2026-11-25, build 213.
   draws into (attr3: gs_gles.c now logs any on the PC, "reads its own target"): not the GL's undefined feedback.
   Likely Vita3K's (its colour surfaces are GL textures, matched to the game's by address and format), not proven:
   the user's report from the Vita would settle it.
+- The user (r213a / r213d, 2026-11-25): in fights the fighters flicker and their shadows rapidly disappear and come
+  back. r213a's log: fights at 39-60 pictures a second (r203: ~26). The shadows: each fighter's silhouette drawn
+  natively into the 256-square target 150 (the first into a renamed copy 11500 when hoisted), the ground pieces drawn
+  again with it projected (21-24 draws a list, DATE, alpha test, from the arena). Not the game's data changing under
+  the draw thread: the PC with the draw thread 30 ms slower a picture and IW_DMA_CHECK=1 (chk1, 300 s): 0 bytes of
+  ~2 GB of references changed. Vita3K never shows the shadows (builds 193-213, hoisted or not: v213nohoist): it does
+  not read that target back, not a sign. Rounds r213x1-x5 queued (held) for the user to watch, one cause each:
+  IW_ARENA=0 (no arena / raw ring: copies), IW_DEPTH_KEEP=1, IW_HOIST=0, IW_SKIN_PAR=0, IW_NATIVE=0.
+- r213e / f / g's profiles: the Wi-Fi profiler stalled the game 3-5 s in (e, f); g's capture missed the port.
 - iw-vita-213c.vpk (test), 213p (play), 213m (play, 4x multisampling), pgo/iw-mix212.profdata. APP_VER 02.13. Rounds
   (held): r213a / d / e / f / g as r212a / d / e / f / g (r212 superseded): r213a (IW_GPU_PROF=120, IW_AB=flip),
   r213d (IW_AB=deven), r213e / f / g (psp2prof of cores 1 / 2 / 3). The rest of r212's rounds answered by the ARM
