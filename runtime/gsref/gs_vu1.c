@@ -2276,6 +2276,7 @@ static uint32_t s_nvs_fp;     /* (the piece's sample, once asked) */
 #endif
 #ifdef IW_PC_DEBUG
 uint64_t g_v4q[8];
+uint64_t g_lean_rej[8], g_nn_ref[2], g_lh_rej[8];   /* (PC: NativeLean's refusals by why; NativeNext's strips, sent as references or not) */
 #endif
 #define NVS_TAB 8192u
 static struct { uint32_t off, n, fp, gen, idx; } s_nvst[NVS_TAB];   /* (idx: bit 31 q 1 at all its vertices) */
@@ -3700,12 +3701,28 @@ static inline int nv_lean_entry(const VuNativeProg *np) {   /* (the strip entrie
     }
     return 0;
 }
+/* (build 212) what the entries' vd_ took in earlier blocks: each block learnt its halves again from NativeNext strips (each
+   a vd_ run: ~2-3 a block, 330 blocks a picture), though what a lean entry's vd_ takes (n against its span checks at
+   top, hv_tag_okm of M74) depends on top and n alone but for M74, which the block's first strip has had checked by its
+   own vd_ already: the halves and their most vertices kept by entry, given to its next block at its first strip when
+   that strip is at one of them. IW_LEAN_HINT=0: learnt anew each block. */
+static struct { const VuNativeProg *np; uint32_t top[2], maxn[2], flags; uint8_t m74[16]; } s_lean_hint[256];
+static int s_lean_hint_on = -1;
+volatile uint32_t g_lean_hint_first;   /* (a block's first strips taken lean by the hint: the report) */
 static inline void nv_lean_note(const VuNativeProg *np, uint32_t top, uint32_t n) {   /* (a vd_ took n vertices at top) */
     if (np != s_lean_np) {
         nv_lean_reset();
         if (!nv_lean_entry(np))
             return;
         s_lean_np = np;
+        if (__builtin_expect(s_lean_hint_on < 0, 0))
+            s_lean_hint_on = !(getenv("IW_LEAN_HINT") && atoi(getenv("IW_LEAN_HINT")) == 0);
+        typeof(s_lean_hint[0]) *h = &s_lean_hint[(uint32_t)(np - gVu1Native) & 255u];
+        extern volatile uint32_t g_ab_mask3;
+        if (s_lean_hint_on && !(g_ab_mask3 & 512u) && h->np == np && (h->top[0] == top || (h->maxn[1] && h->top[1] == top))) {
+            s_lean_top[0] = h->top[0]; s_lean_top[1] = h->top[1];
+            s_lean_maxn[0] = h->maxn[0]; s_lean_maxn[1] = h->maxn[1];
+        }
     }
     int k = s_lean_maxn[0] && s_lean_top[0] != top ? 1 : 0;
     if (s_lean_maxn[k] && s_lean_top[k] != top)
@@ -3713,6 +3730,63 @@ static inline void nv_lean_note(const VuNativeProg *np, uint32_t top, uint32_t n
     s_lean_top[k] = top;
     if (n > s_lean_maxn[k])
         s_lean_maxn[k] = n;
+    typeof(s_lean_hint[0]) *h = &s_lean_hint[(uint32_t)(np - gVu1Native) & 255u];
+    h->np = np;
+    h->top[0] = s_lean_top[0]; h->top[1] = s_lean_top[1];
+    h->maxn[0] = s_lean_maxn[0]; h->maxn[1] = s_lean_maxn[1];
+    h->flags = s_nv.flags;   /* (NativeNext notes only a strip whose vd_ gave the block's flags) */
+    memcpy(h->m74, vu.mem + 74u * 16u, 16);
+}
+/* (build 212, NativeLean) a block's first strip of a lean entry, before any NativeNext strip of the block: lean when the
+   entry's vd_ took strips at this half before with the same M74 (the GIF tag it checks and writes) and the block's
+   flags; the strip's tag and tail written as its vd_ writes them and NativeNext's checks of them against the block's
+   (nv_same_tag, co_block_ok: the block's tail packet) made here; then the halves the entry had */
+static int lean_from_hint(uint32_t n, uint32_t top) {
+    extern volatile uint32_t g_ab_mask3;
+    if (s_lean_hint_on <= 0 || (g_ab_mask3 & 512u) || g_hv_co_open != 2 || !s_nv.np)
+        return 0;
+#ifdef IW_PC_DEBUG
+    extern uint64_t g_lh_rej[8];
+#define LHR(k) (g_lh_rej[k]++)
+#else
+#define LHR(k) ((void)0)
+#endif
+    int i = sNatAt[vu.pc & 0x7FF];
+    if (i < 0) {
+        LHR(0);
+        return 0;
+    }
+    const VuNativeProg *np = &gVu1Native[i];
+    typeof(s_lean_hint[0]) *h = &s_lean_hint[(uint32_t)i & 255u];
+    if (h->np != np || np->hash != s_nv.np->hash || h->flags != s_nv.flags || np->hkick != 205u) {
+        LHR(h->np != np ? 1 : np->hash != s_nv.np->hash ? 2 : h->flags != s_nv.flags ? 3 : 4);
+#ifdef IW_PC_DEBUG
+        { static int nl; if (h->np != np && nl++ < 12) rt_log("lean hint: none for %016llx_%u (index %d, pc %u; the block's %016llx_%u; lean entry %d)", (unsigned long long)np->hash, np->entry, i, vu.pc & 0x7FF,
+                                    (unsigned long long)s_nv.np->hash, s_nv.np->entry, nv_lean_entry(np)); }
+#endif
+        return 0;
+    }
+    int k = h->top[0] == top ? 0 : h->maxn[1] && h->top[1] == top ? 1 : -1;
+    if (k < 0 || n < 1 || n > h->maxn[k] || memcmp(vu.mem + 74u * 16u, h->m74, 16)) {
+        LHR(k < 0 ? 5 : n < 1 || n > h->maxn[k] ? 6 : 7);
+        return 0;
+    }
+    uint8_t *tag = vu.mem + ((top + 205u) & 0x3FFu) * 16u, *tail = vu.mem + ((top + 206u + 3u * n) & 0x3FFu) * 16u;
+    memcpy(tag, vu.mem + 74u * 16u, 16);
+    uint32_t w0 = n & 0xFFFFu;
+    memcpy(tag, &w0, 4);
+    memcpy(tail, vu.mem + 72u * 16u, 16);
+    uint32_t tat = 0, tlen = 0;
+    if (!nv_same_tag(tag, s_nv.tag) || !(lo_eop(s_nv.tag) || co_block_ok((top + 205u) & 0x3FFu, n, &tat, &tlen)))
+        return 0;
+    if (tlen)
+        qcopy(s_nv.tail, &vu.mem[tat], tlen / 16);
+    s_nv.tail_len = tlen;
+    s_lean_np = np;
+    s_lean_top[0] = h->top[0]; s_lean_top[1] = h->top[1];
+    s_lean_maxn[0] = h->maxn[0]; s_lean_maxn[1] = h->maxn[1];
+    g_lean_hint_first++;
+    return 1;
 }
 void GsVu1_NativeLeanFlush(void) {
     if (__builtin_expect(!s_lean_owed, 1))
@@ -3790,17 +3864,26 @@ static __attribute__((noinline)) uint32_t lr_replay(const uint32_t *data, uint32
     const uint32_t ta0 = s0 & 0x3FFu, ta1 = s1 & 0x3FFu;
     const uint32_t mx0 = s_lean_top[0] == ta0 ? s_lean_maxn[0] : s_lean_top[1] == ta0 ? s_lean_maxn[1] : 0u;
     const uint32_t mx1 = s_lean_top[0] == ta1 ? s_lean_maxn[0] : s_lean_top[1] == ta1 ? s_lean_maxn[1] : 0u;
-    const uint32_t pe = s_lr[e].pos, vroom = NV_MAXV - s_nv.n;
+    const uint32_t pe = s_lr[e].pos, vroom = NV_MAXV - s_nv.n, endlim = room + pe;
     if (((ta0 + 205u) & 0x3FFu) - 72u <= 2u || ((ta1 + 205u) & 0x3FFu) - 72u <= 2u)
         return 0;   /* (a GIF tag over M72-M74, which the strips read: the walk's) */
+    uint8_t *const mem = vu.mem;
+    const uint32_t mxs[2] = {mx0, mx1}, tas[2] = {ta0, ta1};
+    uint8_t *const tagp[2] = {mem + ((ta0 + 205u) & 0x3FFu) * 16u, mem + ((ta1 + 205u) & 0x3FFu) * 16u};
+    uint32_t tg[4], tl[4];   /* (the vd_'s two quadwords, as NativeLean writes them: the tag M74 with the count first, the tail M72) */
+    memcpy(tg, mem + 74u * 16u, 16);
+    memcpy(tl, mem + 72u * 16u, 16);
     uint32_t *st = &s_nv.st[s_nv.ns], *stx = &s_nv.stx[s_nv.ns];
     uint32_t took = 0, v = 0;
     const typeof(s_lr[0]) *r = &s_lr[e + 1];
     for (; took < lim; took++, r++) {
-        uint32_t n = r->st & 0x7FFFu, mx = took & 1u ? mx1 : mx0, ta = took & 1u ? ta1 : ta0;
-        if (n < 1 || n > mx || v + n > vroom || r->pos - pe + r->endw > room || ((ta + 206u + 3u * n) & 0x3FFu) - 72u <= 2u)
-            break;
-        st[took] = r->st;
+        const uint32_t h = took & 1u, w = r->st, n = w & 0x7FFFu, tb = (tas[h] + 206u + 3u * n) & 0x3FFu;
+        if (n - 1u >= mxs[h] || v + n > vroom || r->pos + r->endw > endlim || tb - 72u <= 2u)
+            break;   /* (a tail over M72-M74: the walk's from there) */
+        tg[0] = n;
+        memcpy(tagp[h], tg, 16);
+        memcpy(mem + tb * 16u, tl, 16);
+        st[took] = w;
         stx[took] = r->stx;
         v += n;
     }
@@ -3819,19 +3902,6 @@ static __attribute__((noinline)) uint32_t lr_replay(const uint32_t *data, uint32
     vu.itop = vu.itops;
     vu.tops = odd ? s1 : s0;
     vu.dbf = odd ? !d0 : d0;
-    {   /* (the vd_'s two quadwords, as NativeLean writes them, for every strip: an earlier strip's tail past a later one's
-           vertices is read again, the GS stream differed without them) */
-        uint32_t tg[4], tl[4];
-        memcpy(tg, vu.mem + 74u * 16u, 16);
-        memcpy(tl, vu.mem + 72u * 16u, 16);
-        for (uint32_t k = 0; k < took; k++) {
-            uint32_t n = s_lr[e + 1 + k].st & 0x7FFFu, t = k & 1u ? ta1 : ta0;
-            uint8_t *tag = vu.mem + ((t + 205u) & 0x3FFu) * 16u, *tail = vu.mem + ((t + 206u + 3u * n) & 0x3FFu) * 16u;
-            tg[0] = n;
-            memcpy(tag, tg, 16);
-            memcpy(tail, tl, 16);
-        }
-    }
     s_nv.ns += took;
     s_nv.n += v;
     g_perf_vu1_calls = calls + took;
@@ -3894,13 +3964,27 @@ uint32_t GsVu1_NativeLean(const uint32_t *data, uint32_t num, uint32_t endw, uin
                "each checked by its program (IW_NV_LEAN=0)");
     }
     extern volatile uint32_t g_ab_mask3;
-    if (!s_lean_np || !s_lean_on || (g_ab_mask3 & 4u) || !(g_perf_vu1_calls & 63) || sRecDirty)
+#ifdef IW_PC_DEBUG
+    extern uint64_t g_lean_rej[8];
+#define LREJ(k) (g_lean_rej[k]++)
+#else
+#define LREJ(k) ((void)0)
+#endif
+    if (!s_lean_on || (g_ab_mask3 & 4u) || !(g_perf_vu1_calls & 63) || sRecDirty) {
+        LREJ(1);
         return 0;
+    }
     uint32_t n = data[1] & 0xFFFFu, cnt = num ? num : 256, top = vu.tops & 0x3FFu;
+    if (!s_lean_np && (cnt != 1u + 3u * n || !lean_from_hint(n, top))) {
+        LREJ(0);
+        return 0;
+    }
     int k = s_lean_top[0] == top ? 0 : s_lean_top[1] == top ? 1 : -1;
     if (k < 0 || n < 1 || n > s_lean_maxn[k] || cnt != 1u + 3u * n || s_nv.n + n > NV_MAXV || s_nv.ns >= NV_MAXS ||
-        sNatAt[vu.pc & 0x7FF] != (int)(s_lean_np - gVu1Native))
+        sNatAt[vu.pc & 0x7FF] != (int)(s_lean_np - gVu1Native)) {
+        LREJ(k < 0 ? 2 : n > s_lean_maxn[k] ? 3 : s_nv.n + n > NV_MAXV || s_nv.ns >= NV_MAXS ? 4 : 5);
         return 0;
+    }
     s_lean_last.data = data; s_lean_last.cnt = cnt; s_lean_last.n = n;
     s_lean_last.top = vu.top; s_lean_last.itop = vu.itop; s_lean_last.tops = vu.tops; s_lean_last.dbf = vu.dbf;
     s_lean_owed = 1;
@@ -3947,6 +4031,9 @@ int GsVu1_NativeNext(const uint32_t *data, uint32_t num) {
     if (flags == s_nv.flags && nv_same_tag(&vu.mem[ka * 16], s_nv.tag) && (lo_eop(s_nv.tag) || co_block_ok(ka, n, &tat, &tlen))) {
         nv_lean_note(np, top, n);
         nv_strip_put((const uint8_t *)data + 16, n);
+#ifdef IW_PC_DEBUG
+        { extern uint64_t g_nn_ref[2]; g_nn_ref[g_nv_lastref ? 1 : 0]++; }
+#endif
         if (tlen)
             qcopy(s_nv.tail, &vu.mem[tat], tlen / 16);
         s_nv.tail_len = tlen;
@@ -4261,7 +4348,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4482,6 +4569,14 @@ void nv_stats_log(void) {
 #ifdef IW_PC_DEBUG
     {
         extern uint64_t g_v4q[8];
+        rt_log("lean refused: no program %llu, the 64th call or off %llu, not a half seen %llu, more vertices than seen %llu, the block full %llu, other %llu; "
+               "NativeNext's strips: references %llu, not %llu; blocks' first strips lean by the hint %u",
+               (unsigned long long)g_lean_rej[0], (unsigned long long)g_lean_rej[1], (unsigned long long)g_lean_rej[2], (unsigned long long)g_lean_rej[3],
+               (unsigned long long)g_lean_rej[4], (unsigned long long)g_lean_rej[5], (unsigned long long)g_nn_ref[1], (unsigned long long)g_nn_ref[0],
+               g_lean_hint_first);
+        rt_log("lean hint refused: no entry at pc %llu, no hint %llu, not the block's program %llu, flags %llu, kick %llu, half %llu, vertices %llu, M74 %llu",
+               (unsigned long long)g_lh_rej[0], (unsigned long long)g_lh_rej[1], (unsigned long long)g_lh_rej[2], (unsigned long long)g_lh_rej[3],
+               (unsigned long long)g_lh_rej[4], (unsigned long long)g_lh_rej[5], (unsigned long long)g_lh_rej[6], (unsigned long long)g_lh_rej[7]);
         rt_log("unpacks V4-32 copied into VU memory (quadwords / unpacks): to TOPS %llu / %llu, fixed 11 or fewer %llu / %llu, 12-28 %llu / %llu, more %llu / %llu",
                (unsigned long long)g_v4q[0], (unsigned long long)g_v4q[4], (unsigned long long)g_v4q[1], (unsigned long long)g_v4q[5],
                (unsigned long long)g_v4q[2], (unsigned long long)g_v4q[6], (unsigned long long)g_v4q[3], (unsigned long long)g_v4q[7]);
