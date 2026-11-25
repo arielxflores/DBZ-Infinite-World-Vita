@@ -2439,7 +2439,11 @@ static void nv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
     for (uint32_t s = 0; s < u.ns; s++) {
         uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu;
         const uint8_t *v;
-        if (ref == NV_INLINE) {   /* (its vertices kept for the strips that refer to them later in the picture) */
+        if (flags & NV_DIRECT) {   /* (in the raw ring) */
+            extern const uint8_t *gpu_raw_at(uint32_t idx);
+            c = st[2 * s] & 0x7FFFu;
+            v = gpu_raw_at(st[2 * s + 1]);
+        } else if (ref == NV_INLINE) {   /* (its vertices kept for the strips that refer to them later in the picture) */
             v = vx + 48u * inl;
             inl += c;
             nv_seg_keep(v, c);

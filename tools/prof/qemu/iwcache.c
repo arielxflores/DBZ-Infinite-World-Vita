@@ -116,7 +116,41 @@ typedef struct {
     uint64_t l1_imisses;
     uint64_t l2_misses;
     uint64_t execs;
+    uint64_t ucyc;       /* (uncached=LO-HI: the modelled cycles of its accesses there, which bypass the caches) */
+    int leaf;            /* (leaf=LO-HI: inside one of the ranges, its costs go to the caller too) */
 } InsnData;
+/* (build 208) leaf=LO-HI (repeatable) and leafout=FILE: the instructions in those ranges (memcpy, say) counted for the
+   last instruction executed outside them too (the call site, a BL or a tail call's B), "caller execs l1d l1i l2" a line */
+static uint64_t leaf_lo[16], leaf_hi[16];
+/* (build 208) uncached=LO-HI (repeatable): guest memory the Vita has uncached (the GPU's vertex arena and raw ring,
+   placed there by IW_ARENA_AT): its accesses leave the caches alone and cost what the Vita's start-up bench measured,
+   a store about a cycle a byte (the write buffer, ~440-530 MB/s), a load 40 cycles (~186 MB/s) */
+static uint64_t unc_lo[8], unc_hi[8];
+static int n_unc;
+static uint64_t unc_total;
+static int n_leaf;
+static char *leaf_file;
+static GHashTable *caller_ht;
+static GMutex caller_lock;
+static InsnData *last_out[256], *cur_c[256];
+static InsnData *caller_of(unsigned int v)
+{
+    InsnData *c = cur_c[v & 255];
+    if (c) {
+        return c;
+    }
+    uint64_t a = last_out[v & 255] ? last_out[v & 255]->addr : 0;
+    g_mutex_lock(&caller_lock);
+    c = g_hash_table_lookup(caller_ht, GUINT_TO_POINTER(a));
+    if (!c) {
+        c = g_new0(InsnData, 1);
+        c->addr = a;
+        g_hash_table_insert(caller_ht, GUINT_TO_POINTER(a), c);
+    }
+    g_mutex_unlock(&caller_lock);
+    cur_c[v & 255] = c;
+    return c;
+}
 
 void (*update_hit)(Cache *cache, int set, int blk);
 void (*update_miss)(Cache *cache, int set, int blk);
@@ -426,6 +460,19 @@ static void vcpu_mem_access(unsigned int vcpu_index, qemu_plugin_meminfo_t info,
     if (!gate[vcpu_index & 255]) {
         return;
     }
+    for (int k = 0; k < n_unc; k++) {
+        if (vaddr >= unc_lo[k] && vaddr < unc_hi[k]) {
+            unsigned bytes = 1u << qemu_plugin_mem_size_shift(info);
+            uint64_t cyc = qemu_plugin_mem_is_store(info) ? (bytes < 2 ? 2 : bytes) : 40;
+            insn = userdata;
+            __atomic_fetch_add(&insn->ucyc, cyc, __ATOMIC_RELAXED);
+            if (insn->leaf) {
+                caller_of(vcpu_index)->ucyc += cyc;
+            }
+            __atomic_fetch_add(&unc_total, cyc, __ATOMIC_RELAXED);
+            return;
+        }
+    }
     hwaddr = qemu_plugin_get_hwaddr(info, vaddr);
     if (hwaddr && qemu_plugin_hwaddr_is_io(hwaddr)) {
         return;
@@ -439,6 +486,9 @@ static void vcpu_mem_access(unsigned int vcpu_index, qemu_plugin_meminfo_t info,
     if (!hit_in_l1) {
         insn = userdata;
         __atomic_fetch_add(&insn->l1_dmisses, 1, __ATOMIC_SEQ_CST);
+        if (insn->leaf) {
+            caller_of(vcpu_index)->l1_dmisses++;
+        }
         l1_dcaches[cache_idx]->misses++;
     }
     l1_dcaches[cache_idx]->accesses++;
@@ -453,6 +503,9 @@ static void vcpu_mem_access(unsigned int vcpu_index, qemu_plugin_meminfo_t info,
     if (!access_cache(l2_ucaches[cache_idx], effective_addr)) {
         insn = userdata;
         __atomic_fetch_add(&insn->l2_misses, 1, __ATOMIC_SEQ_CST);
+        if (insn->leaf) {
+            caller_of(vcpu_index)->l2_misses++;
+        }
         l2_ucaches[cache_idx]->misses++;
     }
     l2_ucaches[cache_idx]->accesses++;
@@ -471,6 +524,14 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
     }
     insn_addr = ((InsnData *) userdata)->addr;
     __atomic_fetch_add(&((InsnData *) userdata)->execs, 1, __ATOMIC_RELAXED);
+    if (n_leaf) {
+        if (((InsnData *) userdata)->leaf) {
+            caller_of(vcpu_index)->execs++;
+        } else {
+            last_out[vcpu_index & 255] = userdata;
+            cur_c[vcpu_index & 255] = NULL;
+        }
+    }
 
     cache_idx = vcpu_index % cores;
     g_mutex_lock(&l1_icache_locks[cache_idx]);
@@ -478,6 +539,9 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
     if (!hit_in_l1) {
         insn = userdata;
         __atomic_fetch_add(&insn->l1_imisses, 1, __ATOMIC_SEQ_CST);
+        if (insn->leaf) {
+            caller_of(vcpu_index)->l1_imisses++;
+        }
         l1_icaches[cache_idx]->misses++;
     }
     l1_icaches[cache_idx]->accesses++;
@@ -492,6 +556,9 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
     if (!access_cache(l2_ucaches[cache_idx], insn_addr)) {
         insn = userdata;
         __atomic_fetch_add(&insn->l2_misses, 1, __ATOMIC_SEQ_CST);
+        if (insn->leaf) {
+            caller_of(vcpu_index)->l2_misses++;
+        }
         l2_ucaches[cache_idx]->misses++;
     }
     l2_ucaches[cache_idx]->accesses++;
@@ -537,6 +604,11 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
             data->disas_str = qemu_plugin_insn_disas(insn);
             data->symbol = qemu_plugin_insn_symbol(insn);
             data->addr = effective_addr;
+            for (int k = 0; k < n_leaf; k++) {
+                if ((effective_addr & ~1ull) >= leaf_lo[k] && (effective_addr & ~1ull) < leaf_hi[k]) {
+                    data->leaf = 1;
+                }
+            }
             g_hash_table_insert(miss_ht, GUINT_TO_POINTER(effective_addr),
                                (gpointer) data);
         }
@@ -752,11 +824,11 @@ finish:
     g_list_free(miss_insns);
 }
 
-typedef struct SymSum { const char *sym; uint64_t execs, l1d, l1i, l2; } SymSum;
+typedef struct SymSum { const char *sym; uint64_t execs, l1d, l1i, l2, uc; } SymSum;
 static gint symcmp(gconstpointer a, gconstpointer b)
 {
     const SymSum *x = a, *y = b;
-    double cx = x->execs + 20.0 * (x->l1d + x->l1i) + 100.0 * x->l2, cy = y->execs + 20.0 * (y->l1d + y->l1i) + 100.0 * y->l2;
+    double cx = x->execs + 20.0 * (x->l1d + x->l1i) + 100.0 * x->l2 + x->uc, cy = y->execs + 20.0 * (y->l1d + y->l1i) + 100.0 * y->l2 + y->uc;
     return cx > cy ? -1 : cx < cy;
 }
 static void log_by_symbol(void)
@@ -766,7 +838,7 @@ static void log_by_symbol(void)
     uint64_t te = 0, td = 0, ti = 0, t2 = 0;
     for (GList *l = vals; l; l = l->next) {
         InsnData *d = l->data;
-        if (!d->execs && !d->l1_dmisses && !d->l1_imisses && !d->l2_misses) {
+        if (!d->execs && !d->l1_dmisses && !d->l1_imisses && !d->l2_misses && !d->ucyc) {
             continue;
         }
         const char *sym = d->symbol ? d->symbol : "?";
@@ -776,18 +848,19 @@ static void log_by_symbol(void)
             ss->sym = sym;
             g_hash_table_insert(by, (gpointer)sym, ss);
         }
-        ss->execs += d->execs; ss->l1d += d->l1_dmisses; ss->l1i += d->l1_imisses; ss->l2 += d->l2_misses;
+        ss->execs += d->execs; ss->l1d += d->l1_dmisses; ss->l1i += d->l1_imisses; ss->l2 += d->l2_misses; ss->uc += d->ucyc;
         te += d->execs; td += d->l1_dmisses; ti += d->l1_imisses; t2 += d->l2_misses;
     }
     g_list_free(vals);
     GList *sums = g_list_sort(g_hash_table_get_values(by), symcmp);
     GString *rep = g_string_new("");
     g_string_append_printf(rep, "\niwcache totals: instructions %" PRIu64 ", L1D misses %" PRIu64 ", L1I misses %" PRIu64
-                           ", L2 misses %" PRIu64 "\nby function (instructions, L1D, L1I, L2 misses):\n", te, td, ti, t2);
+                           ", L2 misses %" PRIu64 ", uncached cycles %" PRIu64 "\nby function (instructions, L1D, L1I, L2 misses, uncached cycles):\n",
+                           te, td, ti, t2, unc_total);
     int n = 0;
     for (GList *l = sums; l && n < 60; l = l->next, n++) {
         SymSum *ss = l->data;
-        g_string_append_printf(rep, "%12" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 "  %s\n", ss->execs, ss->l1d, ss->l1i, ss->l2, ss->sym);
+        g_string_append_printf(rep, "%12" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 "  %s\n", ss->execs, ss->l1d, ss->l1i, ss->l2, ss->uc, ss->sym);
     }
     qemu_plugin_outs(rep->str);
     g_string_free(rep, true);
@@ -809,9 +882,27 @@ static void log_addrs(void)
     GList *vals = g_hash_table_get_values(miss_ht);
     for (GList *l = vals; l; l = l->next) {
         InsnData *d = l->data;
-        if (d->execs || d->l1_dmisses || d->l1_imisses || d->l2_misses) {
-            fprintf(f, "%" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", d->addr, d->execs, d->l1_dmisses, d->l1_imisses, d->l2_misses);
+        if (d->execs || d->l1_dmisses || d->l1_imisses || d->l2_misses || d->ucyc) {
+            fprintf(f, "%" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", d->addr, d->execs, d->l1_dmisses, d->l1_imisses, d->l2_misses, d->ucyc);
         }
+    }
+    g_list_free(vals);
+    fclose(f);
+}
+
+static void log_leaf(void)
+{
+    if (!leaf_file || !caller_ht) {
+        return;
+    }
+    FILE *f = fopen(leaf_file, "w");
+    if (!f) {
+        return;
+    }
+    GList *vals = g_hash_table_get_values(caller_ht);
+    for (GList *l = vals; l; l = l->next) {
+        InsnData *d = l->data;
+        fprintf(f, "%" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", d->addr, d->execs, d->l1_dmisses, d->l1_imisses, d->l2_misses, d->ucyc);
     }
     g_list_free(vals);
     fclose(f);
@@ -822,6 +913,7 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
     log_stats();
     log_by_symbol();
     log_addrs();
+    log_leaf();
 
     caches_free(l1_dcaches);
     caches_free(l1_icaches);
@@ -911,6 +1003,24 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
             l1_dcachesize = STRTOLL(tokens[1]);
         } else if (g_strcmp0(tokens[0], "addrs") == 0) {
             addrs_file = g_strdup(tokens[1]);
+        } else if (g_strcmp0(tokens[0], "uncached") == 0 && n_unc < 8) {
+            char *e;
+            unc_lo[n_unc] = g_ascii_strtoull(tokens[1], &e, 0);
+            unc_hi[n_unc] = g_ascii_strtoull(e + 1, NULL, 0);
+            n_unc++;
+        } else if (g_strcmp0(tokens[0], "leafout") == 0) {
+            leaf_file = g_strdup(tokens[1]);
+            if (!caller_ht) {
+                caller_ht = g_hash_table_new(NULL, g_direct_equal);
+            }
+        } else if (g_strcmp0(tokens[0], "leaf") == 0 && n_leaf < 16) {
+            char *e;
+            leaf_lo[n_leaf] = g_ascii_strtoull(tokens[1], &e, 0) & ~1ull;
+            leaf_hi[n_leaf] = g_ascii_strtoull(e + 1, NULL, 0);
+            n_leaf++;
+            if (!caller_ht) {
+                caller_ht = g_hash_table_new(NULL, g_direct_equal);
+            }
         } else if (g_strcmp0(tokens[0], "limit") == 0) {
             limit = STRTOLL(tokens[1]);
         } else if (g_strcmp0(tokens[0], "cores") == 0) {

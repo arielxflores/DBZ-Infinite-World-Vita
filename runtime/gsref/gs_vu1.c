@@ -2224,21 +2224,100 @@ static struct {
     uint8_t *d;                 /* the open block (its header, constants and strip table written at the close) */
     const VuNativeProg *np;     /* (the program's first batch in it: its later ones may be another entry, the same program) */
     uint32_t n, ni, ns, flags, tail_len;
+    uint32_t direct;            /* NV_DIRECT: the strips' vertices into the raw ring (st: count | q 1 << 15, stx: where) */
     uint8_t tag[16];            /* the first batch's GIF tag */
     NvHead u;
     uint32_t st[NV_MAXS];       /* the strips (hv_block.h: count | reference << 16) */
+    uint32_t stx[NV_MAXS];
     uint8_t tail[KICK_INLINE_MAX];   /* the last batch's tail packet (none: its tag had EOP) */
 } s_nv;
 /* the strips sent this picture by where their vertices were (the game's memory or its mirror only: the queues' are
    used again), their ids (both threads number the strips sent in full the same way, from 0 at each picture) */
 #define NV_IDTAB 4096u
-static struct { const uint8_t *p; uint32_t n, gen, id; } s_nvid[NV_IDTAB];
+static struct { const uint8_t *p; uint32_t n, gen, id; } s_nvid[NV_IDTAB];   /* (id: bit 31 the raw ring's index below it) */
 static uint32_t s_nv_gen = 1, s_nv_nextid;
 static int s_nv_dedup = -1;
-static unsigned sNvRefs, sNvRefVerts;
+static unsigned sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts;
+extern int gpu_raw_ready(void);
+extern int gpu_raw_room(uint32_t n);
+extern uint8_t *gpu_raw_take(uint32_t n, uint32_t *idx);
+extern uint32_t gpu_raw_head(void);
+extern void gpu_raw_frame(void);
 void nv_frame_reset(void) {   /* (gs.c: each picture's end, before its G_FRAME) */
     s_nv_gen++;
     s_nv_nextid = 0;
+    gpu_raw_frame();
+}
+/* (a direct block) the strip's place in the raw ring: where it went earlier in the picture, or copied there now */
+static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
+    uint32_t h = (uint32_t)(((uintptr_t)raw >> 4) * 2654435761u) >> 20, slot = ~0u;
+    if (s_nv_dedup)
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t i = (h + k) & (NV_IDTAB - 1);
+            if (s_nvid[i].gen != s_nv_gen) {
+                slot = i;
+                break;
+            }
+            if (s_nvid[i].p == raw && s_nvid[i].n == n) {
+                if (s_nvid[i].id >> 31) {
+                    sNvRefs++;
+                    sNvRefVerts += n;
+                    s_nv.st[s_nv.ns] = s_nvid[i].id >> 30 & 1 ? n | 0x8000u : n;
+                    s_nv.stx[s_nv.ns++] = s_nvid[i].id & 0x3FFFFFFFu;
+                    s_nv.n += n;
+                    return;
+                }
+                slot = i;   /* (sent in full to the GS thread before: here now instead) */
+                break;
+            }
+        }
+    uint32_t idx;
+    uint8_t *d = gpu_raw_take(n, &idx);
+    uint32_t q1;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    static int fused = -1;   /* (IW_NV_FUSED=0: the plain copy and test below, for the ARM model's comparison) */
+    if (__builtin_expect(fused < 0, 0))
+        fused = !(getenv("IW_NV_FUSED") && atoi(getenv("IW_NV_FUSED")) == 0);
+    if (fused) {   /* (the copy and the q 1 test in one pass, NEON throughout: the Vita's ring is uncached, its stores go through
+           the write buffer a quadword at a time; the test's lanes ANDed in NEON, one move to the core at the end) */
+        const uint32x4_t one = vdupq_n_u32(0x3f800000u), abs = vdupq_n_u32(0x7fffffffu), zero = vdupq_n_u32(0);
+        uint32x4_t good = vdupq_n_u32(~0u);
+        const uint32_t *sp = (const uint32_t *)(const void *)raw;
+        uint32_t *dp = (uint32_t *)(void *)d;
+        for (uint32_t k = 0; k < n; k++, sp += 12, dp += 12) {
+            uint32x4_t a0 = vld1q_u32(sp), a1 = vld1q_u32(sp + 4), a2 = vld1q_u32(sp + 8);
+            vst1q_u32(dp, a0);
+            vst1q_u32(dp + 4, a1);
+            vst1q_u32(dp + 8, a2);
+            good = vandq_u32(good, vorrq_u32(vceqq_u32(a2, one), vceqq_u32(vandq_u32(a2, abs), zero)));
+        }
+        q1 = vgetq_lane_u32(good, 2) != 0;
+    } else
+#endif
+    {
+    uint32_t bad = 0;
+    for (uint32_t k = 0; k < n; k++) {   /* (q 1 everywhere, exactly: the game's data has 1.0; 0 is made 1) */
+        uint32_t q;
+        memcpy(&q, raw + 48u * k + 40u, 4);
+        bad |= (q != 0x3f800000u) & ((q & 0x7fffffffu) != 0u);
+    }
+    memcpy(d, raw, 48u * n);
+    q1 = !bad;
+    }
+    if (slot != ~0u) {
+        extern int gs_src_stable(const void *p, uint32_t bytes);
+        if (gs_src_stable(raw, 48u * n)) {
+            s_nvid[slot].gen = s_nv_gen;
+            s_nvid[slot].p = raw;
+            s_nvid[slot].n = n;
+            s_nvid[slot].id = 0x80000000u | q1 << 30 | idx;
+        }
+    }
+    sNvDirect++;
+    sNvDirVerts += n;
+    s_nv.st[s_nv.ns] = q1 ? n | 0x8000u : n;
+    s_nv.stx[s_nv.ns++] = idx;
+    s_nv.n += n;
 }
 /* the strip's reference (an earlier strip's id) when its vertices went out already this picture, else NV_INLINE
    (an id given to it, remembered if it can be) */
@@ -2259,6 +2338,8 @@ static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
                 break;
             }
             if (s_nvid[i].p == raw && s_nvid[i].n == n) {
+                if (s_nvid[i].id >> 31)
+                    break;   /* (in the raw ring: not for a block of the GS thread's ids) */
                 sNvRefs++;
                 sNvRefVerts += n;
                 return s_nvid[i].id;
@@ -2270,6 +2351,10 @@ static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
 }
 /* a strip into the open block: its vertices, or the reference to them */
 static inline void nv_strip_put(const uint8_t *raw, uint32_t n) {
+    if (s_nv.direct) {
+        nv_strip_dir(raw, n);
+        return;
+    }
     uint32_t ref = nv_strip_ref(raw, n);
     if (ref == NV_INLINE) {
         memcpy(s_nv.d + 48 + NV_HEAD + 48u * s_nv.ni, raw, 48u * n);
@@ -2300,17 +2385,26 @@ void nv_close(void) {
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
     memcpy(d + 16, s_nv.tag, 16);
-    uint32_t sb = (4u * s_nv.ns + 15u) & ~15u, vb = 48u * s_nv.ni;
+    uint32_t sw = s_nv.direct ? 8u : 4u;
+    uint32_t sb = (sw * s_nv.ns + 15u) & ~15u, vb = 48u * s_nv.ni;
     uint32_t data = NV_HEAD + vb + sb;
-    uint32_t hdr[4] = {s_nv.n, data / 16, s_nv.flags | HV_NATIVE, 1};
+    uint32_t hdr[4] = {s_nv.n, data / 16, s_nv.flags | HV_NATIVE | (s_nv.direct ? NV_DIRECT : 0u), 1};
     memcpy(d + 32, hdr, 16);
     s_nv.u.ns = s_nv.ns;
     s_nv.u.n = s_nv.n;
     s_nv.u.ni = s_nv.ni;
+    s_nv.u.pad = s_nv.direct ? gpu_raw_head() : 0u;
     memcpy(d + 48, &s_nv.u, NV_HEAD);
     uint8_t *st = d + 48 + NV_HEAD + vb;
-    memcpy(st, s_nv.st, 4u * s_nv.ns);
-    memset(st + 4u * s_nv.ns, 0, sb - 4u * s_nv.ns);
+    if (s_nv.direct) {
+        uint32_t *o = (uint32_t *)st;
+        for (uint32_t k = 0; k < s_nv.ns; k++) {
+            o[2 * k] = s_nv.st[k];
+            o[2 * k + 1] = s_nv.stx[k];
+        }
+    } else
+        memcpy(st, s_nv.st, 4u * s_nv.ns);
+    memset(st + sw * s_nv.ns, 0, sb - sw * s_nv.ns);
     if (s_nv.tail_len)
         memcpy(d + 48 + data, s_nv.tail, s_nv.tail_len);
     sNvBlocks++;
@@ -2444,6 +2538,9 @@ static int nv_take(const VuNativeProg *np, int kind, uint32_t r, const uint8_t *
             rt_log("VU1: native strips drawn again in a picture %s", s_nv_dedup ? "sent as references to their vertices (IW_NATIVE_DEDUP=0: in full)" :
                    "sent in full (IW_NATIVE_DEDUP=0)");
         }
+        /* (into the raw ring when there is one and the picture has room there for a whole block) */
+        extern volatile uint32_t g_ab_mask3;
+        s_nv.direct = gpu_raw_ready() && gpu_raw_room(NV_MAXV) && !(g_ab_mask3 & 1u);   /* (IW_AB=nvdir: not by turns) */
         nv_strip_put(raw, n);
         g_hv_co_open = 2;
     }
@@ -3721,7 +3818,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
        four at a time loop), for the comparison in one run */
     extern volatile uint32_t g_ab_mask;
     static int ab_bit = -1;
-    static uint32_t ab_bit2;
+    static uint32_t ab_bit2, ab_bit3;
     if (ab_bit < 0) {
         const char *e = getenv("IW_AB");
         static const char *const names[] = {"gqpf", "vifpf", "tokens", "bake", "tail", "l2pf", "dtail", "l2seq", "picskip", "upld", "skinpf", "evb", "tailkb", "dasync", "dearly", "dshadow", "dmix", "dqpf", "dpoll", "pace", "dgap", "l2dd", "vsig", "upc", "rbrect", "rbfast", "dfrac", "dahead", "skinpar", "vbdmac", "adxm", "mixpf"};
@@ -3731,7 +3828,13 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
+        static const char *const names3[] = {"nvdir", "deven"};   /* (g_ab_mask3, build 208) */
+        for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
+            if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
+    extern volatile uint32_t g_ab_mask3;
+    if (ab_bit3)
+        g_ab_mask3 ^= ab_bit3;
     extern volatile uint32_t g_ab_mask2;
     extern void plat_ab_apply(uint32_t mask2);
     uint32_t ab_was = g_ab_mask, ab_was2 = g_ab_mask2;
@@ -3805,11 +3908,16 @@ int GsVu1_Report(char *buf, int n, double secs) {
                             (sCoBlocks - ck0) / secs);
         co0 = sCoBatches; ck0 = sCoBlocks;
         static unsigned nb0, nk0, nv0, np0, ns0;
-        static unsigned nr0;
-        if (len < n - 160 && s_nv_on > 0)
-            len += snprintf(buf + len, (size_t)(n - len), " [native: %.0f batches/s, %.0f vertices/s (%.0f/s of them references), in %.0f blocks/s; %.0f/s not strips]",
-                            (sNvBatches - nb0) / secs, (sNvVerts - nv0) / secs, (sNvRefVerts - nr0) / secs, (sNvBlocks - nk0) / secs, (sNvPlain - np0) / secs);
-        nb0 = sNvBatches; nk0 = sNvBlocks; nv0 = sNvVerts; np0 = sNvPlain; ns0 = sNvNoSrc; nr0 = sNvRefVerts;
+        static unsigned nr0, nd0;
+        extern volatile uint32_t g_raw_waits, g_raw_wait_us;
+        static uint32_t rw0, ru0;
+        if (len < n - 200 && s_nv_on > 0)
+            len += snprintf(buf + len, (size_t)(n - len), " [native: %.0f batches/s, %.0f vertices/s (%.0f/s of them references, %.0f/s copied into the raw ring), in %.0f blocks/s; %.0f/s not strips; "
+                            "the ring waited for %.0f times/s, %.1f ms/s]",
+                            (sNvBatches - nb0) / secs, (sNvVerts - nv0) / secs, (sNvRefVerts - nr0) / secs, (sNvDirVerts - nd0) / secs, (sNvBlocks - nk0) / secs, (sNvPlain - np0) / secs,
+                            (g_raw_waits - rw0) / secs, (g_raw_wait_us - ru0) / 1000.0 / secs);
+        nb0 = sNvBatches; nk0 = sNvBlocks; nv0 = sNvVerts; np0 = sNvPlain; ns0 = sNvNoSrc; nr0 = sNvRefVerts; nd0 = sNvDirVerts;
+        rw0 = g_raw_waits; ru0 = g_raw_wait_us;
         static uint64_t db0, dr0, ds0;
         if (len < n - 120)
             len += snprintf(buf + len, (size_t)(n - len), " [batches read where their unpack has them: %.0f/s, %.0f/s refused; %.0f/s of them in runs of strips]",
@@ -3921,8 +4029,9 @@ void GsVu1_FrameEnd(void) {
 
 /* (gs.c's dqplay: what the native draws took, after each pass, and the programs' batches so far) */
 void nv_stats_log(void) {
-    rt_log("native: %u batches (%u from VU memory, %u in runs), %u vertices, in %u blocks; %u not strips; %u strips (%u vertices) sent as references",
-           sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts);
+    rt_log("native: %u batches (%u from VU memory, %u in runs), %u vertices, in %u blocks; %u not strips; %u strips (%u vertices) sent as references; "
+           "%u strips (%u vertices) copied into the raw ring",
+           sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts);
     extern volatile uint32_t g_rt_nat_draws, g_gs_nv_blocks, g_gs_nv_refs;
     rt_log("native: the GS thread's blocks %u (%u strips by reference), the render thread's native draws %u", g_gs_nv_blocks, g_gs_nv_refs, g_rt_nat_draws);
     uint64_t tot = 0;

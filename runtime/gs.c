@@ -2404,6 +2404,7 @@ static void gq_flush(void) {
    asked for (for writing) a kilobyte ahead. IW_GQ_PREFETCH=0: not. */
 static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines are asked for up to */
 volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this period) */
+volatile uint32_t g_ab_mask3;  /* (build 208: names3, IW_AB=nvdir) */
 volatile uint32_t g_ab_mask2;  /* (the same, the names past the first 32) */
 static int s_gq_pfon = -1;
 static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */
@@ -3520,7 +3521,19 @@ static void gsh_walk(const uint8_t *p, uint32_t qwc) {
             gsh_add(p + (q + 1) * 16, 16);
             gsh_add(hdr, 12);
             const uint8_t *data = p + (q + 3) * 16;
-            if (q + 3 + hdr[1] <= qwc && (hdr[2] & HV_NATIVE))
+            if (q + 3 + hdr[1] <= qwc && (hdr[2] & NV_DIRECT)) {   /* (its strips' vertices in the raw ring: as they are there) */
+                extern const uint8_t *gpu_raw_at(uint32_t idx);
+                NvHead u;
+                memcpy(&u, data, sizeof u);
+                gsh_add(data, NV_UCMP);
+                const uint32_t *st = (const uint32_t *)(data + NV_HEAD);
+                for (uint32_t s = 0; s < u.ns && NV_HEAD + 8u * s + 8u <= hdr[1] * 16u; s++) {
+                    uint32_t c = st[2 * s] & 0xFFFFu;   /* (its count and q 1 bit) */
+                    gsh_add(&c, 4);
+                    c &= 0x7FFFu;
+                    gsh_add(gpu_raw_at(st[2 * s + 1]), 48u * c);
+                }
+            } else if (q + 3 + hdr[1] <= qwc && (hdr[2] & HV_NATIVE))
                 gsh_add(data, hdr[1] * 16);   /* (a native block: its constants, raw vertices and strips as they are) */
             else if (q + 3 + hdr[1] <= qwc && !(hdr[2] & HV_ARENA))
                 for (uint32_t v = 0; v < hdr[0]; v++) {
@@ -3692,6 +3705,8 @@ int gs_dqplay(void) {
         extern volatile uint32_t g_ab_mask, g_ab_mask2;
         if (getenv("IW_AB_MASK")) g_ab_mask = (uint32_t)strtoul(getenv("IW_AB_MASK"), NULL, 16);
         if (getenv("IW_AB_MASK2")) g_ab_mask2 = (uint32_t)strtoul(getenv("IW_AB_MASK2"), NULL, 16);
+        extern volatile uint32_t g_ab_mask3;
+        if (getenv("IW_AB_MASK3")) g_ab_mask3 = (uint32_t)strtoul(getenv("IW_AB_MASK3"), NULL, 16);
         if (g_ab_mask | g_ab_mask2) rt_log("dqplay: features off: IW_AB_MASK %08x, IW_AB_MASK2 %08x", g_ab_mask, g_ab_mask2);
     }
     s_dqp_us = calloc((size_t)loops * s_dqp_npics, sizeof *s_dqp_us);

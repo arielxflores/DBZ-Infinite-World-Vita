@@ -30,6 +30,26 @@ if [ -n "${REF_GSH:-}" ]; then   # (another ARM run's hashes: what this one chan
   echo "GS stream: $bad2 of $N pictures differ from $(basename $REF_GSH) (pass 2)" >> "$OUT"
 fi
 ON=$($NM "$BIN" | awk '$3 == "armrep_on" {print "0x" $1}'); OFF=$($NM "$BIN" | awk '$3 == "armrep_off" {print "0x" $1}')
+# (LEAF="sym ...", build 208: those functions' costs counted for their call sites too, leaf-TAG.txt and, through
+# armlines.py, by-caller-TAG.txt: memcpy's callers, say; the symbols' sizes from the binary)
+LF=""
+if [ -n "${LEAF:-}" ]; then
+  for s in $LEAF; do
+    r=$($NM -S "$BIN" | awk -v s="$s" '$4 == s {print $1, $2; exit}')
+    [ -n "$r" ] && read la ls <<< "$r" && LF="$LF,leaf=0x$la-0x$(printf %x $((0x$la + 0x$ls)))"
+  done
+  # (the static C library's memcpy / memset are called through the .iplt stubs (IFUNCs): those count as the leaf too,
+  # so the caller is the BL before them)
+  r=$(readelf -SW "$BIN" | awk '$2 == ".iplt" {print $4, $6}')
+  [ -n "$r" ] && read la ls <<< "$r" && LF="$LF,leaf=0x$la-0x$(printf %x $((0x$la + 0x$ls)))"
+  LF="$LF,leafout=$DQ/leaf-$TAG.txt"
+fi
+# (UNC=1, build 208: the GPU's arena and raw ring at IW_ARENA_AT (60000000, 32 MB) and taken by the plugin as the Vita's
+# uncached memory: what the threads write there is not counted as cache traffic but as the write buffer's)
+if [ -n "${UNC:-}" ]; then
+  E="$E IW_ARENA_AT=60000000"
+  LF="$LF,uncached=0x60000000-0x62000000"
+fi
 # (GS=1, build 207: the GS thread's work instead, each entry of the replay's GS stream; IW_DQPLAY_GS=1 then)
 if [ -n "${GS:-}" ]; then
   ON=$($NM "$BIN" | awk '$3 == "armrep_gs_on" {print "0x" $1}'); OFF=$($NM "$BIN" | awk '$3 == "armrep_gs_off" {print "0x" $1}')
@@ -37,19 +57,21 @@ if [ -n "${GS:-}" ]; then
 fi
 : > "$DATA/log.txt"
 env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
-  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}" \
+  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}$LF" \
   -d plugin -D "$DQ/armcache-$TAG.log" "$BIN" > /dev/null 2>&1
 python3 - "$DQ/armcache-$TAG.log" "$((N * PASSES))" >> "$OUT" <<'PY'
 import sys, re
 t = open(sys.argv[1]).read(); n = int(sys.argv[2])
-m = re.search(r"iwcache totals: instructions (\d+), L1D misses (\d+), L1I misses (\d+), L2 misses (\d+)", t)
-I, d, i, l2 = map(int, m.groups())
-est = I + 20 * (d + i - l2) + 120 * l2   # (cycles, roughly: an L2 hit ~20, main memory ~120 at 444 MHz)
+m = re.search(r"iwcache totals: instructions (\d+), L1D misses (\d+), L1I misses (\d+), L2 misses (\d+)(?:, uncached cycles (\d+))?", t)
+I, d, i, l2 = map(int, m.groups()[:4])
+uc = int(m.group(5) or 0)
+est = I + 20 * (d + i - l2) + 120 * l2 + uc   # (cycles, roughly: an L2 hit ~20, main memory ~120 at 444 MHz; uncached as the plugin has them)
 print(f"a picture: {I/n/1e6:.2f} M instructions, L1D misses {d/n/1e3:.1f} k, L1I misses {i/n/1e3:.1f} k, L2 misses {l2/n/1e3:.1f} k; "
-      f"model {est/n/1e6:.2f} M cycles = {est/n/444e3:.1f} ms at 444 MHz")
+      f"uncached {uc/n/1e6:.2f} M cycles; model {est/n/1e6:.2f} M cycles = {est/n/444e3:.1f} ms at 444 MHz")
 sec = t[t.index("by function"):]
 print("\n".join(sec.splitlines()[:41]))
 PY
 # (ADDRS=1, a build with -g: by source line, tools/prof/armlines.py)
 [ -n "${ADDRS:-}" ] && python3 /root/iwport/tools/prof/armlines.py "$BIN" "$DQ/addrs-$TAG.txt" 40 > "$DQ/lines-$TAG.txt"
+[ -n "${LEAF:-}" ] && python3 /root/iwport/tools/prof/armlines.py "$BIN" "$DQ/leaf-$TAG.txt" 40 > "$DQ/by-caller-$TAG.txt"
 cat "$OUT"

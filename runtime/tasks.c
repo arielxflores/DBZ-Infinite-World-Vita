@@ -51,6 +51,9 @@ static uint64_t s_lat_us, s_dec_t_drawn;
 static int s_dec_reached_seen = 1;
 static uint64_t s_st_t0, s_st_tend, s_st_len[2], s_st_work[2];   /* (step timing: undrawn [0], drawn [1]) */
 static uint64_t s_st_idle[2], s_st_other[2], s_st_dqw[2], s_st_idle0, s_st_other0, s_st_dqw_cur;
+static uint32_t s_st_cost[2];   /* (build 208: a step's tasks less its waits for the draw thread, averaged: us) */
+static int s_even_gap = -1;     /* (IW_DEC_EVEN: the undrawn steps between drawn ones now) */
+static uint32_t s_even_miss, s_even_changes, s_even_hist[4];
 extern volatile uint64_t g_ee_idle_total_us, g_ee_other_us;   /* (kernel.c) the EE idle, the game's other threads */
 static uint32_t s_st_n[2];
 static volatile int s_dec_async_now;
@@ -549,6 +552,10 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 s_st_other[k] += other - s_st_other0;
                 s_st_dqw[k] += s_st_dqw_cur;
                 s_st_n[k]++;
+                uint64_t w = s_st_tend - s_st_t0;
+                uint32_t c = (uint32_t)(w > s_st_dqw_cur ? w - s_st_dqw_cur : 0);
+                if (c > 200000u) c = 200000u;
+                s_st_cost[k] = s_st_cost[k] ? (s_st_cost[k] * 15u + c) / 16u : c;
             }
             s_st_t0 = now;
             s_st_tend = now;
@@ -694,6 +701,55 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 if (draw && active && async && g_on && s_dec_run < gap && s_dec_run < s_dec_max) {
                     draw = 0;
                     s_why_gap++;
+                }
+            }
+            {   /* IW_DEC_EVEN=1 (build 208; IW_AB=deven: flipped every other period): an even pace in fights, the drawn
+                   steps the same number of steps apart, the fewest the threads keep up with: 0 (every step, 60 pictures
+                   a second), 1 (30), 2 (20), 3 (15). Without it a picture is drawn whenever the draw thread is through
+                   the last, one step after it now and two or three after it then: the motion uneven. The gap is the
+                   smallest at which both the game's thread (a drawn step's work and the undrawn ones', their waits
+                   for the draw thread left out, averaged) and the draw thread (its time a picture) fit into the gap's
+                   steps with a tenth to spare; it goes up at once when they do not, or when a step due to be drawn
+                   could not be twice in 60 steps (the GS or render thread or the GPU behind, or the game behind the clock), and down
+                   only after 240 steps of the lower gap's fitting (longer after each miss the averages did not foresee). */
+                static int even_on = -1;
+                static uint32_t esteps, efit, ehold = 240, ecalm;
+                if (even_on < 0) even_on = getenv("IW_DEC_EVEN") ? atoi(getenv("IW_DEC_EVEN")) > 0 : 0;
+                extern volatile uint32_t g_ab_mask3, g_draw_pic_us;
+                int e_on = even_on ^ ((g_ab_mask3 & 2u) != 0);
+                if (e_on && active && async) {
+                    if (s_even_gap < 0) s_even_gap = 1;
+                    int g = s_even_gap;
+                    if (s_dec_run < g && s_dec_run < s_dec_max) {
+                        if (draw) { draw = 0; s_why_gap++; }
+                    } else if (!draw && s_dec_run == g)
+                        s_even_miss++;
+                    if (draw || s_dec_run >= s_dec_max) {   /* (at each drawn step: the gap for the next) */
+                        uint32_t d = s_st_cost[1], u = s_st_cost[0], pic = g_draw_pic_us;
+                        #define EVEN_FITS(k) (d + (uint32_t)(k) * u <= ((uint32_t)(k) + 1u) * 15000u && pic <= ((uint32_t)(k) + 1u) * 15000u)
+                        int ng = g;
+                        if (!EVEN_FITS(g) || s_even_miss >= 2) {
+                            for (ng = g + 1; ng < 3 && !EVEN_FITS(ng); ng++)
+                                ;
+                            if (ng > 3) ng = 3;
+                            /* (missed though the averages said it fitted: the lower gap tried again only after twice as
+                               long each time, up to 1920 steps; 3600 steps without a rise and it is 240 again) */
+                            if (EVEN_FITS(g) && ehold < 1920) ehold *= 2;
+                            efit = 0;
+                            ecalm = 0;
+                        } else if (g > 0 && EVEN_FITS(g - 1)) {
+                            efit += (uint32_t)g + 1u;
+                            if (efit >= ehold) { ng = g - 1; efit = 0; }
+                        } else
+                            efit = 0;
+                        ecalm += (uint32_t)g + 1u;
+                        if (ecalm >= 3600) { ecalm = 0; ehold = 240; }
+                        #undef EVEN_FITS
+                        esteps += (uint32_t)g + 1u;
+                        if (esteps >= 60) { esteps = 0; s_even_miss = 0; }
+                        if (ng != g) { s_even_gap = ng; s_even_changes++; s_even_miss = 0; esteps = 0; }
+                    }
+                    if (draw) s_even_hist[s_even_gap & 3]++;
                 }
             }
             if (active) {   /* (the report: the steps between drawn ones, and what held a step back) */
@@ -968,6 +1024,15 @@ void tasks_report(double secs) {
         extern volatile uint32_t g_gpu_lat_n, g_gpu_lat_max;
         static uint64_t gls0;
         static uint32_t gln0;
+        if (s_even_gap >= 0) {
+            extern volatile uint32_t g_draw_pic_us;
+            rt_log("decimation: an even pace (IW_DEC_EVEN): drawn at gaps 0:%u 1:%u 2:%u 3:%u, the gap now %d (changed %u times); a step's own work "
+                   "drawn %.1f ms, undrawn %.1f; the draw thread %.1f ms a picture",
+                   s_even_hist[0], s_even_hist[1], s_even_hist[2], s_even_hist[3], s_even_gap, s_even_changes, s_st_cost[1] / 1000.0,
+                   s_st_cost[0] / 1000.0, g_draw_pic_us / 1000.0);
+            memset(s_even_hist, 0, sizeof s_even_hist);
+            s_even_changes = 0;
+        }
         rt_log("decimation: steps drawn %.1f ms long, %.1f of it the tasks (%.1f waiting for the draw thread or copying for "
                "the mirror), %.1f the EE idle, %.1f the game's other threads; undrawn %.1f ms, %.1f the tasks, %.1f idle, %.1f other threads; "
                "pictures done %.1f ms after their swap (at most %.1f)",

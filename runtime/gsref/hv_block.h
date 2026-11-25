@@ -53,6 +53,11 @@ static inline uint32_t hv_flags(uint32_t r) {
 #define NV_INLINE 0xFFFFu
 #define NV_IDS 8192u   /* (ids at or above it are never referred to) */
 #define HV_NATIVE 64u
+/* (build 208) NV_DIRECT: the strips' vertices are in the GPU's raw ring already (the draw thread copied them there,
+   gs_gles.c gpu_raw_take): no vertices in the block (NvHead.ni 0), each strip two words, its count | (q 1 at all its
+   vertices) << 15 and its first vertex's index in the arena's buffer; NvHead.pad the ring's vertices handed out
+   after the block (counting on) */
+#define NV_DIRECT 128u
 /* the kinds (the programs, every entry): 6fcc31fd, 19b3e9d3 (the characters' cel shading), 5108cf4a (the stage), 9d7b9307
    (x and y not divided by w: the shadow's map), d8bfbb85 (the outline: the position pushed out along the normal) */
 enum { NV_NONE, NV_FLAT, NV_CEL, NV_STAGE, NV_SCALED, NV_OUTLINE, NV_KINDS };

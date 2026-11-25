@@ -10,9 +10,9 @@ SYM = '/usr/bin/llvm-symbolizer-18'
 rows = []
 for l in open(addrs):
     p = l.split()
-    if len(p) == 5:
+    if len(p) >= 5:   # (a sixth column, build 208: the uncached accesses' modelled cycles)
         a, e, d, i, l2 = int(p[0], 16), int(p[1]), int(p[2]), int(p[3]), int(p[4])
-        rows.append((a, e, d, i, l2))
+        rows.append((a, e, d, i, l2, int(p[5]) if len(p) > 5 else 0))
 inp = ''.join('0x%x\n' % r[0] for r in rows)
 out = subprocess.run([SYM, '--obj=' + binp, '--inlining', '--functions=short'],
                      input=inp, capture_output=True, text=True).stdout
@@ -21,8 +21,8 @@ by_line, by_fn, by_pair = collections.Counter(), collections.Counter(), collecti
 ins_fn = collections.Counter()
 tot = 0
 for r, b in zip(rows, blocks):
-    a, e, d, i, l2 = r
-    cost = e + 20 * (d + i - l2) + 120 * l2
+    a, e, d, i, l2, uc = r
+    cost = e + 20 * (d + i - l2) + 120 * l2 + uc
     tot += cost
     ls = [x for x in b.split('\n') if x and not x.startswith('0x')]
     frames = [(ls[k], ls[k + 1]) for k in range(0, len(ls) - 1, 2)]

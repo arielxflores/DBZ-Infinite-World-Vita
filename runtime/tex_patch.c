@@ -116,9 +116,28 @@ int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th) {
     static int off = -1;
     if (off < 0) off = getenv("IW_NO_TEX_PATCH") != NULL;
     if (off) return 0;
+    /* (build 208: every texture of the patch's size decoded hashed the patch's whole box, 240 x 96 alphas, 5% of the GS
+       thread's instructions in the ARM model of a fight, most of them for the characters' 256 x 256 textures; once the
+       patch's texture has been met, a sparse hash of the box learned from it (every other alpha of every other row) turns
+       the others away first; before, the sparse hashes of the last 64 boxes that were not it) */
+    static uint32_t learned_sig[8];
+    static uint8_t learned[8];
     for (unsigned i = 0; k_tex_patch[i].w; i++) {
         const TexPatch *t = &k_tex_patch[i];
         if (t->w != tw || t->h != th)
+            continue;
+        uint32_t sig = 2166136261u;
+        for (uint32_t y = 0; y < t->hy1; y += 2)
+            for (uint32_t x = 0; x < t->hx1; x += 2) sig = (sig ^ (px[y * tw + x] >> 24)) * 16777619u;
+        if (i < 8 && learned[i] && sig != learned_sig[i])
+            continue;
+        /* (before it has been met: the sparse hashes of boxes that were not it, the last 64, turned away too) */
+        static uint32_t miss_sig[64];
+        static uint8_t miss_n;
+        int seen = 0;
+        for (unsigned k = 0; k < 64 && !seen; k++)
+            seen = miss_sig[k] == sig && sig != 0;
+        if (seen)
             continue;
         uint64_t hh = 1469598103934665603ull;
         for (uint32_t y = 0; y < t->hy1; y++)
@@ -126,8 +145,14 @@ int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th) {
 #ifndef PLATFORM_VITA
         if (getenv("IW_TEX_PATCH_LOG")) rt_log("tex patch: %ux%u %ux%u hash %016llx", tw, th, t->hx1, t->hy1, (unsigned long long)hh);
 #endif
-        if (hh != t->hash)
+        if (hh != t->hash) {
+            miss_sig[miss_n++ & 63] = sig;
             continue;
+        }
+        if (i < 8 && !learned[i]) {
+            learned_sig[i] = sig;
+            learned[i] = 1;
+        }
         if (qte_square_shown()) {   /* (the cells in turn up and pressed: the turning's frames a mashing) */
             /* (build 207: painted once, kept: each cell is cleared first, so the painting is the same every time; the
                HUD's picture is decoded again for every fight picture it is uploaded in, and the painting was 2% of the

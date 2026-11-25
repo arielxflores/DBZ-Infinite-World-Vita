@@ -1,6 +1,47 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 207.
+Updated 2026-11-24, build 208.
+
+## Build 208 (2026-11-24): the native strips' vertices copied once, straight into GPU memory
+
+- 207 rebuilt and checked first: Vita3K (v207cfight-2, 207c with the strips' indexed triangle strips, the executable's
+  own small packets copied, the Square button kept): the Plains fight drawn right (Kaioken's red, the outlines and
+  shadows, the HUD), "render: native draws per list" ~310 from ~333 native blocks. 207c / 207p / 207m, their ELFs,
+  iw-src-207.bundle and the tools on the PC again (the earlier ones renamed .superseded2).
+- IW_NV_DIRECT (on by default): a native strip's vertices (48 bytes each) were copied by the draw thread into its GS
+  queue and again by the GS thread into the GPU's arena (the second copy 44% of the GS thread's model). Now the draw
+  thread copies them from the game's memory straight into a ring of GPU memory after the arena's records in the same
+  block (gs_gles.c gpu_raw_take: one buffer object, a strip drawn by its index from the buffer's start), and its
+  native blocks carry each strip's place (hv_block.h NV_DIRECT: count | q 1 << 15, index; NvHead.pad the ring's
+  vertices handed out so far). The strips drawn again in a picture are the same vertices (the draw thread's table by
+  address now holds their place in the ring). The ring's space is freed by the render thread's fences as the
+  arena's (each list's furthest, List.raw_end); the draw thread waits for the GPU when short (the report's "the ring
+  waited for"), and a picture past half the ring sends the rest as before. 128 K vertices (6 MB, IW_NV_RAW_KV), the
+  arena 256 K records with it (9 MB; 18 before): 15 MB of GPU memory against 18. IW_NV_DIRECT=0: as 207;
+  IW_AB=nvdir: by turns (a third mask, names3, IW_AB_MASK3 for the replay). The q 1 test (the GPU's cheaper s t q)
+  is the draw thread's now, as it copies.
+- The PC replay with the GL (nv/run.sh, IW_ARENA_HOST=1): the same pictures as 207's (8 pixels in 58); 967 K vertices
+  copied into the ring over the 60 pictures (16 K a picture), 1.47 M sent as references. (The PC's arena upload missed
+  an op's vertices when the arena went round inside it: a red triangle across picture 19 with IW_ARENA_HOST=1; the
+  PC's alone, the Vita reads the arena where it is: fixed by uploading it whole then.)
+- The ARM model: iwcache.c leaf=LO-HI / leafout=FILE (armbench.sh LEAF="sym ..."): a function's costs counted for its
+  call sites too (the last instruction run outside it: the .iplt stubs the static C library's memcpy goes through
+  taken as the leaf too), by-caller-TAG.txt; uncached=LO-HI (armbench.sh UNC=1, the arena at IW_ARENA_AT=60000000):
+  the Vita's uncached GPU memory modelled as such (a store a cycle a byte, the write buffer; a load 40 cycles), not
+  as cache traffic: without it the model counted the ring's writes as misses filling the caches (37 ms a picture
+  against 25.5). The draw thread's model so: 25.4 ms a picture with the GS thread copying (IW_NV_DIRECT=0), 25.9
+  with the ring (its uncached stores 0.77 M cycles a picture, 1.7 ms; L1 data misses 115 k -> 88 k: the queue no
+  longer written), after the copy and the q 1 test were made one NEON pass (26.5 as two; the same GS stream either
+  way, IW_NV_FUSED=0: 0 of 60 pictures differ). The GS thread's (UNC=1): 17.9 ms with its copies.
+- The model of the draw thread's memcpy by caller (207's 23% "C library"): the native strips' vertices 68%, the
+  unpacks' and the GIF data's copies (plat_copy) 18%, nv_take / nv_close the rest.
+- tex_patch.c: every 256 x 256 texture decoded hashed the Square button patch's whole box (240 x 96 alphas: 5% of the
+  GS thread's instructions in the model); a sparse hash learned from the patch's texture turns the others away.
+- IW_DEC_EVEN=1 (off by default; IW_AB=deven by turns): an even pace in fights (tasks.c): the drawn steps the same
+  number of steps apart, the fewest the game's thread (its steps' own work, averaged) and the draw thread (its time a
+  picture) fit with a tenth to spare: 0 (60 pictures a second), 1 (30), 2 (20), 3 (15); up at once when they do not
+  or when a step due to be drawn could not be twice in 60 steps, down after 240 steps of the lower gap fitting. The
+  report's "an even pace" line: the drawn steps by gap, the gap now, the steps' work, the draw thread's time.
 
 ## Build 207 (2026-11-24): native draws, the first step of the 60 fps rewrite
 
