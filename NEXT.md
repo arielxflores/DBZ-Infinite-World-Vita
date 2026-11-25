@@ -1,6 +1,59 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 209.
+Updated 2026-11-24, build 210.
+
+## Build 210 (2026-11-24): the game's packets referred to where they lie; the stage's strips kept in GPU memory
+
+- The game's packets in two buffers by turns (IW_PK_DUAL, on by default; IW_AB=pkdual by turns, the third mask's bit
+  4): the game builds its DMA packets in one 1 MB buffer (F_00128030: start, end, a cursor up from the start and one
+  down from the end at gp-0x77d0 / -0x77cc / -0x77c8 / -0x77c4), both cursors put back at each step's start
+  (F_001281a0, wrapped: gs.c __wrap_F_001281a0). The decimated fight's mixed entries copied what lay there into the
+  draw queue (the game thread's memcpy, 1.7 ms of a drawn step's 14.9 in the ARM model: 91% of its memcpy), because
+  the next step writes there from its start before the draw thread is done (207's IW_MIX_PK_REF test). Now the
+  cursors go to one of two buffers: the game's, or main memory below the executable (0x1000-0x100000: the PS2
+  kernel's, nothing of the game's or the port's there; seen all zero through a whole fight, IW_PK_USE=1, but for the
+  first 4 KB): the same one until a step queued references into it (a drawn one), the other from the step after.
+  D's packets so stay till the step after the next drawn step D', whose first draw task copies what the draw thread
+  has not read yet of D into the mirror (the packets now with the rest: MixSeg flag 8, never left to main memory).
+  Checked at each change: the draw thread past the last reference into the buffer it goes to, or that in the mirror,
+  else a wait (the report's "packets" line); each reference marks the buffer it points into, whichever is being
+  written. Halves of the game's buffer would not do: a fight's step used up to
+  ~430 KB of it (IW_PK_USE=1, PC). The second buffer not all zero when first wanted, or a step using more than 15/16
+  of it: copied as before, for good. dma_ref (the non-mixed transfers) copies the second buffer's pieces as the
+  first's. PC (the host's fight, IW_DMA_COPY=2 as the Vita, the draw thread made 30 ms slower a picture,
+  IW_DMA_CHECK=1): ~15-22 changes a second, 120-260 KB a change referred to where it lies instead of copied, no
+  waits, no referenced byte changed before the draw thread read it, at most 378 KB of the second buffer used.
+- The still strips (IW_NV_STILL, on by default; IW_NV_STILL_KV, 64: the region's size in thousands of vertices, 3
+  MB; IW_AB=nvstill by turns, the third mask's bit 5): the draw thread copied every native strip's vertices into the
+  raw ring every picture (16.1 K vertices a picture in the dq3 replay, 21% of the draw thread's model, its biggest
+  item: the source's cache misses and the uncached stores), the stage's too, which never change. Now a strip whose
+  vertices lie in a reference of the game's memory (the draw queue's piece being walked: gs.c sets g_nvs_* around
+  GsRef_Vif1 in ref_dma_data, mix_process and the replay) of 512 bytes or more, outside the pages the skinning writes,
+  whose sample (gs.c still_fp's: a 32-byte block every 256 bytes and the last 32) came out the same the last two
+  pictures, goes once into a still region after the raw ring in the same buffer object and is drawn from there after,
+  found by where it lies, its count and its piece's sample (gs_vu1.c nvs_find; new bytes there sample differently
+  and the strip is copied again). The VIF's read-ahead is off in such a piece (its vertices are not read). Full: no
+  strip goes there or is drawn from there till the GPU is done with every list before (the raw ring's head at that
+  frame's end freed; every direct block now takes a vertex of the ring when it took none, so that each block's
+  NvHead.pad is past the one before), then it is emptied (nv_still_frame). A change that no sampled block sees would
+  keep the old vertices (as the mirror's still references since build 206). PC replay (dq3, IW_ARENA_HOST=1): the GS
+  stream the same, 0 of 120 pictures differ; 9.2 K vertices a picture drawn from the still region (57% of what was
+  copied), 11 K vertices of it used. The report: "[still strips: ...]" in the VU1 line.
+- The ARM models (210 against 209): the game's thread a drawn step 14.9 -> 12.7 ms (armgame.sh, 3.26 M -> 3.15 M
+  instructions, L2 misses 14.8 k -> 8.7 k; memcpy gone from its top, the packets' 1.7 ms); the draw thread a picture
+  24.8 -> 22.1 ms (armbench.sh UNC=1, L2 misses 22.8 k -> 14.9 k, uncached stores 0.77 M -> 0.33 M cycles; the GS
+  stream the same as 209's, 0 of 60 pictures differ). What the draw thread has left (lines-d211-1): the library's
+  memcpy and the replay's own ~13%, the character strips' copy 9%, vif_body 9%, the constants' unpacks into VU
+  memory 7.5% (204 KB a picture: 28 + 11 quadwords a mesh pass, from the packet buffer), gif_scan 6% (the A+D
+  packets' first read: passing over PACKED data without A+D did not help, there is little), the read-ahead 3%,
+  the still pieces' sample 2.7%, the lean strips 2.7%.
+- Vita3K (v210fight, 210c): the Plains fight drawn right (the intros, READY?, the characters closing in as the
+  host's fight has them too), the packets in two buffers (~270 KB a change, at most 307 KB of the second one), the
+  game's flip left out.
+- Rounds held for 210c (iw-results/queue): r210a (IW_GPU_PROF=120, IW_AB=flip), r210b (IW_AB=pkdual), r210c
+  (IW_AB=nvstill), r210d (IW_AB=deven), r210e / r210f / r210g (psp2prof on core 1, the draw thread / core 2, the
+  game's / core 3, the GS thread's), r210h (IW_AB=nvlean), r210i (IW_AB=native). The 208 / 209 rounds are
+  superseded by them.
 
 ## Build 209 (2026-11-24): a native pass's strips without their checks; the game's flip left out (to try)
 

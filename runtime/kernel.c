@@ -1136,6 +1136,20 @@ static void perf_report_fn(void) {
                (g_sh_count - shc1) / s, g_sh_count != shc1 ? (g_sh_bytes - shb1) / 1024.0 / (g_sh_count - shc1) : 0.0,
                g_sh_count != shc1 ? (g_sh_img_bytes - shi1) / 1024.0 / (g_sh_count - shc1) : 0.0,
                g_sh_count != shc1 ? (g_sh_still_bytes - sst1) / 1024.0 / (g_sh_count - shc1) : 0.0, (g_md_waits - mwt0) / s);
+        {   /* (build 210: the game's packets in two buffers by turns, gs.c) */
+            extern volatile uint32_t g_pk_swaps, g_pk_waits, g_pk_max_kb;
+            extern volatile uint64_t g_pk_wait_us, g_pk_ref_bytes;
+            static uint32_t pks0, pkw0;
+            static uint64_t pkwu0, pkb0;
+            if (g_pk_swaps != pks0)
+                rt_log("packets: the game's packets in two buffers by turns, %.1f changes/s, %.0f KB a change referred to where they lie, %u KB of the second buffer used at most; waits for the draw thread %.1f/s, %.1f ms/s",
+                       (g_pk_swaps - pks0) / s, (g_pk_ref_bytes - pkb0) / 1024.0 / (g_pk_swaps - pks0), g_pk_max_kb,
+                       (g_pk_waits - pkw0) / s, (g_pk_wait_us - pkwu0) / 1000.0 / s);
+            pks0 = g_pk_swaps;
+            pkw0 = g_pk_waits;
+            pkwu0 = g_pk_wait_us;
+            pkb0 = g_pk_ref_bytes;
+        }
         shi1 = g_sh_img_bytes;
         sst1 = g_sh_still_bytes;
         mwt0 = g_md_waits;

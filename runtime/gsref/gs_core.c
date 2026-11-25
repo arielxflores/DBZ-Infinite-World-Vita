@@ -2763,7 +2763,10 @@ static inline uint32_t vif_pf_ahead(void) {
     extern volatile uint32_t g_ab_mask2;
     return (g_ab_mask2 & 32u) ? s_vif_pf_ahead * 2u : s_vif_pf_ahead;
 }
+extern int g_nvs_state;   /* (gs_vu1.c, build 210: 1 while walking a piece whose strips are drawn from the still region) */
 static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, uint32_t bytes) {
+    if (g_nvs_state == 1)
+        return;   /* (its vertices are not read: the strips' codes alone, a line each) */
     const uint8_t *p = (const uint8_t *)&w[i], *e = (const uint8_t *)&w[count];
     if (p + bytes < e)
         e = p + bytes;

@@ -709,7 +709,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                    the last, one step after it now and two or three after it then: the motion uneven. The gap is the
                    smallest at which both the game's thread (a drawn step's work and the undrawn ones', their waits
                    for the draw thread left out, averaged) and the draw thread (its time a picture) fit into the gap's
-                   steps with a tenth to spare; it goes up at once when they do not, or when a step due to be drawn
+                   steps with a twentieth to spare; it goes up at once when they do not, or when a step due to be drawn
                    could not be twice in 60 steps (the GS or render thread or the GPU behind, or the game behind the clock), and down
                    only after 240 steps of the lower gap's fitting (longer after each miss the averages did not foresee). */
                 static int even_on = -1;
@@ -726,7 +726,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                         s_even_miss++;
                     if (draw || s_dec_run >= s_dec_max) {   /* (at each drawn step: the gap for the next) */
                         uint32_t d = s_st_cost[1], u = s_st_cost[0], pic = g_draw_pic_us;
-                        #define EVEN_FITS(k) (d + (uint32_t)(k) * u <= ((uint32_t)(k) + 1u) * 15000u && pic <= ((uint32_t)(k) + 1u) * 15000u)
+                        #define EVEN_FITS(k) (d + (uint32_t)(k) * u <= ((uint32_t)(k) + 1u) * 15800u && pic <= ((uint32_t)(k) + 1u) * 15800u)
                         int ng = g;
                         if (!EVEN_FITS(g) || s_even_miss >= 2) {
                             for (ng = g + 1; ng < 3 && !EVEN_FITS(ng); ng++)

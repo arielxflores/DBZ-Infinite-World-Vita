@@ -1062,6 +1062,13 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
     if (cmd == 0x6C && vu.mode == 0 && vu.cl == vu.wl) {
         /* (V4-32 to consecutive quadwords, nearly every unpack: unpack_body's own case, without its format checks) */
         uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), cnt = num ? num : 256, pf = upld();
+#ifdef IW_PC_DEBUG
+        {   /* (PC: the V4-32 unpacks' quadwords by kind: to a fixed place by size, and to TOPS) */
+            extern uint64_t g_v4q[8];
+            g_v4q[(imm >> 15) & 1 ? 0 : cnt <= 11 ? 1 : cnt <= 28 ? 2 : 3] += cnt;
+            g_v4q[4 + ((imm >> 15) & 1 ? 0 : cnt <= 11 ? 1 : cnt <= 28 ? 2 : 3)]++;
+        }
+#endif
         const uint8_t *src = (const uint8_t *)data;
         for (uint32_t k = 0; k < cnt;) {
             uint32_t at = (addr + k) & 0x3FF, run = 0x400 - at;
@@ -2225,6 +2232,7 @@ static struct {
     const VuNativeProg *np;     /* (the program's first batch in it: its later ones may be another entry, the same program) */
     uint32_t n, ni, ns, flags, tail_len;
     uint32_t direct;            /* NV_DIRECT: the strips' vertices into the raw ring (st: count | q 1 << 15, stx: where) */
+    uint32_t took;              /* (build 210) the raw ring's vertices this block took */
     uint8_t tag[16];            /* the first batch's GIF tag */
     NvHead u;
     uint32_t st[NV_MAXS];       /* the strips (hv_block.h: count | reference << 16) */
@@ -2244,9 +2252,127 @@ extern int gpu_raw_room(uint32_t n);
 extern uint8_t *gpu_raw_take(uint32_t n, uint32_t *idx);
 extern uint32_t gpu_raw_head(void);
 extern void gpu_raw_frame(void);
+/* ---- (build 210) The still strips (IW_NV_STILL, gs_gles.c's still region): a native strip whose vertices lie in
+   a reference of the game's memory (gs.c sets g_nvs_*: the piece of the draw queue's entry being walked) whose
+   sample came out the same the last two pictures, outside the pages the skinning writes (the stage's streams), is
+   copied into the still region once and drawn from there after, found by where it lies, its count and its piece's
+   sample: new bytes there (another stage read in, an object moved by its vertices) sample differently, and the strip
+   is copied again (the old copy left till the region is emptied). The sample is still_fp's (gs.c's mirror): a 32-byte
+   block every 256 bytes and the last 32; a change no sampled block sees would keep the old vertices, as the mirror's
+   still references do. Emptied when full: no strip goes there, and none is drawn from there, till the GPU is done
+   with every list before (nv_still_frame), then again from the start. ---- */
+const uint8_t *g_nvs_base;    /* (gs.c, the draw thread: the piece being walked: its base, place and length; length 0: */
+uint32_t g_nvs_off, g_nvs_len;   /* not a reference of the game's memory) */
+int g_nvs_state;              /* (0 not asked yet, 1 still, 2 not) */
+static uint32_t s_nvs_fp;     /* (the piece's sample, once asked) */
+#ifndef IW_RAM_SIZE
+#define IW_RAM_SIZE 0x02000000u   /* (iwcpu.h's: main memory, 32 MB) */
+#endif
+#ifdef IW_PC_DEBUG
+uint64_t g_v4q[8];
+#endif
+#define NVS_TAB 8192u
+static struct { uint32_t off, n, fp, gen, idx; } s_nvst[NVS_TAB];   /* (idx: bit 31 q 1 at all its vertices) */
+static uint32_t s_nvst_gen = 1;
+static int s_nvst_on = -1, s_nvst_closing, s_nvst_full;
+static uint32_t s_nvst_mark;
+volatile uint32_t g_nvst_hits, g_nvst_hit_verts, g_nvst_puts, g_nvst_put_verts, g_nvst_empties;   /* (the report) */
+extern uint32_t gpu_still_size(void);
+extern uint8_t *gpu_still_take(uint32_t n, uint32_t *idx);
+extern uint32_t gpu_still_used(void);
+extern int gpu_raw_done(uint32_t mark);
+extern void gpu_still_empty(void);
+#define DST_N 2048u
+static struct { uint32_t off, len, fp, n; } s_dst[DST_N];   /* (the pieces' samples, picture to picture) */
+static uint32_t nvs_fp(const uint8_t *p, uint32_t n) {   /* (gs.c still_fp's) */
+    uint32_t a = 2166136261u ^ n;
+    for (uint32_t k = 0; k + 32 <= n; k += 256) {
+        uint32_t w[8];
+        memcpy(w, p + k, 32);
+        a = (a ^ w[0] ^ (w[2] << 1) ^ w[4] ^ (w[6] << 3)) * 16777619u;
+        a = (a ^ w[1] ^ (w[3] << 2) ^ w[5] ^ (w[7] << 5)) * 16777619u;
+    }
+    uint32_t w[8];
+    memcpy(w, p + n - 32, 32);
+    for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
+    return a;
+}
+static int nvs_check(void) {   /* (the piece being walked: still?) */
+    extern uint8_t g_skin_pages[];
+    uint32_t off = g_nvs_off, len = g_nvs_len;
+    if (len < 512u || off >= IW_RAM_SIZE || len > IW_RAM_SIZE - off)
+        return 2;
+    for (uint32_t pg = off >> 12; pg <= (off + len - 1) >> 12; pg++)
+        if (g_skin_pages[pg]) return 2;
+    uint32_t fp = nvs_fp(g_nvs_base + off, len), k = ((off >> 5) * 2654435761u ^ len) & (DST_N - 1);
+    s_nvs_fp = fp;
+    if (s_dst[k].off == off && s_dst[k].len == len && s_dst[k].fp == fp) {
+        if (s_dst[k].n < 255) s_dst[k].n++;
+        return s_dst[k].n >= 2 ? 1 : 2;
+    }
+    s_dst[k].off = off; s_dst[k].len = len; s_dst[k].fp = fp; s_dst[k].n = 0;
+    return 2;
+}
+static inline int nvs_on(void) {
+    if (__builtin_expect(s_nvst_on < 0, 0)) {
+        if (!gpu_still_size())
+            return 0;   /* (not yet, or none) */
+        s_nvst_on = 1;
+        rt_log("VU1: native strips that do not change copied once into the still region (%u K vertices), drawn from there after (IW_NV_STILL=0: copied every picture)",
+               gpu_still_size() >> 10);
+    }
+    extern volatile uint32_t g_ab_mask3;
+    return s_nvst_on > 0 && !s_nvst_closing && !(g_ab_mask3 & 32u);   /* (IW_AB=nvstill: not by turns) */
+}
+/* (nv_strip_dir) the strip's place in the still region: 1 found (*idx, *q1), 0 not there but it may go there now
+   (*slot), -1 neither */
+static inline int nvs_find(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1, uint32_t *slot) {
+    if (!g_nvs_len || !nvs_on())
+        return -1;
+    if (!g_nvs_state)
+        g_nvs_state = nvs_check();
+    if (g_nvs_state != 1)
+        return -1;
+    uint32_t off = (uint32_t)(raw - g_nvs_base);
+    if (raw < g_nvs_base + g_nvs_off || off + 48u * n > g_nvs_off + g_nvs_len)
+        return -1;
+    uint32_t h = ((off >> 4) * 2654435761u) >> 19;   /* (13 bits) */
+    for (uint32_t k = 0; k < 8; k++) {
+        uint32_t i = (h + k) & (NVS_TAB - 1);
+        if (s_nvst[i].gen != s_nvst_gen) {
+            *slot = i;
+            return 0;
+        }
+        if (s_nvst[i].off == off && s_nvst[i].n == n && s_nvst[i].fp == s_nvs_fp) {
+            *idx = s_nvst[i].idx & 0x7FFFFFFFu;
+            *q1 = s_nvst[i].idx >> 31;
+            return 1;
+        }
+    }
+    *slot = (h + (g_nvst_puts & 7u)) & (NVS_TAB - 1);   /* (all eight taken: one of them given up) */
+    return 0;
+}
+/* (nv_frame_reset, the picture's end) the region emptied once the GPU is done with what may draw from it */
+static void nv_still_frame(void) {
+    if (s_nvst_on <= 0)
+        return;
+    if (s_nvst_closing) {
+        if (gpu_raw_done(s_nvst_mark)) {
+            gpu_still_empty();
+            s_nvst_gen++;
+            s_nvst_closing = 0;
+            s_nvst_full = 0;
+            g_nvst_empties++;
+        }
+    } else if (s_nvst_full) {
+        s_nvst_mark = gpu_raw_head();
+        s_nvst_closing = 1;
+    }
+}
 void nv_frame_reset(void) {   /* (gs.c: each picture's end, before its G_FRAME) */
     s_nv_gen++;
     s_nv_nextid = 0;
+    nv_still_frame();
     gpu_raw_frame();
 }
 /* (a direct block) the strip's place in the raw ring: where it went earlier in the picture, or copied there now */
@@ -2272,9 +2398,25 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
                 break;
             }
         }
-    uint32_t idx;
-    uint8_t *d = gpu_raw_take(n, &idx);
-    uint32_t q1;
+    uint32_t idx, q1, sslot = ~0u;
+    uint8_t *d = NULL;
+    int sf = nvs_find(raw, n, &idx, &q1, &sslot);
+    if (sf == 1) {   /* (in the still region already) */
+        g_nvst_hits++;
+        g_nvst_hit_verts += n;
+        goto have;
+    }
+    if (sf == 0) {
+        d = gpu_still_take(n, &idx);
+        if (!d) {
+            s_nvst_full = 1;   /* (emptied once the GPU is done with it: nv_still_frame) */
+            sslot = ~0u;
+        }
+    }
+    if (!d) {
+        d = gpu_raw_take(n, &idx);
+        s_nv.took += n;
+    }
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     static int fused = -1;   /* (IW_NV_FUSED=0: the plain copy and test below, for the ARM model's comparison) */
     if (__builtin_expect(fused < 0, 0))
@@ -2305,6 +2447,16 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     memcpy(d, raw, 48u * n);
     q1 = !bad;
     }
+    if (sslot != ~0u) {   /* (copied into the still region: found there from the next picture on) */
+        s_nvst[sslot].off = (uint32_t)(raw - g_nvs_base);
+        s_nvst[sslot].n = n;
+        s_nvst[sslot].fp = s_nvs_fp;
+        s_nvst[sslot].gen = s_nvst_gen;
+        s_nvst[sslot].idx = idx | q1 << 31;
+        g_nvst_puts++;
+        g_nvst_put_verts += n;
+    }
+have:
     if (slot != ~0u) {
         extern int gs_src_stable(const void *p, uint32_t bytes);
         if (gs_src_stable(raw, 48u * n)) {
@@ -2394,6 +2546,11 @@ void nv_close(void) {
     s_nv.u.ns = s_nv.ns;
     s_nv.u.n = s_nv.n;
     s_nv.u.ni = s_nv.ni;
+    if (s_nv.direct && !s_nv.took) {   /* (build 210: every direct block takes a vertex of the ring, so that its pad is past the
+                                           block before's: the still region's emptying waits on that) */
+        uint32_t di;
+        gpu_raw_take(1, &di);
+    }
     s_nv.u.pad = s_nv.direct ? gpu_raw_head() : 0u;
     memcpy(d + 48, &s_nv.u, NV_HEAD);
     uint8_t *st = d + 48 + NV_HEAD + vb;
@@ -2532,6 +2689,7 @@ static int nv_take(const VuNativeProg *np, int kind, uint32_t r, const uint8_t *
         s_nv.np = np;
         nv_lean_reset();
         s_nv.n = s_nv.ni = s_nv.ns = 0;
+        s_nv.took = 0;
         s_nv.flags = flags;
         memcpy(s_nv.tag, tag, 16);
         s_nv.u = u;
@@ -3497,8 +3655,9 @@ int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at) {
    the vertex count) and the tail at TOP + 206 + 3n (M72): those are written here for each strip; the registers they
    leave (VF27-29) come from the last strip's vertices or pass through, so the run's last strip has its vd_ run at the
    run's end (GsVu1_NativeLeanFlush, from the registers it began with, before anything else touches the VU). ---- */
-static struct { const uint32_t *data; uint32_t cnt, top, itop, tops, dbf; } s_lean_last;
+static struct { const uint32_t *data; uint32_t cnt, top, itop, tops, dbf, n; } s_lean_last;
 static uint32_t s_lean_owed;                 /* (the last lean strip's vd_ still to run) */
+static uint32_t s_lean_k, s_lean_v;          /* (the lean strips and their vertices since the flush: the counters then) */
 static const VuNativeProg *s_lean_np;        /* (the program entry the pass's vd_ ran as) */
 static uint32_t s_lean_top[2], s_lean_maxn[2];   /* (the halves' places and the most vertices a vd_ took there) */
 static int s_lean_on = -1;
@@ -3538,10 +3697,28 @@ void GsVu1_NativeLeanFlush(void) {
     uint32_t top = vu.top, itop = vu.itop, tops = vu.tops, dbf = vu.dbf;
     vu.top = s_lean_last.top; vu.itop = s_lean_last.itop; vu.tops = s_lean_last.tops; vu.dbf = s_lean_last.dbf;
     call_tops();
+    uint32_t ltop = vu.top & 0x3FFu;
     uint32_t r = s_lean_np->dfn(&jd, (const uint8_t *)s_lean_last.data, s_lean_last.cnt);
     if (r && r != 0xFFFFFFFFu)
         vu.pc = r & 0x7FF;
+    if (s_nv.tail_len) {   /* (the block's tail packet as NativeNext takes it: from after the last strip's vertices) */
+        uint64_t lo;
+        memcpy(&lo, s_nv.tag, 8);
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t ta = (((ltop + s_lean_np->hkick) & 0x3FFu) + 1u + s_lean_last.n * nreg) & 0x3FFu;
+        if (ta * 16u + s_nv.tail_len <= 0x4000u)
+            qcopy(s_nv.tail, &vu.mem[ta * 16u], s_nv.tail_len / 16);
+    }
     vu.top = top; vu.itop = itop; vu.tops = tops; vu.dbf = dbf;   /* (as the run left them) */
+    {   /* (the counters a strip of the fast path adds, for the run's lean strips at once) */
+        uint32_t k = s_lean_k, v = s_lean_v;
+        int i = s_lean_np - gVu1Native;
+        sStatKicks += k; sKickInline += k; sNvBatches += k; sNvRun += k; sNvVerts += v; sHfpCalls += k; sNvLean += k;
+        sNatPCalls[i & 255] += k; sNatPVerts[i & 255] += v; sNatCalls += k; sVsCalls[VSTAT_N - 3] += k;
+        sDsrcBatches += k; sStripBatches += k;
+        s_lean_k = s_lean_v = 0;
+    }
     s_lean_owed = 0;
 }
 int GsVu1_NativeLean(const uint32_t *data, uint32_t num) {
@@ -3559,7 +3736,7 @@ int GsVu1_NativeLean(const uint32_t *data, uint32_t num) {
     if (k < 0 || n < 1 || n > s_lean_maxn[k] || cnt != 1u + 3u * n || s_nv.n + n > NV_MAXV || s_nv.ns >= NV_MAXS ||
         sNatAt[vu.pc & 0x7FF] != (int)(s_lean_np - gVu1Native))
         return 0;
-    s_lean_last.data = data; s_lean_last.cnt = cnt;
+    s_lean_last.data = data; s_lean_last.cnt = cnt; s_lean_last.n = n;
     s_lean_last.top = vu.top; s_lean_last.itop = vu.itop; s_lean_last.tops = vu.tops; s_lean_last.dbf = vu.dbf;
     s_lean_owed = 1;
     call_tops();
@@ -3570,31 +3747,10 @@ int GsVu1_NativeLean(const uint32_t *data, uint32_t num) {
         memcpy(tag, &w0, 4);
         memcpy(tail, vu.mem + 72u * 16u, 16);
     }
-    if (s_nv.tail_len) {   /* (the block's tail packet as NativeNext takes it: from after this strip's vertices) */
-        uint64_t lo;
-        memcpy(&lo, s_nv.tag, 8);
-        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
-        if (!nreg) nreg = 16;
-        uint32_t ta = (((top + s_lean_np->hkick) & 0x3FFu) + 1u + n * nreg) & 0x3FFu;
-        if (ta * 16u + s_nv.tail_len <= 0x4000u)
-            qcopy(s_nv.tail, &vu.mem[ta * 16u], s_nv.tail_len / 16);
-    }
     nv_strip_put((const uint8_t *)data + 16, n);
-    sStatKicks++;
-    sKickInline++;
-    sNvBatches++;
-    sNvRun++;
-    sNvVerts += n;
-    sHfpCalls++;
-    sNvLean++;
     g_perf_vu1_calls++;
-    int i = s_lean_np - gVu1Native;
-    sNatPCalls[i & 255]++;
-    sNatPVerts[i & 255] += n;
-    sNatCalls++;
-    sVsCalls[VSTAT_N - 3]++;
-    sDsrcBatches++;
-    sStripBatches++;
+    s_lean_k++;
+    s_lean_v += n;
     return 1;
 }
 int GsVu1_NativeNext(const uint32_t *data, uint32_t num) {
@@ -3940,7 +4096,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip"};   /* (g_ab_mask3, build 208; flip 209) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4030,6 +4186,13 @@ int GsVu1_Report(char *buf, int n, double secs) {
                             (g_raw_waits - rw0) / secs, (g_raw_wait_us - ru0) / 1000.0 / secs);
         nb0 = sNvBatches; nk0 = sNvBlocks; nv0 = sNvVerts; np0 = sNvPlain; ns0 = sNvNoSrc; nr0 = sNvRefVerts; nd0 = sNvDirVerts;
         rw0 = g_raw_waits; ru0 = g_raw_wait_us;
+        {   /* (build 210: the still strips) */
+            static uint32_t sh0, sp0, se0;
+            if (s_nvst_on > 0)   /* (a line of its own: the VU1 line is full) */
+                rt_log("native: still strips: %.0f vertices/s drawn from the still region, %.0f/s copied there; %u K of it used, emptied %u times",
+                       (g_nvst_hit_verts - sh0) / secs, (g_nvst_put_verts - sp0) / secs, gpu_still_used() >> 10, g_nvst_empties);
+            sh0 = g_nvst_hit_verts; sp0 = g_nvst_put_verts; se0 = g_nvst_empties;
+        }
         static uint64_t db0, dr0, ds0;
         if (len < n - 120)
             len += snprintf(buf + len, (size_t)(n - len), " [batches read where their unpack has them: %.0f/s, %.0f/s refused; %.0f/s of them in runs of strips]",
@@ -4146,6 +4309,17 @@ void nv_stats_log(void) {
            sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts, sNvLean);
     extern volatile uint32_t g_rt_nat_draws, g_gs_nv_blocks, g_gs_nv_refs;
     rt_log("native: the GS thread's blocks %u (%u strips by reference), the render thread's native draws %u", g_gs_nv_blocks, g_gs_nv_refs, g_rt_nat_draws);
+#ifdef IW_PC_DEBUG
+    {
+        extern uint64_t g_v4q[8];
+        rt_log("unpacks V4-32 copied into VU memory (quadwords / unpacks): to TOPS %llu / %llu, fixed 11 or fewer %llu / %llu, 12-28 %llu / %llu, more %llu / %llu",
+               (unsigned long long)g_v4q[0], (unsigned long long)g_v4q[4], (unsigned long long)g_v4q[1], (unsigned long long)g_v4q[5],
+               (unsigned long long)g_v4q[2], (unsigned long long)g_v4q[6], (unsigned long long)g_v4q[3], (unsigned long long)g_v4q[7]);
+    }
+#endif
+    if (s_nvst_on > 0)
+        rt_log("native: still strips: %u (%u vertices) drawn from the still region, %u (%u vertices) copied there; %u K of it used, emptied %u times",
+               g_nvst_hits, g_nvst_hit_verts, g_nvst_puts, g_nvst_put_verts, gpu_still_used() >> 10, g_nvst_empties);
     uint64_t tot = 0;
     for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
         tot += sNatPCalls[j];

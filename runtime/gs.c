@@ -576,6 +576,13 @@ static uint32_t dma_sum(const uint8_t *p, uint32_t n) {
    so the game need not wait for the draw thread: it draws while the draw thread finishes the picture before. ---- */
 static uint8_t *s_shadow;                  /* the mirror (32 MB, made when first wanted) */
 static uint32_t s_mix_pk_lo, s_mix_pk_hi;  /* (the game's packet buffer: gs_vif1_mix_on below) */
+/* (build 210, gs_vif1_mix_tag's comment: the game's packets in its buffer and a second one by turns) */
+static uint32_t s_pk_lo0, s_pk_hi0;  /* the game's buffer as last seen (main memory offsets) */
+#define PK_B_LO 0x1000u              /* the second: main memory below the executable */
+#define PK_B_HI 0x100000u
+static inline int pk_within(uint32_t off, uint32_t bytes) {   /* (a piece wholly in one of the two) */
+    return (off >= s_pk_lo0 && off + bytes <= s_pk_hi0) || (off >= PK_B_LO && off + bytes <= PK_B_HI);
+}
 uint32_t g_elf_lo, g_elf_hi;                /* (main.c) the executable's image in main memory */
 /* ---- (the mirror's) stretches of main memory the draw thread found to be pictures' bytes alone (GIF IMAGE data and
    their tags), 4 KB or more, as a whole reference: the game's textures, uploaded again every picture from where
@@ -803,7 +810,17 @@ static void ref_dma_data(uint32_t kind, const DmaRef *r) {
     if (kind == Q_VIF1REF) {
         if ((r->pad & 0x100) && ((r->tte[0] | r->tte[1]) || !GsRef_Vif1Idle()))
             GsRef_Vif1(r->tte, 2);
-        GsRef_Vif1((const uint32_t *)p, r->bytes / 4);
+        {   /* (build 210: the piece's place for the still strips, gs_vu1.c) */
+            extern const uint8_t *g_nvs_base;
+            extern uint32_t g_nvs_off, g_nvs_len;
+            extern int g_nvs_state;
+            g_nvs_base = p - r->off;
+            g_nvs_off = r->off;
+            g_nvs_len = r->bytes;
+            g_nvs_state = 0;
+            GsRef_Vif1((const uint32_t *)p, r->bytes / 4);
+            g_nvs_len = 0;
+        }
     } else
         GsRef_Gif(p, r->bytes / 16);
 }
@@ -901,7 +918,17 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
                     }
                 }
             }
-            GsRef_Vif1((const uint32_t *)d, sg->bytes / 4);
+            {   /* (build 210: the piece's place for the still strips, gs_vu1.c) */
+                extern const uint8_t *g_nvs_base;
+                extern uint32_t g_nvs_off, g_nvs_len;
+                extern int g_nvs_state;
+                g_nvs_base = d - sg->off;
+                g_nvs_off = sg->off;
+                g_nvs_len = sg->bytes;
+                g_nvs_state = 0;
+                GsRef_Vif1((const uint32_t *)d, sg->bytes / 4);
+                g_nvs_len = 0;
+            }
         }
     }
 }
@@ -1750,7 +1777,9 @@ static int gs_dq_shadow_body(uint32_t mark) {
                     continue;
                 }
                 if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
-                    if (s_sh_img > 0 && sg->bytes >= 4096 && imgset_has(sg->off, sg->bytes)) {
+                    if (sg->flags & 8u)
+                        ;   /* (the game's packets, build 210: copied, their half written again soon) */
+                    else if (s_sh_img > 0 && sg->bytes >= 4096 && imgset_has(sg->off, sg->bytes)) {
                         g_sh_img_bytes += sg->bytes;
                         if (s_sh_img == 1) {
                             ((MixSeg *)sg)->flags |= 4u;   /* (read from main memory) */
@@ -1880,7 +1909,8 @@ static int dma_ref(uint32_t kind, const void *data, uint32_t bytes) {
                 rt_log("DMA: the decimation copies what lies in the game's packet buffer, %08x-%08x; the rest by reference", pk_lo, pk_hi);
             }
             uint32_t off = (uint32_t)(p - g_ram);
-            if ((off < pk_hi && off + bytes > pk_lo) || bytes < (uint32_t)dmin || (bytes <= 1024 && off >= g_elf_lo && off < g_elf_hi))
+            if ((off < pk_hi && off + bytes > pk_lo) || bytes < (uint32_t)dmin || (bytes <= 1024 && off >= g_elf_lo && off < g_elf_hi) ||
+                (off < PK_B_HI && off + bytes > PK_B_LO))   /* (build 210: the second packet buffer's, copied as the first's) */
                 return 0;   /* (build 207: the executable's own small packets copied too: gs_vif1_mix_tag's comment) */
         } else if (!(g_dma_tag_id == 0 || g_dma_tag_id == 3 || g_dma_tag_id == 4) || bytes < (uint32_t)hmin)
             return 0;
@@ -1939,6 +1969,158 @@ int gs_vif1_mix_on(void) {   /* (hw.c, at a VIF1 chain's kick) */
     }
 #endif
     return 1;
+}
+/* ---- build 210: the game's packet buffer and a second one by turns (IW_PK_DUAL=1, the default; =0 not; IW_AB=pkdual:
+   not every other period, the third mask's bit 4). The game builds its DMA packets in one 1 MB buffer (F_00128030:
+   its start, end and two cursors at gp-0x77d0 / -0x77cc / -0x77c8 / -0x77c4, the first going up from the start, the
+   second down from the end), both cursors put back at each step's start (F_001281a0 -> F_001280b0). The decimated
+   fight's mixed entries copied what lies there into the draw queue (the game thread's memcpy: ~1.7 ms of a drawn
+   step's 14.9 in the ARM model), as the next step writes there from its start before the draw thread is done with
+   it (build 207's IW_MIX_PK_REF test). Now the cursors are put back into one of two buffers: the game's, or main
+   memory below the executable (0x1000-0x100000: the PS2's kernel's, nothing of the port's or the game's; seen all
+   zero through a fight, IW_PK_USE=1): the same one until a step has queued references into it (a drawn one), the
+   other from the step after. (Halves of the game's would not do: a fight's step used up to ~360 KB of it.) So the
+   steps after a drawn step D write the other buffer, and D's packets stay where they are until the step after the
+   next drawn step D'; D''s first draw task copies what the draw thread has not read yet of D into the mirror
+   (tasks.c, gs_dq_shadow, the packets with the rest: flag 8, never left to main memory), so the buffer is free again
+   once D' is over. The mixed entries refer to the packets where they lie. Checked at each change of buffer: the
+   draw thread past the last reference into the buffer it goes to, or that in the mirror; otherwise a wait (the
+   report's "packets" line). The second buffer not all zero when first wanted, or a step that used more than 15/16
+   of it: not used, for good (logged). ---- */
+static int s_pk_dual = -1;           /* (on, off) */
+static int s_pk_now;                 /* this step's cursors in one of the two: the mixed entries may refer to its packets */
+static uint32_t s_pk_half, s_pk_used;  /* which (0 the game's, 1 the second); the buffers references were queued into since
+                                          (bit 0 the game's, bit 1 the second) */
+static uint32_t s_pk_mark[2], s_pk_marked[2];   /* the draw queue's end after the last reference into each */
+volatile uint32_t g_pk_swaps, g_pk_waits, g_pk_max_kb;   /* (the perf report) */
+volatile uint64_t g_pk_wait_us, g_pk_ref_bytes;
+static void pk_free(int x) {   /* the draw thread past the references into buffer x, or those in the mirror */
+    if (!s_pk_marked[x])
+        return;
+    uint32_t mk = s_pk_mark[x];
+    s_pk_marked[x] = 0;
+    if (gs_dq_reached(mk))
+        return;
+    if (s_shadow && (int32_t)(__atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE) - mk) >= 0)
+        return;   /* (the mirror holds what the draw thread has still to read of them) */
+    uint64_t t0 = rt_now_us();
+    int was = g_perf_where;
+    g_perf_where = PERF_GPUWAIT;
+    gs_dq_wait(mk);
+    g_perf_where = was;
+    g_pk_waits++;
+    g_pk_wait_us += rt_now_us() - t0;
+}
+void __real_F_001281a0(CPU *restrict c, uint8_t *restrict m);
+void __wrap_F_001281a0(CPU *restrict c, uint8_t *restrict m) {
+    const uint32_t M = IW_RAM_SIZE - 1u;
+    uint32_t gp = c->r[28].w[0] & M, w[4];
+    if (gp < 0x8000u) {
+        __real_F_001281a0(c, m);
+        return;
+    }
+    memcpy(w, g_ram + gp - 0x77d0, 16);   /* (the start, the end, the cursor up, the cursor down) */
+    if (s_pk_now && s_pk_half == 1) {   /* (the steps since: what they used of the second buffer) */
+        uint32_t used = ((w[2] & M) - PK_B_LO) + (PK_B_HI - (w[3] & M));
+        if (used >> 10 > g_pk_max_kb)
+            g_pk_max_kb = used >> 10;
+        if (used > (PK_B_HI - PK_B_LO) / 16u * 15u) {
+            rt_log("DMA: the game's packets: a step used %u KB of the second buffer's %u KB: the game's alone again, copied (IW_PK_DUAL)",
+                   used >> 10, (PK_B_HI - PK_B_LO) >> 10);
+            s_pk_dual = 0;
+        }
+    }
+#ifdef IW_PC_DEBUG
+    {   /* (IW_PK_USE=1, PC: what the steps use of the buffer, logged every 600; and whether anything wrote below the
+           executable) */
+        static int pu = -1;
+        static uint32_t n, mx, mxlo, mxhi;
+        static uint64_t sum;
+        if (pu < 0) pu = getenv("IW_PK_USE") ? atoi(getenv("IW_PK_USE")) : 0;
+        if (pu > 0 && (w[1] & M) > (w[0] & M)) {
+            uint32_t b0 = s_pk_now && s_pk_half ? PK_B_LO : (w[0] & M), b1 = s_pk_now && s_pk_half ? PK_B_HI : (w[1] & M);
+            uint32_t lo = (w[2] & M) - b0, hi = b1 - (w[3] & M);
+            if (lo + hi > mx) mx = lo + hi;
+            if (lo > mxlo) mxlo = lo;
+            if (hi > mxhi) mxhi = hi;
+            sum += lo + hi;
+            if (++n == 600) {
+                extern volatile uint32_t g_task_steps;
+                uint32_t pages = 0, first = ~0u, last = 0;
+                for (uint32_t a = 0; a < PK_B_HI; a += 4096u) {
+                    if (s_pk_dual > 0 && a >= PK_B_LO) break;
+                    const uint64_t *q = (const uint64_t *)(g_ram + a);
+                    uint64_t o = 0;
+                    for (int i = 0; i < 512; i++) o |= q[i];
+                    if (o) { pages++; if (first == ~0u) first = a; last = a; }
+                }
+                rt_log("pk: step %u: the packet buffer %08x-%08x: a step used %.0f KB on average, at most %u (%u from the start, %u from the end)%s; below the executable %u pages of 4 KB not zero (%08x-%08x)",
+                       g_task_steps, w[0], w[1], sum / 1024.0 / n, mx >> 10, mxlo >> 10, mxhi >> 10, s_pk_now ? ", two buffers" : "",
+                       pages, first, last);
+                n = 0; mx = mxlo = mxhi = 0; sum = 0;
+            }
+        }
+    }
+#endif
+    __real_F_001281a0(c, m);
+    if (s_pk_dual < 0) {
+        s_pk_dual = !(getenv("IW_PK_DUAL") && atoi(getenv("IW_PK_DUAL")) == 0) && g_elf_lo >= PK_B_HI;
+        rt_log("DMA: the game's packets %s", s_pk_dual ? "in its buffer and a second one by turns, referred to where they lie (IW_PK_DUAL=0: copied)" :
+               "copied into the draw queue (IW_PK_DUAL=0)");
+    }
+    extern int g_dec_active;
+    extern volatile uint32_t g_ab_mask3;
+    uint32_t lo = w[0] & M, hi = w[1] & M;
+    int want = s_pk_dual > 0 && g_dec_active && s_ref && g_gs_threaded && !(g_ab_mask3 & 16u) && hi > lo && lo >= PK_B_HI;
+    if (want && !s_pk_now && !s_pk_marked[1]) {   /* (the second buffer about to be used again: still all zero, or not ours) */
+        static int seen;
+        if (!seen) {
+            seen = 1;
+            const uint64_t *q = (const uint64_t *)(g_ram + PK_B_LO);
+            uint64_t o = 0;
+            for (uint32_t i = 0; i < (PK_B_HI - PK_B_LO) / 8u; i++) o |= q[i];
+            if (o) {
+                rt_log("DMA: the game's packets: main memory below the executable not all zero: copied (IW_PK_DUAL)");
+                s_pk_dual = 0;
+                want = 0;
+            }
+        }
+    }
+    if (s_pk_now && s_pk_used) {   /* (the buffers' references: the draw queue's end after them; the other one next when
+                                      this one has some) */
+        uint32_t mk = gs_dq_mark();
+        for (uint32_t b = 0; b < 2; b++)
+            if (s_pk_used & (1u << b)) {
+                s_pk_mark[b] = mk;
+                s_pk_marked[b] = 1;
+            }
+        if (s_pk_used & (1u << s_pk_half)) {
+            s_pk_half ^= 1u;
+            g_pk_swaps++;
+        }
+        s_pk_used = 0;
+    }
+    if (want && (lo != s_pk_lo0 || hi != s_pk_hi0)) {   /* (another buffer of the game's) */
+        pk_free(0);
+        s_pk_lo0 = lo;
+        s_pk_hi0 = hi;
+    }
+    if (want) {
+        pk_free((int)s_pk_half);
+        if (s_pk_half) {   /* (the game's start and end stay: only the two cursors go to the second buffer) */
+            uint32_t up = (w[0] & ~M) | PK_B_LO, down = (w[0] & ~M) | PK_B_HI;
+            memcpy(g_ram + gp - 0x77c8, &up, 4);
+            memcpy(g_ram + gp - 0x77c4, &down, 4);
+        }
+        s_pk_now = 1;
+    } else {
+        if (s_pk_now) {   /* (the game's buffer alone again: both free first) */
+            pk_free(0);
+            pk_free(1);
+        }
+        s_pk_now = 0;
+        s_pk_half = 0;
+    }
 }
 static uint32_t s_mix_lim;   /* (IW_DMA_MIX_KB, 8: a mixed entry handed on once this big, so the draw thread is fed
                                 as the game goes instead of a whole chain at its end) */
@@ -2035,7 +2217,10 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     /* (build 207: and the executable's own small packets, its templates, which it writes again for the next use as soon as
        a transfer is kicked: a fight's picture read back, 0x486460, 80 bytes, BITBLTBUF / TRXPOS / TRXREG / TRXDIR, had
        its source buffer changed from 070 to 000 before the draw thread got to it, IW_DMA_CHECK=1 on the PC) */
-    int copy = !in_ram || bytes < 64 || (!pk_ref && off < s_mix_pk_hi && off + bytes > s_mix_pk_lo) ||
+    int inpk = (off < s_mix_pk_hi && off + bytes > s_mix_pk_lo) || (off < PK_B_HI && off + bytes > PK_B_LO);
+    /* (build 210: the packets of a step whose cursors were in one of the two buffers, by reference: flag 8) */
+    int pkref = inpk && s_pk_now && in_ram && pk_within(off, bytes);
+    int copy = !in_ram || bytes < 64 || (inpk && !pk_ref && !pkref) ||
                (bytes <= 1024 && off >= g_elf_lo && off < g_elf_hi);
     g_mix_segs++;
     if (copy) {
@@ -2059,7 +2244,11 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
         g_perf_queued_bytes += bytes;
     } else {
         QHead *h = mix_open(sizeof(MixSeg));
-        MixSeg sg = {MIX_REF, bytes, off, tte ? 1u : 0u, {tte ? tte[0] : 0, tte ? tte[1] : 0}, s_dma_check ? dma_sum(p, bytes) : 0, 0};
+        MixSeg sg = {MIX_REF, bytes, off, (tte ? 1u : 0u) | (pkref ? 8u : 0u), {tte ? tte[0] : 0, tte ? tte[1] : 0}, s_dma_check ? dma_sum(p, bytes) : 0, 0};
+        if (pkref) {
+            s_pk_used |= off >= PK_B_LO && off + bytes <= PK_B_HI ? 2u : 1u;
+            g_pk_ref_bytes += bytes;
+        }
 #ifdef IW_PC_DEBUG
         if (s_dma_check && off == 0x486460u) {   /* (the reference that changes: what it was when queued, and who) */
             static unsigned nq;
@@ -2692,6 +2881,12 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
     s_tfp[k].h = h;
     return h;
 }
+#ifdef IW_PC_DEBUG
+uint64_t g_stg_b[6], g_stg_n[6];   /* (PC: bytes staged raw by why: 0 short runs, 1 not still, 2 a picture sent whole, 3 between pictures, 4 tokens' bytes not sent) */
+#define STG(k, b) (g_stg_b[k] += (b), g_stg_n[k]++)
+#else
+#define STG(k, b) ((void)0)
+#endif
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     struct { uint32_t left, flg, total; } st = {s_gscan.left, s_gscan.flg, s_gscan.total};   /* (the walk before this run) */
     uint32_t img = gif_scan(p, qwc);
@@ -2713,6 +2908,7 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
                     (g_cpool && p >= g_cpool && p + qwc * 16 <= g_cpool + g_cpool_size) ||
                     (s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE);
         stage_raw(p, qwc);
+        STG(0, qwc * 16);
         if (!still) {
             if (st.flg == 2 || s_gscan.flg == 2)
                 s_tok_sent += qwc * 16;
@@ -2727,6 +2923,7 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
                 (s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE);   /* or the mirror) */
     if (!s_tok_on || (g_ab_mask & 4) || !still) {
         stage_raw(p, qwc);
+        STG(1, qwc * 16);
         if (st.flg == 2 || s_gscan.flg == 2)
             s_tok_sent += qwc * 16;
         return;
@@ -2753,17 +2950,21 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
             uint32_t bytes = n * 16;
             uint64_t h = tok_hash(img, bytes);
             uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 52) & (TOKS_N - 1);
-            if (img > run)
+            if (img > run) {
                 stage_raw(run, (uint32_t)(img - run) / 16);
+                STG(3, (uint32_t)(img - run));
+            }
             if (s_toks[k].h == h && s_toks[k].len == bytes && s_tok_sent - s_toks[k].at < TOK_WINDOW) {
                 GTok t = {h, bytes, img};
                 stage_small(G_GIFTOK, &t, sizeof t);
+                STG(4, bytes);
                 g_tok_n++;
                 g_tok_bytes += bytes;
             } else {
                 GTok t = {h, bytes, NULL};
                 stage_small(G_GIFHINT, &t, sizeof t);
                 stage_raw(img, n);
+                STG(2, bytes);
                 s_toks[k].h = h;
                 s_toks[k].len = bytes;
                 s_toks[k].at = s_tok_sent;
@@ -2780,8 +2981,10 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         st.left -= n;
         q += n;
     }
-    if (p + qwc * 16 > run)
+    if (p + qwc * 16 > run) {
         stage_raw(run, (uint32_t)(p + qwc * 16 - run) / 16);
+        STG(3, (uint32_t)(p + qwc * 16 - run));
+    }
     if (img_only) {
         const uint8_t *b = p >= g_ram && p + qwc * 16 <= g_ram + IW_RAM_SIZE ? g_ram :
                            s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE ? s_shadow : NULL;
@@ -3601,8 +3804,17 @@ __attribute__((noinline)) void dqplay_pic(uint32_t k) {
         gVuSkipFrame = (int)(r->flags & 1);
         g_vu_skip_unpack = (int)((r->flags >> 1) & 1);
         g_in_fight = (int)((r->flags >> 2) & 1);
-        if (r->op == DQR_VIF1)
+        if (r->op == DQR_VIF1) {
+            extern const uint8_t *g_nvs_base;   /* (build 210: the still strips' piece, as ref_dma_data's) */
+            extern uint32_t g_nvs_off, g_nvs_len;
+            extern int g_nvs_state;
+            g_nvs_base = g_ram;
+            g_nvs_off = r->ramoff;
+            g_nvs_len = r->ramoff != ~0u ? r->n * 4 : 0;
+            g_nvs_state = 0;
             GsRef_Vif1((const uint32_t *)d, r->n);
+            g_nvs_len = 0;
+        }
         else if (r->op == DQR_GIF)
             GsRef_Gif(d, r->n);
         else {
@@ -3736,6 +3948,18 @@ int gs_dqplay(void) {
                 extern volatile uint32_t g_flips_elided, g_flips_made;
                 rt_log("dqplay: the game's flip left out %u times, made after all %u", g_flips_elided, g_flips_made);
             }
+#ifdef IW_PC_DEBUG
+            {
+                extern uint64_t g_stg_b[6], g_stg_n[6];
+                double np = s_dqp_npics ? s_dqp_npics : 1;
+                rt_log("dqplay: staged raw a picture (KB, runs): short runs %.0f / %.0f, not still %.0f / %.0f, pictures sent whole %.0f / %.0f, "
+                       "between pictures %.0f / %.0f; tokens %.0f KB / %.0f", g_stg_b[0] / 1024.0 / np, g_stg_n[0] / np, g_stg_b[1] / 1024.0 / np,
+                       g_stg_n[1] / np, g_stg_b[2] / 1024.0 / np, g_stg_n[2] / np, g_stg_b[3] / 1024.0 / np, g_stg_n[3] / np,
+                       g_stg_b[4] / 1024.0 / np, g_stg_n[4] / np);
+                memset(g_stg_b, 0, sizeof g_stg_b);
+                memset(g_stg_n, 0, sizeof g_stg_n);
+            }
+#endif
         }
         uint64_t *v = malloc(s_dqp_npics * sizeof *v);
         memcpy(v, &s_dqp_us[(size_t)pass * s_dqp_npics], s_dqp_npics * sizeof *v);

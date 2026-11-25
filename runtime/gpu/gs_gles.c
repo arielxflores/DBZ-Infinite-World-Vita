@@ -436,6 +436,41 @@ uint8_t *gpu_raw_take(uint32_t n, uint32_t *idx) {
 uint32_t gpu_raw_head(void) { return s_raw_head; }
 void gpu_raw_frame(void) { s_raw_frame0 = s_raw_head; }   /* (the draw thread, its frame's end) */
 const uint8_t *gpu_raw_at(uint32_t idx) { return (const uint8_t *)s_arena + 48u * idx; }   /* (the GS thread's fallback) */
+/* ---- (build 210) The still strips' region (IW_NV_STILL, on by default; IW_NV_STILL_KV its size in thousands of
+   vertices, 64 by default: 3 MB): after the raw ring in the same buffer object, native strips whose vertices do not
+   change from picture to picture (the stage's: ~54% of the vertices the draw thread copied into the ring a picture,
+   copied again every picture) copied there once and drawn from there in later pictures (gs_vu1.c nv_strip_dir, which
+   decides what is still). The draw thread hands its space out from the start; once it is full, or what it holds is
+   no longer wanted (new bytes read over it), no more goes there till the GPU is done with every list that may draw
+   from it (the raw ring's head at that frame's end freed: every direct block takes a vertex of the ring, so that
+   each one's NvHead.pad is past the one before), then it starts again from empty (gs_vu1.c nv_still_frame). ---- */
+static uint32_t s_still_v;               /* (vertices; 0: none) */
+static uint32_t s_still0;                /* its first vertex's index in the buffer */
+static uint32_t s_still_head;            /* draw thread: vertices handed out since it was last empty */
+static void still_size(void) {
+    const char *e = getenv("IW_NV_STILL"), *ek = getenv("IW_NV_STILL_KV");
+    if (!s_raw_v || (e && atoi(e) == 0)) {
+        s_still_v = 0;
+        return;
+    }
+    uint32_t k = ek ? (uint32_t)atoi(ek) : 64u;
+    if (k > 512) k = 512;
+    s_still_v = k << 10;
+}
+uint32_t gpu_still_size(void) { return s_arena ? s_still_v : 0u; }
+/* n vertices of the still region for the draw thread (their index in the buffer), or NULL: full */
+uint8_t *gpu_still_take(uint32_t n, uint32_t *idx) {
+    if (s_still_head + n > s_still_v)
+        return NULL;
+    *idx = s_still0 + s_still_head;
+    uint8_t *d = (uint8_t *)s_arena + 48u * (s_still0 + s_still_head);
+    s_still_head += n;
+    return d;
+}
+uint32_t gpu_still_used(void) { return s_still_head; }
+/* whether the GPU is done with every list that drew from the ring's vertices up to mark (the ring's head at a frame's end) */
+int gpu_raw_done(uint32_t mark) { return (int32_t)(__atomic_load_n(&s_raw_free, __ATOMIC_ACQUIRE) - mark) >= 0; }
+void gpu_still_empty(void) { s_still_head = 0; }
 
 /* ------------------------------------------------------------------------------------------------ textures (game side) */
 
@@ -4839,7 +4874,7 @@ static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the aren
             glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * 48u), (GLsizeiptr)(L->op[i].count * 48u),
                             (const uint8_t *)s_arena + L->op[i].first * 48u);
     if (L->nraw_dir)   /* (the arena and the raw ring whole: the PC's GL is quick enough for a test) */
-        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ARENA_RECS * sizeof(HV) + s_raw_v * 48u), s_arena);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ARENA_RECS * sizeof(HV) + (s_raw_v + s_still_v) * 48u), s_arena);
 }
 #endif
 #ifdef PLATFORM_VITA
@@ -6398,12 +6433,13 @@ static void render_thread(void *arg) {
                    records when cached, room for the draw thread's stack) */
                 const char *ek = getenv("IW_ARENA_KREC"), *ec0 = getenv("IW_ARENA_CACHED");
                 raw_ring_size();
+                still_size();
                 uint32_t k = ek ? (uint32_t)atoi(ek) : (ec0 && atoi(ec0) != 0) || s_raw_v ? 256u : 0u;
                 while (k & (k - 1)) k &= k - 1;
                 if (k >= 64 && k <= 1024)
                     s_arena_recs = k << 10;
             }
-            uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + s_raw_v * 48u;
+            uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + (s_raw_v + s_still_v) * 48u;
             const char *ec = getenv("IW_ARENA_CACHED");
             if (ec && atoi(ec) != 0) {   /* (IW_ARENA_CACHED=1: cached memory, as builds 108-201) */
                 uint32_t sz = (asz + 0xFFFFFu) & ~0xFFFFFu;
@@ -6427,11 +6463,16 @@ static void render_thread(void *arg) {
             }
             if (!a)
                 a = (HV *)vglAlloc(asz, VGL_MEM_RAM);
+            if (!a && s_still_v) {   /* (no room with the still region: the ring without it) */
+                s_still_v = 0;
+                a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV) + s_raw_v * 48u, VGL_MEM_RAM);
+            }
             if (!a && s_raw_v) {   /* (no room with the ring: the arena alone, as before) */
                 s_raw_v = 0;
                 a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_RAM);
             }
             s_raw0 = ARENA_RECS * (uint32_t)sizeof(HV) / 48u;
+            s_still0 = s_raw0 + s_raw_v;
             if (a) {
                 glGenBuffers(1, &s_arenabo);
                 glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
@@ -6440,10 +6481,11 @@ static void render_thread(void *arg) {
                 __atomic_store_n(&s_arena, a, __ATOMIC_RELEASE);
             }
             if (!a)
-                s_raw_v = 0;
+                s_raw_v = s_still_v = 0;
             rt_log("GPU: vertex arena %s (%u KB of GPU memory: the fast path's vertices drawn where the GS thread writes them; IW_ARENA=0 copies; "
-                   "the native strips' raw ring %u K vertices, %u KB)",
-                   a ? "on" : "not allocated: copies", (unsigned)(ARENA_RECS * sizeof(HV) >> 10), (unsigned)(s_raw_v >> 10), (unsigned)(s_raw_v * 48u >> 10));
+                   "the native strips' raw ring %u K vertices, %u KB; their still region %u K vertices, %u KB)",
+                   a ? "on" : "not allocated: copies", (unsigned)(ARENA_RECS * sizeof(HV) >> 10), (unsigned)(s_raw_v >> 10), (unsigned)(s_raw_v * 48u >> 10),
+                   (unsigned)(s_still_v >> 10), (unsigned)(s_still_v * 48u >> 10));
         }
     }
 #else
@@ -6454,10 +6496,12 @@ static void render_thread(void *arg) {
             if (r >= 4096) s_arena_recs = r;
         }
         raw_ring_size();
+        still_size();
         if (s_raw_v && !getenv("IW_ARENA_HOST_RECS"))
             s_arena_recs = 1u << 18;   /* (as the Vita's with the raw ring) */
-        uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + s_raw_v * 48u;
+        uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + (s_raw_v + s_still_v) * 48u;
         s_raw0 = ARENA_RECS * (uint32_t)sizeof(HV) / 48u;
+        s_still0 = s_raw0 + s_raw_v;
         HV *a = NULL;
         if (getenv("IW_ARENA_AT")) {   /* (the ARM model, build 208: at a known place, which tools/prof/armbench.sh UNC=1 has its
                                           cache plugin take as the Vita's uncached memory) */
@@ -6477,7 +6521,8 @@ static void render_thread(void *arg) {
         glBufferData(GL_ARRAY_BUFFER, asz, NULL, GL_STREAM_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         __atomic_store_n(&s_arena, a, __ATOMIC_RELEASE);
-        rt_log("GPU: vertex arena on (PC test: IW_ARENA_HOST; the native strips' raw ring %u K vertices)", (unsigned)(s_raw_v >> 10));
+        rt_log("GPU: vertex arena on (PC test: IW_ARENA_HOST; the native strips' raw ring %u K vertices, their still region %u K)", (unsigned)(s_raw_v >> 10),
+               (unsigned)(s_still_v >> 10));
     }
 #endif
     glFrontFace(GL_CCW);   /* (GS and window coordinates the same way up: the outlines' facing test culls clockwise) */
