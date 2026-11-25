@@ -1777,8 +1777,11 @@ static int gs_dq_shadow_body(uint32_t mark) {
                     continue;
                 }
                 if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
-                    if (sg->flags & 8u)
-                        ;   /* (the game's packets, build 210: copied, their half written again soon) */
+                    if ((sg->flags & 12u) == 12u) {   /* (the game's packets read from main memory: IW_PK_MIRROR=0, build 211) */
+                        m += sizeof(MixSeg);
+                        continue;
+                    } else if (sg->flags & 8u)
+                        ;   /* (the game's packets, build 210: copied, their buffer written again soon) */
                     else if (s_sh_img > 0 && sg->bytes >= 4096 && imgset_has(sg->off, sg->bytes)) {
                         g_sh_img_bytes += sg->bytes;
                         if (s_sh_img == 1) {
@@ -1994,6 +1997,12 @@ static uint32_t s_pk_half, s_pk_used;  /* which (0 the game's, 1 the second); th
 static uint32_t s_pk_mark[2], s_pk_marked[2];   /* the draw queue's end after the last reference into each */
 volatile uint32_t g_pk_swaps, g_pk_waits, g_pk_max_kb;   /* (the perf report) */
 volatile uint64_t g_pk_wait_us, g_pk_ref_bytes;
+/* (build 211) IW_PK_MIRROR=1, the default: the packets copied into the mirror with the rest of what the draw thread has
+   still to read at a drawn step's first draw task (210's way); 0: never (MixSeg flags 8 | 4, read from main memory),
+   the change of buffer waiting for the draw thread instead: the PC with the draw thread made 30 ms slower a picture
+   waited at nearly every change, 170-420 ms a second (a drawn step begins once the draw thread is half through the
+   picture before, and the next step's start came before it was through) */
+static int s_pk_mirror = -1;
 static void pk_free(int x) {   /* the draw thread past the references into buffer x, or those in the mirror */
     if (!s_pk_marked[x])
         return;
@@ -2001,7 +2010,7 @@ static void pk_free(int x) {   /* the draw thread past the references into buffe
     s_pk_marked[x] = 0;
     if (gs_dq_reached(mk))
         return;
-    if (s_shadow && (int32_t)(__atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE) - mk) >= 0)
+    if (s_pk_mirror > 0 && s_shadow && (int32_t)(__atomic_load_n(&s_sh_hi, __ATOMIC_ACQUIRE) - mk) >= 0)
         return;   /* (the mirror holds what the draw thread has still to read of them) */
     uint64_t t0 = rt_now_us();
     int was = g_perf_where;
@@ -2054,6 +2063,19 @@ void __wrap_F_001281a0(CPU *restrict c, uint8_t *restrict m) {
                     for (int i = 0; i < 512; i++) o |= q[i];
                     if (o) { pages++; if (first == ~0u) first = a; last = a; }
                 }
+                if (pages && first == 0) {   /* (page 0: which words are not zero, once) */
+                    static int said;
+                    if (!said++) {
+                        char b[600];
+                        int o = 0;
+                        for (uint32_t a = 0; a < 4096 && o < 560; a += 4) {
+                            uint32_t v;
+                            memcpy(&v, g_ram + a, 4);
+                            if (v) o += snprintf(b + o, sizeof b - o, " %03x:%08x", a, v);
+                        }
+                        rt_log("pk: page 0's words not zero:%s", b);
+                    }
+                }
                 rt_log("pk: step %u: the packet buffer %08x-%08x: a step used %.0f KB on average, at most %u (%u from the start, %u from the end)%s; below the executable %u pages of 4 KB not zero (%08x-%08x)",
                        g_task_steps, w[0], w[1], sum / 1024.0 / n, mx >> 10, mxlo >> 10, mxhi >> 10, s_pk_now ? ", two buffers" : "",
                        pages, first, last);
@@ -2064,6 +2086,7 @@ void __wrap_F_001281a0(CPU *restrict c, uint8_t *restrict m) {
 #endif
     __real_F_001281a0(c, m);
     if (s_pk_dual < 0) {
+        s_pk_mirror = !(getenv("IW_PK_MIRROR") && atoi(getenv("IW_PK_MIRROR")) == 0);
         s_pk_dual = !(getenv("IW_PK_DUAL") && atoi(getenv("IW_PK_DUAL")) == 0) && g_elf_lo >= PK_B_HI;
         rt_log("DMA: the game's packets %s", s_pk_dual ? "in its buffer and a second one by turns, referred to where they lie (IW_PK_DUAL=0: copied)" :
                "copied into the draw queue (IW_PK_DUAL=0)");
@@ -2244,7 +2267,8 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
         g_perf_queued_bytes += bytes;
     } else {
         QHead *h = mix_open(sizeof(MixSeg));
-        MixSeg sg = {MIX_REF, bytes, off, (tte ? 1u : 0u) | (pkref ? 8u : 0u), {tte ? tte[0] : 0, tte ? tte[1] : 0}, s_dma_check ? dma_sum(p, bytes) : 0, 0};
+        MixSeg sg = {MIX_REF, bytes, off, (tte ? 1u : 0u) | (pkref ? (s_pk_mirror ? 8u : 12u) : 0u), {tte ? tte[0] : 0, tte ? tte[1] : 0},
+                     s_dma_check ? dma_sum(p, bytes) : 0, 0};
         if (pkref) {
             s_pk_used |= off >= PK_B_LO && off + bytes <= PK_B_HI ? 2u : 1u;
             g_pk_ref_bytes += bytes;
@@ -2723,8 +2747,56 @@ static uint32_t disp_fbp_draw(void) {   /* (the draw thread: the displayed buffe
 static int s_pic_end;                                    /* the displayed buffer drawn into: the picture's last pass */
 static struct { uint32_t left, nreg, flg, reg, total; uint64_t regs; } s_gscan;   /* the GIF tag being walked */
 static uint32_t s_draw_fbp = ~0u;                        /* where the game draws now (FRAME_1's FBP) */
+/* (build 211) a PACKED tag's registers: 1 all A+D, 0 none, 2 some (walked a register at a time): a fight's short runs
+   are ~85% register lists (A+D only: 8-15 a tag), each quadword's register worked out and tested before */
+static uint8_t s_gscan_mode = 2;
+static inline __attribute__((always_inline)) uint32_t nib_not_e(uint32_t x) {   /* (bit 3 of each nibble: it is not E) */
+    x ^= 0xEEEEEEEEu;
+    return (((x & 0x77777777u) + 0x77777777u) | x) & 0x88888888u;
+}
+static inline __attribute__((always_inline)) uint32_t gscan_mode(uint64_t regs, uint32_t nreg) {
+    uint32_t lo = (uint32_t)regs;
+    if (nreg == 1)
+        return (lo & 15u) == 0xEu;
+    uint32_t ml = nreg >= 8 ? 0x88888888u : 0x88888888u >> (32 - 4 * nreg);
+    uint32_t mh = nreg <= 8 ? 0u : nreg >= 16 ? 0x88888888u : 0x88888888u >> (64 - 4 * nreg);
+    uint32_t nl = nib_not_e(lo) & ml, nh = mh ? nib_not_e((uint32_t)(regs >> 32)) & mh : 0u;
+    return (nl | nh) == 0 ? 1u : (nl == ml && nh == mh) ? 0u : 2u;
+}
+static inline void gscan_ad(const uint8_t *p) {   /* (an A+D quadword: FRAME_1 / FRAME_2 looked for) */
+    uint32_t addr = p[8];
+    if (addr == 0x4C || addr == 0x4D) {
+        uint32_t fbp;
+        memcpy(&fbp, p, 4);
+        fbp &= 0x1FF;
+        g_frame_sets_p23++;
+        if (addr == 0x4C) {
+            s_draw_fbp = fbp;
+            if (fbp == disp_fbp_draw())
+                s_pic_end = 1;
+            else if (s_pic_end) {   /* (drawing elsewhere after the copy: the next picture) */
+                s_pic_end = 0;
+                pic_start();
+            }
+        }
+#ifdef IW_PC_DEBUG
+        {   /* IW_FRAME_SEQ=f: from frame f on, the FRAME settings between vertical blanks (a few) */
+            static int from = -2;
+            if (from == -2) from = getenv("IW_FRAME_SEQ") ? atoi(getenv("IW_FRAME_SEQ")) : -1;
+            if (from >= 0 && g_frame_count >= (uint32_t)from && g_frame_count < (uint32_t)from + 40) {
+                uint32_t fbw = 0, psm = 0, w0, w1;
+                memcpy(&w0, p, 4); memcpy(&w1, p + 4, 4);
+                fbw = (w0 >> 16) & 0x3F; psm = (w0 >> 24) & 0x3F;
+                rt_log("frameseq: vb %u FRAME_%d fbp %03x fbw %u psm %u mask %08x", g_frame_count, addr - 0x4B, fbp, fbw, psm, w1);
+            }
+        }
+#endif
+    }
+}
 static uint32_t gif_scan(const uint8_t *p, uint32_t qwc) {   /* (returns the IMAGE quadwords passed over) */
     uint32_t img = 0;
+    extern volatile uint32_t g_ab_mask3;
+    const int fast = !(g_ab_mask3 & 64u);   /* (IW_AB=gscan: a register at a time by turns) */
     for (uint32_t q = 0; q < qwc; q++, p += 16) {
         if (s_gscan.left && s_gscan.flg != 0) {   /* (REGLIST / IMAGE data: no A+D in it, passed over at once: character
                                                      select's pictures, 1.8 MB of them a picture, were walked a quadword
@@ -2732,6 +2804,18 @@ static uint32_t gif_scan(const uint8_t *p, uint32_t qwc) {   /* (returns the IMA
             uint32_t n = s_gscan.left < qwc - q ? s_gscan.left : qwc - q;
             if (s_gscan.flg == 2)
                 img += n;
+            s_gscan.left -= n;
+            q += n - 1;
+            p += (n - 1) * 16;
+            continue;
+        }
+        if (s_gscan.left && s_gscan_mode != 2 && fast) {   /* (PACKED, its registers all A+D or none) */
+            uint32_t n = s_gscan.left < qwc - q ? s_gscan.left : qwc - q;
+            if (s_gscan_mode == 1)
+                for (uint32_t k = 0; k < n; k++)
+                    if ((p[16 * k + 8] & 0xFEu) == 0x4Cu)
+                        gscan_ad(p + 16 * k);
+            s_gscan.reg = (s_gscan.reg + n) % s_gscan.nreg;
             s_gscan.left -= n;
             q += n - 1;
             p += (n - 1) * 16;
@@ -2749,40 +2833,13 @@ static uint32_t gif_scan(const uint8_t *p, uint32_t qwc) {   /* (returns the IMA
             s_gscan.reg = 0;
             s_gscan.left = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
             s_gscan.total = s_gscan.left;
+            s_gscan_mode = flg == 0 ? (uint8_t)gscan_mode(hi, nreg) : 2u;
             continue;
         }
         if (s_gscan.flg == 0) {
             uint32_t r = (uint32_t)((s_gscan.regs >> (4 * s_gscan.reg)) & 15);
-            if (r == 0xE) {
-                uint32_t addr = p[8];
-                if (addr == 0x4C || addr == 0x4D) {
-                    uint32_t fbp;
-                    memcpy(&fbp, p, 4);
-                    fbp &= 0x1FF;
-                    g_frame_sets_p23++;
-                    if (addr == 0x4C) {
-                        s_draw_fbp = fbp;
-                        if (fbp == disp_fbp_draw())
-                            s_pic_end = 1;
-                        else if (s_pic_end) {   /* (drawing elsewhere after the copy: the next picture) */
-                            s_pic_end = 0;
-                            pic_start();
-                        }
-                    }
-#ifdef IW_PC_DEBUG
-                    {   /* IW_FRAME_SEQ=f: from frame f on, the FRAME settings between vertical blanks (a few) */
-                        static int from = -2;
-                        if (from == -2) from = getenv("IW_FRAME_SEQ") ? atoi(getenv("IW_FRAME_SEQ")) : -1;
-                        if (from >= 0 && g_frame_count >= (uint32_t)from && g_frame_count < (uint32_t)from + 40) {
-                            uint32_t fbw = 0, psm = 0, w0, w1;
-                            memcpy(&w0, p, 4); memcpy(&w1, p + 4, 4);
-                            fbw = (w0 >> 16) & 0x3F; psm = (w0 >> 24) & 0x3F;
-                            rt_log("frameseq: vb %u FRAME_%d fbp %03x fbw %u psm %u mask %08x", g_frame_count, addr - 0x4B, fbp, fbw, psm, w1);
-                        }
-                    }
-#endif
-                }
-            }
+            if (r == 0xE)
+                gscan_ad(p);
             if (++s_gscan.reg >= s_gscan.nreg)
                 s_gscan.reg = 0;
         }
@@ -2810,6 +2867,11 @@ static void stage_small(uint32_t kind, const void *payload, uint32_t bytes) {
    for the draw thread. IW_GS_TOKENS=0: off. ---- */
 #define TOKS_N 4096
 #define TOK_MIN_QW 256                 /* (4 KB) */
+/* (build 211) IW_TOK_MIN_QW (64, 1 KB): the smallest picture sent as a token; under TOK_MIN_QW hashed whole, never by the
+   sample (a CLUT's colours changed between the sampled blocks would keep the old ones). The fight's short runs were 63 KB
+   of pictures a picture, 1-4 KB each (its CLUTs and small textures, the same every picture): copied into the GS queue
+   and hashed again by the GS thread */
+static uint32_t s_tok_min = 0;
 #define TOK_WINDOW (3u << 20)          /* pictures sent whole since: within this the GS thread's pool has them */
 static struct { uint64_t h; uint32_t len; uint64_t at; } s_toks[TOKS_N];
 static uint64_t s_tok_sent;            /* picture bytes sent whole, counting on */
@@ -2882,6 +2944,33 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
     return h;
 }
 #ifdef IW_PC_DEBUG
+static struct { uint64_t key, bytes, n; } s_stgk[64];
+void stg_kind_note(const uint8_t *p, uint32_t qwc) {
+    uint64_t lo, hi;
+    memcpy(&lo, p, 8);
+    memcpy(&hi, p + 8, 8);
+    uint32_t nloop = (uint32_t)(lo & 0x7FFF), flg = (uint32_t)((lo >> 58) & 3), nreg = (uint32_t)((lo >> 60) & 15);
+    uint64_t key = (uint64_t)flg << 60 | (uint64_t)nreg << 56 | (hi & 0xFFFFFFFFFFull) << 8 | (nloop < 4 ? nloop : nloop < 16 ? 4 : nloop < 64 ? 5 : 6);
+    uint32_t i;
+    for (i = 0; i < 64 && s_stgk[i].n && s_stgk[i].key != key; i++)
+        ;
+    if (i == 64) return;
+    s_stgk[i].key = key;
+    s_stgk[i].bytes += qwc * 16;
+    s_stgk[i].n++;
+}
+void stg_kind_log(void) {
+    for (int k = 0; k < 12; k++) {
+        int b = -1;
+        for (int i = 0; i < 64; i++)
+            if (s_stgk[i].n && (b < 0 || s_stgk[i].bytes > s_stgk[b].bytes)) b = i;
+        if (b < 0) break;
+        uint64_t key = s_stgk[b].key;
+        rt_log("staged short runs: flg %u nreg %u regs %010llx nloop class %u: %llu KB in %llu runs", (unsigned)(key >> 60), (unsigned)((key >> 56) & 15),
+               (unsigned long long)((key >> 8) & 0xFFFFFFFFFFull), (unsigned)(key & 255), (unsigned long long)(s_stgk[b].bytes >> 10), (unsigned long long)s_stgk[b].n);
+        s_stgk[b].n = 0;
+    }
+}
 uint64_t g_stg_b[6], g_stg_n[6];   /* (PC: bytes staged raw by why: 0 short runs, 1 not still, 2 a picture sent whole, 3 between pictures, 4 tokens' bytes not sent) */
 #define STG(k, b) (g_stg_b[k] += (b), g_stg_n[k]++)
 #else
@@ -2898,7 +2987,13 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
         s_tok_on = !(getenv("IW_GS_TOKENS") && atoi(getenv("IW_GS_TOKENS")) == 0);
         rt_log("GS: repeated uploads %s", s_tok_on ? "sent as tokens (IW_GS_TOKENS=0: not)" : "sent whole (IW_GS_TOKENS=0)");
     }
-    if (qwc < TOK_MIN_QW && s_tok_on && !(g_ab_mask & 4) && !(g_ab_mask2 & (1u << 29))) {
+    if (__builtin_expect(!s_tok_min, 0)) {
+        const char *e = getenv("IW_TOK_MIN_QW");
+        s_tok_min = e ? (uint32_t)atoi(e) : 64u;
+        if (s_tok_min < 16u) s_tok_min = 16u;
+        if (s_tok_min > TOK_MIN_QW) s_tok_min = TOK_MIN_QW;
+    }
+    if (qwc < s_tok_min && s_tok_on && !(g_ab_mask & 4) && !(g_ab_mask2 & (1u << 29))) {
         /* (build 197: a run too short to hold a picture of a token's size, nearly every one in a fight (the VU1's
            DIRECT packets of a few quadwords, ~1000 a picture): what the walk below would do, without it: the
            pictures' bytes counted, the run sent as it is. IW_AB=gsmall: the walk by turns) */
@@ -2909,6 +3004,16 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
                     (s_shadow && p >= s_shadow && p + qwc * 16 <= s_shadow + IW_RAM_SIZE);
         stage_raw(p, qwc);
         STG(0, qwc * 16);
+#ifdef IW_PC_DEBUG
+        {   /* (PC, IW_STG_KINDS=1: the short runs by their first GIF tag: FLG, NREG, REGS, and NLOOP's size) */
+            static int on = -1;
+            if (on < 0) on = getenv("IW_STG_KINDS") != NULL;
+            if (on && st.left == 0 && qwc) {
+                extern void stg_kind_note(const uint8_t *p, uint32_t qwc);
+                stg_kind_note(p, qwc);
+            }
+        }
+#endif
         if (!still) {
             if (st.flg == 2 || s_gscan.flg == 2)
                 s_tok_sent += qwc * 16;
@@ -2944,11 +3049,11 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
             continue;
         }
         uint32_t n = st.left < qwc - q ? st.left : qwc - q;
-        if (st.flg == 2 && n == st.left && st.left == st.total && n >= TOK_MIN_QW) {
+        if (st.flg == 2 && n == st.left && st.left == st.total && n >= s_tok_min) {
             /* a whole picture's bytes */
             const uint8_t *img = p + q * 16;
             uint32_t bytes = n * 16;
-            uint64_t h = tok_hash(img, bytes);
+            uint64_t h = n >= TOK_MIN_QW ? tok_hash(img, bytes) : Gs_TokenHash(img, bytes);
             uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 52) & (TOKS_N - 1);
             if (img > run) {
                 stage_raw(run, (uint32_t)(img - run) / 16);
@@ -3933,6 +4038,7 @@ int gs_dqplay(void) {
     for (int pass = 0; pass < loops; pass++) {
         memcpy(&gVu1, s_dqp_snapvu, sizeof(VuState));
         memcpy(&s_gscan, &s_dqp_snap.gscan, sizeof s_gscan);
+        s_gscan_mode = 2;   /* (the tag's registers a quadword at a time until the next tag) */
         s_draw_fbp = s_dqp_snap.draw_fbp;
         s_pic_end = s_dqp_snap.pic_end;
         memcpy(s_disp, s_dqp_snap.disp, sizeof s_disp);
@@ -3958,6 +4064,10 @@ int gs_dqplay(void) {
                        g_stg_b[4] / 1024.0 / np, g_stg_n[4] / np);
                 memset(g_stg_b, 0, sizeof g_stg_b);
                 memset(g_stg_n, 0, sizeof g_stg_n);
+                {
+                    extern void stg_kind_log(void);
+                    stg_kind_log();
+                }
             }
 #endif
         }

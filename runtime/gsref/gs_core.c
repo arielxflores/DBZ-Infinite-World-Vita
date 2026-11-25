@@ -2764,6 +2764,8 @@ static inline uint32_t vif_pf_ahead(void) {
     return (g_ab_mask2 & 32u) ? s_vif_pf_ahead * 2u : s_vif_pf_ahead;
 }
 extern int g_nvs_state;   /* (gs_vu1.c, build 210: 1 while walking a piece whose strips are drawn from the still region) */
+extern int g_nv_lastref;  /* (gs_vu1.c, build 211: the last strip went as a reference) */
+extern volatile uint32_t g_ab_mask3;
 static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, uint32_t bytes) {
     if (g_nvs_state == 1)
         return;   /* (its vertices are not read: the strips' codes alone, a line each) */
@@ -2798,11 +2800,13 @@ extern volatile int g_hv_co_open;   /* (gs_vu1.c: 2, a native block open) */
    (GsVu1_StripNext) without the VIF's loop and the batch's checks that hold for the whole run; anything else, or a
    batch the fast path does not take (nothing changed then), back to the loop. IW_STRIP_RUN=0: not. */
 static int s_strip_on = -1;
-int GsVu1_NativeLean(const uint32_t *data, uint32_t num);
+uint32_t GsVu1_NativeLean(const uint32_t *data, uint32_t num, uint32_t endw, uint32_t room);
 void GsVu1_NativeLeanFlush(void);
+void GsVu1_LeanRunEnd(void);   /* (build 211: a mesh's later passes replayed: the run's record ends) */
 static uint32_t vif_strip_run_(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm);
 static inline uint32_t vif_strip_run(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm) {
     uint32_t r = vif_strip_run_(w, i, count, imm);
+    GsVu1_LeanRunEnd();
     GsVu1_NativeLeanFlush();   /* (the lean strips' owed vd_ before anything else touches the VU) */
     return r;
 }
@@ -2820,12 +2824,17 @@ static uint32_t vif_strip_run_(const uint32_t *w, uint32_t i, uint32_t count, ui
         uint32_t num = (code >> 16) & 0xFF, need = (num ? num : 256) * 4u, m = j + 1 + need;
         if (m >= count || ((w[m] >> 24) & 0x7Fu) != 0x17u)
             return i;
-        if (s_vif_pf && !(g_ab_mask & 2)) vif_prefetch(w, m + 1, count, vif_pf_ahead());
-        if (g_hv_co_open == 2 && GsVu1_NativeLean(&w[j + 1], num)) {
+        /* (build 211: not after a strip sent as a reference: a mesh's second to fourth passes in a picture (its cel shading,
+           outline and shadow; 3 in 4 of a fight's character strips) need only the strips' codes, their vertices were
+           read ahead for nothing, ~1.2 MB a picture; IW_AB=refpf: read ahead anyway by turns) */
+        if (s_vif_pf && !(g_ab_mask & 2) && (!g_nv_lastref || (g_ab_mask3 & 128u))) vif_prefetch(w, m + 1, count, vif_pf_ahead());
+        uint32_t adv;
+        if (g_hv_co_open == 2 && (adv = GsVu1_NativeLean(&w[j + 1], num, m - j, count - (j + 1))) != 0) {
             sStat[1] += 2;
-            i = m + 1;
+            i = j + 1 + adv;
             continue;
         }
+        GsVu1_LeanRunEnd();
         GsVu1_NativeLeanFlush();
         if (!(g_hv_co_open == 2 && GsVu1_NativeNext(&w[j + 1], num)) && !GsVu1_StripNext(&w[j + 1], num, imm))
             return i;

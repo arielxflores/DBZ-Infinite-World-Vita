@@ -2243,7 +2243,11 @@ static struct {
    used again), their ids (both threads number the strips sent in full the same way, from 0 at each picture) */
 #define NV_IDTAB 4096u
 static void nv_lean_reset(void);
-static struct { const uint8_t *p; uint32_t n, gen, id; } s_nvid[NV_IDTAB];   /* (id: bit 31 the raw ring's index below it) */
+static struct { const uint8_t *p; uint32_t n, gen, id, rec; } s_nvid[NV_IDTAB];   /* (id: bit 31 the raw ring's index below it;
+                                                                                      rec, build 211: its place in s_lr, ~0 none) */
+/* (build 211, NativeLean's record of its runs, lr_after) what nv_strip_dir did with the strip it was given: its s_nvid entry's place (g_nv_slot) when
+   it is there now (g_nv_remem), and that entry's place in the runs of lean strips recorded this picture (g_nv_rec) */
+static uint32_t g_nv_rec = ~0u, g_nv_slot, g_nv_remem;
 static uint32_t s_nv_gen = 1, s_nv_nextid;
 static int s_nv_dedup = -1;
 static unsigned sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts;
@@ -2264,6 +2268,8 @@ extern void gpu_raw_frame(void);
 const uint8_t *g_nvs_base;    /* (gs.c, the draw thread: the piece being walked: its base, place and length; length 0: */
 uint32_t g_nvs_off, g_nvs_len;   /* not a reference of the game's memory) */
 int g_nvs_state;              /* (0 not asked yet, 1 still, 2 not) */
+int g_nv_lastref;             /* (build 211: the last direct strip went as a reference to one sent before in the picture:
+                                 gs_core.c's run of strips then does not read the next one's vertices ahead) */
 static uint32_t s_nvs_fp;     /* (the piece's sample, once asked) */
 #ifndef IW_RAM_SIZE
 #define IW_RAM_SIZE 0x02000000u   /* (iwcpu.h's: main memory, 32 MB) */
@@ -2297,7 +2303,7 @@ static uint32_t nvs_fp(const uint8_t *p, uint32_t n) {   /* (gs.c still_fp's) */
     for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
     return a;
 }
-static int nvs_check(void) {   /* (the piece being walked: still?) */
+static __attribute__((noinline)) int nvs_check(void) {   /* (the piece being walked: still?) */
     extern uint8_t g_skin_pages[];
     uint32_t off = g_nvs_off, len = g_nvs_len;
     if (len < 512u || off >= IW_RAM_SIZE || len > IW_RAM_SIZE - off)
@@ -2326,8 +2332,8 @@ static inline int nvs_on(void) {
 }
 /* (nv_strip_dir) the strip's place in the still region: 1 found (*idx, *q1), 0 not there but it may go there now
    (*slot), -1 neither */
-static inline int nvs_find(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1, uint32_t *slot) {
-    if (!g_nvs_len || !nvs_on())
+static __attribute__((noinline)) int nvs_find_(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1, uint32_t *slot) {
+    if (!nvs_on())
         return -1;
     if (!g_nvs_state)
         g_nvs_state = nvs_check();
@@ -2351,6 +2357,11 @@ static inline int nvs_find(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32
     }
     *slot = (h + (g_nvst_puts & 7u)) & (NVS_TAB - 1);   /* (all eight taken: one of them given up) */
     return 0;
+}
+static inline int nvs_find(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1, uint32_t *slot) {
+    if (!g_nvs_len || g_nvs_state == 2)   /* (the characters' strips: their pieces found not still at their first strip) */
+        return -1;
+    return nvs_find_(raw, n, idx, q1, slot);
 }
 /* (nv_frame_reset, the picture's end) the region emptied once the GPU is done with what may draw from it */
 static void nv_still_frame(void) {
@@ -2387,6 +2398,10 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
             }
             if (s_nvid[i].p == raw && s_nvid[i].n == n) {
                 if (s_nvid[i].id >> 31) {
+                    g_nv_lastref = 1;
+                    g_nv_rec = s_nvid[i].rec;
+                    g_nv_slot = i;
+                    g_nv_remem = 1;
                     sNvRefs++;
                     sNvRefVerts += n;
                     s_nv.st[s_nv.ns] = s_nvid[i].id >> 30 & 1 ? n | 0x8000u : n;
@@ -2398,6 +2413,9 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
                 break;
             }
         }
+    g_nv_lastref = 0;
+    g_nv_rec = ~0u;
+    g_nv_remem = 0;
     uint32_t idx, q1, sslot = ~0u;
     uint8_t *d = NULL;
     int sf = nvs_find(raw, n, &idx, &q1, &sslot);
@@ -2464,6 +2482,9 @@ have:
             s_nvid[slot].p = raw;
             s_nvid[slot].n = n;
             s_nvid[slot].id = 0x80000000u | q1 << 30 | idx;
+            s_nvid[slot].rec = ~0u;
+            g_nv_slot = slot;
+            g_nv_remem = 1;
         }
     }
     sNvDirect++;
@@ -2487,6 +2508,7 @@ static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
                     s_nvid[i].p = raw;
                     s_nvid[i].n = n;
                     s_nvid[i].id = id;
+                    s_nvid[i].rec = ~0u;
                 }
                 break;
             }
@@ -2508,6 +2530,7 @@ static inline void nv_strip_put(const uint8_t *raw, uint32_t n) {
         nv_strip_dir(raw, n);
         return;
     }
+    g_nv_lastref = 0;
     uint32_t ref = nv_strip_ref(raw, n);
     if (ref == NV_INLINE) {
         memcpy(s_nv.d + 48 + NV_HEAD + 48u * s_nv.ni, raw, 48u * n);
@@ -2534,6 +2557,7 @@ static inline int nv_want(void) {
 }
 void nv_close(void) {
     g_hv_co_open = 0;
+    g_nv_lastref = 0;
     uint8_t *d = s_nv.d;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
@@ -3721,7 +3745,148 @@ void GsVu1_NativeLeanFlush(void) {
     }
     s_lean_owed = 0;
 }
-int GsVu1_NativeLean(const uint32_t *data, uint32_t num) {
+/* ---- (build 211) A mesh's passes replayed: a character's mesh is drawn by four programs a picture from the same strips
+   (its colour, cel shading, outline and shadow passes), the second to fourth sending each strip as a reference to the
+   first's (nv_strip_dir), yet walking each strip's VIF codes, its checks and the lean bookkeeping again (~300
+   instructions and a cache line of codes a strip, ~1600 strips a picture). The lean strips of a run are recorded as
+   they go (s_lr: each one's strip entry, where it lies in the run, where its codes end); a later pass whose lean strip
+   is a reference to a recorded one takes the strips after it from the record, as references, with NativeLean's own
+   checks (the half's most vertices, the block's room, the 64th call), without reading their codes: the same block,
+   the same TOPS turns (call_tops), the same two quadwords of VU memory a strip (its GIF tag and tail), the last one's
+   registers (s_lean_last) for the flush. Only in a
+   picture (the ids are the picture's), only strips the dedup holds (the game's memory or its mirror: the same bytes
+   each pass), only within the piece being walked. IW_NV_REPLAY=0 / IW_AB=lrep: off. ---- */
+#define LR_POOL 8192u
+static struct { uint32_t st, stx, pos, endw, last; } s_lr[LR_POOL];   /* (pos: words from the run's first strip's data;
+                                                                          endw: from this strip's data to past its MSCNT) */
+static uint32_t s_lr_n, s_lr_gen, s_lr_cur = ~0u;
+static const uint32_t *s_lr_base;
+static int s_lr_on = -1;
+volatile uint32_t g_lr_strips, g_lr_verts, g_lr_runs;   /* (the report) */
+void GsVu1_LeanRunEnd(void) {
+    if (s_lr_cur == ~0u)
+        return;
+    for (uint32_t k = s_lr_cur; k < s_lr_n; k++)
+        s_lr[k].last = s_lr_n - 1;
+    s_lr_cur = ~0u;
+}
+/* the strips after the recorded one at e (data: its data, room: the piece's words left from there) taken from its run's
+   record as NativeLean would take them; the words from data to go on by (0: none taken) */
+static __attribute__((noinline)) uint32_t lr_replay(const uint32_t *data, uint32_t e, uint32_t room) {
+    extern volatile uint32_t g_perf_vu1_calls;
+    uint32_t last = s_lr[e].last, calls = g_perf_vu1_calls;
+    uint32_t lim = (calls & 63u) ? 64u - (calls & 63u) : 0u;   /* (NativeLean leaves every 64th call to the full path) */
+    if (last == ~0u || last <= e || !lim || sRecDirty)
+        return 0;
+    if (lim > last - e)
+        lim = last - e;
+    if (lim > NV_MAXS - s_nv.ns)
+        lim = NV_MAXS - s_nv.ns;
+    /* (the halves the strips take by turns: TOPS before each call S0, S1, S0, ... as call_tops leaves it) */
+    const uint32_t top0 = vu.top, itop0 = vu.itop, s0 = vu.tops, d0 = vu.dbf, base = vu.base, ofst = vu.ofst;
+    const uint32_t s1 = d0 ? base : base + ofst;
+    if (s0 != (d0 ? base + ofst : base))
+        return 0;   /* (BASE written since the last OFFSET: the turns not yet S0, S1, S0) */
+    const uint32_t ta0 = s0 & 0x3FFu, ta1 = s1 & 0x3FFu;
+    const uint32_t mx0 = s_lean_top[0] == ta0 ? s_lean_maxn[0] : s_lean_top[1] == ta0 ? s_lean_maxn[1] : 0u;
+    const uint32_t mx1 = s_lean_top[0] == ta1 ? s_lean_maxn[0] : s_lean_top[1] == ta1 ? s_lean_maxn[1] : 0u;
+    const uint32_t pe = s_lr[e].pos, vroom = NV_MAXV - s_nv.n;
+    if (((ta0 + 205u) & 0x3FFu) - 72u <= 2u || ((ta1 + 205u) & 0x3FFu) - 72u <= 2u)
+        return 0;   /* (a GIF tag over M72-M74, which the strips read: the walk's) */
+    uint32_t *st = &s_nv.st[s_nv.ns], *stx = &s_nv.stx[s_nv.ns];
+    uint32_t took = 0, v = 0;
+    const typeof(s_lr[0]) *r = &s_lr[e + 1];
+    for (; took < lim; took++, r++) {
+        uint32_t n = r->st & 0x7FFFu, mx = took & 1u ? mx1 : mx0, ta = took & 1u ? ta1 : ta0;
+        if (n < 1 || n > mx || v + n > vroom || r->pos - pe + r->endw > room || ((ta + 206u + 3u * n) & 0x3FFu) - 72u <= 2u)
+            break;
+        st[took] = r->st;
+        stx[took] = r->stx;
+        v += n;
+    }
+    if (!took)
+        return 0;
+    /* (the VU's registers as the calls leave them, and the last strip's as they were before its call, for the flush) */
+    const uint32_t odd = took & 1u;
+    const typeof(s_lr[0]) *lr = &s_lr[e + took];
+    uint32_t ln = lr->st & 0x7FFFu;
+    s_lean_last.data = data + (lr->pos - pe); s_lean_last.cnt = 1u + 3u * ln; s_lean_last.n = ln;
+    s_lean_last.top = took >= 2 ? (odd ? s1 : s0) : top0;   /* (the TOPS before the call before) */
+    s_lean_last.itop = took >= 2 ? vu.itops : itop0;
+    s_lean_last.tops = odd ? s0 : s1;
+    s_lean_last.dbf = odd ? d0 : !d0;
+    vu.top = odd ? s0 : s1;
+    vu.itop = vu.itops;
+    vu.tops = odd ? s1 : s0;
+    vu.dbf = odd ? !d0 : d0;
+    {   /* (the vd_'s two quadwords, as NativeLean writes them, for every strip: an earlier strip's tail past a later one's
+           vertices is read again, the GS stream differed without them) */
+        uint32_t tg[4], tl[4];
+        memcpy(tg, vu.mem + 74u * 16u, 16);
+        memcpy(tl, vu.mem + 72u * 16u, 16);
+        for (uint32_t k = 0; k < took; k++) {
+            uint32_t n = s_lr[e + 1 + k].st & 0x7FFFu, t = k & 1u ? ta1 : ta0;
+            uint8_t *tag = vu.mem + ((t + 205u) & 0x3FFu) * 16u, *tail = vu.mem + ((t + 206u + 3u * n) & 0x3FFu) * 16u;
+            tg[0] = n;
+            memcpy(tag, tg, 16);
+            memcpy(tail, tl, 16);
+        }
+    }
+    s_nv.ns += took;
+    s_nv.n += v;
+    g_perf_vu1_calls = calls + took;
+    s_lean_k += took;
+    s_lean_v += v;
+    sNvRefs += took;
+    sNvRefVerts += v;
+    g_lr_strips += took;
+    g_lr_verts += v;
+    g_lr_runs++;
+    return lr->pos - pe + lr->endw;
+}
+/* (NativeLean) the strip just put: recorded, or the strips after it taken from the record; the words to go on by */
+static inline uint32_t lr_after(const uint32_t *data, uint32_t endw, uint32_t room) {
+    extern volatile uint32_t g_ab_mask3;
+    if (__builtin_expect(s_lr_on < 0, 0)) {
+        s_lr_on = !(getenv("IW_NV_REPLAY") && atoi(getenv("IW_NV_REPLAY")) == 0);
+        rt_log("VU1: a mesh's later passes %s", s_lr_on ? "take their lean strips from the first's record (IW_NV_REPLAY=0: walked)" :
+               "walk their strips (IW_NV_REPLAY=0)");
+    }
+    if (!s_lr_on || !s_nv.direct || (g_ab_mask3 & 256u)) {
+        GsVu1_LeanRunEnd();
+        return endw;
+    }
+    if (s_lr_gen != s_nv_gen) {   /* (a new picture: the records of the last one go) */
+        s_lr_gen = s_nv_gen;
+        s_lr_n = 0;
+        s_lr_cur = ~0u;
+    }
+    uint32_t e = g_nv_rec;
+    if (g_nv_lastref && e < s_lr_n) {
+        GsVu1_LeanRunEnd();
+        uint32_t adv = lr_replay(data, e, room);
+        return adv ? adv : endw;
+    }
+    if (!g_nv_remem || e != ~0u || s_lr_n >= LR_POOL) {   /* (not one to record: the run's record ends here) */
+        GsVu1_LeanRunEnd();
+        return endw;
+    }
+    uint32_t i = s_lr_n++;
+    if (s_lr_cur == ~0u || data < s_lr_base) {
+        s_lr_cur = i;
+        s_lr_base = data;
+    }
+    s_lr[i].st = s_nv.st[s_nv.ns - 1];
+    s_lr[i].stx = s_nv.stx[s_nv.ns - 1];
+    s_lr[i].pos = (uint32_t)(data - s_lr_base);
+    s_lr[i].endw = endw;
+    s_lr[i].last = ~0u;
+    s_nvid[g_nv_slot].rec = i;
+    return endw;
+}
+/* (gs_core.c's run of strips) the strip at data, its codes ending endw words on, the piece's words from data room: 0 not
+   taken, else the words from data to go on by (past it, or past the later strips taken from a record) */
+uint32_t GsVu1_NativeLean(const uint32_t *data, uint32_t num, uint32_t endw, uint32_t room) {
     extern volatile uint32_t g_perf_vu1_calls;
     if (__builtin_expect(s_lean_on < 0, 0)) {
         s_lean_on = !(getenv("IW_NV_LEAN") && atoi(getenv("IW_NV_LEAN")) == 0);
@@ -3751,7 +3916,7 @@ int GsVu1_NativeLean(const uint32_t *data, uint32_t num) {
     g_perf_vu1_calls++;
     s_lean_k++;
     s_lean_v += n;
-    return 1;
+    return lr_after(data, endw, room);
 }
 int GsVu1_NativeNext(const uint32_t *data, uint32_t num) {
     extern volatile uint32_t g_perf_vu1_calls;
@@ -4096,7 +4261,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4192,6 +4357,11 @@ int GsVu1_Report(char *buf, int n, double secs) {
                 rt_log("native: still strips: %.0f vertices/s drawn from the still region, %.0f/s copied there; %u K of it used, emptied %u times",
                        (g_nvst_hit_verts - sh0) / secs, (g_nvst_put_verts - sp0) / secs, gpu_still_used() >> 10, g_nvst_empties);
             sh0 = g_nvst_hit_verts; sp0 = g_nvst_put_verts; se0 = g_nvst_empties;
+            static uint32_t lr0, lv0, ln0;   /* (build 211: the passes replayed) */
+            if (s_lr_on > 0)
+                rt_log("native: later passes: %.0f strips/s (%.0f vertices/s) taken from the first pass's record, in %.0f runs/s",
+                       (g_lr_strips - lr0) / secs, (g_lr_verts - lv0) / secs, (g_lr_runs - ln0) / secs);
+            lr0 = g_lr_strips; lv0 = g_lr_verts; ln0 = g_lr_runs;
         }
         static uint64_t db0, dr0, ds0;
         if (len < n - 120)
@@ -4320,6 +4490,8 @@ void nv_stats_log(void) {
     if (s_nvst_on > 0)
         rt_log("native: still strips: %u (%u vertices) drawn from the still region, %u (%u vertices) copied there; %u K of it used, emptied %u times",
                g_nvst_hits, g_nvst_hit_verts, g_nvst_puts, g_nvst_put_verts, gpu_still_used() >> 10, g_nvst_empties);
+    if (s_lr_on > 0)
+        rt_log("native: later passes: %u strips (%u vertices) taken from the first pass's record, in %u runs", g_lr_strips, g_lr_verts, g_lr_runs);
     uint64_t tot = 0;
     for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
         tot += sNatPCalls[j];

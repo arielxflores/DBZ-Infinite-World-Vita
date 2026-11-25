@@ -1,6 +1,66 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 210.
+Updated 2026-11-24, build 211.
+
+## Build 211 (2026-11-24): a mesh's later passes replayed; smaller pictures as tokens; the GIF scan's register lists
+
+- The draw thread's ARM model (the dq3 replay, the raw ring on): 210's 5.49 M instructions a picture -> 5.19 M (the
+  replay alone 5.40 -> 5.19 on one binary, IW_NV_REPLAY=0 against 1, the GS stream the same 120 of 120 pictures),
+  modelled 22.1 -> 21.4 ms (the first-level instruction misses up from 44 K to 50 K a picture: the changed functions
+  have no profile yet, the Vita's builds still use pgo/iw-mix205.profdata as 210's, for the rounds' comparison). The
+  GS thread 13.1 -> 12.8 ms (the tokens). The host's fight (f211a, IW_ARENA_HOST=1 IW_DMA_COPY=2, 900 s): ~20000
+  strips a second replayed, nothing else changed.
+- The PGO profile retaken on 210's code (pgo/iw-mix210.profdata; not used yet): 210's instrumented build
+  (VITA_PGO_GEN=1, build/vita-pgogen210, 27 MB) in Vita3K with the fight sequence (vpgo210, ~1500 s, the fight
+  reached), mixed with the PC's profile of 197's sources (pgo/iw.profdata; the game's recompiled code has not changed)
+  by tools/pgo/pgomix.py (ring_spin and audio_thread dropped: 25.8% of the Vita's counts; 17227 PC records with the
+  Vita build's name and hash, 66.4% of its counts; weight 356). The ARM models with it: the draw thread 22.1 -> 21.6
+  ms a picture (5.49 M -> 5.38 M instructions; its hot code grew with the profile's inlining: GsVu1_UnpackCont 1 KB ->
+  20 KB, hfp_call_x 5.5 -> 9.4 KB, the L1 instruction misses still 41 K a picture against 209's 27 K), the game's
+  thread 12.7 -> 13.1 ms a drawn step (5 drawn steps measured against 7: within the model's noise). Not worth a
+  build of its own; kept for the next one that changes the hot code anyway.
+- IW_PK_MIRROR=0 (a test, off): the game's packets not copied into the mirror (read from main memory, MixSeg flags
+  8 | 4; the change of buffer waiting for the draw thread instead). The PC, the draw thread made 30 ms slower a
+  picture: waits at nearly every change, 170-420 ms a second (the next step began before the draw thread was through
+  the picture before): the mirror's copy stays (1, the default).
+- Smaller pictures as tokens (IW_TOK_MIN_QW, 64 quadwords: 1 KB; 256 before): the draw thread's short runs copied into
+  the GS queue (gs_stage_gif) were 155 KB a picture in the dq3 replay, 63 KB of it pictures of 1-4 KB (the fight's
+  CLUTs and small textures, the same every picture: IW_STG_KINDS=1 on the PC, by their first GIF tag), each copied
+  and hashed again by the GS thread. Now they go as tokens as the bigger ones do, hashed whole on the draw thread
+  (never by the sample under 4 KB: a CLUT changed between the sampled blocks would keep its old colours). The replay:
+  short runs 155 -> 90 KB a picture, tokens 34 -> 72 a picture; the pictures the same (dq3 with real GL, 58 of 58
+  pictures, 0 pixels differ against IW_TOK_MIN_QW=256). The ARM models: the draw thread 21.6 -> 21.6 ms a picture, the
+  GS thread 13.1 -> 12.8 (the same binary, IW_TOK_MIN_QW=256 against 64).
+- The GIF scan's register lists (gs.c gif_scan, the draw thread's look for FRAME_1 / FRAME_2 in what it sends the GS
+  thread): a PACKED tag's registers looked at once (gscan_mode: all A+D, none, or some, by nibbles in 32 bits), an
+  all-A+D tag's quadwords then only their address byte tested, a tag with none passed over whole; only a mixed tag is
+  walked a register at a time as before. A fight's short runs are ~85% register lists (8-15 A+D a tag). The replay:
+  gif_scan's instructions 25.8 M -> ~17 M (120 pictures); the pictures the same (58 of 58, 0 pixels against
+  IW_AB_MASK3=40, the old walk). IW_AB=gscan: the old walk by turns.
+- A mesh's second to fourth passes (the cel shading, the outline, the shadow: their strips sent as references to the
+  first pass's) no longer read their strips' vertices ahead (gs_core.c vif_strip_run_: after a strip sent as a
+  reference, g_nv_lastref, gs_vu1.c nv_strip_dir): 3 in 4 of a fight's character strips need only their codes, ~1.2 MB
+  a picture read ahead for nothing (and on the Vita each read ahead holds one of the core's few line fills).
+  IW_AB=refpf: read ahead anyway by turns.
+- A mesh's later passes replayed (gs_vu1.c GsVu1_LeanRun, gs_core.c vif_strip_run_): a character's mesh is drawn by
+  four programs a picture from the same strips, the second to fourth sending each strip as a reference to the first
+  pass's, yet walking each strip's VIF codes, checks and lean bookkeeping again (~300 instructions and a line of codes
+  a strip). The lean strips of a run are recorded as they go (s_lr: the strip's entry, where it lies, where its codes
+  end; the dedup's s_nvid entry points at it); a later pass whose lean strip is a reference to a recorded one takes the
+  strips after it from the record with NativeLean's own checks (the half's most vertices, the block's room, the 64th
+  call, the piece's end), its TOPS turns and its two quadwords of VU memory a strip, the last one's registers for the
+  flush, without reading their codes. Only within a picture (its ids), only strips the dedup holds (the game's memory or
+  its mirror). The replay (dq3, the raw ring on: IW_ARENA_HOST=1): 53877 of the 99140 strips sent as references (60
+  pictures) taken so, in 6116 runs; the pictures the same (58 of 58, 0 pixels against IW_NV_REPLAY=0) and the GS
+  stream the same (IW_GSHASH, 120 of 120 pictures). IW_NV_REPLAY=0 / IW_AB=lrep: walked as before.
+- Vita3K (v211fight, 211c, the r195c sequence): the Plains fight drawn right (the cel shading, outlines, shadows, the
+  auras, a transformation); ~450 strips a second taken from the records at Vita3K's ~0.6 pictures a second.
+- iw-vita-211c.vpk (test), 211p (play), 211m (play, 4x multisampling); pgo/iw-mix205.profdata as 210's. APP_VER 02.11.
+  Rounds (held): r211a (211c's fight, IW_GPU_PROF=120, IW_AB=flip), r211b (IW_AB=lrep: the replay by turns), r211c
+  (IW_AB=refpf: the references' read ahead by turns: the model cannot see a read ahead, the Vita can), r211d
+  (IW_AB=deven: the even pace), r211e / r211f / r211g (psp2prof of cores 1 / 2 / 3: the draw, game and GS threads),
+  r211h (IW_AB=pkdual), r211i (IW_AB=nvstill), r211j (IW_AB=native). r210a-i superseded (not run).
+
 
 ## Build 210 (2026-11-24): the game's packets referred to where they lie; the stage's strips kept in GPU memory
 
