@@ -2795,7 +2795,15 @@ extern volatile int g_hv_co_open;   /* (gs_vu1.c: 2, a native block open) */
    (GsVu1_StripNext) without the VIF's loop and the batch's checks that hold for the whole run; anything else, or a
    batch the fast path does not take (nothing changed then), back to the loop. IW_STRIP_RUN=0: not. */
 static int s_strip_on = -1;
-static uint32_t vif_strip_run(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm) {
+int GsVu1_NativeLean(const uint32_t *data, uint32_t num);
+void GsVu1_NativeLeanFlush(void);
+static uint32_t vif_strip_run_(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm);
+static inline uint32_t vif_strip_run(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm) {
+    uint32_t r = vif_strip_run_(w, i, count, imm);
+    GsVu1_NativeLeanFlush();   /* (the lean strips' owed vd_ before anything else touches the VU) */
+    return r;
+}
+static uint32_t vif_strip_run_(const uint32_t *w, uint32_t i, uint32_t count, uint32_t imm) {
     const uint32_t want = 0x6C000000u | imm;
     for (;;) {
         uint32_t j = i;
@@ -2810,6 +2818,12 @@ static uint32_t vif_strip_run(const uint32_t *w, uint32_t i, uint32_t count, uin
         if (m >= count || ((w[m] >> 24) & 0x7Fu) != 0x17u)
             return i;
         if (s_vif_pf && !(g_ab_mask & 2)) vif_prefetch(w, m + 1, count, vif_pf_ahead());
+        if (g_hv_co_open == 2 && GsVu1_NativeLean(&w[j + 1], num)) {
+            sStat[1] += 2;
+            i = m + 1;
+            continue;
+        }
+        GsVu1_NativeLeanFlush();
         if (!(g_hv_co_open == 2 && GsVu1_NativeNext(&w[j + 1], num)) && !GsVu1_StripNext(&w[j + 1], num, imm))
             return i;
         sStat[1] += 2;
@@ -2988,6 +3002,16 @@ static void vif_body(const uint32_t *w, uint32_t count) {
         if (DUMPING && cmd != 0 && cmd != 0x50) {
             fprintf(stderr, "  vif %02x num %3u imm %04x\n", cmd, num, imm);
         }
+#ifdef IW_PC_DEBUG
+        {   /* IW_VIF_LOG=n (PC, build 209): the first n VIF commands from the 3rd picture on, with the VU's pc and TOPS */
+            static int left = -2;
+            if (left == -2) left = getenv("IW_VIF_LOG") ? atoi(getenv("IW_VIF_LOG")) : 0;
+            if (left > 0 && gGsFrame >= 3 && cmd != 0) {
+                left--;
+                rt_log("vif %u: %02x num %3u imm %04x (at %p)", gGsFrame, cmd, num, imm, (const void *)&w[i - 1]);
+            }
+        }
+#endif
         switch (cmd) {
         case 0x01: GsVu1_SetCycle(imm & 0xFF, (imm >> 8) & 0xFF); s_vif_wlgt = ((imm >> 8) & 0xFF) > (imm & 0xFF); break;
         case 0x02: GsVu1_SetOffset(imm); break;

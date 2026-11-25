@@ -3489,10 +3489,18 @@ static void dqrec_setup(void) {
 #define IW_HV_MAGIC_HI 0x48565F424C4F434Bull
 #endif
 static uint32_t s_gw_left;   /* (quadwords of the packet being walked still to come) */
+#ifdef IW_PC_DEBUG
+static FILE *s_gsh_dump;   /* (IW_GSH_DUMP=file: every hashed byte written there, the GS streams' first difference found by cmp) */
+#endif
 static inline void gsh_add(const void *p, uint32_t n) {
     const uint8_t *d = (const uint8_t *)p;
     for (uint32_t i = 0; i < n; i++)
         s_gsh = (s_gsh ^ d[i]) * 0x100000001b3ull;
+#ifdef IW_PC_DEBUG
+    static int on = -1;
+    if (on < 0) { on = getenv("IW_GSH_DUMP") != NULL; if (on) s_gsh_dump = fopen(getenv("IW_GSH_DUMP"), "wb"); }
+    if (s_gsh_dump) fwrite(d, 1, n, s_gsh_dump);
+#endif
 }
 static void gsh_walk(const uint8_t *p, uint32_t qwc) {
     uint32_t q = 0;
@@ -3724,6 +3732,10 @@ int gs_dqplay(void) {
         {
             extern void nv_stats_log(void);
             nv_stats_log();
+            {
+                extern volatile uint32_t g_flips_elided, g_flips_made;
+                rt_log("dqplay: the game's flip left out %u times, made after all %u", g_flips_elided, g_flips_made);
+            }
         }
         uint64_t *v = malloc(s_dqp_npics * sizeof *v);
         memcpy(v, &s_dqp_us[(size_t)pass * s_dqp_npics], s_dqp_npics * sizeof *v);

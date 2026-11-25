@@ -2234,6 +2234,7 @@ static struct {
 /* the strips sent this picture by where their vertices were (the game's memory or its mirror only: the queues' are
    used again), their ids (both threads number the strips sent in full the same way, from 0 at each picture) */
 #define NV_IDTAB 4096u
+static void nv_lean_reset(void);
 static struct { const uint8_t *p; uint32_t n, gen, id; } s_nvid[NV_IDTAB];   /* (id: bit 31 the raw ring's index below it) */
 static uint32_t s_nv_gen = 1, s_nv_nextid;
 static int s_nv_dedup = -1;
@@ -2529,6 +2530,7 @@ static int nv_take(const VuNativeProg *np, int kind, uint32_t r, const uint8_t *
         uint8_t *d = gs_stage_reserve(NV_ROOM);   /* (the block open before, if any, finished first) */
         s_nv.d = d;
         s_nv.np = np;
+        nv_lean_reset();
         s_nv.n = s_nv.ni = s_nv.ns = 0;
         s_nv.flags = flags;
         memcpy(s_nv.tag, tag, 16);
@@ -3486,6 +3488,115 @@ int GsVu1_UnpackCont(const uint32_t *data, uint32_t num, uint32_t imm, int at) {
    run's last batch went into it): GsVu1_StripNext's and hfp_call_x's work for it without their layers, the checks
    that hold for the run not made again; its checks and stores (the program's vd_), its vertices into the block (or
    nv_take's way when it is not its mesh's next strip after all). 1: taken; 0: not (nothing changed: StripNext then) */
+/* ---- (build 209) The lean run of strips (IW_NV_LEAN, on by default; IW_AB=nvlean by turns): within a native block
+   the next strip of the same pass taken without its program's vd_ (the batch's checks and what it leaves in VU memory
+   and registers), once a strip of the pass with as many vertices or more has had its vd_ run in the same half of the
+   double buffer (the checks depend only on the vertex count, the half's place and the pass's constants). Only the
+   five programs' strip entries (6fcc31fd 150, 19b3e9d3 160, 5108cf4a 153, 9d7b9307 150, d8bfbb85 180: their vd_
+   neither read nor write VI registers), whose vd_ writes two quadwords of VU memory, the GIF tag at TOP + 205 (M74 with
+   the vertex count) and the tail at TOP + 206 + 3n (M72): those are written here for each strip; the registers they
+   leave (VF27-29) come from the last strip's vertices or pass through, so the run's last strip has its vd_ run at the
+   run's end (GsVu1_NativeLeanFlush, from the registers it began with, before anything else touches the VU). ---- */
+static struct { const uint32_t *data; uint32_t cnt, top, itop, tops, dbf; } s_lean_last;
+static uint32_t s_lean_owed;                 /* (the last lean strip's vd_ still to run) */
+static const VuNativeProg *s_lean_np;        /* (the program entry the pass's vd_ ran as) */
+static uint32_t s_lean_top[2], s_lean_maxn[2];   /* (the halves' places and the most vertices a vd_ took there) */
+static int s_lean_on = -1;
+static unsigned sNvLean;
+static void nv_lean_reset(void) {
+    s_lean_np = NULL;
+    s_lean_maxn[0] = s_lean_maxn[1] = 0;
+}
+static inline int nv_lean_entry(const VuNativeProg *np) {   /* (the strip entries whose vd_ is as described above) */
+    switch (np->hash) {
+    case 0x6fcc31fd650f610full: return np->entry == 150;
+    case 0x19b3e9d376c7abb6ull: return np->entry == 160;
+    case 0x5108cf4a54c9c88bull: return np->entry == 153;
+    case 0x9d7b9307e4522116ull: return np->entry == 150;
+    case 0xd8bfbb855cbaed9cull: return np->entry == 180;
+    }
+    return 0;
+}
+static inline void nv_lean_note(const VuNativeProg *np, uint32_t top, uint32_t n) {   /* (a vd_ took n vertices at top) */
+    if (np != s_lean_np) {
+        nv_lean_reset();
+        if (!nv_lean_entry(np))
+            return;
+        s_lean_np = np;
+    }
+    int k = s_lean_maxn[0] && s_lean_top[0] != top ? 1 : 0;
+    if (s_lean_maxn[k] && s_lean_top[k] != top)
+        return;   /* (a third place: not counted) */
+    s_lean_top[k] = top;
+    if (n > s_lean_maxn[k])
+        s_lean_maxn[k] = n;
+}
+void GsVu1_NativeLeanFlush(void) {
+    if (__builtin_expect(!s_lean_owed, 1))
+        return;
+    static VuJob jd;
+    uint32_t top = vu.top, itop = vu.itop, tops = vu.tops, dbf = vu.dbf;
+    vu.top = s_lean_last.top; vu.itop = s_lean_last.itop; vu.tops = s_lean_last.tops; vu.dbf = s_lean_last.dbf;
+    call_tops();
+    uint32_t r = s_lean_np->dfn(&jd, (const uint8_t *)s_lean_last.data, s_lean_last.cnt);
+    if (r && r != 0xFFFFFFFFu)
+        vu.pc = r & 0x7FF;
+    vu.top = top; vu.itop = itop; vu.tops = tops; vu.dbf = dbf;   /* (as the run left them) */
+    s_lean_owed = 0;
+}
+int GsVu1_NativeLean(const uint32_t *data, uint32_t num) {
+    extern volatile uint32_t g_perf_vu1_calls;
+    if (__builtin_expect(s_lean_on < 0, 0)) {
+        s_lean_on = !(getenv("IW_NV_LEAN") && atoi(getenv("IW_NV_LEAN")) == 0);
+        rt_log("VU1: a native pass's strips %s", s_lean_on ? "taken without their programs' checks after the first (IW_NV_LEAN=0: each checked)" :
+               "each checked by its program (IW_NV_LEAN=0)");
+    }
+    extern volatile uint32_t g_ab_mask3;
+    if (!s_lean_np || !s_lean_on || (g_ab_mask3 & 4u) || !(g_perf_vu1_calls & 63) || sRecDirty)
+        return 0;
+    uint32_t n = data[1] & 0xFFFFu, cnt = num ? num : 256, top = vu.tops & 0x3FFu;
+    int k = s_lean_top[0] == top ? 0 : s_lean_top[1] == top ? 1 : -1;
+    if (k < 0 || n < 1 || n > s_lean_maxn[k] || cnt != 1u + 3u * n || s_nv.n + n > NV_MAXV || s_nv.ns >= NV_MAXS ||
+        sNatAt[vu.pc & 0x7FF] != (int)(s_lean_np - gVu1Native))
+        return 0;
+    s_lean_last.data = data; s_lean_last.cnt = cnt;
+    s_lean_last.top = vu.top; s_lean_last.itop = vu.itop; s_lean_last.tops = vu.tops; s_lean_last.dbf = vu.dbf;
+    s_lean_owed = 1;
+    call_tops();
+    {   /* (the vd_'s two quadwords of VU memory: the GIF tag, M74 with the count in its first word, and the tail, M72) */
+        uint8_t *tag = vu.mem + ((top + 205u) & 0x3FFu) * 16u, *tail = vu.mem + ((top + 206u + 3u * n) & 0x3FFu) * 16u;
+        memcpy(tag, vu.mem + 74u * 16u, 16);
+        uint32_t w0 = n & 0xFFFFu;   /* (VSETU: the whole first word) */
+        memcpy(tag, &w0, 4);
+        memcpy(tail, vu.mem + 72u * 16u, 16);
+    }
+    if (s_nv.tail_len) {   /* (the block's tail packet as NativeNext takes it: from after this strip's vertices) */
+        uint64_t lo;
+        memcpy(&lo, s_nv.tag, 8);
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t ta = (((top + s_lean_np->hkick) & 0x3FFu) + 1u + n * nreg) & 0x3FFu;
+        if (ta * 16u + s_nv.tail_len <= 0x4000u)
+            qcopy(s_nv.tail, &vu.mem[ta * 16u], s_nv.tail_len / 16);
+    }
+    nv_strip_put((const uint8_t *)data + 16, n);
+    sStatKicks++;
+    sKickInline++;
+    sNvBatches++;
+    sNvRun++;
+    sNvVerts += n;
+    sHfpCalls++;
+    sNvLean++;
+    g_perf_vu1_calls++;
+    int i = s_lean_np - gVu1Native;
+    sNatPCalls[i & 255]++;
+    sNatPVerts[i & 255] += n;
+    sNatCalls++;
+    sVsCalls[VSTAT_N - 3]++;
+    sDsrcBatches++;
+    sStripBatches++;
+    return 1;
+}
 int GsVu1_NativeNext(const uint32_t *data, uint32_t num) {
     extern volatile uint32_t g_perf_vu1_calls;
     if (g_hv_co_open != 2 || !(g_perf_vu1_calls & 63) || sRecDirty)
@@ -3513,6 +3624,7 @@ int GsVu1_NativeNext(const uint32_t *data, uint32_t num) {
     g_draw_where = DRW_HFPPOST;
     uint32_t top = vu.top & 0x3FF, flags = hv_flags(r) & (HV_CULL | HV_STU), ka = (top + np->hkick) & 0x3FF, tat = 0, tlen = 0;
     if (flags == s_nv.flags && nv_same_tag(&vu.mem[ka * 16], s_nv.tag) && (lo_eop(s_nv.tag) || co_block_ok(ka, n, &tat, &tlen))) {
+        nv_lean_note(np, top, n);
         nv_strip_put((const uint8_t *)data + 16, n);
         if (tlen)
             qcopy(s_nv.tail, &vu.mem[tat], tlen / 16);
@@ -3828,7 +3940,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven"};   /* (g_ab_mask3, build 208) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean"};   /* (g_ab_mask3, build 208) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4030,8 +4142,8 @@ void GsVu1_FrameEnd(void) {
 /* (gs.c's dqplay: what the native draws took, after each pass, and the programs' batches so far) */
 void nv_stats_log(void) {
     rt_log("native: %u batches (%u from VU memory, %u in runs), %u vertices, in %u blocks; %u not strips; %u strips (%u vertices) sent as references; "
-           "%u strips (%u vertices) copied into the raw ring",
-           sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts);
+           "%u strips (%u vertices) copied into the raw ring; %u strips lean",
+           sNvBatches, sNvNoSrc, sNvRun, sNvVerts, sNvBlocks, sNvPlain, sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts, sNvLean);
     extern volatile uint32_t g_rt_nat_draws, g_gs_nv_blocks, g_gs_nv_refs;
     rt_log("native: the GS thread's blocks %u (%u strips by reference), the render thread's native draws %u", g_gs_nv_blocks, g_gs_nv_refs, g_rt_nat_draws);
     uint64_t tot = 0;

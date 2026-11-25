@@ -177,6 +177,9 @@ typedef struct List {
     uint32_t disp_fbp, disp_fbw, disp_w, disp_h, disp_dbx, disp_dby;
     int has_display;
     int present;             /* show the display buffer after this list (it was drawn into) */
+    uint32_t flip_at;        /* (IW_FLIP_ELIDE) the game's flip, its draws from here to the list's end; ~0u: none */
+    uint32_t flip_src;       /* (the buffer it copies: 070) */
+    uint8_t flip_left;       /* (the render thread) its draws were left out: present shows flip_src */
     unsigned frame;          /* the game frame it holds */
     uint64_t nominal_us;     /* a decimated fight's drawn step: when its step was due on the game's clock (0: not one) */
 } List;
@@ -3240,6 +3243,34 @@ static const char *k_grade_lin_fs =
     "  gl_FragColor = vec4(clamp(vec3(dot(t, u_r0), dot(t, u_r1), dot(t, u_r2)), 0.0, 1.0), 1.0);\n"
     "}\n";
 
+/* (build 209) the game's flip without its draws (IW_FLIP_ELIDE): the deflicker it does (a row and the next averaged)
+   in the screen's pass, with the colour grade (u_dv: a GS row in the texture's coordinates), and the same average into
+   the displayed buffer when something needs that buffer after all (u_a: the alpha the flip's blended draws leave) */
+static const char *k_defl_grade_fs =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_r0;\n"
+    "uniform vec4 u_r1;\n"
+    "uniform vec4 u_r2;\n"
+    "uniform float u_dv;\n"
+    "void main() {\n"
+    "  vec4 t = vec4(0.5 * (texture2D(u_tex, v_uv).rgb + texture2D(u_tex, v_uv + vec2(0.0, u_dv)).rgb), 1.0);\n"
+    "  gl_FragColor = vec4(clamp(vec3(dot(t, u_r0), dot(t, u_r1), dot(t, u_r2)), 0.0, 1.0), 1.0);\n"
+    "}\n";
+static const char *k_defl_fs =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform float u_dv;\n"
+    "uniform float u_a;\n"
+    "void main() {\n"
+    "  gl_FragColor = vec4(0.5 * (texture2D(u_tex, v_uv).rgb + texture2D(u_tex, v_uv + vec2(0.0, u_dv)).rgb), u_a);\n"
+    "}\n";
+static GLuint s_defl_grade_prog, s_defl_prog;
+static volatile int s_flip_ok, s_flip_want;   /* (the render thread's, once its programs are made: the programs built; IW_FLIP_ELIDE) */
+volatile uint32_t g_flips_elided, g_flips_made;
+
 static volatile const char *s_init_stage = "starting";   /* (where the render thread's set-up is, for the log) */
 static GLuint compile(GLenum kind, const char *src) {
     uint64_t t0 = rt_now_us();
@@ -3955,13 +3986,16 @@ volatile uint32_t g_rt_zclears;   /* (zclear_draw's depth clears) */
    progressive screen it only softens the picture (and is one more full-screen pass): the second strip left out
    (IW_DEFLICKER=1 keeps it). Recognised as a draw from a target texture over exactly the vertices of the draw before
    it (same target and texture, that one not blended), blended, its texture rows less than 0.004 away (a line of the 1024-row frame buffer: 0.001). */
-static int deflicker_pass(const List *L, uint32_t i) {
+static int deflicker_kept(void) {
     static int keep = -1;
     if (keep < 0) {
         keep = getenv("IW_DEFLICKER") ? atoi(getenv("IW_DEFLICKER")) != 0 : 0;
         rt_log("GPU: the game's deflicker pass %s", keep ? "kept (IW_DEFLICKER=1)" : "left out (sharper; IW_DEFLICKER=1 keeps it)");
     }
-    if (keep || i == 0)
+    return keep;
+}
+static int deflicker_pass(const List *L, uint32_t i) {
+    if (deflicker_kept() || i == 0)
         return 0;
     const Op *o = &L->op[i], *p = &L->op[i - 1];
     if (o->kind != OP_DRAW || p->kind != OP_DRAW || o->hv || p->hv || o->indexed || p->indexed || o->count != 6 || p->count != 6)
@@ -4915,8 +4949,56 @@ static void var_stats_dump(void) {
     memset(s_vst, 0, sizeof s_vst);
 }
 #endif
+static void blit_with(GLuint prog, GLuint tex, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1);
+/* (the render thread) the copy the game's flip would have made into the displayed buffer, made now: one draw over
+   the picture's area, the deflicker's average, the alpha its blended draws leave (0x40) */
+static struct { int on; uint32_t src, dst, w, h; } s_flip_pend;
+static void flip_make(void) {
+    RTgt *ts = rtarget(s_flip_pend.src, 0, 0), *td = rtarget(s_flip_pend.dst, 0, 0);
+    s_flip_pend.on = 0;
+    if (!ts || !td || !s_defl_prog)
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, td->fbo);
+    glViewport(0, 0, td->pw, td->ph);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+    glUseProgram(s_defl_prog);
+    /* (the deflicker's blended pass is itself left out unless IW_DEFLICKER=1: deflicker_pass; then a plain copy, the
+       alpha of the opaque pass, 0x80) */
+    int keep = deflicker_kept();
+    glUniform1f(glGetUniformLocation(s_defl_prog, "u_dv"), keep ? 1.0f / (float)ts->h : 0.0f);
+    glUniform1f(glGetUniformLocation(s_defl_prog, "u_a"), keep ? 0.5f : 1.0f);
+    /* (GS rows from the bottom of the target's -1..1, as the draws have them) */
+    float x1 = -1.0f + 2.0f * (float)s_flip_pend.w / (float)td->w, y1 = -1.0f + 2.0f * (float)s_flip_pend.h / (float)td->h;
+    blit_with(s_defl_prog, ts->tex, -1.0f, x1, -1.0f, y1, 0.0f, (float)s_flip_pend.w / (float)ts->w, 0.0f, (float)s_flip_pend.h / (float)ts->h);
+    ts->param = 0;
+    s_curp = NULL;   /* (use_prog: bound again at the next draw) */
+    g_flips_made++;
+}
+/* (at a list's start) the last list's flip left out: made now if this list needs the displayed buffer */
+static void flip_resolve(const List *L) {
+    if (!s_flip_pend.on)
+        return;
+    int need = !(L->flip_at < L->nop && L->flip_src == s_flip_pend.src && L->disp_fbp == s_flip_pend.dst);
+    uint32_t end = L->flip_at < L->nop ? L->flip_at : L->nop;
+    for (uint32_t i = 0; i < end && !need; i++) {
+        const Op *o = &L->op[i];
+        if (o->kind == OP_DRAW)
+            need = L->st[o->state].fbp == s_flip_pend.dst || L->st[o->state].tex == -2 - (int)s_flip_pend.dst;
+        else if (o->kind == OP_COPY_TO_TARGET || o->kind == OP_SNAPSHOT)
+            need = (uint32_t)o->slot == s_flip_pend.dst;
+    }
+    if (need)
+        flip_make();
+    s_flip_pend.on = 0;
+}
 static void draw_list(List *L) {
     s_rframe++;
+    flip_resolve(L);   /* (before anything of this list touches GL)*/
 #ifdef IW_PC_DEBUG
     var_stats_dump();
 #endif
@@ -5190,7 +5272,17 @@ static void draw_list(List *L) {
     int cur_box = -1, cur_nk = 0, nat_bad = 0;
     int ate_eff = 0, atst_eff = 0, two_pass = 0, date3 = 0, sharp = 0;
     GLboolean d3m[4] = {0};   /* (date3: the colour pass's masks, RGB and depth) */
-    for (uint32_t i = 0; i < L->nop; i++) {
+    uint32_t nop_end = L->flip_at < L->nop ? L->flip_at : L->nop;   /* (the game's flip left out: flip_detect) */
+    L->flip_left = nop_end < L->nop;
+    if (L->flip_left) {
+        s_flip_pend.on = 1;
+        s_flip_pend.src = L->flip_src;
+        s_flip_pend.dst = L->disp_fbp;
+        s_flip_pend.w = L->disp_w;
+        s_flip_pend.h = L->disp_h;
+        g_flips_elided++;
+    }
+    for (uint32_t i = 0; i < nop_end; i++) {
         Op *o = &L->op[i];
 #ifdef PLATFORM_VITA
         if (__builtin_expect(s_mip_wait, 0) && o->kind != OP_UPLOAD && o->kind != OP_FREE) {
@@ -5899,7 +5991,22 @@ static void present(List *L) {
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
         }
-        if (t) {
+        RTgt *tf = t && L->present && L->has_display && L->flip_left ? rtarget(L->flip_src, 0, 0) : NULL;
+        if (tf) {   /* (build 209: the game's flip left out: its source shown, the deflicker here) */
+            float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;
+            GLuint pg = s_grade_prog ? s_grade_prog : s_blit_prog;   /* (the deflicker left out, as its pass is by default) */
+            if (deflicker_kept()) {
+                pg = s_grade_prog ? s_defl_grade_prog : s_defl_prog;
+                glUseProgram(pg);
+                glUniform1f(glGetUniformLocation(pg, "u_dv"), 1.0f / (float)tf->h);
+                if (!s_grade_prog)
+                    glUniform1f(glGetUniformLocation(pg, "u_a"), 1.0f);
+            }
+            blit_with(pg, tf->tex, -dw, dw, 1, -1, 0.0f, (float)L->disp_w / (float)tf->w, 0.0f, (float)L->disp_h / (float)tf->h);
+            tf->param = 0;
+            t->param = 0;
+            boot_gone();
+        } else if (t) {
             float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;
             /* (the target is the same way up as s_shown was: its first row at the bottom of the screen's -1..1) */
             blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, t->tex, -dw, dw, 1, -1, lu0, lu1, lv0, lv1);
@@ -6185,6 +6292,17 @@ static void render_thread(void *arg) {
                         for (int j = 0; j < 3; j++) r[j] = sc * ((i == j ? g[0] : 0.0f) + (1.0f - g[0]) * w[j]);
                         glUniform4f(glGetUniformLocation(s_grade_prog, rn[i]), r[0], r[1], r[2], of);
                     }
+                    /* (build 209: the grade with the game's flip's deflicker, for the screen's pass when the flip was left out) */
+                    s_defl_grade_prog = program(k_blit_vs, k_defl_grade_fs, 1);
+                    if (s_defl_grade_prog) {
+                        glUseProgram(s_defl_grade_prog);
+                        glUniform1i(glGetUniformLocation(s_defl_grade_prog, "u_tex"), 0);
+                        for (int i = 0; i < 3; i++) {
+                            float r[3];
+                            for (int j = 0; j < 3; j++) r[j] = sc * ((i == j ? g[0] : 0.0f) + (1.0f - g[0]) * w[j]);
+                            glUniform4f(glGetUniformLocation(s_defl_grade_prog, rn[i]), r[0], r[1], r[2], of);
+                        }
+                    }
                 } else {
                     glUniform4f(glGetUniformLocation(s_grade_prog, "u_grade"), g[0], sc, of, g[4]);
                 }
@@ -6192,6 +6310,18 @@ static void render_thread(void *arg) {
             rt_log("GPU: colour grade: saturation %.2f, contrast %.2f, brightness %+.2f, black point %.2f, gamma %.2f%s", g[0], g[1],
                    g[2], g[3], g[4], s_grade_prog ? "" : " (the program did not build: none)");
         }
+    }
+    {   /* (build 209) IW_FLIP_ELIDE (on by default; =0 off; IW_AB=flip: by turns): the game's flip left out (flip_detect) */
+        s_defl_prog = program(k_blit_vs, k_defl_fs, 1);
+        if (s_defl_prog) {
+            glUseProgram(s_defl_prog);
+            glUniform1i(glGetUniformLocation(s_defl_prog, "u_tex"), 0);
+        }
+        const char *e = getenv("IW_FLIP_ELIDE"), *sc = getenv("IW_SHOWN_COPY");
+        s_flip_want = !(e && atoi(e) == 0);
+        s_flip_ok = s_defl_prog && (!s_grade_prog || s_defl_grade_prog) && !(sc && atoi(sc) != 0);
+        rt_log("GPU: the game's flip %s", !s_flip_ok ? "drawn (its left-out form not available: the programs, a gamma grade or IW_SHOWN_COPY)" :
+               s_flip_want ? "left out, 070 shown itself (IW_FLIP_ELIDE=0: drawn)" : "drawn (IW_FLIP_ELIDE=0)");
     }
     /* the variants most draws use, made now rather than at their first draw (each takes the shader compiler a while) */
     static const uint16_t common[] = {0, PV_TEX | PV_TCC, PV_TEX | PV_TCC | PV_ATE, PV_TEX | 1 * PV_TFX, PV_TEX,
@@ -6554,6 +6684,91 @@ int GsGpu_Init(void) {
     return 1;
 }
 
+/* ---- (build 209) The game's flip left out (IW_FLIP_ELIDE, on by default; IW_AB=flip by turns): a fight's list ends with the
+   game's copy of its picture (070) into the displayed buffer (000), each 64-pixel column twice, the second blended at
+   half from a row lower (the PS2's deflicker, itself left out since build 185: deflicker_pass): 16 draws covering the
+   screen, the GPU's whole "000" scene (1.5-2 ms of its ~15 a picture on the Vita, r203a). The GS thread finds it at
+   the list's end (flip_detect: those draws exactly, nothing else drawing into the displayed buffer); the render
+   thread leaves the draws out and shows 070 itself (with the deflicker's average in the screen's pass when
+   IW_DEFLICKER=1 keeps it), and makes the copy after all (flip_resolve: one draw) only
+   when the next list needs the displayed buffer: reads it, draws into it before its own flip, or has no flip of its
+   own (a picture shown again comes from it). 070 still holds the picture then: the next list has drawn nothing yet. */
+static int flip_on(void) {
+    extern volatile uint32_t g_ab_mask3;
+    return s_flip_ok && (s_flip_want ^ ((g_ab_mask3 & 8u) != 0));
+}
+static void flip_detect_(List *L);
+static int s_flip_why;
+static void flip_detect(List *L) {
+    flip_detect_(L);
+#ifdef IW_PC_DEBUG
+    static int n;
+    if (getenv("IW_FLIP_LOG") && n++ < 40)
+        rt_log("flip: list %u: present %d display %d nop %u -> flip_at %d src %03x why %d disp %ux%u at %u,%u fbw %u", s_frame, L->present, L->has_display, L->nop,
+               (int)L->flip_at, L->flip_src, s_flip_why, L->disp_w, L->disp_h, L->disp_dbx, L->disp_dby, L->disp_fbw);
+#endif
+}
+static void flip_detect_(List *L) {
+    L->flip_at = ~0u;
+    s_flip_why = 1;
+    if (!flip_on() || !L->present || !L->has_display || L->nop < 2)
+        { s_flip_why = 2; return; }
+    uint32_t dst = L->disp_fbp, src = ~0u, wsum[2] = {0, 0}, nd = 0;
+    int32_t i = (int32_t)L->nop - 1;
+    for (; i >= 0; i--) {
+        const Op *o = &L->op[i];
+        if (o->kind != OP_DRAW)
+            break;
+        const DState *d = &L->st[o->state];
+        if (d->fbp != dst)
+            break;
+        if (o->hv || o->indexed || o->count != 6 || d->tex > -2 || d->ate || d->date || d->fge || d->tfx != 1 || d->tcc ||
+            d->mask_r || d->mask_g || d->mask_b || d->mask_a)
+            { s_flip_why = 3; return; }
+        uint32_t f = (uint32_t)(-2 - d->tex);
+        if (f == dst || (src != ~0u && f != src))
+            { s_flip_why = 4; return; }
+        src = f;
+        int b = d->abe ? 1 : 0;
+        if (b && !(d->ba == 0 && d->bb == 1 && d->bc == 0 && d->bd == 1))
+            { s_flip_why = 5; return; }
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+        for (uint32_t k = 0; k < 6; k++) {
+            const V *v = &L->v[o->first + k];
+            float ts = v->x / 1024.0f, tt = v->y / 1024.0f + (b ? 1.0f / 1024.0f : 0.0f);
+            /* (s and t at the pixel's corner or half a texel on: the copy is exact either way here, tgt_half) */
+            if (v->a != (b ? 64 : 128) || fabsf(v->s - ts - 0.25f / 1024.0f) > 0.3f / 1024.0f || fabsf(v->t - tt - 0.25f / 1024.0f) > 0.3f / 1024.0f ||
+                v->q != 1.0f) {
+                s_flip_why = 6;
+#ifdef IW_PC_DEBUG
+                static int nn;
+                if (getenv("IW_FLIP_LOG") && nn++ < 6)
+                    rt_log("flip: op %d abe %d v %u: x %.4f y %.4f s %.6f t %.6f q %.4f a %u (want s %.6f t %.6f a %u)", i, b, k, v->x, v->y, v->s, v->t, v->q, v->a, ts, tt, b ? 64 : 128);
+#endif
+                return;
+            }
+            if (v->x < x0) x0 = v->x;
+            if (v->x > x1) x1 = v->x;
+            if (v->y < y0) y0 = v->y;
+            if (v->y > y1) y1 = v->y;
+        }
+        if (x0 < 0.0f || y0 != 0.0f || y1 != (float)L->disp_h || x1 > (float)L->disp_w)
+            { s_flip_why = 7; return; }
+        wsum[b] += (uint32_t)(x1 - x0);
+        nd++;
+    }
+    uint32_t first = (uint32_t)(i + 1);
+    if (nd < 2 || wsum[0] != L->disp_w || wsum[1] != L->disp_w || L->disp_dbx || L->disp_dby)
+        { s_flip_why = 8; return; }
+    for (uint32_t j = 0; j < first; j++) {   /* (nothing else writing the displayed buffer in the list) */
+        const Op *o = &L->op[j];
+        if ((o->kind == OP_DRAW && L->st[o->state].fbp == dst) || ((o->kind == OP_COPY_TO_TARGET || o->kind == OP_SNAPSHOT) && (uint32_t)o->slot == dst))
+            { s_flip_why = 9; return; }
+    }
+    L->flip_at = first;
+    L->flip_src = src;
+}
+
 static uint32_t s_last_disp_fbp = ~0u;
 volatile uint64_t g_gs_wait_render_us;   /* the GS thread waiting for the render thread to take the last list */
 
@@ -6629,6 +6844,7 @@ void GsGpu_FrameEnd(void) {
         }
     }
     L->present = drew;
+    flip_detect(L);
     {   /* IW_LIST_LOG=n: the first n lists' make-up (which buffers they drew into), for finding pictures cut in two */
         static int ll = -1, nl, llfrom;
         if (ll < 0) {

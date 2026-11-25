@@ -1240,8 +1240,8 @@ static void perf_report_fn(void) {
         extern volatile uint64_t g_rt_draw_us, g_rt_present_us, g_rt_opx_us;
         extern volatile uint32_t g_rt_switches, g_rt_tgtsamples, g_rt_uploads, g_rt_copies, g_rt_fills, g_rt_prog_switches;
         extern volatile uint32_t g_rt_nodepth, g_rt_deflicker, g_rt_noop, g_rt_date2, g_rt_mips, g_rt_hoisted, g_rt_nodepth_load, g_rt_scull_in, g_rt_scull_out, g_rt_qw1, g_rt_zclears;
-        extern volatile uint32_t g_rt_nat_draws, g_gs_nv_blocks;
-        static uint32_t rnd0, gnb0;
+        extern volatile uint32_t g_rt_nat_draws, g_gs_nv_blocks, g_flips_elided, g_flips_made;
+        static uint32_t rnd0, gnb0, fle0, flm0;
         static uint64_t rd0, rp0, rx0;
         static uint32_t rs0, rt0, ru0, rc0, rfl0, rq0, rz0, rf0, rn0, ra0, rm0, rh0, rl0, rci0, rco0, rw0, rzc0;
         double nl = lists * s;
@@ -1267,8 +1267,9 @@ static void perf_report_fn(void) {
         }
 #endif
         if (nl > 0 && g_gs_nv_blocks != gnb0)
-            rt_log("render: native draws per list %.1f, from %.1f native blocks", (g_rt_nat_draws - rnd0) / nl, (g_gs_nv_blocks - gnb0) / nl);
-        rnd0 = g_rt_nat_draws; gnb0 = g_gs_nv_blocks;
+            rt_log("render: native draws per list %.1f, from %.1f native blocks; the game's flip left out %u times, made after all %u",
+                   (g_rt_nat_draws - rnd0) / nl, (g_gs_nv_blocks - gnb0) / nl, g_flips_elided - fle0, g_flips_made - flm0);
+        rnd0 = g_rt_nat_draws; gnb0 = g_gs_nv_blocks; fle0 = g_flips_elided; flm0 = g_flips_made;
         rd0 = g_rt_draw_us; rp0 = g_rt_present_us; rx0 = g_rt_opx_us;
         rs0 = g_rt_switches; rt0 = g_rt_tgtsamples; ru0 = g_rt_uploads; rc0 = g_rt_copies; rfl0 = g_rt_fills; rq0 = g_rt_prog_switches;
         rz0 = g_rt_nodepth; rf0 = g_rt_deflicker; rn0 = g_rt_noop; ra0 = g_rt_date2; rm0 = g_rt_mips; rh0 = g_rt_hoisted; rl0 = g_rt_nodepth_load; rci0 = g_rt_scull_in; rco0 = g_rt_scull_out; rw0 = g_rt_qw1; rzc0 = g_rt_zclears;

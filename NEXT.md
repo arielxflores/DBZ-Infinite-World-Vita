@@ -1,6 +1,37 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-24, build 208.
+Updated 2026-11-24, build 209.
+
+## Build 209 (2026-11-24): a native pass's strips without their checks; the game's flip left out (to try)
+
+- The lean run of strips (IW_NV_LEAN, on; IW_AB=nvlean by turns, the third mask's bit 2): within a native block, the
+  next strip of the same pass goes in without its program's vd_ (the batch's checks, the job's registers, the last
+  vertex's transform) once a strip with as many vertices or more had its vd_ run in the same half of the double
+  buffer (gs_vu1.c GsVu1_NativeLean, from vif_strip_run). Only the five programs' strip entries (6fcc31fd 150, 19b3e9d3
+  160, 5108cf4a 153, 9d7b9307 150, d8bfbb85 180: their vd_ touch no VI register; the entries 76 / 83 / 93 / 78 count
+  in VI13 and are not taken), whose vd_ writes two quadwords of VU memory, the GIF tag at TOP + 205 (M74 with the
+  count) and the tail at TOP + 206 + 3n (M72): written here for every strip (n-dependent: skipping them left stale
+  vertices there that a later program read: a NOP packet's data differed, no picture did); the block's tail packet
+  taken from after each strip as NativeNext does; the registers come from the last strip, so its vd_ runs at the
+  run's end (GsVu1_NativeLeanFlush, before anything else touches the VU). The PC replay: the GS stream byte for byte
+  the same as without (IW_GSH_DUMP=file: every hashed byte written out, for cmp), 85 K of 149 K batches lean. The
+  ARM model: 25.9 -> 24.8 ms a picture (6.18 M instructions -> 5.64 M), the GS stream the same (0 of 60 differ).
+- The game's flip left out (IW_FLIP_ELIDE, on by default, =0 off; IW_AB=flip by turns): a fight's list ends with the
+  game's copy of 070 into the displayed buffer 000, eight 64-pixel columns, each drawn again blended from a row lower
+  (the deflicker, itself not drawn since build 185 unless IW_DEFLICKER=1): the GPU's "000" scene. The GS thread finds
+  it at the list's end (gs_gles.c flip_detect: those draws exactly, nothing else drawing into 000 in the list); the
+  render thread leaves the draws out and present shows 070 itself (the deflicker's average there when
+  IW_DEFLICKER=1); the copy is made after all, one draw, only when the next list needs 000 (reads it, draws into it
+  before its own flip, or has no flip of its own: a picture shown again comes from 000) - 070 still holds the picture
+  then (flip_resolve). The report's render line: the flips left out and made after all.
+  The PC: the host's fight (hf/flip1) drawn right with it, ~110 flips left out a report period, none made after
+  all; the dq3 replay's pictures differ from the flip's (its 000 target was made 640 GS pixels wide at the
+  recording's start, and the copy into it is stretched there: the replay's, not the game's). tools/cg/cgcheck.py
+  passes the two new programs (k_defl_fs, k_defl_grade_fs).
+- PC debugging: IW_GSH_DUMP=file (the GS stream's hashed bytes), IW_VIF_LOG=n (the first n VIF commands from the 3rd
+  picture), IW_FLIP_LOG=1 (flip_detect's verdicts). A mesh pass's VIF commands (the replay): MPG x3 (the program,
+  each pass), BASE / OFFSET, FLUSHA, STCYCL, UNPACK 28 to 0, MSCAL 0, DIRECT 3 (the material), STCYCL, UNPACK 11 to
+  0x30, DIRECT, then the strips (UNPACK V4-32 to TOPS, MSCNT).
 
 ## Build 208 (2026-11-24): the native strips' vertices copied once, straight into GPU memory
 
@@ -61,6 +92,9 @@ Updated 2026-11-24, build 208.
   picture) fit with a tenth to spare: 0 (60 pictures a second), 1 (30), 2 (20), 3 (15); up at once when they do not
   or when a step due to be drawn could not be twice in 60 steps, down after 240 steps of the lower gap fitting. The
   report's "an even pace" line: the drawn steps by gap, the gap now, the steps' work, the draw thread's time.
+- iw-vita-208c.vpk (test), 208p (play) on the PC with the ELFs, iw-src-208.bundle and the tools; 208m (4x
+  multisampling) after. APP_VER 02.08. Rounds held: r208a (208c, IW_GPU_PROF=120, IW_AB=nvdir), r208b (IW_AB=native),
+  r208c (IW_AB=deven), r208d (psp2prof on core 2, the game's thread, 4 s from 170 s); r207a-d and r206b cancelled.
 
 ## Build 207 (2026-11-24): native draws, the first step of the 60 fps rewrite
 
