@@ -2355,13 +2355,15 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         s_nv_gpu = !(getenv("IW_NATIVE_GPU") && atoi(getenv("IW_NATIVE_GPU")) == 0);
         rt_log("GPU: native blocks %s", s_nv_gpu ? "drawn by the GPU's native vertex programs" : "made into the fast path's vertices by the GS thread (IW_NATIVE_GPU=0)");
     }
+    const NvHead *u = (const NvHead *)data;
+    if (flags & NV_DIRECT)   /* (the raw ring's vertices handed out so far: the list's end, drawn or not; build 214:
+                                before the IW_NATIVE_GPU=0 return too, or nothing freed the ring: r213z1 stopped at
+                                character select, "waited 2 s for the raw ring ... the GS thread's furthest 0") */
+        s_raw_seen = u->pad;
     if (!s_nv_gpu)
         return 0;
-    const NvHead *u = (const NvHead *)data;
     const uint8_t *vx = data + NV_HEAD;
     const uint32_t *st = (const uint32_t *)(vx + 48u * u->ni);
-    if (flags & NV_DIRECT)   /* (the raw ring's vertices handed out so far: the list's end, drawn or not) */
-        s_raw_seen = u->pad;
     if (gsSkipFrame && (flags & NV_DIRECT))
         return 1;
     if (gsSkipFrame) {   /* (taken, not drawn: its strips sent in full not kept) */
@@ -2425,7 +2427,15 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
     /* (as GsGpu_HV: the block goes on with the op before when nothing differs, its constants too) */
     /* (strips drawn as one indexed triangle strip an op, joined by degenerate triangles: half the indices of the triangles
        one by one, which the GS thread wrote and the render thread handed to the GPU; lists as triangles) */
-    uint8_t prim = (uint8_t)(type == 4 ? GL_TRIANGLE_STRIP : GL_TRIANGLES);
+    /* (build 214, IW_NV_TRI=1: a test of the fighters' flicker on the Vita (r213 rounds): the strips as triangles one by
+       one, every other one turned round as a strip's, as the fast path draws them, instead of one triangle strip) */
+    static int nv_tri = -1;
+    if (nv_tri < 0) {
+        nv_tri = getenv("IW_NV_TRI") && atoi(getenv("IW_NV_TRI")) != 0;
+        if (nv_tri)
+            rt_log("GPU: native strips drawn as triangles one by one (IW_NV_TRI)");
+    }
+    uint8_t prim = (uint8_t)(type == 4 && !nv_tri ? GL_TRIANGLE_STRIP : GL_TRIANGLES);
 #define NV_SAME(p) ((p)->hv == where && (p)->nk == u->kind && (p)->prim == prim && (p)->xo == xo && (p)->yo == yo && (p)->zs == zs && \
                     (p)->cull == cull && (p)->stu == stu && (p)->ifirst + (p)->icount == L->nix && !memcmp(&L->nu[(p)->nat], u, NV_UCMP))
     if (L->nop >= 2 && o == &L->op[L->nop - 1] && o->kind == OP_DRAW && !o->count && !o->icount && !o->hv && hv_merge_on()) {
@@ -2506,7 +2516,11 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
             o->q1 &= q1;
         if (adc || c < 3)
             continue;
-        if (type == 4) {
+        if (type == 4 && nv_tri) {   /* (IW_NV_TRI: triangle k as the strip has it, the odd ones turned round) */
+            for (uint32_t k = 0; k + 3 <= c; k++) {
+                ix[ni] = sb + k + (k & 1); ix[ni + 1] = sb + k + 1 - (k & 1); ix[ni + 2] = sb + k + 2; ni += 3;
+            }
+        } else if (type == 4) {
             /* (joined to the op's strip before it by repeating its last index and this one's first, and once more when
                this one would begin at an odd place: its first triangle wound as a strip's first; the triangles with
                a repeated index have no area. Culling: the GPU turns every other triangle of a strip itself, as the
@@ -5751,6 +5765,17 @@ static void draw_list(List *L) {
             if (nat_bad)
                 continue;
             const NvHead *nu = &L->nu[o->nat];
+            {   /* (build 214, IW_NV_UNIF=1: a test of the fighters' flicker on the Vita: every native draw's constants
+                   sent again, so that vitaGL takes a fresh uniform buffer for each, none left to an earlier one) */
+                static int unif = -1;
+                if (unif < 0) {
+                    unif = getenv("IW_NV_UNIF") && atoi(getenv("IW_NV_UNIF")) != 0;
+                    if (unif)
+                        rt_log("GPU: native draws' constants sent at every draw (IW_NV_UNIF)");
+                }
+                if (unif)
+                    memset(s_curp->u[U_M0], 0xFF, sizeof s_curp->u[U_M0]);
+            }
             gc_u4(U_M0, nu->m[0][0], nu->m[0][1], nu->m[0][2], nu->m[0][3]);
             gc_u4(U_M1, nu->m[1][0], nu->m[1][1], nu->m[1][2], nu->m[1][3]);
             gc_u4(U_M2, nu->m[2][0], nu->m[2][1], nu->m[2][2], nu->m[2][3]);
