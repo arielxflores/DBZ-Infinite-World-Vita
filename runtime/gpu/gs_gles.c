@@ -2992,13 +2992,13 @@ static const char *k_vs =
     "varying vec4 v_box;\n"
     "#endif\n"
     "uniform vec2 u_xy;\n"
-    "uniform vec3 u_ofs;\n"
+    "uniform vec4 u_ofs;\n"
     "uniform float u_hv;\n"
     "uniform vec3 u_tscale;\n"
     "uniform vec4 u_cmul;\n"
     "void main() {\n"
     "  float w = u_hv > 0.5 ? a_pos.w : 1.0;\n"
-    "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w, w);\n"
+    "  gl_Position = vec4((a_pos.x - u_ofs.x * w) * u_xy.x - w, (a_pos.y - u_ofs.y * w) * u_xy.y - w, a_pos.z * u_ofs.z - w * u_ofs.w, w);\n"
     "  gl_PointSize = 1.0;\n"
     "#if VTEX\n"
     "  vec3 tc = vec3(a_tc.x * u_tscale.x, a_tc.y * u_tscale.y + a_tc.z * u_tscale.z, a_tc.z);\n"
@@ -3035,7 +3035,7 @@ static const char *k_vs_nat =
     "varying vec4 v_box;\n"
     "#endif\n"
     "uniform vec2 u_xy;\n"
-    "uniform vec3 u_ofs;\n"
+    "uniform vec4 u_ofs;\n"
     "uniform float u_hv;\n"
     "uniform vec3 u_tscale;\n"
     "uniform vec4 u_cmul;\n"
@@ -3060,8 +3060,11 @@ static const char *k_vs_nat =
     "#if NATK == 4\n"
     "  p.xy = p.xy * p.w;\n"
     "#endif\n"
+    "#ifdef ZJIT\n"
+    "  p.w = p.w * (1.0 + ZJIT * (fract(sin(dot(a_pos.xyz, vec3(12.9898, 78.233, 37.719))) * 43758.5453) - 0.5));\n"
+    "#endif\n"
     "  float w = p.w;\n"
-    "  gl_Position = vec4((p.x - u_ofs.x * w) * u_xy.x - w, (p.y - u_ofs.y * w) * u_xy.y - w, p.z * u_ofs.z - w, w);\n"
+    "  gl_Position = vec4((p.x - u_ofs.x * w) * u_xy.x - w, (p.y - u_ofs.y * w) * u_xy.y - w, p.z * u_ofs.z - w * u_ofs.w, w);\n"
     "  gl_PointSize = 1.0;\n"
     "#if VTEX\n"
     "#if NATK == 2\n"
@@ -3722,7 +3725,13 @@ static Prog *prog_for_nat(int nk, int key) {
     static char vsrc[4096];
     int tex = key < 0 || (key & PV_TEX), fog = key < 0 || (key & PV_FOG);
     int box = key < 0 ? 0 : (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
-    snprintf(vsrc, sizeof vsrc, "#define VTEX %d\n#define VFOG %d\n#define VBOX %d\n#define NATK %d\n%s", tex ? 1 : 0, fog ? 1 : 0,
+    /* (IW_NV_ZJIT=x, a test: each native vertex's w times 1 + x * a number in -0.5..0.5 of its own (its x, y and z / w
+       with it), the Vita's GPU's rounding as the PC's GL does not have it: the fights' passes over each other then tie
+       as on the Vita; the PC's 24-bit depth hides the ulps themselves, so x well above them, 1e-4) */
+    char zjit[48] = "";
+    if (getenv("IW_NV_ZJIT"))
+        snprintf(zjit, sizeof zjit, "#define ZJIT %.3e\n", atof(getenv("IW_NV_ZJIT")));
+    snprintf(vsrc, sizeof vsrc, "%s#define VTEX %d\n#define VFOG %d\n#define VBOX %d\n#define NATK %d\n%s", zjit, tex ? 1 : 0, fog ? 1 : 0,
              key < 0 || (tex && (box == 0 || box == 1)) ? 1 : 0, nk, k_vs_nat);
     int i = s_nnvp++;
     s_nvp[i].key = key;
@@ -3823,6 +3832,39 @@ static int hv_qw1_on(void) {
     if (on < 0) on = !(getenv("IW_HV_QW1") && atoi(getenv("IW_HV_QW1")) == 0);
     extern volatile uint32_t g_ab_mask2;
     return on && !(g_ab_mask2 & (1u << 24));   /* (IW_AB=qw1) */
+}
+/* The depth of a 3D draw's pass over geometry drawn before (build 214): the fights draw some of a picture again
+   over itself with ZTST GEQUAL, and the PS2's VU programs give both passes the same integer Z: each player's shadow
+   (the ground pieces drawn again with the shadow map, through the fast path: the CPU's arithmetic) over the ground
+   (the stage's native program: the GPU's), the fighters' shading and highlights (blended, no depth written) over
+   their bodies (native, with a few batches the native path does not take, made by the CPU). The Vita's GPU rounds
+   the vertex programs' sums otherwise than the CPU does (a fused multiply-add, an ulp here and there), so a pass
+   from one side over the other's ties or falls a hair behind: the shadows came and went and the fighters flickered
+   as they and the camera moved (r213a / d, from build 207's native draws; the PC's GL rounds as its CPU does, so it
+   never showed there). Such a pass is drawn a hair nearer: the fast path's 3D draws (the CPU's vertices) by one
+   step, those that write no depth (passes over what is there) by two more, so that each wins its tie with the
+   pass under it from either side. The step: IW_ZBIAS millionths of the GL's depth range -1..1 (default 2: some 17
+   of the GS's 24-bit Z units, ~30 of the float steps the GPU's z / w takes near -1, where a perspective's depth puts
+   most of a fight's scene; the GPU's and the CPU's differ by a few), that much at the far end and less towards the
+   near one, nothing at it (z + eb (1 - z) / 2: nothing pushed out past the near plane, folded into u_ofs's scale and
+   offset), on the GEQUAL draws only (GREATER keeps its strictness, ALWAYS has none to win). It also brings back what
+   the PS2 shows and the float depth did not, on the PC as well: its Z an integer at each vertex, a pass a fraction of
+   a unit behind the one under it ties there and is drawn (dq3's replay against the GS reference's picture: the red
+   trim of Goku's boots, the highlights on Trunks' arm and legs). The PC's replay with each native vertex's w jittered
+   by 2e-7 (IW_NV_ZJIT=4e-7, a float depth buffer: IW_DEPTH_F32=1): 0.03% of the pixels changed without the step
+   (up to 0.14% a picture: the flicker), 0.003% with it. IW_ZBIAS=0: none; IW_AB=zbias: not by turns. */
+static float zbias(const Op *o, const DState *d) {
+    static float step = -1.0f;
+    if (step < 0.0f) {
+        step = getenv("IW_ZBIAS") ? (float)atof(getenv("IW_ZBIAS")) * 1e-6f : 2e-6f;
+        if (step < 0.0f) step = 0.0f;
+        rt_log("GPU: passes over earlier 3D drawn %.1f millionths nearer (the fast path's), %.1f more (no depth written) (IW_ZBIAS)",
+               step * 1e6f, 2.0f * step * 1e6f);
+    }
+    extern volatile uint32_t g_ab_mask3;
+    if (d->ztst != 2 || step == 0.0f || (g_ab_mask3 & (1u << 10)))
+        return 0.0f;
+    return step * (float)((o->hv < 3 ? 1 : 0) + (d->zmsk ? 2 : 0));
 }
 static int mip_3d(void) {
     static int m = -1;
@@ -5750,10 +5792,11 @@ static void draw_list(List *L) {
         }
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
         VERTEX_FORMAT(o->hv);
-        if (o->hv)
-            gc_u3(U_OFS, o->xo, o->yo, o->zs);
-        else
-            gc_u3(U_OFS, 0.0f, 0.0f, 2.0f);
+        if (o->hv) {
+            float eb = zbias(o, d);   /* (z' = z + eb (1 - z) / 2 in -1..1: eb at the far end, nothing at the near one, never past it) */
+            gc_u4(U_OFS, o->xo, o->yo, o->zs * (1.0f - 0.5f * eb), 1.0f - eb);
+        } else
+            gc_u4(U_OFS, 0.0f, 0.0f, 2.0f, 1.0f);
         gc_u1(U_HV, o->hv ? (o->stu ? 2.0f : 1.0f) : 0.0f);
         gc_cap(GL_CULL_FACE, &G.cull_on, o->hv && o->cull);
         if (o->hv >= 3) {   /* (native: the op's constants) */
