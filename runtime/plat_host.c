@@ -286,6 +286,8 @@ int plat_gl_init(void) {
     return eglMakeCurrent(s_egl_dpy, s_egl_surf, s_egl_surf, ctx) ? 0 : -1;
 }
 void plat_gl_screen(int *w, int *h) { *w = 960; *h = 544; }
+/* a GL extension's function (zmap_init: glClipControlEXT) */
+void *plat_gl_proc(const char *name) { return (void *)eglGetProcAddress(name); }
 /* IW_SHOW=n: every n-th frame shown is written to shots/gpu_<frame>.ppm */
 void plat_gl_present(int w, int h) {
     static int every = -1, count;

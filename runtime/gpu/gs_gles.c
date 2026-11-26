@@ -94,6 +94,10 @@ void Gs_DecodeTexture(uint64_t t0, uint64_t texa, uint32_t w, uint32_t h, uint32
 int plat_gl_init(void);                     /* the GL context, current on the calling thread */
 void plat_gl_present(int w, int h);         /* the default framebuffer (w x h) is complete */
 void plat_gl_screen(int *w, int *h);
+#ifndef PLATFORM_VITA
+void *plat_gl_proc(const char *name);       /* (PC) a GL extension's function */
+#endif
+static float zclear_value(float v);         /* (zmap_init's depth mapping: a depth clear's value) */
 
 /* ------------------------------------------------------------------------------------------------ the list */
 
@@ -3631,7 +3635,7 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glClearColor(0, 0, 0, 0);
-    glClearDepthf(0.0f);
+    glClearDepthf(zclear_value(0.0f));
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     rt_log("GPU: render target %03x, %dx%d (%dx%d drawn)", fbp, t->w, t->h, t->pw, t->ph);
     return t;
@@ -3861,21 +3865,89 @@ static int hv_qw1_on(void) {
    pixels changed without the steps (up to 1.6% a picture: the flicker), 0.54% with 214c's first steps (the fast
    path's 1, no depth written 2 more: the shadows held, the fighters did not; r214d), 0.005% with the layers.
    IW_ZBIAS=0: none; IW_ZLAYER=0: 214c's first steps; IW_AB=zbias: not by turns. */
-static float zbias(const Op *o, const DState *d) {
-    static float step = -1.0f;
-    static int layered = 1;
-    if (step < 0.0f) {
-        step = getenv("IW_ZBIAS") ? (float)atof(getenv("IW_ZBIAS")) * 1e-6f : 2e-6f;
-        if (step < 0.0f) step = 0.0f;
-        layered = !getenv("IW_ZLAYER") || atoi(getenv("IW_ZLAYER")) != 0;
-        rt_log("GPU: passes over earlier 3D drawn nearer by steps of %.1f millionths: the fast path's 1, %s (IW_ZBIAS, IW_ZLAYER)",
-               step * 1e6f, layered ? "DATE 2, blended 4, no depth written 6 more" : "no depth written 2 more (build 214's first)");
+/* The depth's mapping (build 216): the GS's Z / its range (d, 0..1) in the depth buffer as it was, but carried
+   through the clip space as itself (z / w = d, the viewport's depth transform the identity: vitaGL's glDepthRangef
+   -1..1, unclamped; the PC's GL_EXT_clip_control, 0..1) instead of as 2 d - 1 (the GL's usual -1..1, the viewport
+   halving it back). A perspective's depth puts a fight's whole scene at d under 0.01 (the Plains: the stage from
+   0.00007, the fighters ~0.005, IW_OPS_DUMP's z), and 2 d - 1 carried it as floats near -1: steps of 6e-8 there,
+   ~0.03% of the far hills' d, the GPU's and the CPU's passes over each other a step apart by turns (the flicker,
+   zbias), and zbias's steps had to be absolute, 2e-6 of -1..1: 1% of the far hills' d a step, so that 215's
+   layers drew the sky's haze over the far mountains and hills (r215a: "the background's hills blink in and out";
+   the PC, IW_TWICE=25,zbias with a float depth buffer: 7000-14000 pixels a picture changed, the mountains behind
+   the dome house gone). Carried as itself d keeps the float's 24 bits of its own (a step 6e-8 of d, wherever),
+   and zbias's steps are 4 millionths of d (IW_ZBIAS in millionths: a mismatch of a few float steps at each vertex
+   and the edges' fraction of a pixel covered) and one of the GS's Z units (IW_ZUNITS: the fights' 24-bit Z, 6e-8
+   of d; the PS2's own tie, its Z an integer at each vertex). The PC (a float depth buffer): the steps change a
+   fight's picture by a median 51 pixels (IW_TWICE=25,zbias, the Plains, 398 lists: scattered edges; 215's 7000 to
+   14000, the far hills), and dq3's replay with the GPU's rounding emulated (IW_NV_ZJIT=4e-7 by program) changes
+   0.003% of the pixels with them, 0.47% without. Depth clears: vitaGL draws them through the viewport (its value
+   v as 2 v - 1), so the value given it is (v + 1) / 2 (the targets' clears; the screen's own takes no depth).
+   IW_ZDIRECT=0: 2 d - 1 as before (zbias's absolute steps, 2 millionths of -1..1). */
+static int s_zdirect;
+static void zmap_init(void) {
+    const char *e = getenv("IW_ZDIRECT");
+    int want = !e || atoi(e) != 0;
+#ifdef PLATFORM_VITA
+    if (want) {
+        glDepthRangef(-1.0f, 1.0f);
+        s_zdirect = 1;
+    }
+#else
+    if (want) {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        void (*cc)(GLenum, GLenum) = ext && strstr(ext, "GL_EXT_clip_control") ? (void (*)(GLenum, GLenum))plat_gl_proc("glClipControlEXT") : NULL;
+        if (cc) {
+            cc(0x8CA1 /* GL_LOWER_LEFT_EXT */, 0x935F /* GL_ZERO_TO_ONE_EXT */);
+            s_zdirect = 1;
+        }
+    }
+#endif
+    rt_log("GPU: depth carried %s (IW_ZDIRECT)", s_zdirect ? "as the GS's Z / its range itself, the viewport's depth the identity" :
+           want ? "as 2 d - 1 (no GL_EXT_clip_control)" : "as 2 d - 1 (IW_ZDIRECT=0)");
+}
+/* (a depth clear's value as vitaGL's clear needs it) */
+static float zclear_value(float v) {
+#ifdef PLATFORM_VITA
+    if (s_zdirect)
+        return (v + 1.0f) * 0.5f;
+#endif
+    return v;
+}
+/* (zbias: the steps a draw is drawn nearer by, as above; zofs: its depth's scale and offset, u_ofs.z / .w) */
+static float s_zb_step = -1.0f, s_zb_units;
+static int s_zb_layered = 1;
+static int zbias(const Op *o, const DState *d) {
+    if (s_zb_step < 0.0f) {
+        s_zb_step = getenv("IW_ZBIAS") ? (float)atof(getenv("IW_ZBIAS")) * 1e-6f : s_zdirect ? 4e-6f : 2e-6f;
+        if (s_zb_step < 0.0f) s_zb_step = 0.0f;
+        s_zb_units = !s_zdirect ? 0.0f : getenv("IW_ZUNITS") ? (float)atof(getenv("IW_ZUNITS")) : 1.0f;
+        s_zb_layered = !getenv("IW_ZLAYER") || atoi(getenv("IW_ZLAYER")) != 0;
+        if (s_zdirect)
+            rt_log("GPU: passes over earlier 3D drawn nearer by steps of %.1f millionths of the depth and %.2f of the GS's Z units: the fast path's 1, %s (IW_ZBIAS, IW_ZUNITS, IW_ZLAYER)",
+                   s_zb_step * 1e6f, s_zb_units, s_zb_layered ? "DATE 2, blended 4, no depth written 6 more" : "no depth written 2 more (build 214's first)");
+        else
+            rt_log("GPU: passes over earlier 3D drawn nearer by steps of %.1f millionths of -1..1: the fast path's 1, %s (IW_ZBIAS, IW_ZLAYER)",
+                   s_zb_step * 1e6f, s_zb_layered ? "DATE 2, blended 4, no depth written 6 more" : "no depth written 2 more (build 214's first)");
     }
     extern volatile uint32_t g_ab_mask3;
-    if (d->ztst != 2 || step == 0.0f || (g_ab_mask3 & (1u << 10)))
-        return 0.0f;
-    int layer = !layered ? (d->zmsk ? 1 : 0) : d->zmsk ? 3 : d->date ? 1 : d->abe ? 2 : 0;
-    return step * (float)((o->hv < 3 ? 1 : 0) + 2 * layer);
+    if (d->ztst != 2 || (s_zb_step == 0.0f && s_zb_units == 0.0f) || (g_ab_mask3 & (1u << 10)) || s_twice_off == 7)
+        return 0;
+    int layer = !s_zb_layered ? (d->zmsk ? 1 : 0) : d->zmsk ? 3 : d->date ? 1 : d->abe ? 2 : 0;
+    return (o->hv < 3 ? 1 : 0) + 2 * layer;
+}
+static void zofs(const Op *o, const DState *d, float *zsc, float *zof) {
+    int n = zbias(o, d);
+    if (s_zdirect) {   /* (z / w = d (1 + n r) + n u: zmap_init; u the GS's Z unit, zs / 2 its depth scale times 1 or 16, XYZ2's fraction) */
+        int ex;
+        frexpf(o->zs * 0.5f, &ex);   /* (2^-32, -24, -16 a unit; 2^-28, -20, -12 sixteen) */
+        float unit = (ex - 1) % 8 == 0 ? o->zs * 0.5f : o->zs * 0.5f / 16.0f;
+        *zsc = o->zs * 0.5f * (1.0f + (float)n * s_zb_step);
+        *zof = -(float)n * s_zb_units * unit;
+    } else {   /* (z' = z + eb (1 - z) / 2 in -1..1: eb at the far end, nothing at the near one, never past it) */
+        float eb = (float)n * s_zb_step;
+        *zsc = o->zs * (1.0f - 0.5f * eb);
+        *zof = 1.0f - eb;
+    }
 }
 static int mip_3d(void) {
     static int m = -1;
@@ -4850,7 +4922,8 @@ static void seg_log(const List *L) {
    after each and compared; IW_TWICE_DIR=dir: the first 12 pairs that differ (in under IW_TWICE_MAXPX pixels, 100000,
    from list IW_TWICE_FROM on) written there (PAM, GL rows bottom up).
    (Such a list clears what it draws, a fight's: the second drawing starts from the same.) */
-/* (s_twice_off: the feature IW_TWICE compares, off for its first drawing: 1 hoist, 2 date3, 3 mip, 4 sharp) */
+/* (s_twice_off: the feature IW_TWICE compares, off for its first drawing: 1 hoist, 2 date3, 3 mip, 4 sharp, 5 scull, 6 qw1,
+   7 zbias) */
 static void draw_list(List *L);
 static int twice_check(List *L) {
     static int every = -1, what;
@@ -4860,7 +4933,7 @@ static int twice_check(List *L) {
         char w[32] = "";
         every = 0;
         if (getenv("IW_TWICE")) sscanf(getenv("IW_TWICE"), "%d,%31s", &every, w);
-        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : !strcmp(w, "scull") ? 5 : !strcmp(w, "qw1") ? 6 : 0;
+        what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : !strcmp(w, "scull") ? 5 : !strcmp(w, "qw1") ? 6 : !strcmp(w, "zbias") ? 7 : 0;
         if (!what) every = 0;
         dir = getenv("IW_TWICE_DIR");
     }
@@ -4904,7 +4977,7 @@ static int twice_check(List *L) {
         }
         if (npx && k == 0) { differ++; seg_log(L); }
         rt_log("twice: list %u, target %03x: %u pixels differ (%u values, largest %u) with %s; %u checked, %u differing", s_rframe, fbps[k], npx, nd,
-               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : what == 5 ? "scull" : what == 6 ? "qw1" : "sharp", checked, differ);
+               maxd, what == 1 ? "hoist" : what == 2 ? "date3" : what == 3 ? "mip" : what == 5 ? "scull" : what == 6 ? "qw1" : what == 7 ? "zbias" : "sharp", checked, differ);
         static int from = -1, maxpx;
         if (from < 0) {
             from = getenv("IW_TWICE_FROM") ? atoi(getenv("IW_TWICE_FROM")) : 0;
@@ -5804,9 +5877,12 @@ static void draw_list(List *L) {
         GLenum mode = o->prim == (uint8_t)GL_TRIANGLES ? GL_TRIANGLES : o->prim == (uint8_t)GL_LINES ? GL_LINES : GL_POINTS;
         VERTEX_FORMAT(o->hv);
         if (o->hv) {
-            float eb = zbias(o, d);   /* (z' = z + eb (1 - z) / 2 in -1..1: eb at the far end, nothing at the near one, never past it) */
-            gc_u4(U_OFS, o->xo, o->yo, o->zs * (1.0f - 0.5f * eb), 1.0f - eb);
-        } else
+            float zsc, zof;
+            zofs(o, d, &zsc, &zof);
+            gc_u4(U_OFS, o->xo, o->yo, zsc, zof);
+        } else if (s_zdirect)
+            gc_u4(U_OFS, 0.0f, 0.0f, 1.0f, 0.0f);
+        else
             gc_u4(U_OFS, 0.0f, 0.0f, 2.0f, 1.0f);
         gc_u1(U_HV, o->hv ? (o->stu ? 2.0f : 1.0f) : 0.0f);
         gc_cap(GL_CULL_FACE, &G.cull_on, o->hv && o->cull);
@@ -5857,7 +5933,7 @@ static void draw_list(List *L) {
             gc_blend(d);
         }
         if (zclear) {   /* (zclear_draw: the scissor, the depth mask and the target as the draw has them) */
-            glClearDepthf(zclear_v);
+            glClearDepthf(zclear_value(zclear_v));
             glClear(GL_DEPTH_BUFFER_BIT);
             g_rt_zclears++;
             g_pic_zclr++;
@@ -6363,6 +6439,7 @@ static void render_thread(void *arg) {
     }
     plat_gl_screen(&s_screen_w, &s_screen_h);
     rt_log("GPU: %s / %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
+    zmap_init();
 #ifndef IW_PLAY
     shader_sweep();
 #endif
@@ -6682,7 +6759,9 @@ static void render_thread(void *arg) {
             extern volatile uint32_t g_task_steps;
             static int odn = -1;
             if (odn < 0) odn = getenv("IW_OPS_DUMP_N") ? atoi(getenv("IW_OPS_DUMP_N")) : 1;
-            if (od >= 0 && (long)g_task_steps >= od) {   /* (the game's step: the first list from it on; IW_OPS_DUMP_N lists) */
+            static int odmin = -1;
+            if (odmin < 0) odmin = getenv("IW_OPS_DUMP_MIN") ? atoi(getenv("IW_OPS_DUMP_MIN")) : 0;
+            if (od >= 0 && (long)g_task_steps >= od && L->nop >= (uint32_t)odmin) {   /* (the game's step: the first list from it on with IW_OPS_DUMP_MIN draws or more; IW_OPS_DUMP_N lists) */
                 if (--odn <= 0) od = -1;
                 rt_log("ops: list %u, step %u", s_rframe, g_task_steps);
                 for (uint32_t i = 0; i < L->nop; i++) {
@@ -6695,14 +6774,15 @@ static void render_thread(void *arg) {
                         uint32_t vi = o->indexed ? L->ix[o->ifirst + k] : o->first + k;
                         float x, y, z;
                         if (!o->hv) { if (vi >= L->nv) break; x = L->v[vi].x; y = L->v[vi].y; z = L->v[vi].z; }
-                        else if (o->hv == 2) { if (vi >= L->nhv) break; const HV *h = &L->hv[vi]; float w = h->w != 0.0f ? h->w : 1.0f;
+                        else if (o->hv <= 2) { const HV *hb = o->hv == 1 && s_arena ? s_arena : L->hv;
+                            if (hb == L->hv && vi >= L->nhv) break; const HV *h = &hb[vi]; float w = h->w != 0.0f ? h->w : 1.0f;
                             x = h->x / w - o->xo; y = h->y / w - o->yo; z = h->z / w * o->zs * 0.5f; }
                         else break;
                         if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z;
                     }
-                    rt_log("ops %u: fbp %03x hv %u ix %u n %u tex %d abe %u z %u/%u/%u ate %u/%u box %.0f-%.0f,%.0f-%.0f z %.7f-%.7f nk %u cull %u date %u fge %u tfx %u nat %u",
+                    rt_log("ops %u: fbp %03x hv %u ix %u n %u tex %d abe %u z %u/%u/%u ate %u/%u box %.0f-%.0f,%.0f-%.0f z %.7f-%.7f nk %u cull %u date %u fge %u tfx %u nat %u zs %.4g",
                            i, d->fbp, o->hv, o->indexed, n, d->tex, d->abe, d->zte, d->ztst, d->zmsk, d->ate, d->atst, x0, x1, y0, y1, z0, z1,
-                           o->hv >= 3 ? o->nk : 0, o->cull, d->date, d->fge, d->tfx, o->hv >= 3 ? o->nat : 0);
+                           o->hv >= 3 ? o->nk : 0, o->cull, d->date, d->fge, d->tfx, o->hv >= 3 ? o->nat : 0, o->zs);
                     if (d->tex <= -2 && !o->hv && !o->indexed && getenv("IW_OPS_DUMP_V")) {
                         rt_log("   tfx %u tcc %u ts %.6f %.6f %.6f mask %u%u%u%u fge %u date %u ate %u", d->tfx, d->tcc, d->tsu, d->tsv, d->tov,
                                d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, d->date, d->ate);

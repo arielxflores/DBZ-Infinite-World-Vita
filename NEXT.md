@@ -1,6 +1,6 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-26, build 215.
+Updated 2026-11-26, build 216.
 
 ## Builds 214 / 215 (2026-11-25 / 26): the fighters' and shadows' flicker on the Vita found and fixed
 
@@ -47,7 +47,22 @@ Updated 2026-11-26, build 215.
   fighters' outlines (lost with the first steps) with the boots' trim. The shaders unchanged from 214: the bank
   stands.
 - r215a (215c, the user watching): the flicker gone, the fighters and the shadows solid. Its pictures 48.2 a second
-  on average over the round's reports (r214d 46.3: the same, the steps cost nothing).
+  on average over the round's reports (r214d 46.3: the same, the steps cost nothing). But "a bit of flickering in
+  the background": the far hills and cliffs, parts blinking in and out.
+- Build 216: the cause, 215's steps themselves. The depth went through the clip space as 2 d - 1 (d the GS's Z over
+  its range), and a fight lies at d under 0.01 (IW_OPS_DUMP's new z for hv 1 and zs: the Plains' stage from d
+  0.00007, the fighters ~0.005; the 24-bit Z, a unit 6e-8 of d): floats near -1, steps of 6e-8, so the steps had to
+  be absolute, 2e-6 of -1..1, 1% of the far hills' d each, and the higher layers drew the sky's haze over the far
+  mountains. The PC (IW_TWICE=25,zbias: each checked list drawn without the steps, then with them, compared; a float
+  depth buffer): 7000 to 14000 pixels a fight's picture, the mountains behind the dome house gone.
+  - zmap_init: d carried as itself (z / w = d; the viewport's depth the identity: vitaGL's glDepthRangef(-1, 1),
+    which it does not clamp; the PC's GL_EXT_clip_control 0..1), the depth buffer's values as before; depth clears
+    given vitaGL as (v + 1) / 2 (its clear draws 2 v - 1 through the viewport). The steps: 4 millionths of d and
+    one GS Z unit each (IW_ZBIAS, IW_ZUNITS). IW_ZDIRECT=0: as 215.
+  - The PC: the steps change a fight's picture by a median 51 pixels a list (398 lists, scattered edges; the far
+    hills untouched); dq3 with the GPU's rounding emulated by program: 0.003% of the pixels changed with the steps,
+    0.47% without. The menus: the title's selection effect (a green box, part of its animation, seen on the Vita
+    in 213's captures too) drawn in a picture where it tied.
 - Test switches kept from 214's rounds: IW_NV_TRI=1, IW_NV_UNIF=1 (no use now).
 
 ## Build 213 (2026-11-25): the skinning helper's deadlock fixed
