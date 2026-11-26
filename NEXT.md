@@ -1,6 +1,42 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-25, build 213.
+Updated 2026-11-25, build 214.
+
+## Build 214 (2026-11-25): the fighters' and shadows' flicker on the Vita found and fixed
+
+- The user's report (r213a / d): in fights the fighters flicker and their shadows rapidly disappear and come back.
+  The Vita's rounds narrowed it to build 207's native draws: 206p clean, 207p and 208p flicker; 213c with
+  IW_NATIVE=0 (r213z2, the VU1 programs interpreted) clean, with IW_NATIVE_GPU=0 IW_NV_DIRECT=0 (r213z3, the native
+  blocks' vertices made by the CPU) clean but slower, with IW_NATIVE_GPU=0 alone (r213z1) stuck at character select
+  (the raw ring never freed: fixed, s_raw_seen taken before that return). 214c's rounds, one suspect each, all still
+  flickered: r214a IW_NV_TRI=1 (the strips as triangles one by one), r214b IW_NV_UNIF=1 (every native draw's
+  constants sent again: a fresh uniform buffer each), r214c IW_GXM_CACHE=0 (vitaGL's GXM state calls all made).
+- The cause: a fight draws parts of its picture again over themselves with ZTST GEQUAL, which the PS2 passes
+  because both passes' VU programs give the same integer Z: each player's shadow (the ground pieces drawn again
+  with the shadow map, hv 1 from the fast path: the CPU's arithmetic; IW_OPS_DUMP: 24 + 24 draws a list) over the
+  ground (the stage's native program, NATK 3: the GPU's), the fighters' shading and highlights (blended, ZMSK 1)
+  over their bodies (native, with a few batches the native path does not take among them, made by the CPU). The
+  PC's GL computes the native programs exactly as its CPU does (dq3's replay: IW_NATIVE_GPU=1, =0 and IW_NATIVE=0
+  give the same picture, every pixel), the Vita's GPU does not (a fused multiply-add, an ulp here and there): each
+  such pass from one side over the other tied or fell a hair behind by turns as the camera and the fighters moved.
+- The PC shown the same: IW_NV_ZJIT=x (PC test aid, gs_gles.c prog_for_nat) jitters each native vertex's w by
+  x / 2 at most (its own amount, the same in every pass), with a float depth buffer (IW_DEPTH_F32=1; the PC's
+  24-bit one rounds the ulps away): dq3's replay (60 pictures, IW_DQPLAY_GS=1, every picture shot) with x = 4e-7
+  changes 0.026% of the pixels (up to 0.14% a picture, the fighters' bodies), x = 1e-6 0.029%.
+- The fix (zbias, gs_gles.c): such a pass is drawn a hair nearer, folded into u_ofs (now a vec4: the scale and the
+  offset of z): the fast path's 3D draws (the CPU's vertices) by a step, those that write no depth by two more, on
+  GEQUAL draws only, the step 2 millionths of -1..1 (IW_ZBIAS=2: ~17 of the GS's 24-bit Z units, ~30 of the
+  float steps near -1 where most of a fight lies) at the far end, less towards the near one, nothing at it (nothing
+  pushed out past the near plane). dq3 with it: the jitter's changes 0.003% (x = 4e-7) / 0.005% (x = 1e-6), the
+  edges' coverage (the jitter moves x and y too). It also brings back what the PS2 draws and the float depth lost
+  on every platform: against the GS reference (BT3_GS=1, the same replay) the red trim of Goku's boots and the
+  highlights on Trunks' arm and legs, missing without it (a pass a fraction of a Z unit behind the one under it,
+  tied on the PS2 by its integer Z). The step's size against the picture (dq3, against IW_ZBIAS=4): 0.25 0.043% of
+  the pixels, 1 0.035%, 16 0.21% (more passes through: tied no longer). IW_ZBIAS=0: none; IW_AB=zbias: by turns.
+- The shader sources changed (u_ofs): the bank (vita/shaders) refreshed from 214c's Vita3K fight (v214fight).
+- Rounds to queue for the user: 214p played (the flicker gone?), r214d (214c, IW_ZBIAS=0: the flicker back, the
+  proof) and r214e (IW_ZBIAS=6: none either way, if 2 is short).
+- Test switches kept from 214's rounds: IW_NV_TRI=1, IW_NV_UNIF=1 (no use now).
 
 ## Build 213 (2026-11-25): the skinning helper's deadlock fixed
 
