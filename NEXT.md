@@ -34,8 +34,18 @@ Updated 2026-11-25, build 214.
   tied on the PS2 by its integer Z). The step's size against the picture (dq3, against IW_ZBIAS=4): 0.25 0.043% of
   the pixels, 1 0.035%, 16 0.21% (more passes through: tied no longer). IW_ZBIAS=0: none; IW_AB=zbias: by turns.
 - The shader sources changed (u_ofs): the bank (vita/shaders) refreshed from 214c's Vita3K fight (v214fight).
-- Rounds to queue for the user: 214p played (the flicker gone?), r214d (214c, IW_ZBIAS=0: the flicker back, the
-  proof) and r214e (IW_ZBIAS=6: none either way, if 2 is short).
+- r214d (214c as first built): the shadows held, the fighters still flickered. The fighters' passes go over each
+  other between native programs too (IW_OPS_DUMP's new columns nk / cull / date: each body part's colours, kind 1,
+  then the cel shading, kind 2 with DATE, depth written, later a blended untextured kind 1 pass over the whole body,
+  depth written), and the Vita's compiler may round each program its own way. The PC shown it: IW_NV_ZJIT now
+  scales and signs each program's jitter its own way (the shader's text kept: the bank's keys with it): dq3 with
+  4e-7, 0.57% of the pixels changed without steps, 0.54% with 214c's first steps (the fighters, as r214d), 0.005%
+  with the layers (below); 1.5e-6 0.75% without, 0.006% with.
+- 214 as delivered (second build): the steps by layer, each pass a step nearer than the one it goes over: the
+  colours 0, DATE passes (cel shading, shadows) 2, other blended 4, no depth written 6, the fast path's 1 more than
+  the GPU's of its layer (IW_ZLAYER=0: the first steps). Against dq3's GS reference the layers also keep the
+  fighters' outlines (lost with the first steps) with the boots' trim. The shaders unchanged from the first 214:
+  the bank stands.
 - Test switches kept from 214's rounds: IW_NV_TRI=1, IW_NV_UNIF=1 (no use now).
 
 ## Build 213 (2026-11-25): the skinning helper's deadlock fixed

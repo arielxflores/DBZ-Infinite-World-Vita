@@ -3725,12 +3725,14 @@ static Prog *prog_for_nat(int nk, int key) {
     static char vsrc[4096];
     int tex = key < 0 || (key & PV_TEX), fog = key < 0 || (key & PV_FOG);
     int box = key < 0 ? 0 : (key & PV_BOX3) == PV_BOX3 ? 3 : key & PV_BOX1 ? 1 : key & PV_BOX2 ? 2 : 0;
-    /* (IW_NV_ZJIT=x, a test: each native vertex's w times 1 + x * a number in -0.5..0.5 of its own (its x, y and z / w
-       with it), the Vita's GPU's rounding as the PC's GL does not have it: the fights' passes over each other then tie
-       as on the Vita; the PC's 24-bit depth hides the ulps themselves, so x well above them, 1e-4) */
+    /* (IW_NV_ZJIT=x, a test: each native vertex's w times 1 + x * a number in -0.5..0.5 of its own, x scaled and
+       signed by its program (the kind and whether it reads a texture: the Vita's compiler may round each program's
+       sums its own way; the shader's text kept, the bank's keys with it; x, y and z / w move with w): the Vita's
+       GPU's rounding, which the PC's GL does not have, so that the fights' passes over each other tie as on the
+       Vita; with a float depth buffer, IW_DEPTH_F32=1, as the PC's 24-bit one rounds the ulps away) */
     char zjit[48] = "";
     if (getenv("IW_NV_ZJIT"))
-        snprintf(zjit, sizeof zjit, "#define ZJIT %.3e\n", atof(getenv("IW_NV_ZJIT")));
+        snprintf(zjit, sizeof zjit, "#define ZJIT %.3e\n", atof(getenv("IW_NV_ZJIT")) * (((nk * 2 + (tex ? 1 : 0)) & 1) ? -1.0 : 1.0) * (1.0 + 0.37 * nk));
     snprintf(vsrc, sizeof vsrc, "%s#define VTEX %d\n#define VFOG %d\n#define VBOX %d\n#define NATK %d\n%s", zjit, tex ? 1 : 0, fog ? 1 : 0,
              key < 0 || (tex && (box == 0 || box == 1)) ? 1 : 0, nk, k_vs_nat);
     int i = s_nnvp++;
@@ -3833,38 +3835,47 @@ static int hv_qw1_on(void) {
     extern volatile uint32_t g_ab_mask2;
     return on && !(g_ab_mask2 & (1u << 24));   /* (IW_AB=qw1) */
 }
-/* The depth of a 3D draw's pass over geometry drawn before (build 214): the fights draw some of a picture again
-   over itself with ZTST GEQUAL, and the PS2's VU programs give both passes the same integer Z: each player's shadow
-   (the ground pieces drawn again with the shadow map, through the fast path: the CPU's arithmetic) over the ground
-   (the stage's native program: the GPU's), the fighters' shading and highlights (blended, no depth written) over
-   their bodies (native, with a few batches the native path does not take, made by the CPU). The Vita's GPU rounds
-   the vertex programs' sums otherwise than the CPU does (a fused multiply-add, an ulp here and there), so a pass
-   from one side over the other's ties or falls a hair behind: the shadows came and went and the fighters flickered
-   as they and the camera moved (r213a / d, from build 207's native draws; the PC's GL rounds as its CPU does, so it
-   never showed there). Such a pass is drawn a hair nearer: the fast path's 3D draws (the CPU's vertices) by one
-   step, those that write no depth (passes over what is there) by two more, so that each wins its tie with the
-   pass under it from either side. The step: IW_ZBIAS millionths of the GL's depth range -1..1 (default 2: some 17
-   of the GS's 24-bit Z units, ~30 of the float steps the GPU's z / w takes near -1, where a perspective's depth puts
-   most of a fight's scene; the GPU's and the CPU's differ by a few), that much at the far end and less towards the
-   near one, nothing at it (z + eb (1 - z) / 2: nothing pushed out past the near plane, folded into u_ofs's scale and
-   offset), on the GEQUAL draws only (GREATER keeps its strictness, ALWAYS has none to win). It also brings back what
-   the PS2 shows and the float depth did not, on the PC as well: its Z an integer at each vertex, a pass a fraction of
-   a unit behind the one under it ties there and is drawn (dq3's replay against the GS reference's picture: the red
-   trim of Goku's boots, the highlights on Trunks' arm and legs). The PC's replay with each native vertex's w jittered
-   by 2e-7 (IW_NV_ZJIT=4e-7, a float depth buffer: IW_DEPTH_F32=1): 0.03% of the pixels changed without the step
-   (up to 0.14% a picture: the flicker), 0.003% with it. IW_ZBIAS=0: none; IW_AB=zbias: not by turns. */
+/* The depth of a 3D draw's pass over geometry drawn before (build 214): the fights draw much of a picture again
+   over itself with ZTST GEQUAL, and the PS2's VU programs give every pass the same integer Z. Each fighter's body
+   part (IW_OPS_DUMP, dq3's replay): its colours (native kind 1, depth written), the cel shading over them (kind 2,
+   DATE, blended, depth written), later the outline (kind 5, the back faces pushed out), a blended pass of kind 1
+   untextured over the whole body (depth written), the highlights (no depth written); a few batches of each pass
+   the native path does not take, made by the CPU (hv 1). Each player's shadow: the ground pieces drawn again with
+   the shadow map (the fast path: the CPU's arithmetic; DATE) over the ground (the stage's native kind 3: the
+   GPU's). The Vita's GPU rounds the vertex programs' sums otherwise than the CPU does, and each program (kind,
+   texture or not) maybe its own way (a fused multiply-add, an ulp here and there), so a pass over another side's
+   or another program's ties or falls a hair behind: the shadows came and went and the fighters flickered as they
+   and the camera moved (r213a / d, from build 207's native draws; the PC's GL rounds as its CPU does, every
+   program alike, so it never showed there). Each pass is drawn a step nearer than the one it goes over, by its
+   layer: the colours 0, the DATE passes (cel shading, shadows) 2 steps, the other blended ones 4, those that write
+   no depth 6, the fast path's (the CPU's vertices) 1 more than the GPU's of their layer. The step: IW_ZBIAS
+   millionths of the GL's depth range -1..1 (default 2: some 17 of the GS's 24-bit Z units, ~30 of the float steps
+   the GPU's z / w takes near -1, where a perspective's depth puts most of a fight's scene; the GPU's and the CPU's
+   differ by a few), that much at the far end and less towards the near one, nothing at it (z + eb (1 - z) / 2:
+   nothing pushed out past the near plane, folded into u_ofs's scale and offset), on the GEQUAL draws only
+   (GREATER keeps its strictness, ALWAYS has none to win). It also brings back what the PS2 shows and the float
+   depth did not, on the PC as well: its Z an integer at each vertex, a pass a fraction of a unit behind the one
+   under it ties there and is drawn (dq3 against the GS reference's picture: the red trim of Goku's boots, the
+   highlights on Trunks' arm and legs, the outlines kept). The PC's replay (dq3, 58 pictures, a float depth buffer:
+   IW_DEPTH_F32=1) with each native vertex's w jittered by up to 2e-7, by program (IW_NV_ZJIT=4e-7): 0.57% of the
+   pixels changed without the steps (up to 1.6% a picture: the flicker), 0.54% with 214c's first steps (the fast
+   path's 1, no depth written 2 more: the shadows held, the fighters did not; r214d), 0.005% with the layers.
+   IW_ZBIAS=0: none; IW_ZLAYER=0: 214c's first steps; IW_AB=zbias: not by turns. */
 static float zbias(const Op *o, const DState *d) {
     static float step = -1.0f;
+    static int layered = 1;
     if (step < 0.0f) {
         step = getenv("IW_ZBIAS") ? (float)atof(getenv("IW_ZBIAS")) * 1e-6f : 2e-6f;
         if (step < 0.0f) step = 0.0f;
-        rt_log("GPU: passes over earlier 3D drawn %.1f millionths nearer (the fast path's), %.1f more (no depth written) (IW_ZBIAS)",
-               step * 1e6f, 2.0f * step * 1e6f);
+        layered = !getenv("IW_ZLAYER") || atoi(getenv("IW_ZLAYER")) != 0;
+        rt_log("GPU: passes over earlier 3D drawn nearer by steps of %.1f millionths: the fast path's 1, %s (IW_ZBIAS, IW_ZLAYER)",
+               step * 1e6f, layered ? "DATE 2, blended 4, no depth written 6 more" : "no depth written 2 more (build 214's first)");
     }
     extern volatile uint32_t g_ab_mask3;
     if (d->ztst != 2 || step == 0.0f || (g_ab_mask3 & (1u << 10)))
         return 0.0f;
-    return step * (float)((o->hv < 3 ? 1 : 0) + (d->zmsk ? 2 : 0));
+    int layer = !layered ? (d->zmsk ? 1 : 0) : d->zmsk ? 3 : d->date ? 1 : d->abe ? 2 : 0;
+    return step * (float)((o->hv < 3 ? 1 : 0) + 2 * layer);
 }
 static int mip_3d(void) {
     static int m = -1;
@@ -6689,8 +6700,9 @@ static void render_thread(void *arg) {
                         else break;
                         if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z;
                     }
-                    rt_log("ops %u: fbp %03x hv %u ix %u n %u tex %d abe %u z %u/%u/%u ate %u/%u box %.0f-%.0f,%.0f-%.0f z %.7f-%.7f",
-                           i, d->fbp, o->hv, o->indexed, n, d->tex, d->abe, d->zte, d->ztst, d->zmsk, d->ate, d->atst, x0, x1, y0, y1, z0, z1);
+                    rt_log("ops %u: fbp %03x hv %u ix %u n %u tex %d abe %u z %u/%u/%u ate %u/%u box %.0f-%.0f,%.0f-%.0f z %.7f-%.7f nk %u cull %u date %u fge %u tfx %u nat %u",
+                           i, d->fbp, o->hv, o->indexed, n, d->tex, d->abe, d->zte, d->ztst, d->zmsk, d->ate, d->atst, x0, x1, y0, y1, z0, z1,
+                           o->hv >= 3 ? o->nk : 0, o->cull, d->date, d->fge, d->tfx, o->hv >= 3 ? o->nat : 0);
                     if (d->tex <= -2 && !o->hv && !o->indexed && getenv("IW_OPS_DUMP_V")) {
                         rt_log("   tfx %u tcc %u ts %.6f %.6f %.6f mask %u%u%u%u fge %u date %u ate %u", d->tfx, d->tcc, d->tsu, d->tsv, d->tov,
                                d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, d->date, d->ate);
