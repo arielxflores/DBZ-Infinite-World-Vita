@@ -3930,8 +3930,12 @@ static int zbias(const Op *o, const DState *d) {
                    s_zb_step * 1e6f, s_zb_layered ? "DATE 2, blended 4, no depth written 6 more" : "no depth written 2 more (build 214's first)");
     }
     extern volatile uint32_t g_ab_mask3;
-    if (d->ztst != 2 || (s_zb_step == 0.0f && s_zb_units == 0.0f) || (g_ab_mask3 & (1u << 10)) || s_twice_off == 7)
+    if (d->ztst != 2 || (s_zb_step == 0.0f && s_zb_units == 0.0f) || (g_ab_mask3 & (1u << 10)))
         return 0;
+#ifdef IW_PC_DEBUG
+    if (s_twice_off == 7)
+        return 0;
+#endif
     int layer = !s_zb_layered ? (d->zmsk ? 1 : 0) : d->zmsk ? 3 : d->date ? 1 : d->abe ? 2 : 0;
     return (o->hv < 3 ? 1 : 0) + 2 * layer;
 }
