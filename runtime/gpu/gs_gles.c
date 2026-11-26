@@ -3835,7 +3835,7 @@ static int hv_qw1_on(void) {
     extern volatile uint32_t g_ab_mask2;
     return on && !(g_ab_mask2 & (1u << 24));   /* (IW_AB=qw1) */
 }
-/* The depth of a 3D draw's pass over geometry drawn before (build 214): the fights draw much of a picture again
+/* The depth of a 3D draw's pass over geometry drawn before (builds 214, 215): the fights draw much of a picture again
    over itself with ZTST GEQUAL, and the PS2's VU programs give every pass the same integer Z. Each fighter's body
    part (IW_OPS_DUMP, dq3's replay): its colours (native kind 1, depth written), the cel shading over them (kind 2,
    DATE, blended, depth written), later the outline (kind 5, the back faces pushed out), a blended pass of kind 1

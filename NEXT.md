@@ -1,8 +1,8 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-25, build 214.
+Updated 2026-11-26, build 215.
 
-## Build 214 (2026-11-25): the fighters' and shadows' flicker on the Vita found and fixed
+## Builds 214 / 215 (2026-11-25 / 26): the fighters' and shadows' flicker on the Vita found and fixed
 
 - The user's report (r213a / d): in fights the fighters flicker and their shadows rapidly disappear and come back.
   The Vita's rounds narrowed it to build 207's native draws: 206p clean, 207p and 208p flicker; 213c with
@@ -41,11 +41,11 @@ Updated 2026-11-25, build 214.
   scales and signs each program's jitter its own way (the shader's text kept: the bank's keys with it): dq3 with
   4e-7, 0.57% of the pixels changed without steps, 0.54% with 214c's first steps (the fighters, as r214d), 0.005%
   with the layers (below); 1.5e-6 0.75% without, 0.006% with.
-- 214 as delivered (second build): the steps by layer, each pass a step nearer than the one it goes over: the
+- Build 215: the steps by layer, each pass a step nearer than the one it goes over: the
   colours 0, DATE passes (cel shading, shadows) 2, other blended 4, no depth written 6, the fast path's 1 more than
   the GPU's of its layer (IW_ZLAYER=0: the first steps). Against dq3's GS reference the layers also keep the
-  fighters' outlines (lost with the first steps) with the boots' trim. The shaders unchanged from the first 214:
-  the bank stands.
+  fighters' outlines (lost with the first steps) with the boots' trim. The shaders unchanged from 214: the bank
+  stands.
 - Test switches kept from 214's rounds: IW_NV_TRI=1, IW_NV_UNIF=1 (no use now).
 
 ## Build 213 (2026-11-25): the skinning helper's deadlock fixed
