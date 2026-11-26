@@ -46,6 +46,8 @@ Updated 2026-11-26, build 215.
   the GPU's of its layer (IW_ZLAYER=0: the first steps). Against dq3's GS reference the layers also keep the
   fighters' outlines (lost with the first steps) with the boots' trim. The shaders unchanged from 214: the bank
   stands.
+- r215a (215c, the user watching): the flicker gone, the fighters and the shadows solid. Its pictures 48.2 a second
+  on average over the round's reports (r214d 46.3: the same, the steps cost nothing).
 - Test switches kept from 214's rounds: IW_NV_TRI=1, IW_NV_UNIF=1 (no use now).
 
 ## Build 213 (2026-11-25): the skinning helper's deadlock fixed
