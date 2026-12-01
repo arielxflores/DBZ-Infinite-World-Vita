@@ -42,7 +42,18 @@ Updated 2026-12-01, build 220.
     f0 differ by design: the recompiled code leaves the last callee's.)
   - The game thread's ARM model (g220, 6 drawn steps from step 1200): the recompiled code 2.50 M instructions a drawn
     step (F_001327f0 + F_00132c18 425 K, 1.87 ms); a first native version through the memory helpers 2.33 M (its 286 K
-    instructions 1.30 ms); this one maps the packet's piece of main memory once and stores through it (G220C).
+    instructions 1.30 ms); this one maps the packet's piece of main memory once and stores through it (g220c, 5 drawn steps): 2.26 M
+    instructions a drawn step, its own 117 K (0.63 ms) + the constants' memcpy 61 K (0.54 ms, the packet buffer's
+    lines cold: most of what is left is those stores' misses, the recompiled code's too).
+- The skinning's helper waited for nothing while the draw thread walked a model's chain itself (gs_defer_pending
+  counted a job being walked): it looped, ahead of the render thread on core 0 (priority 150 against 160). Fixed
+  before the Vita builds.
+- Vita3K (v220fight-2, 220c, 600 s): to the stage intro as 217 / 218 (item 67, step 3608), the chains walked beside
+  the game (8 a second there) and the mesh packets native (121 a second), the stage drawn right.
+- iw-vita-220c.vpk (md5 b5e90619), 220p (play, b4dc526c), 220m (play, 4x multisampling, 278de838), APP_VER 02.20,
+  212's profile, the shader bank unchanged (131 programs); iw-src-220.bundle 93f883e3, the tools 220 e14b76db.
+  Rounds held in iw-results/queue (r218a-e superseded): r220a the fight; r220b IW_AB=meshpk; r220c IW_AB=defer;
+  r220d / r220e psp2prof of the draw thread's / the game's core (0x2 / 0x4).
 
 ## Build 218 (2026-12-01): where the draw thread's picture goes, by data; the skinned strips' arena
 
@@ -102,8 +113,18 @@ Updated 2026-12-01, build 220.
   loaded again, on every turn of a loop across the boundary (the mesh loop FUN_001324a0 / "gap_00132750": F_00132778
   0.16 ms of the model's drawn step is that glue alone; 287 loops across a boundary in the map, tools/iwrecomp/
   xjumps.py). emit.py --merge-tails extends such a function over the piece (the piece stays a function of its own);
-  the generated code 91 -> 69 MB (fewer duplicated tails for the entries in the middle). To check: the players'
-  blocks step by step against 220's (IW_STEP_HASH), a fight's pictures, the ARM model.
+  the generated code 91 -> 69 MB (fewer duplicated tails for the entries in the middle), 14690 -> 12727 functions.
+  - PC (hbuild/host-221, gen-221 a link to the scratchpad's gen221): a fight to its second round (m221a, 400 s), drawn
+    right, no crash.
+  - Step by step against 220 (IW_STEP_HASH): not possible yet. Two runs of 220 itself part ~120-180 steps into the
+    fight (the players' blocks) even with IW_DET_CLOCK=1 (kernel.c iw_clock_us, new: COP0 Count and the timers from
+    the steps); main memory differs from the fight's start (IW_STEP_HASH_ALL: 20-40 of the 64 KB pieces, the sound's
+    and the DMA's buffers among them): what else times the game (the sound's threads, the interrupts' places) is not
+    the steps'. 221 against 220 part where two 220s do (180 steps), no sooner.
+  - The ARM model (g221a 4 drawn steps, g221b 20): 2.24-2.26 M instructions a drawn step as 220's (g220c), the L1I
+    misses 40.6 -> 35.7 K; the merged functions lost their profile (the PGO data's hashes are 212's code): FUN_001324a0
+    50 + 50 (its glue F_00132778) -> 78 K, FUN_0013a1f0 52 + its pieces -> 76 K. 220's binary over the same 40-step
+    window (g220d) for the comparison; a profile retaken on 221's code before it ships.
 - r220d / r220e (psp2prof of the draw thread's / the game's core) for where the Vita's own time goes.
 - The draw thread after 218 (model ~19 ms): the meshes' constants and materials (the copied pieces, 7.4 ms in the
   model, cold misses overstated), the stage's strips 1.9, the programs' uploads 0.9.
