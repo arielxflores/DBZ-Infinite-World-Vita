@@ -1,6 +1,48 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-01, build 218.
+Updated 2026-12-01, build 220.
+
+## Build 220 (2026-12-01): the models' chains walked beside the game (219); a mesh's packets natively
+
+- The models' chains walked beside the game (built as 219, gs.c gs_vif1_defer / DeferJob, IW_DMA_DEFER=0: at the
+  kick; IW_AB=defer, the third mask's bit 13): a model's whole chain (~70% of a fight's 2800 tags a step) is no longer
+  walked tag by tag on the game's thread at its kick (hw.c's chain walk into the mixed entry: gs_vif1_mix_tag + the
+  kick, ~1.7 ms of a drawn step in the game thread's ARM model): the kick queues Q_DEFER with a job (the walk's state as
+  the kick found it: the packet buffers' bounds, the transfer's number), the skinning's helper (core 0) walks it into
+  the job's own mixed segments between its turns, the draw thread works them at Q_DEFER (walking it itself if the
+  helper has not begun), the mirror and a read into main memory wait for the walks.
+  - Found on the way: the models' sends (FUN_00138900 at 0x138a0c, FUN_00138830 at 0x1388e0) are in the same file as
+    the queue send FUN_0013b760, so the link's --wrap never took them: they were always the guest's send (its system
+    calls, the interrupt's delivery), and the deferred walk never happened (the PC's first fight: no job). The
+    recompiler (tools/iwrecomp/emit.py) now takes "site <call address> <function>" lines in config/hle.txt: that one
+    call to a runtime function standing in for the guest one register for register (hle_qsend_model: the native
+    send, marked). A model's chain the guest's send queues (the channel busy: most of them on the Vita, "ended later")
+    has its ring slot marked; every call of 0x13b920 (the queue's next entry onto its channel: from the send, the
+    guest's or the native DMAC handler) is now hle_qstart ("asguest"), which walks a marked entry beside the game too
+    (the entry's chain address must match the mark: a reused slot or a full ring).
+  - PC (host fights, IW_DEFER_CHECK=1: each job also walked at the kick, the helper's segments compared): 0 of the
+    jobs differed (def1, def2: 60-250 jobs a second, a third of them walked by the draw thread itself); the queue
+    sends now native in the fight 1100-2600 a second, the guest's 0 (they were the guest's before); the fighters and
+    the stage drawn right.
+  - The game thread's ARM model (g219, 2 and 4 drawn steps from step 1200): 3.00 -> 2.64 M instructions a drawn
+    step, gs_vif1_mix_tag (1.14 ms) and dma_kick (0.63) gone from it; its modelled misses rose (12.7 -> 13.4 ms): the
+    plugin models one cache for every thread (cores=1), the helper's walks now counted against the game's lines.
+- A mesh's packets natively (runtime/hle_mesh.c hle_mesh_pk, "asguest" at 0x1327f0; IW_MESH_PK=0: the recompiled
+  code; IW_AB=meshpk, the third mask's bit 14): FUN_001327f0 and what it calls of its own (FUN_00133770, the VU1
+  program's tag; FUN_001334a0, the textures' CALLs), ~220 calls a fight's drawn step, the game's unoptimized code
+  (every value through its stack frame) 2.2 ms of the drawn step in the ARM model (F_001327f0 1.14 + its tail
+  F_00132c18 1.04), the biggest after the chains' walk. From the USA executable's code instruction for instruction in
+  effect (Ghidra's PAL decompile has other data addresses), the same memory helpers and float products; the texture
+  lookups (FUN_001413b0, FUN_00141800) and the two hooks (0x4aae70 / 0x4aae74) stay the game's, called with the
+  guest frames they read.
+  - PC check (IW_MESHPK_CHECK=N, IW_MESHPK_EVERY: the recompiled code first, main memory's changed pages put back,
+    then the native code from the same state; the packet buffer from the cursor, the globals and the registers
+    compared): 8000 calls checked in a fight (mpk5, one in two from the fight's start), 0 differed; the fighters and the stage drawn right (mpk4: 2200-4400 calls a second on the PC, all native). (A first check that ran the native code first and put back only the packet buffer
+    differed in the textures' CALLs: the lookups' own state, changed by the first run, is not the function's; ra and
+    f0 differ by design: the recompiled code leaves the last callee's.)
+  - The game thread's ARM model (g220, 6 drawn steps from step 1200): the recompiled code 2.50 M instructions a drawn
+    step (F_001327f0 + F_00132c18 425 K, 1.87 ms); a first native version through the memory helpers 2.33 M (its 286 K
+    instructions 1.30 ms); this one maps the packet's piece of main memory once and stores through it (G220C).
 
 ## Build 218 (2026-12-01): where the draw thread's picture goes, by data; the skinned strips' arena
 
@@ -52,18 +94,17 @@ Updated 2026-12-01, build 218.
   profile, the shader bank unchanged. Rounds held in iw-results/queue (r217a-d superseded): r218a the fight; r218b
   IW_AB=ska; r218c IW_AB=skasync; r218d / r218e psp2prof of the draw thread's / the game's core (0x2 / 0x4).
 
-### Next for 60 (2026-12-01, after 218)
-- The game's thread is the gate in fights (r216a: every undrawn step "behind the clock"): a drawn step ~21 ms (217's
-  skinning beside it: ~19.5 expected) against 16.7. Its port-side work by the Vita's sampling (r216a): the DMA kicks
-  8.4%, the mirror 1.8%, the reads back's scan 1.5%, the queue's entries opened 1.1%, system calls 3.1%: ~3.5 ms a
-  drawn step. Next: the models' chains (each kicked whole by FUN_0013b760 from FUN_00138900: ~70% of a step's 2800
-  tags) walked beside the game (core 0, as the skinning): the kick queues the chain's start (Q_DEFER) and a job;
-  the helper walks it into its own mixed segments (the packet buffer's pieces and the models' data, both still till
-  the mirror's point; the state the walk reads taken with the job: s_pk_now / s_pk_mirror / the buffers' bounds, the
-  transfer's number for rblk_note); the draw thread works them at Q_DEFER (waiting or walking itself); the mirror
-  waits for the walks before it copies. Then the packet builders (FUN_001327f0 / 0x132c18: ~1.5 ms a drawn step in
-  the ARM model) natively, checked byte for byte against the recompiled code (as IW_SKIN_CHECK).
-- r217d / r218d (psp2prof of the game's core) for where the Vita's own time goes (the HUD's task 1.9 ms a drawn step).
+### Next for 60 (2026-12-01, after 220)
+- The game's thread (the gate in fights, r216a): 219's walk beside the game and 220's mesh packets take ~3 ms of the
+  ARM model's drawn step off it (the Vita's own measure awaits r220a). Next (221): the map's split functions. The
+  function map ends ~1100 functions too early (their code branches into the next piece, "gap_...", which has no
+  prologue): the recompiler made each branch across a tail call, every live register stored into the CPU state and
+  loaded again, on every turn of a loop across the boundary (the mesh loop FUN_001324a0 / "gap_00132750": F_00132778
+  0.16 ms of the model's drawn step is that glue alone; 287 loops across a boundary in the map, tools/iwrecomp/
+  xjumps.py). emit.py --merge-tails extends such a function over the piece (the piece stays a function of its own);
+  the generated code 91 -> 69 MB (fewer duplicated tails for the entries in the middle). To check: the players'
+  blocks step by step against 220's (IW_STEP_HASH), a fight's pictures, the ARM model.
+- r220d / r220e (psp2prof of the draw thread's / the game's core) for where the Vita's own time goes.
 - The draw thread after 218 (model ~19 ms): the meshes' constants and materials (the copied pieces, 7.4 ms in the
   model, cold misses overstated), the stage's strips 1.9, the programs' uploads 0.9.
 

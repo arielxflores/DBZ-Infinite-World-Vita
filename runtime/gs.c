@@ -2499,11 +2499,12 @@ void gs_defer_help(void) {
             __atomic_store_n(&j->state, 3u, __ATOMIC_RELEASE);
         }
 }
+/* (the helper's wait: a job queued and not begun; one the draw thread walks is not the helper's to wait for: the
+   helper looped without sleeping meanwhile, ahead of the render thread on core 0 on the Vita) */
 int gs_defer_pending(void) {
-    for (uint32_t k = 0; k < DJ_N; k++) {
-        uint32_t st = __atomic_load_n(&s_dj[k].state, __ATOMIC_ACQUIRE);
-        if (st == 1u || st == 2u) return 1;
-    }
+    for (uint32_t k = 0; k < DJ_N; k++)
+        if (__atomic_load_n(&s_dj[k].state, __ATOMIC_ACQUIRE) == 1u)
+            return 1;
     return 0;
 }
 /* (gs_ram_will_write) every queued walk done: their references noted */
