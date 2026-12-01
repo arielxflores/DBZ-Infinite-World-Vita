@@ -1,8 +1,8 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-01, build 220.
+Updated 2026-12-01, build 221.
 
-## Build 220 (2026-12-01): the models' chains walked beside the game (219); a mesh's packets natively
+## Builds 220 / 221 (2026-12-01): the models' chains walked beside the game (219); a mesh's packets natively; the map's split functions merged (221)
 
 - The models' chains walked beside the game (built as 219, gs.c gs_vif1_defer / DeferJob, IW_DMA_DEFER=0: at the
   kick; IW_AB=defer, the third mask's bit 13): a model's whole chain (~70% of a fight's 2800 tags a step) is no longer
@@ -125,6 +125,17 @@ Updated 2026-12-01, build 220.
     misses 40.6 -> 35.7 K; the merged functions lost their profile (the PGO data's hashes are 212's code): FUN_001324a0
     50 + 50 (its glue F_00132778) -> 78 K, FUN_0013a1f0 52 + its pieces -> 76 K. 220's binary over the same 40-step
     window (g220d) for the comparison; a profile retaken on 221's code before it ships.
+  - The profile retaken (pgo/iw-mix221.profdata): 221's instrumented build in Vita3K (vpgo221, 1800 s, the Plains
+    fight reached and drawn right: the merged code's first run on the Vita's build), mixed with the PC's (pgomix,
+    weight 254; the PC's records with the Vita's name and hash 63% of its counts, 18% another hash).
+  - The 40-step window (fight steps 1200-1239, the drawn ones): 220 with 212's profile (g220d, 11 steps) 2.17 M
+    instructions, L1I misses 36.2 K, 8.4 ms modelled; 221 with its own (g221c, 10 steps) 2.13 M, 33.9 K, 8.2 ms.
+  - The Vita build's .text 26.50 -> 25.42 MB (play). Vita3K (v221fight-1, 221c, 450 s): to the stage intro (item 67,
+    step 3611), drawn right.
+  - iw-vita-221c.vpk (md5 b1a03017), 221p (play, 4244659b), 221m (play, 4x multisampling, 66abecf4), APP_VER 02.21,
+    pgo/iw-mix221.profdata, the shader bank unchanged (131 programs); iw-src-221.bundle c07ea4bd. Rounds held:
+    r221a the fight; r221b IW_AB=meshpk; r221c IW_AB=defer; r221d / r221e psp2prof of the draw thread's / the
+    game's core; r220a (220's fight) kept as the merge's comparison, r220b-e superseded.
 - r220d / r220e (psp2prof of the draw thread's / the game's core) for where the Vita's own time goes.
 - The draw thread after 218 (model ~19 ms): the meshes' constants and materials (the copied pieces, 7.4 ms in the
   model, cold misses overstated), the stage's strips 1.9, the programs' uploads 0.9.
