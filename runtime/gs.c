@@ -3186,7 +3186,13 @@ static void gs_thread(void *arg) {
 #endif
         g_gs_where = GSW_GIF_;
 #if defined(IW_DQPLAY_BUILD)
-        armrep_gs_on();   /* (armbench.sh GS=1: the GS thread's entries counted) */
+        extern volatile int g_dqp_pass;
+        static int gs_from = -1;
+        if (gs_from < 0)
+            gs_from = getenv("IW_ARMREP_FROM") ? atoi(getenv("IW_ARMREP_FROM")) : 0;
+        int gs_count = g_dqp_pass >= gs_from;   /* (IW_ARMREP_FROM: dqplay_pass) */
+        if (gs_count)
+            armrep_gs_on();   /* (armbench.sh GS=1: the GS thread's entries counted) */
 #endif
         static unsigned n;
         int timed = (n++ & 63) == 0 || h->kind != G_GIF;   /* (packets: one in 64 timed) */
@@ -3213,7 +3219,8 @@ static void gs_thread(void *arg) {
         if (timed)
             g_perf_gs_us += (rt_now_us() - t0) * (h->kind == G_GIF ? 64 : 1);
 #if defined(IW_DQPLAY_BUILD)
-        armrep_gs_off();
+        if (gs_count)
+            armrep_gs_off();
 #endif
         ring_done(&s_gq, h, h->kind == G_FRAME);
     }
@@ -3938,7 +3945,13 @@ __attribute__((noinline)) void armrep_gs_on(void) { __asm__ volatile("" ::: "mem
 __attribute__((noinline)) void armrep_gs_off(void) { __asm__ volatile("" ::: "memory"); }
 static uint8_t *s_dqp_flush;   /* (read through between pictures: the caches emptied of the data, as on the Vita, where
                                   the game wrote it a picture's work earlier; IW_DQPLAY_WARM=1: not) */
+/* (IW_ARMREP_FROM=p, build 217: the ARM model counting from the replay's pass p on, the first passes' one-time work
+   (textures decoded and hashed the first time, the Square button's cells painted) left out: the steady state) */
+volatile int g_dqp_pass;
+static int s_dqp_from = -1;
 void dqplay_pass(int pass) {
+    if (s_dqp_from < 0)
+        s_dqp_from = getenv("IW_ARMREP_FROM") ? atoi(getenv("IW_ARMREP_FROM")) : 0;
     static int warm = -1;
     if (warm < 0) {
         warm = getenv("IW_DQPLAY_WARM") && atoi(getenv("IW_DQPLAY_WARM"));
@@ -3962,9 +3975,12 @@ void dqplay_pass(int pass) {
             (void)sink;
         }
         uint64_t t0 = rt_now_us();
-        armrep_on();
+        g_dqp_pass = pass;
+        if (pass >= s_dqp_from)
+            armrep_on();
         dqplay_pic(k);
-        armrep_off();
+        if (pass >= s_dqp_from)
+            armrep_off();
         s_dqp_us[(size_t)pass * s_dqp_npics + k] = rt_now_us() - t0;
     }
 }

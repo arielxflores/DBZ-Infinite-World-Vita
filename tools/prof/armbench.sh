@@ -15,7 +15,7 @@ PLUG=${PLUG:-/root/iwport/tools/prof/qemu/libiwcache.so}
 NM=/root/llvm21/LLVM-21.1.8-Linux-X64/bin/llvm-nm
 PASSES=${PASSES:-2}
 OUT=$DQ/arm-$TAG.txt
-E="BT3_GS=gpu IW_DATA=$DATA IW_VU_WORKER=0 IW_GQ_KB=256 IW_GPU_NULL=1 $*"
+E="BT3_GS=gpu IW_DATA=$DATA IW_VU_WORKER=0 IW_GQ_KB=256 IW_GPU_NULL=1 IW_ARMREP_FROM=${FROM:-0} $*"   # (FROM=p, build 217: passes p on counted)
 cd "$DQ" || exit 1
 : > "$DATA/log.txt"
 env $E IW_DQPLAY=$DQ/fight.dq:2 IW_GSHASH=$DQ/arm-$TAG.gsh timeout 900 "$QEMU" "$BIN" > arm-$TAG.out 2>&1
@@ -59,7 +59,7 @@ fi
 env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
   -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}$LF" \
   -d plugin -D "$DQ/armcache-$TAG.log" "$BIN" > /dev/null 2>&1
-python3 - "$DQ/armcache-$TAG.log" "$((N * PASSES))" >> "$OUT" <<'PY'
+python3 - "$DQ/armcache-$TAG.log" "$((N * (PASSES - ${FROM:-0})))" >> "$OUT" <<'PY'
 import sys, re
 t = open(sys.argv[1]).read(); n = int(sys.argv[2])
 m = re.search(r"iwcache totals: instructions (\d+), L1D misses (\d+), L1I misses (\d+), L2 misses (\d+)(?:, uncached cycles (\d+))?", t)
