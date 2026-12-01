@@ -22,6 +22,18 @@ Updated 2026-12-01, build 217.
   and the game writes its queue itself (no copier: gs_skin_fence_ok). The report's skinning line: calls beside the
   game, the groups the draw thread and the game took at their waits, the waits' time. IW_SKIN_PRIO (Vita): the
   helper's priority (150; render 160). IW_SKIN_ASYNC_DELAY_US (PC): the helper held off each turn (the fences tested).
+- PC: host fights with the helper held off 4 ms a turn (scratchpad sk.sh): the draw thread did 96-97% of the groups
+  at its fences (34-44 waits a second, 1.9-3.0 ms/s on the PC), the fighters drawn right (the intro's poses, the
+  stage); no hang. Vita3K (v217fight, 217c): to the Plains' stage intro as 216 (the pad sequence's item 67, step
+  3604; too slow there to reach the fighters).
+- The call tree of a drawn fight step on the PC (build/host-ct, IW_CALLTRACE=1200:240): Battle_DrawAllCharacters
+  1.53 ms, CharacterKibars 1.19, the shadows' pass 0.85, Stage_DrawHookD 0.68, the HUD 0.33 (x86 -O1). Against
+  r216a's tasks the HUD stands out: ~6x the PC's time on the Vita (1.9 ms a drawn step) where the rest are ~2x: a
+  psp2prof of the game's core asked for (r217d).
+- iw-vita-217c.vpk (md5 b9242536), 217p (play, 82a31402), 217m (play, 4x multisampling, 44e83247), APP_VER 02.17,
+  212's profile; the shader bank unchanged (131 programs). Rounds (held, in iw-results/queue): r217a the fight as
+  r216a; r217b IW_AB=skasync (the skinning beside the game and not, by turns); r217c psp2prof of the draw thread's
+  core (0x2); r217d psp2prof of the game's core (0x4).
 
 ## Builds 214 / 215 (2026-11-25 / 26): the fighters' and shadows' flicker on the Vita found and fixed
 
