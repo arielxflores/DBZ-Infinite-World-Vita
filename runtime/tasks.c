@@ -585,6 +585,10 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 void hle_skin_sync(void);
                 hle_skin_sync();            /* (build 217: the skinning's groups left done too) */
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
+                {   /* (build 218: the skinned strips' arena's places forgotten, the draw thread and the skinning idle) */
+                    void GsVu1_SkaReset(void);
+                    GsVu1_SkaReset();
+                }
                 g_rb_trx.active = 0;        /* (hw.c's notes of the reads back's setting, kept in a fight only) */
                 g_rb_trx.seq = 0;
                 void gs_fight_end_sync(void);

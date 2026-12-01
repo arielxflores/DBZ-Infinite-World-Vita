@@ -472,6 +472,27 @@ uint8_t *gpu_still_take(uint32_t n, uint32_t *idx) {
     return d;
 }
 uint32_t gpu_still_used(void) { return s_still_head; }
+/* ---- (build 218) The skinned strips' arena (IW_NV_SKA, on by default; IW_NV_SKA_KV its size a copy in thousands of
+   vertices, 32 by default: 4 copies, 6 MB): after the still region in the same buffer object, the characters' strips
+   (those in the pages the skinning writes) placed once (gs_vu1.c ska_*), and their positions and normals written
+   there by the skinning itself (hle_skin.c) each step, into the step's copy (its number mod 4), beside the guest's;
+   the draw thread then sends each such strip by reference instead of copying it into the raw ring. ---- */
+#define SKA_COPIES 4u
+static uint32_t s_ska_v;   /* (vertices a copy; 0: none) */
+static uint32_t s_ska0;    /* the first copy's first vertex's index in the buffer */
+static void ska_size(void) {
+    const char *e = getenv("IW_NV_SKA"), *ek = getenv("IW_NV_SKA_KV");
+    if (!s_raw_v || (e && atoi(e) == 0)) {
+        s_ska_v = 0;
+        return;
+    }
+    uint32_t k = ek ? (uint32_t)atoi(ek) : 32u;
+    if (k > 64) k = 64;
+    s_ska_v = k << 10;
+}
+uint32_t gpu_ska_cap(void) { return __atomic_load_n(&s_arena, __ATOMIC_ACQUIRE) ? s_ska_v : 0u; }
+uint8_t *gpu_ska_at(uint32_t c, uint32_t i) { return (uint8_t *)s_arena + 48u * (s_ska0 + c * s_ska_v + i); }
+uint32_t gpu_ska_index(uint32_t c, uint32_t i) { return s_ska0 + c * s_ska_v + i; }
 /* whether the GPU is done with every list that drew from the ring's vertices up to mark (the ring's head at a frame's end) */
 int gpu_raw_done(uint32_t mark) { return (int32_t)(__atomic_load_n(&s_raw_free, __ATOMIC_ACQUIRE) - mark) >= 0; }
 void gpu_still_empty(void) { s_still_head = 0; }
@@ -5018,7 +5039,7 @@ static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the aren
             glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)(L->op[i].first * 48u), (GLsizeiptr)(L->op[i].count * 48u),
                             (const uint8_t *)s_arena + L->op[i].first * 48u);
     if (L->nraw_dir)   /* (the arena and the raw ring whole: the PC's GL is quick enough for a test) */
-        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ARENA_RECS * sizeof(HV) + (s_raw_v + s_still_v) * 48u), s_arena);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ARENA_RECS * sizeof(HV) + (s_raw_v + s_still_v + SKA_COPIES * s_ska_v) * 48u), s_arena);
 }
 #endif
 #ifdef PLATFORM_VITA
@@ -6603,12 +6624,13 @@ static void render_thread(void *arg) {
                 const char *ek = getenv("IW_ARENA_KREC"), *ec0 = getenv("IW_ARENA_CACHED");
                 raw_ring_size();
                 still_size();
+                ska_size();
                 uint32_t k = ek ? (uint32_t)atoi(ek) : (ec0 && atoi(ec0) != 0) || s_raw_v ? 256u : 0u;
                 while (k & (k - 1)) k &= k - 1;
                 if (k >= 64 && k <= 1024)
                     s_arena_recs = k << 10;
             }
-            uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + (s_raw_v + s_still_v) * 48u;
+            uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + (s_raw_v + s_still_v + SKA_COPIES * s_ska_v) * 48u;
             const char *ec = getenv("IW_ARENA_CACHED");
             if (ec && atoi(ec) != 0) {   /* (IW_ARENA_CACHED=1: cached memory, as builds 108-201) */
                 uint32_t sz = (asz + 0xFFFFFu) & ~0xFFFFFu;
@@ -6632,16 +6654,21 @@ static void render_thread(void *arg) {
             }
             if (!a)
                 a = (HV *)vglAlloc(asz, VGL_MEM_RAM);
+            if (!a && s_ska_v) {   /* (no room with the skinned strips' arena: without it) */
+                s_ska_v = 0;
+                a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV) + (s_raw_v + s_still_v) * 48u, VGL_MEM_RAM);
+            }
             if (!a && s_still_v) {   /* (no room with the still region: the ring without it) */
                 s_still_v = 0;
                 a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV) + s_raw_v * 48u, VGL_MEM_RAM);
             }
             if (!a && s_raw_v) {   /* (no room with the ring: the arena alone, as before) */
-                s_raw_v = 0;
+                s_raw_v = s_still_v = s_ska_v = 0;
                 a = (HV *)vglAlloc(ARENA_RECS * sizeof(HV), VGL_MEM_RAM);
             }
             s_raw0 = ARENA_RECS * (uint32_t)sizeof(HV) / 48u;
             s_still0 = s_raw0 + s_raw_v;
+            s_ska0 = s_still0 + s_still_v;
             if (a) {
                 glGenBuffers(1, &s_arenabo);
                 glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
@@ -6650,11 +6677,12 @@ static void render_thread(void *arg) {
                 __atomic_store_n(&s_arena, a, __ATOMIC_RELEASE);
             }
             if (!a)
-                s_raw_v = s_still_v = 0;
+                s_raw_v = s_still_v = s_ska_v = 0;
             rt_log("GPU: vertex arena %s (%u KB of GPU memory: the fast path's vertices drawn where the GS thread writes them; IW_ARENA=0 copies; "
                    "the native strips' raw ring %u K vertices, %u KB; their still region %u K vertices, %u KB)",
                    a ? "on" : "not allocated: copies", (unsigned)(ARENA_RECS * sizeof(HV) >> 10), (unsigned)(s_raw_v >> 10), (unsigned)(s_raw_v * 48u >> 10),
                    (unsigned)(s_still_v >> 10), (unsigned)(s_still_v * 48u >> 10));
+            rt_log("GPU: the skinned strips' arena %u K vertices a copy, %u copies (IW_NV_SKA_KV; IW_NV_SKA=0: none)", (unsigned)(s_ska_v >> 10), SKA_COPIES);
         }
     }
 #else
@@ -6666,11 +6694,13 @@ static void render_thread(void *arg) {
         }
         raw_ring_size();
         still_size();
+        ska_size();
         if (s_raw_v && !getenv("IW_ARENA_HOST_RECS"))
             s_arena_recs = 1u << 18;   /* (as the Vita's with the raw ring) */
-        uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + (s_raw_v + s_still_v) * 48u;
+        uint32_t asz = ARENA_RECS * (uint32_t)sizeof(HV) + (s_raw_v + s_still_v + SKA_COPIES * s_ska_v) * 48u;
         s_raw0 = ARENA_RECS * (uint32_t)sizeof(HV) / 48u;
         s_still0 = s_raw0 + s_raw_v;
+        s_ska0 = s_still0 + s_still_v;
         HV *a = NULL;
         if (getenv("IW_ARENA_AT")) {   /* (the ARM model, build 208: at a known place, which tools/prof/armbench.sh UNC=1 has its
                                           cache plugin take as the Vita's uncached memory) */

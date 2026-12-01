@@ -1018,9 +1018,11 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     }
     case Q_SKINWAIT: {
         void hle_skin_wait(uint32_t target, int who);
-        uint32_t t;
-        memcpy(&t, p, 4);
-        hle_skin_wait(t, 1);
+        void GsVu1_SkaFence(uint32_t p);
+        uint32_t t[2];
+        memcpy(t, p, 8);
+        hle_skin_wait(t[0], 1);
+        GsVu1_SkaFence(t[1]);   /* (build 218: the skinned strips' arena's copy from here on) */
         break;
     }
     case Q_FRAME:
@@ -1597,9 +1599,10 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
 /* (hle_skin.c, build 217) the skinning's groups below target done before the draw thread reads on: a fence in the draw
    queue, where the game's thread writes it itself and a draw thread works it */
 int gs_skin_fence_ok(void) { return g_gs_threaded && !s_cq_on; }
-void gs_skin_fence(uint32_t target) {
+void gs_skin_fence(uint32_t target, uint32_t step) {
+    uint32_t t[2] = {target, step};
     if (g_gs_threaded)
-        enqueue(Q_SKINWAIT, &target, 4);
+        enqueue(Q_SKINWAIT, t, 8);
 }
 /* wait until the draw thread has done everything queued (before reading what the GS made) */
 static void gs_drain(void) {
@@ -3927,11 +3930,30 @@ static DqPic *s_dqp_pics;
 static uint32_t s_dqp_npics;
 static uint64_t *s_dqp_us;
 /* one picture of the recording (callgrind's toggle: --toggle-collect=dqplay_pic, the draw thread's work alone) */
+/* (IW_ARMREP_RANGE=lo:hi, hex, build 218: the ARM model counting only the VIF runs read from main memory in [lo, hi)
+   (lo = hi = 0: only those copied into the queue), each picture's other work left out: what a kind of data costs the
+   draw thread, its references' strips and programs, the characters' streams against the stage's, say) */
+static int s_rng_on = -1;
+static uint32_t s_rng_lo, s_rng_hi;
+void armrep_on(void);
+void armrep_off(void);
+extern volatile int g_dqp_pass;
+static int s_dqp_from = -1;
+static void rng_init(void) {
+    if (s_rng_on < 0) {
+        const char *e = getenv("IW_ARMREP_RANGE");
+        s_rng_on = e && sscanf(e, "%x:%x", &s_rng_lo, &s_rng_hi) == 2;
+    }
+}
 __attribute__((noinline)) void dqplay_pic(uint32_t k) {
+    rng_init();
     for (const uint8_t *q = s_dqp_pics[k].beg; q < s_dqp_pics[k].end;) {
         const DqRec *r = (const DqRec *)q;
         uint32_t bytes = r->op == DQR_VIF1 ? r->n * 4 : r->op == DQR_GIF ? r->n * 16 : r->n;
         const uint8_t *d = r->ramoff != ~0u && r->op != DQR_FRAME ? g_ram + r->ramoff : (const uint8_t *)(r + 1);
+        int rng = s_rng_on > 0 && g_dqp_pass >= s_dqp_from && r->op == DQR_VIF1 &&
+                  (s_rng_lo == s_rng_hi ? r->ramoff == ~0u : r->ramoff != ~0u && r->ramoff >= s_rng_lo && r->ramoff < s_rng_hi);
+        if (rng) armrep_on();
         gVuSkipFrame = (int)(r->flags & 1);
         g_vu_skip_unpack = (int)((r->flags >> 1) & 1);
         g_in_fight = (int)((r->flags >> 2) & 1);
@@ -3953,6 +3975,7 @@ __attribute__((noinline)) void dqplay_pic(uint32_t k) {
             GsRef_FrameEnd();
             gs_stage_frame(gVuSkipFrame);
         }
+        if (rng) armrep_off();
         q += sizeof *r + ((bytes + 15) & ~15u);
     }
 }
@@ -3967,8 +3990,8 @@ static uint8_t *s_dqp_flush;   /* (read through between pictures: the caches emp
 /* (IW_ARMREP_FROM=p, build 217: the ARM model counting from the replay's pass p on, the first passes' one-time work
    (textures decoded and hashed the first time, the Square button's cells painted) left out: the steady state) */
 volatile int g_dqp_pass;
-static int s_dqp_from = -1;
 void dqplay_pass(int pass) {
+    rng_init();
     if (s_dqp_from < 0)
         s_dqp_from = getenv("IW_ARMREP_FROM") ? atoi(getenv("IW_ARMREP_FROM")) : 0;
     static int warm = -1;
@@ -3995,10 +4018,10 @@ void dqplay_pass(int pass) {
         }
         uint64_t t0 = rt_now_us();
         g_dqp_pass = pass;
-        if (pass >= s_dqp_from)
+        if (pass >= s_dqp_from && s_rng_on <= 0)
             armrep_on();
         dqplay_pic(k);
-        if (pass >= s_dqp_from)
+        if (pass >= s_dqp_from && s_rng_on <= 0)
             armrep_off();
         s_dqp_us[(size_t)pass * s_dqp_npics + k] = rt_now_us() - t0;
     }

@@ -2381,11 +2381,238 @@ static void nv_still_frame(void) {
         s_nvst_closing = 1;
     }
 }
+static void ska_frame(void);
 void nv_frame_reset(void) {   /* (gs.c: each picture's end, before its G_FRAME) */
+    ska_frame();
     s_nv_gen++;
     s_nv_nextid = 0;
     nv_still_frame();
     gpu_raw_frame();
+}
+/* ---- (build 218) The skinned strips' arena (gs_gles.c gpu_ska_*; IW_NV_SKA=0: none). A character's strip lies in the
+   pages the skinning writes, and the draw thread copied it into the raw ring every picture (r218chr, the ARM model:
+   that copy, with the misses of reading the vertices, a fifth of the draw thread's time in the characters' strips).
+   Now the first time the draw thread meets such a strip it gives it a place in the arena (the same in each of its
+   four copies: the strip's vertices as they are, its s t q there for good), and notes for each vertex's position
+   quadword, page by page (g_ska_tab: per 4 KB page of main memory, per quadword, the vertex's place), so that the
+   skinning, which writes each vertex's position and normal to that quadword, writes them into the step's copy too
+   (hle_skin.c; the step's number mod 4, the copy the GPU was done with). The draw thread then sends the strip by
+   reference into the copy of the step whose fence (Q_SKINWAIT) it last passed: when the strip was placed two steps
+   before or more (the skinning of that step began after the place was noted) and its pages were written by that
+   step's skinning (g_ska_vst: per copy, per vertex, the step that wrote it; its first, middle and last vertices
+   looked at). Otherwise as before. IW_SKA_CHECK=1 (PC): each reference's vertices compared with the
+   guest's. ---- */
+#define SKA_HT 8192u
+uint32_t *volatile g_ska_tab[IW_RAM_SIZE >> 12];
+uint32_t *volatile g_ska_vst[4];   /* (hle_skin.c: per copy, per vertex of the arena, the step whose skinning last wrote it there) */
+static struct { uint32_t off, n, base, regp; uint8_t q1, used; uint32_t st0[4], st1[4]; } s_ska[SKA_HT];   /* (st0 / st1: the
+    first and last vertices' s t q as placed: a strip whose model was read in again elsewhere placed again) */
+static uint32_t s_ska_next, s_ska_cap;
+static int s_ska_on = -1, s_ska_chk, s_ska_sim;
+volatile uint32_t g_ska_p;                       /* (the draw thread) the skinning step of the fence it last passed; 0: none */
+volatile uint32_t g_ska_busy[4], g_ska_draw_c = ~0u;   /* (hle_skin.c's test of a copy: the raw ring's head at the end of the
+                                                     last picture that drew from it; the copy the draw thread's picture draws from) */
+volatile uint32_t g_ska_refs, g_ska_ref_verts, g_ska_placed, g_ska_placed_verts, g_ska_stale, g_ska_moved;   /* (the report) */
+extern uint8_t g_skin_pages[];
+static inline uint32_t ska_hash(uint32_t off) { return (off >> 4) * 2654435761u >> 19; }
+/* (hle_skin.c's fence, through gs.c) the skinning step whose vertices the draw thread's strips from here on are */
+void GsVu1_SkaFence(uint32_t p) {
+    if (p != g_ska_p) {
+        g_ska_p = p;
+        __atomic_store_n(&g_ska_draw_c, p ? (p & 3u) : ~0u, __ATOMIC_RELEASE);
+    }
+}
+/* (the arena full: build 218's r-PC test filled 16 K in a fight, new pieces of the models met as it went) the places
+   forgotten, every page's quadwords none, and no place handed out again till the GPU is done with every picture that
+   may draw from the old ones (the raw ring's head at this picture's end) */
+static uint32_t s_ska_hold, s_ska_hold_mark;
+volatile uint32_t g_ska_resets;
+static void ska_forget(void) {
+    for (uint32_t i = 0; i < (IW_RAM_SIZE >> 12); i++) {
+        uint32_t *t = g_ska_tab[i];
+        if (t)
+            for (uint32_t k = 0; k < 256; k++)
+                __atomic_store_n(&t[k], ~0u, __ATOMIC_RELAXED);
+    }
+    memset(s_ska, 0, sizeof s_ska);
+    s_ska_next = 0;
+    s_ska_hold = 1;
+    g_ska_resets++;
+}
+/* (the draw thread, a picture's end) the copy its picture drew from: busy till the GPU is past this picture */
+static void ska_frame(void) {
+    if (s_ska_hold == 1) {
+        extern uint32_t gpu_raw_head(void);
+        s_ska_hold_mark = gpu_raw_head();
+        s_ska_hold = 2;
+    }
+    uint32_t c = g_ska_draw_c;
+    if (c < 4u) {
+        extern uint32_t gpu_raw_head(void);
+        __atomic_store_n(&g_ska_busy[c], gpu_raw_head(), __ATOMIC_RELEASE);
+    }
+}
+/* (the decimation's end) the arena's places forgotten: the next fight's models are elsewhere */
+void GsVu1_SkaReset(void) {
+    for (uint32_t i = 0; i < (IW_RAM_SIZE >> 12); i++) {
+        uint32_t *t = g_ska_tab[i];
+        if (t) {
+            g_ska_tab[i] = NULL;
+            free(t);
+        }
+    }
+    memset(s_ska, 0, sizeof s_ska);
+    s_ska_next = 0;
+    s_ska_hold = 1;   /* (the GPU may still draw from the last fight's places) */
+    g_ska_p = 0;
+    g_ska_draw_c = ~0u;
+}
+/* the strip's reference into the arena (1: *idx, *q1), or 0; a strip of the skinning's pages not yet placed is placed */
+static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1) {
+    extern uint32_t gpu_ska_cap(void);
+    extern uint8_t *gpu_ska_at(uint32_t c, uint32_t i);
+    extern uint32_t gpu_ska_index(uint32_t c, uint32_t i);
+    extern uint8_t *g_ram;
+    if (__builtin_expect(s_ska_on < 0, 0)) {
+        if (!gpu_ska_cap())
+            return 0;   /* (not yet, or none) */
+        const char *e = getenv("IW_NV_SKA");
+        s_ska_on = !(e && atoi(e) == 0);
+        s_ska_cap = gpu_ska_cap();
+        for (uint32_t c = 0; c < 4 && s_ska_on; c++) {
+            uint32_t *v = (uint32_t *)calloc(s_ska_cap, sizeof(uint32_t));
+            if (!v)
+                s_ska_on = 0;
+            __atomic_store_n(&g_ska_vst[c], v, __ATOMIC_RELEASE);
+        }
+#ifndef PLATFORM_VITA
+        s_ska_chk = getenv("IW_SKA_CHECK") && atoi(getenv("IW_SKA_CHECK"));
+#endif
+        rt_log("VU1: the characters' strips %s", s_ska_on ? "drawn from the skinned strips' arena, written by the skinning (IW_NV_SKA=0: copied each picture)" :
+               "copied into the raw ring each picture (IW_NV_SKA=0)");
+    }
+    uint32_t off = ~0u, p = g_ska_p;
+    {   /* (the game's memory, or the decimation's mirror of it, where the last picture's rest is read from) */
+        int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
+        if (!gs_ram_offset(raw, 48u * n, &off))
+            return 0;
+    }
+#ifdef IW_DQPLAY_BUILD
+    {   /* IW_SKA_SIM=lo:hi (hex; the ARM model's replay, which has no skinning): the strips there taken as the skinning's,
+           placed the first time and drawn from the arena after, its contents left as placed: the draw thread's side */
+        static int sim = -1;
+        static uint32_t lo, hi;
+        if (sim < 0) s_ska_sim = sim = getenv("IW_SKA_SIM") && sscanf(getenv("IW_SKA_SIM"), "%x:%x", &lo, &hi) == 2;
+        if (sim > 0) {
+            if (!s_ska_on || off < lo || off >= hi)
+                return 0;
+            g_ska_p = p = 1000;
+        }
+        else if (!s_ska_on || !p || off >= IW_RAM_SIZE || n > IW_RAM_SIZE - off || !g_skin_pages[off >> 12])
+            return 0;
+    }
+#else
+    if (!s_ska_on || !p || off >= IW_RAM_SIZE || n > IW_RAM_SIZE - off || !g_skin_pages[off >> 12])
+        return 0;
+#endif
+    {
+        extern volatile uint32_t g_ab_mask3;
+        if (g_ab_mask3 & 4096u)   /* (IW_AB=ska: copied by turns) */
+            return 0;
+    }
+    uint32_t h = ska_hash(off);
+    for (uint32_t k = 0; k < 16; k++) {
+        uint32_t i = (h + k) & (SKA_HT - 1u);
+        if (s_ska[i].used && s_ska[i].off == off) {
+            if (s_ska[i].n != n || memcmp(s_ska[i].st0, raw + 32, 16) || memcmp(s_ska[i].st1, raw + 48u * (n - 1u) + 32u, 16)) {
+                s_ska[i].used = 0;   /* (another strip there now, or the model read in again: placed anew below) */
+                g_ska_moved++;
+                k--;
+                continue;
+            }
+            /* (its first, middle and last vertices written into this copy by this step's skinning: a strip of a model the
+               skinning did not write this step, or whose places another strip's took, copied as before) */
+            const uint32_t *vs = g_ska_vst[p & 3u], b = s_ska[i].base;
+            if (((int32_t)(p - s_ska[i].regp) < 2 || vs[b] != p || vs[b + n / 2u] != p || vs[b + n - 1u] != p) && !s_ska_sim) {
+                g_ska_stale++;
+                return 0;
+            }
+            *idx = gpu_ska_index(p & 3u, s_ska[i].base);
+            *q1 = s_ska[i].q1;
+#ifndef PLATFORM_VITA
+            if (s_ska_chk) {
+                static unsigned nchk, nbad;
+                nchk++;
+                if (memcmp(gpu_ska_at(p & 3u, s_ska[i].base), raw, 48u * n)) {
+                    nbad++;
+                    if (nbad < 10 || nbad % 1000 == 0) {
+                        const uint8_t *a = gpu_ska_at(p & 3u, s_ska[i].base);
+                        uint32_t v = 0, q = 0, nv = 0;
+                        for (uint32_t k = 0; k < 3u * n; k++)
+                            if (memcmp(a + 16u * k, raw + 16u * k, 16)) { if (!nv++) { v = k / 3u; q = k % 3u; } }
+                        uint32_t pa = off + 48u * v, *t = g_ska_tab[pa >> 12];
+                        float g[4], r[4];
+                        memcpy(g, raw + 48u * v + 16u * q, 16);
+                        memcpy(r, a + 48u * v + 16u * q, 16);
+                        rt_log("ska check: %08x (%u vertices, step %u, placed at %u): differs from the guest's (%u of %u checks): %u quadwords, the first vertex %u "
+                               "quadword %u (table %08x, wanted %08x; its stamp %u): guest %g %g %g %g arena %g %g %g %g", off, n, p,
+                               s_ska[i].regp, nbad, nchk, nv, v, q, t ? t[(pa & 4095u) >> 4] : 0xdeadu, s_ska[i].base + v, g_ska_vst[p & 3u][s_ska[i].base + v],
+                               g[0], g[1], g[2], g[3], r[0], r[1], r[2], r[3]);
+                    }
+                }
+                if (nchk % 20000 == 0)
+                    rt_log("ska check: %u references, %u differed", nchk, nbad);
+            }
+#endif
+            g_ska_refs++;
+            g_ska_ref_verts += n;
+            return 1;
+        }
+        if (!s_ska[i].used) {   /* (placed now: the four copies as the vertices are, each vertex's position quadword noted) */
+            if (s_ska_hold) {
+                extern int gpu_raw_done(uint32_t mark);
+                if (s_ska_hold == 2 && gpu_raw_done(s_ska_hold_mark))
+                    s_ska_hold = 0;
+                else
+                    return 0;
+            }
+            if (s_ska_next + n > s_ska_cap) {
+                ska_forget();
+                return 0;
+            }
+            uint32_t base = s_ska_next, bad = 0;
+            for (uint32_t c = 0; c < 4; c++)
+                memcpy(gpu_ska_at(c, base), raw, 48u * n);
+            for (uint32_t v = 0; v < n; v++) {
+                uint32_t q;
+                memcpy(&q, raw + 48u * v + 40u, 4);
+                bad |= (q != 0x3f800000u) & ((q & 0x7fffffffu) != 0u);
+                uint32_t a = off + 48u * v, pg = a >> 12;
+                uint32_t *t = g_ska_tab[pg];
+                if (!t) {
+                    t = (uint32_t *)malloc(256 * sizeof(uint32_t));
+                    if (!t)
+                        return 0;
+                    memset(t, 0xFF, 256 * sizeof(uint32_t));
+                    __atomic_store_n(&g_ska_tab[pg], t, __ATOMIC_RELEASE);
+                }
+                __atomic_store_n(&t[(a & 4095u) >> 4], base + v, __ATOMIC_RELEASE);
+            }
+            s_ska_next += n;
+            s_ska[i].n = n;
+            s_ska[i].base = base;
+            s_ska[i].regp = p;
+            s_ska[i].q1 = !bad;
+            s_ska[i].off = off;
+            memcpy(s_ska[i].st0, raw + 32, 16);
+            memcpy(s_ska[i].st1, raw + 48u * (n - 1u) + 32u, 16);
+            s_ska[i].used = 1;
+            g_ska_placed++;
+            g_ska_placed_verts += n;
+            return 0;   /* (this picture: copied as before) */
+        }
+    }
+    return 0;
 }
 /* (a direct block) the strip's place in the raw ring: where it went earlier in the picture, or copied there now */
 static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
@@ -2419,6 +2646,8 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     g_nv_remem = 0;
     uint32_t idx, q1, sslot = ~0u;
     uint8_t *d = NULL;
+    if (ska_strip(raw, n, &idx, &q1))   /* (build 218: a character's strip, from the skinned strips' arena) */
+        goto have;
     int sf = nvs_find(raw, n, &idx, &q1, &sslot);
     if (sf == 1) {   /* (in the still region already) */
         g_nvst_hits++;
@@ -4348,7 +4577,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4449,6 +4678,14 @@ int GsVu1_Report(char *buf, int n, double secs) {
                 rt_log("native: later passes: %.0f strips/s (%.0f vertices/s) taken from the first pass's record, in %.0f runs/s",
                        (g_lr_strips - lr0) / secs, (g_lr_verts - lv0) / secs, (g_lr_runs - ln0) / secs);
             lr0 = g_lr_strips; lv0 = g_lr_verts; ln0 = g_lr_runs;
+            static uint32_t kr0, kv0, kp0, kq0, ks0, ko0;   /* (build 218: the skinned strips' arena) */
+            extern volatile uint32_t g_skin_ska_off;
+            if (s_ska_on > 0)
+                rt_log("native: the characters' strips from the skinned strips' arena: %.0f/s (%.0f vertices/s), %.0f/s placed (%.0f vertices/s; %u K of %u K), "
+                       "%.0f/s not written by the step's skinning yet; the skinning's steps without a copy free %.0f/s; emptied %u times, %u placed again",
+                       (g_ska_refs - kr0) / secs, (g_ska_ref_verts - kv0) / secs, (g_ska_placed - kp0) / secs, (g_ska_placed_verts - kq0) / secs,
+                       s_ska_next >> 10, s_ska_cap >> 10, (g_ska_stale - ks0) / secs, (g_skin_ska_off - ko0) / secs, g_ska_resets, g_ska_moved);
+            kr0 = g_ska_refs; kv0 = g_ska_ref_verts; kp0 = g_ska_placed; kq0 = g_ska_placed_verts; ks0 = g_ska_stale; ko0 = g_skin_ska_off;
         }
         static uint64_t db0, dr0, ds0;
         if (len < n - 120)

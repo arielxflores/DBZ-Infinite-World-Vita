@@ -1,6 +1,66 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-01, build 217.
+Updated 2026-12-01, build 218.
+
+## Build 218 (2026-12-01): where the draw thread's picture goes, by data; the skinned strips' arena
+
+- The draw thread's ARM model counted by the kind of VIF data it works (gs.c dqplay_pic, IW_ARMREP_RANGE=lo:hi, hex:
+  only the runs read from main memory in [lo, hi), 0:0 only those copied into the queue; dq3, FROM=1): of 20.7 ms a
+  picture, the characters' strips (1a00000-1f00000, ~210 runs, 2.1 MB a picture) 7.9 ms (2.05 M instructions); the
+  pieces copied into the queue 7.4 (1.85 M; 1356 runs a picture: the meshes' constants FLUSHA STCYCL UNPACK 28@0
+  MSCAL@0 226, their STCYCL UNPACK 11@30 DIRECT 7 266, the materials DIRECT 3 (TEX1_1 TEX0_1) 220 + 69, the texture
+  uploads' DIRECT 5 (BITBLTBUF TRXPOS TRXREG TRXDIR) 132 and TEXFLUSH 132, the HUD's and effects' sprites; their
+  misses overstated: the replay reads them from its recording, cold, the Vita from the queue the game has just
+  written); the stage's strips (d00000-f00000) 1.9; the programs' uploads (300000-400000, 96 a picture) 0.9; the rest
+  (f00000-1a00000) 0.7. In the characters' strips nv_strip_dir (their copy into the raw ring: the vertices' L1
+  misses and the ring's uncached stores) 21%.
+- The chain of a model (the PC's IW_CHAIN_LOG, step 5400: 2828 tags, 219 mesh passes): per mesh REF 30 (its
+  constants, in the packet buffer), CALL the material (3 qw of the model's data, 0x5exxxx), CALL 19 qw (the packet
+  buffer, RET), CALL the strip stream (the model's data, RET), NEXT; each model's whole chain kicked by one
+  FUN_0013b760 (the game's DMA queue) from FUN_00138900 (the node walk 0x13a4a0, the packet builders 0x1324a0 /
+  0x1327f0 / 0x132c18). The PAL project's code matches the USA's there (bytes compared at 0x1324a0, 0x13a620,
+  0x132c18): Ghidra's decompiles in re/mesh/packets.c (ghidra/DecompRange.java on /root/gproj, read-only).
+- The PC's call tree (x86): the HUD 0.33 ms a drawn step against the Vita's 1.9; the ARM model of the game's thread
+  has the HUD's functions small too: the Vita's own time there unexplained (r217d's profile of the game's core).
+- The skinned strips' arena (gs_gles.c gpu_ska_*, gs_vu1.c ska_strip, hle_skin.c ska_put; IW_NV_SKA=0: none,
+  IW_NV_SKA_KV a copy's size, 16 K vertices; IW_AB=ska, the third mask's bit 12): four copies after the still
+  region. The first time the draw thread meets a strip in the skinning's pages it places it in the arena (the same
+  place in each copy, its vertices as they are) and notes each vertex's position quadword (g_ska_tab, per 4 KB page
+  of main memory, per quadword); the skinning (beside the game, build 217) writes each position and normal it
+  writes for the game into the step's copy too (the step's number mod 4, taken when the draw thread's picture is not
+  drawing from it and the GPU is past the last picture that did), stamping each vertex (g_ska_vst, per copy). The fence
+  (Q_SKINWAIT) carries the step's number; the draw thread then sends a placed strip by reference into that copy
+  when it was placed two steps before or more and its first, middle and last vertices bear that step's stamp
+  (the PC's ska3 fight once had 19 K of 720 K references differ from step ~3750 with the pages' stamps first used:
+  a page's stamp said nothing of a strip whose own vertices that step's skinning had not written); else it copies
+  it as before.
+  The game's memory or the decimation's mirror alike (the guest offset). The places forgotten at the decimation's
+  end. IW_SKA_CHECK=1 (PC): each reference's vertices compared with the guest's. IW_SKA_SIM=lo:hi (the ARM
+  model's replay, which has no skinning): those strips taken from the arena after their first picture.
+  - Full (32 K vertices a copy by default; the PC's fight placed 22 K): the places forgotten (every page's quadwords
+    none) and none handed out again till the GPU is past every picture that may draw from the old ones. A placed
+    strip whose first or last vertex's s t q is no longer what was placed (its model read in again there: the PC's
+    fight at its step ~3070, the check's first differences) is placed again.
+  - The PC (host fights, IW_ARENA_HOST=1 IW_DMA_COPY=2 as the Vita's DMA, IW_SKA_CHECK=1): 3000-4300 strips a second
+    from the arena on the PC's slow pictures, 480 K references checked equal before the model's re-read (fixed),
+    the fighters drawn right.
+  - The ARM model (dq3, IW_SKA_SIM=1a00000:1f00000): the draw thread 20.7 -> 19.1 ms a picture; the characters'
+    strips 7.9 -> 6.4 (their L1D misses 35 -> 24 K, the ring's uncached stores gone).
+
+### Next for 60 (2026-12-01, after 218)
+- The game's thread is the gate in fights (r216a: every undrawn step "behind the clock"): a drawn step ~21 ms (217's
+  skinning beside it: ~19.5 expected) against 16.7. Its port-side work by the Vita's sampling (r216a): the DMA kicks
+  8.4%, the mirror 1.8%, the reads back's scan 1.5%, the queue's entries opened 1.1%, system calls 3.1%: ~3.5 ms a
+  drawn step. Next: the models' chains (each kicked whole by FUN_0013b760 from FUN_00138900: ~70% of a step's 2800
+  tags) walked beside the game (core 0, as the skinning): the kick queues the chain's start (Q_DEFER) and a job;
+  the helper walks it into its own mixed segments (the packet buffer's pieces and the models' data, both still till
+  the mirror's point; the state the walk reads taken with the job: s_pk_now / s_pk_mirror / the buffers' bounds, the
+  transfer's number for rblk_note); the draw thread works them at Q_DEFER (waiting or walking itself); the mirror
+  waits for the walks before it copies. Then the packet builders (FUN_001327f0 / 0x132c18: ~1.5 ms a drawn step in
+  the ARM model) natively, checked byte for byte against the recompiled code (as IW_SKIN_CHECK).
+- r217d / r218d (psp2prof of the game's core) for where the Vita's own time goes (the HUD's task 1.9 ms a drawn step).
+- The draw thread after 218 (model ~19 ms): the meshes' constants and materials (the copied pieces, 7.4 ms in the
+  model, cold misses overstated), the stage's strips 1.9, the programs' uploads 0.9.
 
 ## Build 217 (2026-12-01): the skinning beside the game
 

@@ -142,7 +142,25 @@ static inline void skin_mark(uint32_t a) {
 /* (where a vertex goes is read from its input this many vertices ahead and asked for, for writing: one vertex ahead
    was ~100 ns before the store, a third of the time main memory takes; IW_SKIN_PF, 4; IW_AB=skinpf: 1 ahead) */
 static int s_skin_pf = -1;
-static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
+/* (build 218, gs_vu1.c's skinned strips' arena) per 4 KB page of main memory, per quadword: the vertex's place in the arena
+   whose position goes there (~0: none), or NULL; the step whose skinning last wrote a page into the arena */
+extern uint32_t *volatile g_ska_tab[];
+extern uint32_t *volatile g_ska_vst[4];
+static inline void ska_put(uint8_t *ska, uint32_t p, uint32_t u, VV a, const VV *b) {
+    uint32_t *t = __atomic_load_n(&g_ska_tab[u >> 12], __ATOMIC_ACQUIRE);
+    if (!t)
+        return;
+    uint32_t vi = __atomic_load_n(&t[(u & 4095u) >> 4], __ATOMIC_RELAXED);
+    if (vi == ~0u)
+        return;
+    VST(ska + 48u * vi, a);
+    if (b)
+        VST(ska + 48u * vi + 16u, *b);
+    g_ska_vst[p & 3u][vi] = p;
+}
+static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uint32_t skp);
+static inline void skin_group(uint8_t *m, const Mat *M, uint32_t a3) { skin_group_(m, M, a3, NULL, 0); }
+static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uint32_t skp) {
     uint32_t t1 = LW(m, a3 + 4), t2 = LW(m, a3 + 8), t4 = LW(m, a3 + 12), t5 = LW(m, a3 + 16);
     __atomic_fetch_add(&g_skin_verts, t1 + t4, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_skin_groups, 1, __ATOMIC_RELAXED);
@@ -194,6 +212,8 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
         if (u <= IW_RAM_SIZE - 32u) {
             VST(m + u, op);
             VST(m + u + 16, on);
+            if (ska)
+                ska_put(ska, skp, u, op, &on);
         } else {
             st(m, at, op);
             st(m, at + 16, on);
@@ -224,9 +244,11 @@ static void skin_group(uint8_t *m, const Mat *M, uint32_t a3) {
         a = VMADDB(a, c1, p, 1);
         VV r = VMADDB(a, c2, p, 2);
         uint32_t u = IW_UCAB(at & ~15u);
-        if (u <= IW_RAM_SIZE - 16u)
+        if (u <= IW_RAM_SIZE - 16u) {
             VST(m + u, r);
-        else
+            if (ska)
+                ska_put(ska, skp, u, r, NULL);
+        } else
             st(m, at, r);
         skin_mark(at);
     }
@@ -297,10 +319,12 @@ static void skin_take(uint32_t gen, uint32_t *mine) {
 typedef struct { Mat M; uint32_t a3; volatile uint32_t seq; uint32_t pad[2]; } SkinRJob;
 static SkinRJob s_rj[SKR_N];
 static uint32_t s_rprod, s_rstep = ~0u;          /* (the game's thread: groups noted; the step of its last call) */
+static uint32_t s_skp, s_skc;                    /* (build 218: the skinning's step number, 1 on; the arena's copy + 1 its
+                                                    groups write, 0: none) */
 static volatile uint32_t s_rpub, s_rclaim, s_rlow;   /* (groups handed on, taken, known done below) */
 static uint8_t *s_rm;
 static int s_async = -1, s_async_delay;
-volatile uint32_t g_skin_async_calls, g_skin_draw_helped, g_skin_game_helped, g_skin_draw_waits, g_skin_game_waits;
+volatile uint32_t g_skin_async_calls, g_skin_draw_helped, g_skin_game_helped, g_skin_draw_waits, g_skin_game_waits, g_skin_ska_off;
 volatile uint64_t g_skin_draw_wait_us, g_skin_game_wait_us;
 /* one group of the ring taken and done: 2; another thread took the one looked at: 1; none left to take: 0 */
 static int ring_claim_one(void) {
@@ -310,7 +334,12 @@ static int ring_claim_one(void) {
     if (!__atomic_compare_exchange_n(&s_rclaim, &c, c + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return 1;
     SkinRJob *j = &s_rj[c & (SKR_N - 1u)];
-    skin_group(s_rm, &j->M, j->a3);
+    uint8_t *ska = NULL;
+    if (j->pad[1]) {
+        extern uint8_t *gpu_ska_at(uint32_t c, uint32_t i);
+        ska = gpu_ska_at(j->pad[1] - 1u, 0);
+    }
+    skin_group_(s_rm, &j->M, j->a3, ska, j->pad[0]);
     __atomic_store_n(&j->seq, c + 1u, __ATOMIC_RELEASE);
     return 2;
 }
@@ -384,6 +413,8 @@ static inline void ring_put(const Mat *M, uint32_t a3) {
     SkinRJob *j = &s_rj[i & (SKR_N - 1u)];
     j->M = *M;
     j->a3 = a3;
+    j->pad[0] = s_skp;
+    j->pad[1] = s_skc;
     s_rprod = i + 1u;
 }
 static void skin_helper(void *arg) {
@@ -597,6 +628,19 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
         if (s_rstep != g_task_steps) {
             s_rstep = g_task_steps;
             hle_skin_sync();
+            /* (build 218: the step's number, and the arena's copy its groups write when the draw thread's picture is not
+               drawing from it and the GPU is past the last picture that did) */
+            extern uint32_t gpu_ska_cap(void);
+            extern int gpu_raw_done(uint32_t mark);
+            extern volatile uint32_t g_ska_busy[4], g_ska_draw_c;
+            s_skp++;
+            if (!s_skp)
+                s_skp = 1;
+            uint32_t c = s_skp & 3u;
+            s_skc = gpu_ska_cap() && __atomic_load_n(&g_ska_draw_c, __ATOMIC_ACQUIRE) != c &&
+                    gpu_raw_done(__atomic_load_n(&g_ska_busy[c], __ATOMIC_ACQUIRE)) ? c + 1u : 0u;
+            if (!s_skc)
+                g_skin_ska_off++;
         }
         s_rm = m;
         s_collect = 2;
@@ -604,8 +648,8 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
         s_collect = 0;
         if (s_rprod != s_rpub) {
             ring_publish();
-            void gs_skin_fence(uint32_t target);
-            gs_skin_fence(s_rprod);
+            void gs_skin_fence(uint32_t target, uint32_t step);
+            gs_skin_fence(s_rprod, s_skc ? s_skp : 0u);
         }
         g_skin_async_calls++;
     } else if (skin_par_on()) {
