@@ -47,6 +47,11 @@ Updated 2026-12-01, build 218.
   - The ARM model (dq3, IW_SKA_SIM=1a00000:1f00000): the draw thread 20.7 -> 19.1 ms a picture; the characters'
     strips 7.9 -> 6.4 (their L1D misses 35 -> 24 K, the ring's uncached stores gone).
 
+- Vita3K (v218fight, 218c): to the stage intro as 217 (item 67, step 3609); the arena allocated (32 K x 4).
+- iw-vita-218c.vpk (md5 59ddfb27), 218p (play, 55412eba), 218m (play, 4x multisampling, 8d15041c), APP_VER 02.18, 212's
+  profile, the shader bank unchanged. Rounds held in iw-results/queue (r217a-d superseded): r218a the fight; r218b
+  IW_AB=ska; r218c IW_AB=skasync; r218d / r218e psp2prof of the draw thread's / the game's core (0x2 / 0x4).
+
 ### Next for 60 (2026-12-01, after 218)
 - The game's thread is the gate in fights (r216a: every undrawn step "behind the clock"): a drawn step ~21 ms (217's
   skinning beside it: ~19.5 expected) against 16.7. Its port-side work by the Vita's sampling (r216a): the DMA kicks
