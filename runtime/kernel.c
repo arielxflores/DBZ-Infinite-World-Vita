@@ -2487,11 +2487,31 @@ void iw_unimpl(CPU *c, uint8_t *m, uint32_t pc, uint32_t word) {
 
 static uint32_t s_cop0[32];
 
+/* (PC tests, IW_DET_CLOCK=1: the EE's clocks, COP0 Count and the timers (hw.c), from the game's logic steps (1/60 s
+   each) and a microsecond more at each read, not the host's time: two runs alike step for step, as far as the game's
+   own state goes (the CPU players read Count; two runs of the same build parted ~190 steps into the fight), for
+   checking a change of the recompiled code by the players' blocks (tasks.c IW_STEP_HASH)) */
+uint64_t iw_clock_us(void) {
+#ifndef PLATFORM_VITA
+    static int det = -1;
+    static uint64_t last;
+    if (IW_UNLIKELY(det < 0))
+        det = getenv("IW_DET_CLOCK") && atoi(getenv("IW_DET_CLOCK"));
+    if (det) {   /* (the step's start, or a microsecond past the last read: never back) */
+        extern volatile uint32_t g_task_steps;
+        uint64_t v = (uint64_t)g_task_steps * 16667u;
+        if (v <= last) v = last + 1;
+        last = v;
+        return v;
+    }
+#endif
+    return rt_now_us();
+}
 uint32_t iw_mfc0(CPU *c, uint32_t reg) {
     (void)c;
     switch (reg) {
     case 9: /* Count: 294.912 MHz */
-        return (uint32_t)(rt_now_us() * 294912ull / 1000ull);
+        return (uint32_t)(iw_clock_us() * 294912ull / 1000ull);
     case 12: /* Status */
         return (s_cop0[12] & ~0x10001u) | (s_int_enabled ? 0x10001u : 0u);
     case 15: /* PRId */

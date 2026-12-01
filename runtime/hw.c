@@ -34,9 +34,10 @@ typedef struct Timer {
 } Timer;
 static Timer s_timer[4];
 
+uint64_t iw_clock_us(void);   /* (kernel.c: the host's time, or the steps' with IW_DET_CLOCK) */
 static uint32_t timer_count(int n) {
     uint32_t mode = REG(0x10000010 + n * 0x800);
-    uint64_t us = rt_now_us() - s_timer[n].base_us;
+    uint64_t us = iw_clock_us() - s_timer[n].base_us;
     uint64_t ticks;
     /* (multiplied by the rate as a double: the Vita has no integer divide, a 64-bit one is a slow library call) */
     switch (mode & 3) {
@@ -53,12 +54,12 @@ static uint32_t timer_count(int n) {
 static void timer_write(int n, uint32_t reg, uint32_t v) {
     if (reg == 0) {   /* COUNT */
         s_timer[n].base_count = v & 0xFFFF;
-        s_timer[n].base_us = rt_now_us();
+        s_timer[n].base_us = iw_clock_us();
     } else if (reg == 0x10) {   /* MODE */
         uint32_t c = timer_count(n);
         REG(0x10000010 + n * 0x800) = v & 0x3FF;
         s_timer[n].base_count = c;
-        s_timer[n].base_us = rt_now_us();
+        s_timer[n].base_us = iw_clock_us();
     } else {
         REG(0x10000000 + n * 0x800 + reg) = v;
     }

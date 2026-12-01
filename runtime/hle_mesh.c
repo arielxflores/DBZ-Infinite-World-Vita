@@ -191,15 +191,17 @@ static int native(CPU *restrict c, uint8_t *restrict m) {
     uint64_t s5 = get_r64(c, 5), s3 = get_r64(c, 6);
     const uint32_t P216 = sp + 216, P212 = sp + 212;
     /* the constants: 30 quadwords (as the loop's vf1 - vf4 leave them) */
-    {
-        Q q[30];
-        for (uint32_t i = 0; i < 30; i++)
-            LQ(m, A_CONSTS + 16 * i, &q[i]);
-        memcpy(PA(&k, cur0), q, 480);
-        c->vf[3] = q[26];
-        c->vf[4] = q[27];
-        c->vf[1] = q[28];
-        c->vf[2] = q[29];
+    {   /* (a quadword at a time: a 480-byte memcpy was the library's call, from a copy on the stack) */
+        uint8_t *d = PA(&k, cur0);
+        for (uint32_t i = 0; i < 30; i++) {
+            Q q;
+            LQ(m, A_CONSTS + 16 * i, &q);
+            memcpy(d + 16 * i, &q, 16);
+        }
+        LQ(m, A_CONSTS + 16 * 26, &c->vf[3]);
+        LQ(m, A_CONSTS + 16 * 27, &c->vf[4]);
+        LQ(m, A_CONSTS + 16 * 28, &c->vf[1]);
+        LQ(m, A_CONSTS + 16 * 29, &c->vf[2]);
     }
     SW(m, A_REFTAG, 0x3000001eu);
     SW(m, A_REFTAG + 4, cur0 & 0x0FFFFFFFu);
