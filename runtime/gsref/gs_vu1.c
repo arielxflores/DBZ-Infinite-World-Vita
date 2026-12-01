@@ -4348,7 +4348,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }

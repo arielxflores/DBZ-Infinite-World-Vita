@@ -279,17 +279,134 @@ static void skin_take(uint32_t gen, uint32_t *mine) {
         __atomic_fetch_add(&s_jdone, 1, __ATOMIC_ACQ_REL);
     }
 }
+/* ---- (build 217) The skinning left to run beside the game in fights (IW_SKIN_ASYNC=1, the default on the Vita;
+   IW_AB=skasync: not every other period). r216a: the skinning 79 ms/s of the game's thread (8%, its groups half on
+   the helper, the thread waiting for them). Now the walk (the matrices, in the guest's order) notes each group with
+   its matrix in a ring and the call returns: the helper (core 0) does the groups while the game goes on, and the
+   draw thread meets a fence in its queue (Q_SKINWAIT, gs.c) after the call's groups and before anything the game
+   queues after the call (the transfers that send those vertices), where it takes whatever groups are left itself.
+   The game's thread waits for (or does) the groups left before it next lets anything read or write those vertices:
+   at the next skinning call of another step, at a drawn step's mirror copy (tasks.c), when the decimation ends, and
+   before a read from the disc into main memory (gs_ram_will_write). A group is taken by a compare-and-swap of the
+   ring's counter; each marks itself done (its number + 1 in its slot), and a waiter for the groups below n reads
+   those marks, taking groups as it goes. Each group writes vertices of its own (the same results, whichever
+   thread). Only where the draw thread runs on its own (IW_GS_THREAD) and the game's thread writes its queue (no
+   copier). IW_SKIN_ASYNC_DELAY_US=n (PC): the helper waits n us before each turn (the fences and waits then do
+   the groups). ---- */
+#define SKR_N 4096u
+typedef struct { Mat M; uint32_t a3; volatile uint32_t seq; uint32_t pad[2]; } SkinRJob;
+static SkinRJob s_rj[SKR_N];
+static uint32_t s_rprod, s_rstep = ~0u;          /* (the game's thread: groups noted; the step of its last call) */
+static volatile uint32_t s_rpub, s_rclaim, s_rlow;   /* (groups handed on, taken, known done below) */
+static uint8_t *s_rm;
+static int s_async = -1, s_async_delay;
+volatile uint32_t g_skin_async_calls, g_skin_draw_helped, g_skin_game_helped, g_skin_draw_waits, g_skin_game_waits;
+volatile uint64_t g_skin_draw_wait_us, g_skin_game_wait_us;
+/* one group of the ring taken and done: 2; another thread took the one looked at: 1; none left to take: 0 */
+static int ring_claim_one(void) {
+    uint32_t c = __atomic_load_n(&s_rclaim, __ATOMIC_ACQUIRE);
+    if (c == __atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!__atomic_compare_exchange_n(&s_rclaim, &c, c + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 1;
+    SkinRJob *j = &s_rj[c & (SKR_N - 1u)];
+    skin_group(s_rm, &j->M, j->a3);
+    __atomic_store_n(&j->seq, c + 1u, __ATOMIC_RELEASE);
+    return 2;
+}
+/* the groups below target done (taking those left as it goes); who: 0 the game's (or another guest) thread, 1 the
+   draw thread. A target past what was handed on (a replayed queue's fence) is what was handed on. */
+void hle_skin_wait(uint32_t target, int who) {
+    uint32_t pub = __atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE);
+    if ((int32_t)(target - pub) > 0)
+        target = pub;
+    uint32_t lo = __atomic_load_n(&s_rlow, __ATOMIC_ACQUIRE);
+    if ((int32_t)(target - lo) <= 0)
+        return;
+    uint64_t t0 = 0;
+    uint32_t helped = 0;
+    int spin = 0;
+    while ((int32_t)(target - lo) > 0) {
+        if (__atomic_load_n(&s_rj[lo & (SKR_N - 1u)].seq, __ATOMIC_ACQUIRE) == lo + 1u) {
+            lo++;
+            continue;
+        }
+        if (!t0)
+            t0 = rt_now_us();
+        int r = ring_claim_one();
+        if (r == 2) {
+            helped++;
+            continue;
+        }
+        if (r == 1)
+            continue;
+#if defined(__arm__)
+        __asm__ volatile("yield");
+#endif
+        if (++spin > 20000) {   /* (the rest being done by others) */
+            plat_sleep_us(20);
+            spin = 0;
+        }
+    }
+    uint32_t cur = __atomic_load_n(&s_rlow, __ATOMIC_RELAXED);
+    while ((int32_t)(lo - cur) > 0 && !__atomic_compare_exchange_n(&s_rlow, &cur, lo, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        ;
+    if (t0) {
+        uint64_t dt = rt_now_us() - t0;
+        if (who) {
+            __atomic_fetch_add(&g_skin_draw_wait_us, dt, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_skin_draw_helped, helped, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_skin_draw_waits, 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&g_skin_game_wait_us, dt, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_skin_game_helped, helped, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_skin_game_waits, 1, __ATOMIC_RELAXED);
+        }
+    }
+}
+/* every group handed on done (any thread; at once when none is left) */
+void hle_skin_sync(void) {
+    hle_skin_wait(__atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE), 0);
+}
+static void ring_publish(void) {
+    __atomic_store_n(&s_rpub, s_rprod, __ATOMIC_RELEASE);
+    plat_mutex_lock(s_jmx);
+    plat_cond_signal(s_jcv);
+    plat_mutex_unlock(s_jmx);
+}
+/* (chain, async) a group noted in the ring; the ring full: what is noted handed on, and room waited for */
+static inline void ring_put(const Mat *M, uint32_t a3) {
+    uint32_t i = s_rprod;
+    if (i - __atomic_load_n(&s_rlow, __ATOMIC_ACQUIRE) >= SKR_N) {
+        ring_publish();
+        hle_skin_wait(i - SKR_N + 1u, 0);
+    }
+    SkinRJob *j = &s_rj[i & (SKR_N - 1u)];
+    j->M = *M;
+    j->a3 = a3;
+    s_rprod = i + 1u;
+}
 static void skin_helper(void *arg) {
     (void)arg;
     uint32_t seen = 0;
     for (;;) {
         plat_mutex_lock(s_jmx);
-        while (__atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE) == seen)
+        while (__atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE) == seen &&
+               __atomic_load_n(&s_rclaim, __ATOMIC_ACQUIRE) == __atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE))
             plat_cond_wait(s_jcv, s_jmx);
-        seen = __atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE);
+        uint32_t g = __atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE);
         plat_mutex_unlock(s_jmx);
         uint32_t mine = 0;
-        skin_take(seen, &mine);
+        if (g != seen) {
+            seen = g;
+            skin_take(seen, &mine);
+        }
+#ifndef PLATFORM_VITA
+        if (s_async_delay > 0)
+            plat_sleep_us((uint32_t)s_async_delay);
+#endif
+        for (int r; (r = ring_claim_one()) != 0;)
+            mine += r == 2;
         __atomic_fetch_add(&g_skin_par_helped, mine, __ATOMIC_RELAXED);
     }
 }
@@ -311,6 +428,26 @@ static int skin_par_on(void) {
     }
     extern volatile uint32_t g_ab_mask;
     return on && !(g_ab_mask & (1u << 28));
+}
+/* (build 217) this call's groups left to the helper (above): in a decimated fight, the draw thread on its own */
+static int skin_async_now(void) {
+    if (s_async < 0) {
+        const char *e = getenv("IW_SKIN_ASYNC");
+#ifdef PLATFORM_VITA
+        s_async = e ? atoi(e) != 0 : 1;
+#else
+        s_async = e ? atoi(e) != 0 : 0;
+        if (getenv("IW_SKIN_CHECK") || getenv("IW_SKIN_PAR_CHECK"))
+            s_async = 0;   /* (the checks compare memory as the call returns) */
+        s_async_delay = getenv("IW_SKIN_ASYNC_DELAY_US") ? atoi(getenv("IW_SKIN_ASYNC_DELAY_US")) : 0;
+#endif
+        rt_log("skinning: %s", s_async ? "in fights beside the game, the draw thread waiting for it in its queue (IW_SKIN_ASYNC=0: not)" :
+               "done before the call returns (IW_SKIN_ASYNC=0)");
+    }
+    extern int g_dec_active;
+    extern volatile uint32_t g_ab_mask3;
+    int gs_skin_fence_ok(void);
+    return s_async > 0 && g_dec_active && !(g_ab_mask3 & 2048u) && skin_par_on() && gs_skin_fence_ok();
 }
 /* the groups noted, done by both threads */
 static void skin_run_jobs(uint8_t *m) {
@@ -400,7 +537,9 @@ static void chain(uint8_t *m, uint32_t a0, uint32_t *s0, Mat *M, uint32_t gp) {
                     M->c[1] = VSEL(XYZ, VMULB(M->c[1], sc, 1), M->c[1]);
                     M->c[2] = VSEL(XYZ, VMULB(M->c[2], sc, 2), M->c[2]);
                 }
-                if (s_collect && s_njobs < SKJ_MAX) {
+                if (s_collect == 2)
+                    ring_put(M, a3);
+                else if (s_collect && s_njobs < SKJ_MAX) {
                     s_jobs[s_njobs].M = *M;
                     s_jobs[s_njobs].a3 = a3;
                     s_njobs++;
@@ -451,7 +590,26 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
         s_skin_span = 0;
     }
 #endif
-    if (skin_par_on()) {
+    if (skin_async_now()) {
+        /* (the groups to the ring, the fence after them in the draw queue; a call of another step first waits for
+           the last step's groups: a group of each may write the same vertices) */
+        extern volatile uint32_t g_task_steps;
+        if (s_rstep != g_task_steps) {
+            s_rstep = g_task_steps;
+            hle_skin_sync();
+        }
+        s_rm = m;
+        s_collect = 2;
+        chain(m, c->r[4].w[0], &s0, &M, c->r[28].w[0]);
+        s_collect = 0;
+        if (s_rprod != s_rpub) {
+            ring_publish();
+            void gs_skin_fence(uint32_t target);
+            gs_skin_fence(s_rprod);
+        }
+        g_skin_async_calls++;
+    } else if (skin_par_on()) {
+        hle_skin_sync();   /* (groups of an asynchronous call still to do: before these, which may write the same vertices) */
         s_njobs = 0;
         s_collect = 1;
         chain(m, c->r[4].w[0], &s0, &M, c->r[28].w[0]);
@@ -469,8 +627,10 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
                 rt_log("skin par check %u: %u words differ in %08x-%08x (%u groups; %u of %u checks differed)", nchk, d, s_skin_lo, s_skin_hi, s_njobs, nbad, nchk);
         }
 #endif
-    } else
+    } else {
+        hle_skin_sync();
         chain(m, c->r[4].w[0], &s0, &M, c->r[28].w[0]);
+    }
     c->r[16].w[0] = s0;
     c->r[16].w[1] = SX(s0);
     c->r[4].w[0] = 0;

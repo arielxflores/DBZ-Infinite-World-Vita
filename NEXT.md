@@ -1,6 +1,27 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-11-26, build 216.
+Updated 2026-12-01, build 217.
+
+## Build 217 (2026-12-01): the skinning beside the game
+
+- Where a fight's time goes (r216a, 216c, the Vita): 44-48 pictures a second; every undrawn step undrawn because the
+  game's thread was behind the clock ("behind the clock" 77-80 a period, "the draw thread busy" 0-5): a drawn step
+  21 ms (19.7 of it the tasks), an undrawn one 4.7. The game's thread sampled: guest code 75%, the DMA kicks 8.4%,
+  the skinning 7.9% (79 ms/s, its groups half on the helper, the game waiting for them), the mirror 1.8%. The draw
+  thread 97% (its 2 ms spin counted; sampled, 11% waiting): done with a picture ~21 ms after its step began, as fed.
+  The GS thread 62-82%, render 44-49%, the GPU 13.8-15.1 ms a list. The ARM models (216's code, FROM=1: first-pass
+  work left out): the draw thread 20.9 ms a picture, the GS thread 10.0, the game's drawn step 12.3 (its biggest:
+  chain, the skinning, 1.5 ms; gs_vif1_mix_tag 0.9; the packet builders F_001327f0 0.8 / F_00132c18 0.7; dma_kick
+  0.6).
+- The skinning asynchronous in fights (hle_skin.c, IW_SKIN_ASYNC=1 the Vita's default; IW_AB=skasync, the third
+  mask's bit 11, by turns): the walk notes each bone group with its matrix in a ring (4096) and the call returns; the
+  helper (core 0) does the groups while the game goes on; the draw thread meets Q_SKINWAIT (gs.c) after the call's
+  groups, ahead of the transfers that send them, and does whatever is left itself. The game's thread waits for (and
+  does) what is left before the next step's call, before a drawn step's mirror copy (tasks.c), when the decimation
+  ends and before a read from the disc into main memory (gs_ram_will_write). Only where the draw thread runs apart
+  and the game writes its queue itself (no copier: gs_skin_fence_ok). The report's skinning line: calls beside the
+  game, the groups the draw thread and the game took at their waits, the waits' time. IW_SKIN_PRIO (Vita): the
+  helper's priority (150; render 160). IW_SKIN_ASYNC_DELAY_US (PC): the helper held off each turn (the fences tested).
 
 ## Builds 214 / 215 (2026-11-25 / 26): the fighters' and shadows' flicker on the Vita found and fixed
 

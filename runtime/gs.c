@@ -507,7 +507,8 @@ static void ring_done(Ring *r, const QHead *h, int frame) {
 /* ---- the draw thread: the game's thread queues the GS work (copies of the VIF1 / GIF data, frame ends) and
    goes on; the draw thread runs the VIF and the VU1 programs, and hands the GS's packets to the GS thread.
    Cores (plat_vita.c, after Grarak's MH3 port): render 0, draw 1, the game 2, the GS and the rest 3. ---- */
-enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE, Q_VIF1POOL, Q_VIF1MIX };
+enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE, Q_VIF1POOL, Q_VIF1MIX, Q_SKINWAIT };
+/* (Q_SKINWAIT, build 217: the skinning's groups below its number done before what follows: hle_skin.c's asynchronous calls) */
 /* (Q_VIF1MIX: a DMA chain's VIF1 data in one entry, piece by piece as the tags give it (gs_vif1_mix_tag): MixSeg
    headers, each followed by its data when copied (MIX_DATA) or naming where it lies (MIX_REF), 16-byte aligned) */
 enum { MIX_DATA = 1, MIX_REF = 2 };
@@ -702,6 +703,10 @@ void gs_imgset_forget(uint32_t off, uint32_t bytes) {
 void gs_ram_will_write(uint32_t off, uint32_t bytes) {
     if (off >= IW_RAM_SIZE || !bytes)
         return;
+    {   /* (build 217: the skinning's groups still to do write main memory too: done first) */
+        void hle_skin_sync(void);
+        hle_skin_sync();
+    }
     if (bytes > IW_RAM_SIZE - off)
         bytes = IW_RAM_SIZE - off;
     gs_imgset_forget(off, bytes);
@@ -1009,6 +1014,13 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         int last = __atomic_sub_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST) == 0;
         tr_ev('D', (uint8_t)ch, last);
         dma_end_signal((int)ch, last);
+        break;
+    }
+    case Q_SKINWAIT: {
+        void hle_skin_wait(uint32_t target, int who);
+        uint32_t t;
+        memcpy(&t, p, 4);
+        hle_skin_wait(t, 1);
         break;
     }
     case Q_FRAME:
@@ -1582,6 +1594,13 @@ static void enqueue(uint32_t kind, const void *data, uint32_t bytes) {
     g_perf_where = was;
 }
 
+/* (hle_skin.c, build 217) the skinning's groups below target done before the draw thread reads on: a fence in the draw
+   queue, where the game's thread writes it itself and a draw thread works it */
+int gs_skin_fence_ok(void) { return g_gs_threaded && !s_cq_on; }
+void gs_skin_fence(uint32_t target) {
+    if (g_gs_threaded)
+        enqueue(Q_SKINWAIT, &target, 4);
+}
 /* wait until the draw thread has done everything queued (before reading what the GS made) */
 static void gs_drain(void) {
     if (!g_gs_threaded)

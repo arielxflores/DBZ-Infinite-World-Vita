@@ -160,6 +160,8 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
     int prio = !strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") ? 64 : !strcmp(name, "timer") || !strcmp(name, "prof") ? 96 : !strcmp(name, "screen") ? 180 : !strcmp(name, "vu") || !strcmp(name, "skin") ? 150 : !strcmp(name, "l2pf") || !strcmp(name, "perf") || !strcmp(name, "log") ? 190 : 160;
     if (!strcmp(name, "vu") && getenv("IW_VU_PRIO"))   /* (tests: the VU worker's priority, 64-191) */
         prio = atoi(getenv("IW_VU_PRIO"));
+    if (!strcmp(name, "skin") && getenv("IW_SKIN_PRIO"))   /* (tests, build 217: the skinning helper's, beside the render thread's 160) */
+        prio = atoi(getenv("IW_SKIN_PRIO"));
     /* The GS thread at the lowest priority when it is on the fourth core: the system's shell works there too (the PS
        button, the quick menu, the LiveArea), and in a fight our threads kept the core 72-97% busy (187p's log): the
        quick menu came up once, then not again. Below the shell's threads it gives way to them when they have work;

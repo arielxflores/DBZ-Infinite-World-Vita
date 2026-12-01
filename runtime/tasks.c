@@ -582,6 +582,8 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 s_dec_shadow = !(getenv("IW_DEC_SHADOW") && atoi(getenv("IW_DEC_SHADOW")) == 0);
             int behind = kernel_dec_step_start(active);
             if (g_dec_active && !active) {
+                void hle_skin_sync(void);
+                hle_skin_sync();            /* (build 217: the skinning's groups left done too) */
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
                 g_rb_trx.active = 0;        /* (hw.c's notes of the reads back's setting, kept in a fight only) */
                 g_rb_trx.seq = 0;
@@ -887,6 +889,10 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         if (!s_dec_waited) {   /* (async: the draw thread done with what the last drawn step gave it, or that copied) */
             s_dec_waited = 1;
             uint64_t w0 = rt_now_us();
+            {   /* (build 217: the last drawn step's skinning done first: the mirror copies its vertices) */
+                void hle_skin_sync(void);
+                hle_skin_sync();
+            }
             if (!(s_dec_shadow && !(g_ab_mask & 32768u) && gs_dq_shadow(s_dec_mark)))
                 gs_dq_wait(s_dec_mark);
             s_st_dqw_cur += rt_now_us() - w0;
@@ -988,9 +994,18 @@ void tasks_report(double secs) {
         static uint64_t sk0;
         static uint32_t skc0, spc0, sph0, sg0;
         uint32_t gr = g_skin_groups - sg0;
-        o += snprintf(buf + o, sizeof buf - o, " (the skinning %.1f ms/s, %.0f calls/s, %.0f of them on two cores, %u%% of the groups by the helper)",
-                      (g_skin_us - sk0) / secs / 1000.0, (g_skin_calls - skc0) / secs, (g_skin_par_calls - spc0) / secs,
-                      gr ? (unsigned)((uint64_t)(g_skin_par_helped - sph0) * 100 / gr) : 0);
+        extern volatile uint32_t g_skin_async_calls, g_skin_draw_helped, g_skin_game_helped, g_skin_draw_waits, g_skin_game_waits;
+        extern volatile uint64_t g_skin_draw_wait_us, g_skin_game_wait_us;
+        static uint32_t sac0, sdh0, sgh0, sdw0, sgw0;
+        static uint64_t sdu0, sgu0;
+        o += snprintf(buf + o, sizeof buf - o, " (the skinning %.1f ms/s, %.0f calls/s, %.0f of them on two cores, %.0f beside the game, %u%% of the groups by the helper, "
+                      "%u%% by the draw thread in %.0f waits/s, %.1f ms/s, %u%% by the game in %.0f waits/s, %.1f ms/s)",
+                      (g_skin_us - sk0) / secs / 1000.0, (g_skin_calls - skc0) / secs, (g_skin_par_calls - spc0) / secs, (g_skin_async_calls - sac0) / secs,
+                      gr ? (unsigned)((uint64_t)(g_skin_par_helped - sph0) * 100 / gr) : 0,
+                      gr ? (unsigned)((uint64_t)(g_skin_draw_helped - sdh0) * 100 / gr) : 0, (g_skin_draw_waits - sdw0) / secs, (g_skin_draw_wait_us - sdu0) / secs / 1000.0,
+                      gr ? (unsigned)((uint64_t)(g_skin_game_helped - sgh0) * 100 / gr) : 0, (g_skin_game_waits - sgw0) / secs, (g_skin_game_wait_us - sgu0) / secs / 1000.0);
+        sac0 = g_skin_async_calls; sdh0 = g_skin_draw_helped; sgh0 = g_skin_game_helped; sdw0 = g_skin_draw_waits; sgw0 = g_skin_game_waits;
+        sdu0 = g_skin_draw_wait_us; sgu0 = g_skin_game_wait_us;
         sk0 = g_skin_us;
         skc0 = g_skin_calls;
         spc0 = g_skin_par_calls; sph0 = g_skin_par_helped; sg0 = g_skin_groups;
