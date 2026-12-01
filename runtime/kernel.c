@@ -274,6 +274,31 @@ static int block_current(void) {
 static int s_hle_dmah = -1;
 static int s_nhandlers = 1;   /* (one past the highest handler slot used: the scan's end) */
 void F_0013b920(CPU *restrict c, uint8_t *restrict m);
+/* (build 219) the models' chains queued by the guest's send (the channel busy): their ring slots, the chain's address
+   with bit 0 set (hle_qsend_model), so that the start of that entry (0x13b920: from the guest's send, its DMAC
+   handler or the native one) walks it beside the game as the native send's kick does; the entry's own address must
+   match (a slot reused, the ring full) */
+static uint32_t s_qm_tadr[4][256];
+int g_kick_model;
+/* (config/hle.txt: every call of 0x13b920, the queue's next entry onto its channel) */
+void hle_qstart(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t q = c->r[4].w[0], ch = c->r[5].w[0];
+    if (q < 4u && ch == 1u) {
+        uint32_t gp = c->r[28].w[0], qs = 0x4ac8c0u + 76u * q, ri = LH(m, qs + 6) & 0xFFFFu;
+        uint32_t *f = &s_qm_tadr[q][ri & 255u];
+        if (*f && (int32_t)LH(m, qs + 4) > 0) {
+            uint32_t item = LW(m, gp - 0x76c0u + 4u * q) + ri * 24u;
+            if (LW(m, item) == 1u && (LW(m, item + 8) | 1u) == *f) {
+                *f = 0;
+                g_kick_model = 1;
+                F_0013b920(c, m);
+                g_kick_model = 0;
+                return;
+            }
+        }
+    }
+    F_0013b920(c, m);
+}
 static int dmaq_can_start(uint32_t gp, uint32_t q, uint32_t ch) {   /* 0x13b920's checks before it starts one */
     uint8_t *m = g_ram;
     uint32_t qs = 0x4ac8c0u + 76u * q;
@@ -294,7 +319,7 @@ static uint32_t dmaq_start_locked(uint32_t gp, uint32_t q, uint32_t ch) {   /* 0
     c->r[29].w[0] = s_irq_stack_top; c->r[29].w[1] = 0;
     plat_mutex_unlock(K);
     EEW_PUSH(EEW_GUEST);
-    F_0013b920(c, g_ram);
+    hle_qstart(c, g_ram);
     EEW_POP();
     plat_mutex_lock(K);
     return c->r[2].w[0];
@@ -436,6 +461,25 @@ static void kernel_dmac_now(int ch) {
     s_n_dmac[ch]++;
 }
 void __real_F_0013b760(CPU *restrict c, uint8_t *restrict m);
+static int s_qsend_model, s_qsend_native;
+void __wrap_F_0013b760(CPU *restrict c, uint8_t *restrict m);
+/* (build 219, config/hle.txt "site": the models' chains' sends, FUN_00138900's at 0x138a0c and FUN_00138830's at
+   0x1388e0; in the same file as FUN_0013b760 and so not through the link's wrap before: the guest's send). The
+   native send kicks it marked (g_kick_model); the guest's queues it (the channel busy: most of a fight's), its ring
+   slot marked for hle_qstart */
+void hle_qsend_model(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t q = c->r[4].w[0], ch = c->r[5].w[0], *f = NULL;
+    if (q < 4u && ch == 1u) {
+        f = &s_qm_tadr[q][LH(m, 0x4ac8c0u + 76u * q + 8) & 255u];
+        *f = (c->r[8].w[0] & 0x0FFFFFFFu) | 1u;
+    }
+    s_qsend_model = 1;
+    s_qsend_native = 0;
+    __wrap_F_0013b760(c, m);
+    s_qsend_model = 0;
+    if (f && s_qsend_native)
+        *f = 0;
+}
 void __wrap_F_0013b760(CPU *restrict c, uint8_t *restrict m) {
     extern volatile uint32_t g_ab_mask2;
     if (IW_UNLIKELY(s_dsend < 0)) {
@@ -463,7 +507,12 @@ void __wrap_F_0013b760(CPU *restrict c, uint8_t *restrict m) {
             uint32_t ni = (wi + 1u) & (size - 1u) & 0xFFFFu;
             SH(m, qs + 8, ni);
             SH(m, qs + 0xa, LH(m, qs + 0xa) + 1);
+            /* (build 219: a model's chain, FUN_00138900's or FUN_00138830's send (hle_qsend_model): walked beside the
+               game, gs.c gs_vif1_defer) */
+            g_kick_model = s_qsend_model && ch == 1u;
+            s_qsend_native = 1;
             int done = hw_dma_start((int)ch, madr, qwc, tadr, sadr, low);
+            g_kick_model = 0;
             SW(m, gp - 0x7520u + 4u * q, 1u);
             SH(m, qs + 6, ni);
             SB(m, 0x4ac840u + ch, q);
@@ -1114,6 +1163,24 @@ static void perf_report_fn(void) {
             o += snprintf(b + o, sizeof b - o, " | queue sends native %.0f/s (%.0f/s of them ended later), the guest's %.0f/s", (g_dsend_fast + g_dsend_later - df0 - dl0) / s,
                           (g_dsend_later - dl0) / s, (g_dsend_slow - ds0) / s);
             df0 = g_dsend_fast; ds0 = g_dsend_slow; dl0 = g_dsend_later;
+        }
+        {   /* (build 219: the models' chains walked beside the game) */
+            extern volatile uint32_t g_defer_jobs, g_defer_by_draw, g_defer_by_game, g_defer_busy, g_defer_chk_bad;
+            extern volatile uint64_t g_defer_draw_wait_us;
+            static uint32_t j0, d0, g0, b0;
+            static uint64_t w0;
+            if (g_defer_jobs != j0)
+                o += snprintf(b + o, sizeof b - o, " | models' chains walked beside the game %.0f/s (%.0f/s by the draw thread, %.1f ms/s, %.0f/s by the mirror; "
+                              "%.0f/s at the kick, no job free; %u differed)", (g_defer_jobs - j0) / s, (g_defer_by_draw - d0) / s,
+                              (g_defer_draw_wait_us - w0) / 1000.0 / s, (g_defer_by_game - g0) / s, (g_defer_busy - b0) / s, g_defer_chk_bad);
+            j0 = g_defer_jobs; d0 = g_defer_by_draw; g0 = g_defer_by_game; b0 = g_defer_busy; w0 = g_defer_draw_wait_us;
+        }
+        {   /* (build 220: a mesh's packets natively, hle_mesh.c) */
+            extern volatile uint32_t g_meshpk_calls, g_meshpk_native;
+            static uint32_t c0, n0;
+            if (g_meshpk_calls != c0)
+                o += snprintf(b + o, sizeof b - o, " | mesh packets %.0f/s, %.0f/s native", (g_meshpk_calls - c0) / s, (g_meshpk_native - n0) / s);
+            c0 = g_meshpk_calls; n0 = g_meshpk_native;
         }
         rt_log("ee: DMA kicks%s", b);
         for (int ch = 0; ch < 10; ch++) { ku0[ch] = g_dma_kick_us[ch]; kn0[ch] = g_dma_kicks[ch]; kb0[ch] = g_dma_bytes[ch]; }

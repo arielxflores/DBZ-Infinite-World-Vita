@@ -507,7 +507,7 @@ static void ring_done(Ring *r, const QHead *h, int frame) {
 /* ---- the draw thread: the game's thread queues the GS work (copies of the VIF1 / GIF data, frame ends) and
    goes on; the draw thread runs the VIF and the VU1 programs, and hands the GS's packets to the GS thread.
    Cores (plat_vita.c, after Grarak's MH3 port): render 0, draw 1, the game 2, the GS and the rest 3. ---- */
-enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE, Q_VIF1POOL, Q_VIF1MIX, Q_SKINWAIT };
+enum { Q_VIF1 = 1, Q_GIF, Q_FRAME, Q_VIF1REF, Q_GIFREF, Q_DMADONE, Q_VIF1POOL, Q_VIF1MIX, Q_SKINWAIT, Q_DEFER };
 /* (Q_SKINWAIT, build 217: the skinning's groups below its number done before what follows: hle_skin.c's asynchronous calls) */
 /* (Q_VIF1MIX: a DMA chain's VIF1 data in one entry, piece by piece as the tags give it (gs_vif1_mix_tag): MixSeg
    headers, each followed by its data when copied (MIX_DATA) or naming where it lies (MIX_REF), 16-byte aligned) */
@@ -691,6 +691,7 @@ static inline void rblk_note(uint32_t off, uint32_t bytes) {   /* (the game's th
         s_rblk_xfer[b] = x;
 }
 void gs_ram_will_write(uint32_t off, uint32_t bytes);
+static void dj_walks_done(void);
 /* (a stretch of main memory the game reads new bytes into: not pictures' bytes any more as far as the mirror knows) */
 void gs_imgset_forget(uint32_t off, uint32_t bytes) {
     for (uint32_t k = 0; k < IMGSET_N; k++) {
@@ -707,6 +708,7 @@ void gs_ram_will_write(uint32_t off, uint32_t bytes) {
         void hle_skin_sync(void);
         hle_skin_sync();
     }
+    dj_walks_done();   /* (build 219: the models' chains walked beside the game: their references noted first) */
     if (bytes > IW_RAM_SIZE - off)
         bytes = IW_RAM_SIZE - off;
     gs_imgset_forget(off, bytes);
@@ -1014,6 +1016,13 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         int last = __atomic_sub_fetch(&s_dma_outstanding[ch], 1, __ATOMIC_SEQ_CST) == 0;
         tr_ev('D', (uint8_t)ch, last);
         dma_end_signal((int)ch, last);
+        break;
+    }
+    case Q_DEFER: {   /* (build 219: a model's chain walked beside the game) */
+        void gs_defer_process_(uint32_t k);
+        uint32_t k;
+        memcpy(&k, p, 4);
+        gs_defer_process_(k);
         break;
     }
     case Q_SKINWAIT: {
@@ -1719,6 +1728,56 @@ int gs_dq_shadow(uint32_t mark) {
     EEW_POP();
     return r;
 }
+/* (gs_dq_shadow) a mixed entry's references (or a deferred chain's, build 219) copied into the mirror, or marked to be read
+   from main memory; the bytes copied */
+static void dj_shadow(uint32_t k);
+static uint32_t shadow_segs(const uint8_t *m, const uint8_t *e) {
+    uint32_t copied = 0;
+    while (m + MIXSEG_DATA_HDR <= e) {
+        const MixSeg *sg = (const MixSeg *)m;
+        if (sg->type == MIX_DATA) {
+            m += MIXSEG_DATA_HDR + ((sg->bytes + 15) & ~15u);
+            continue;
+        }
+        if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
+            if ((sg->flags & 12u) == 12u) {   /* (the game's packets read from main memory: IW_PK_MIRROR=0, build 211) */
+                m += sizeof(MixSeg);
+                continue;
+            } else if (sg->flags & 8u)
+                ;   /* (the game's packets, build 210: copied, their buffer written again soon) */
+            else if (s_sh_img > 0 && sg->bytes >= 4096 && imgset_has(sg->off, sg->bytes)) {
+                g_sh_img_bytes += sg->bytes;
+                if (s_sh_img == 1) {
+                    ((MixSeg *)sg)->flags |= 4u;   /* (read from main memory) */
+                    m += sizeof(MixSeg);
+                    continue;
+                }
+            } else if (still_ref(sg->off, sg->bytes)) {
+                ((MixSeg *)sg)->flags |= 4u;
+                m += sizeof(MixSeg);
+                continue;
+            }
+    #ifdef IW_PC_DEBUG
+            if (s_sh_img == 3 && sg->bytes >= 4096) {   /* (PC: what the image set holds near it) */
+                static unsigned nlog;
+                if (nlog++ < 40) {
+                    char b[300]; int o = snprintf(b, sizeof b, "mirror seg %08x %u:", sg->off, sg->bytes);
+                    for (uint32_t k = 0; k < IMGSET_N && o < 280; k++) {
+                        uint64_t v = s_imgset[k]; uint32_t vo = (uint32_t)(v >> 32), vb = (uint32_t)v;
+                        if (v && vo < sg->off + sg->bytes + 64 && sg->off < vo + vb + 64) o += snprintf(b + o, sizeof b - o, " %08x+%u", vo, vb);
+                    }
+                    rt_log("%s", b);
+                }
+            }
+#endif
+            qcopy_ahead(s_shadow + sg->off, g_ram + sg->off, sg->bytes);
+            copied += sg->bytes;
+            SH_HIST(sg->off, sg->bytes);
+        }
+        m += sizeof(MixSeg);
+    }
+    return copied;
+}
 static int gs_dq_shadow_body(uint32_t mark) {
     if (!s_ref || !g_gs_threaded || gs_dq_reached(mark))
         return 1;
@@ -1791,50 +1850,12 @@ static int gs_dq_shadow_body(uint32_t mark) {
                 SH_HIST(r.off, r.bytes);
             }
         } else if (h->kind == Q_VIF1MIX) {
-            const uint8_t *m = (const uint8_t *)(h + 1), *e = m + h->bytes;
-            while (m + MIXSEG_DATA_HDR <= e) {
-                const MixSeg *sg = (const MixSeg *)m;
-                if (sg->type == MIX_DATA) {
-                    m += MIXSEG_DATA_HDR + ((sg->bytes + 15) & ~15u);
-                    continue;
-                }
-                if (sg->off < IW_RAM_SIZE && sg->bytes <= IW_RAM_SIZE - sg->off) {
-                    if ((sg->flags & 12u) == 12u) {   /* (the game's packets read from main memory: IW_PK_MIRROR=0, build 211) */
-                        m += sizeof(MixSeg);
-                        continue;
-                    } else if (sg->flags & 8u)
-                        ;   /* (the game's packets, build 210: copied, their buffer written again soon) */
-                    else if (s_sh_img > 0 && sg->bytes >= 4096 && imgset_has(sg->off, sg->bytes)) {
-                        g_sh_img_bytes += sg->bytes;
-                        if (s_sh_img == 1) {
-                            ((MixSeg *)sg)->flags |= 4u;   /* (read from main memory) */
-                            m += sizeof(MixSeg);
-                            continue;
-                        }
-                    } else if (still_ref(sg->off, sg->bytes)) {
-                        ((MixSeg *)sg)->flags |= 4u;
-                        m += sizeof(MixSeg);
-                        continue;
-                    }
-    #ifdef IW_PC_DEBUG
-                    if (s_sh_img == 3 && sg->bytes >= 4096) {   /* (PC: what the image set holds near it) */
-                        static unsigned nlog;
-                        if (nlog++ < 40) {
-                            char b[300]; int o = snprintf(b, sizeof b, "mirror seg %08x %u:", sg->off, sg->bytes);
-                            for (uint32_t k = 0; k < IMGSET_N && o < 280; k++) {
-                                uint64_t v = s_imgset[k]; uint32_t vo = (uint32_t)(v >> 32), vb = (uint32_t)v;
-                                if (v && vo < sg->off + sg->bytes + 64 && sg->off < vo + vb + 64) o += snprintf(b + o, sizeof b - o, " %08x+%u", vo, vb);
-                            }
-                            rt_log("%s", b);
-                        }
-                    }
-#endif
-                    qcopy_ahead(s_shadow + sg->off, g_ram + sg->off, sg->bytes);
-                    copied += sg->bytes;
-                    SH_HIST(sg->off, sg->bytes);
-                }
-                m += sizeof(MixSeg);
-            }
+            const uint8_t *m = (const uint8_t *)(h + 1);
+            copied += shadow_segs(m, m + h->bytes);
+        } else if (h->kind == Q_DEFER) {   /* (build 219: a model's chain walked beside the game: walked first) */
+            uint32_t k;
+            memcpy(&k, h + 1, 4);
+            dj_shadow(k);
         }
         q += 16 + ((h->bytes + 15) & ~15u);
     }
@@ -2317,6 +2338,250 @@ void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
         g_dma_zc_bytes += bytes;
         s_dma_refs++;
     }
+}
+/* ---- (build 219) The models' chains walked beside the game (IW_DMA_DEFER=1, the default; IW_AB=defer, the third mask's
+   bit 13, by turns). A model's whole chain is kicked by one call of the game's queue send (FUN_0013b760, from
+   FUN_00138900 at 0x138a14 or FUN_00138830 at 0x1388e8: kernel.c's native send marks the kick), and hw.c walked it
+   tag by tag on the game's thread into the mixed entry (~2800 tags a fight's step, 8% of the game's thread on the
+   Vita with the queue's entries opened). Its tags and data lie in the game's packet buffer (still till the mirror's
+   point: build 210) and the models' data (still), so the walk can wait: the kick now queues Q_DEFER and a job (the
+   walk's state as the kick found it: the packet buffers' bounds, the transfer's number), and the skinning's helper
+   (core 0) walks it into the job's own buffer of mixed segments, as gs_vif1_mix_tag makes them; the draw thread at
+   Q_DEFER works them (walking the chain itself if the helper has not begun it), as does the mirror. A read into main
+   memory first waits for the walks (their references noted for it). The transfer ends as one with references.
+   IW_DEFER_CHECK=1 (PC): each job also walked on the game's thread at the kick, the helper's segments compared. ---- */
+typedef struct DeferJob {
+    volatile uint32_t state;   /* 0 free, 1 queued, 2 being walked, 3 walked */
+    uint32_t tadr, tte, xfer, pk_lo, pk_hi, pk_lo0, pk_hi0;
+    int pk_now, pk_mirror;
+    uint8_t *buf, *chk;
+    uint32_t bytes, cap, chk_bytes, chk_cap;
+} DeferJob;
+#define DJ_N 32u
+static DeferJob s_dj[DJ_N];
+static uint32_t s_dj_head;   /* (the game's thread: jobs handed out) */
+static int s_defer_on = -1, s_defer_chk;
+volatile uint32_t g_defer_jobs, g_defer_by_draw, g_defer_by_game, g_defer_busy, g_defer_chk_bad;
+volatile uint64_t g_defer_draw_wait_us;
+static uint8_t *dj_room(DeferJob *j, uint8_t **buf, uint32_t *cap, uint32_t have, uint32_t need) {
+    if (have + need > *cap) {
+        uint32_t c = *cap ? *cap : 65536u;
+        while (have + need > c) c *= 2;
+        uint8_t *b = (uint8_t *)realloc(*buf, c);
+        if (!b) return NULL;
+        *buf = b;
+        *cap = c;
+    }
+    (void)j;
+    return *buf + have;
+}
+/* one tag's codes and data into the job's segments, as gs_vif1_mix_tag decides (the kick's state) */
+static void dj_put(DeferJob *j, uint8_t **buf, uint32_t *cap, uint32_t *have, const uint32_t *tte, const uint8_t *p, uint32_t bytes, int note) {
+    if (!bytes) {
+        if (tte) {
+            uint8_t *q = dj_room(j, buf, cap, *have, MIXSEG_DATA_HDR + 16);
+            if (!q) return;
+            MixSeg sg = {MIX_DATA, 8, 0, 0, {0, 0}, 0, 0};
+            memcpy(q, &sg, MIXSEG_DATA_HDR);
+            memcpy(q + MIXSEG_DATA_HDR, tte, 8);
+            memset(q + MIXSEG_DATA_HDR + 8, 0, 8);
+            *have += MIXSEG_DATA_HDR + 16;
+        }
+        return;
+    }
+    uint32_t off = (uint32_t)(p - g_ram);
+    int in_ram = p >= g_ram && p + bytes <= g_ram + IW_RAM_SIZE;
+    int inpk = (off < j->pk_hi && off + bytes > j->pk_lo) || (off < PK_B_HI && off + bytes > PK_B_LO);
+    int within = (off >= j->pk_lo0 && off + bytes <= j->pk_hi0) || (off >= PK_B_LO && off + bytes <= PK_B_HI);
+    int pkref = inpk && j->pk_now && in_ram && within;
+    int copy = !in_ram || bytes < 64 || (inpk && !pkref) || (bytes <= 1024 && off >= g_elf_lo && off < g_elf_hi);
+    if (copy) {
+        uint32_t pad = (bytes + 15) & ~15u, lead = tte ? 16u : 0u;
+        uint8_t *q = dj_room(j, buf, cap, *have, MIXSEG_DATA_HDR + lead + pad);
+        if (!q) return;
+        MixSeg sg = {MIX_DATA, lead + bytes, 0, tte ? 2u : 0u, {0, 0}, 0, 0};
+        memcpy(q, &sg, MIXSEG_DATA_HDR);
+        if (tte) {
+            memset(q + MIXSEG_DATA_HDR, 0, 8);
+            memcpy(q + MIXSEG_DATA_HDR + 8, tte, 8);
+        }
+        memcpy(q + MIXSEG_DATA_HDR + lead, p, bytes);
+        if (pad > bytes) memset(q + MIXSEG_DATA_HDR + lead + bytes, 0, pad - bytes);
+        *have += MIXSEG_DATA_HDR + lead + pad;
+    } else {
+        uint8_t *q = dj_room(j, buf, cap, *have, sizeof(MixSeg));
+        if (!q) return;
+        MixSeg sg = {MIX_REF, bytes, off, (tte ? 1u : 0u) | (pkref ? (j->pk_mirror ? 8u : 12u) : 0u), {tte ? tte[0] : 0, tte ? tte[1] : 0}, 0, 0};
+        memcpy(q, &sg, sizeof sg);
+        *have += sizeof(MixSeg);
+        if (note) {   /* (gs_ram_will_write's notes, with the kick's transfer number) */
+            for (uint32_t b = off >> RB_SHIFT, e = (off + bytes - 1) >> RB_SHIFT; b <= e; b++)
+                s_rblk_xfer[b] = j->xfer;
+        }
+    }
+}
+/* the chain from j->tadr, as hw.c's dma_kick_body walks a VIF1 source chain (the models' chains: main memory only) */
+static void dj_walk(DeferJob *j, uint8_t **buf, uint32_t *cap, uint32_t *have, int note) {
+    uint32_t tadr = j->tadr, asr[2] = {0, 0};
+    int sp = 0;
+    *have = 0;
+    for (int guard = 0; guard < 100000; guard++) {
+        uint32_t ta = tadr & 0x01FFFFF0u;
+        if ((tadr & 0x80000000u) || ta + 16u > IW_RAM_SIZE)
+            break;
+        const uint8_t *tp = g_ram + ta;
+        uint64_t tag;
+        memcpy(&tag, tp, 8);
+        uint32_t tqwc = (uint32_t)(tag & 0xFFFF), id = (uint32_t)(tag >> 28) & 7, addr = (uint32_t)(tag >> 32);
+        uint32_t mtte[2];
+        int has = 0;
+        if (j->tte) {
+            memcpy(mtte, tp + 8, 8);
+            has = 1;
+        }
+        uint32_t data = 0, next = tadr;
+        int end = 0;
+        switch (id) {
+        case 0: data = addr; end = 1; break;
+        case 1: data = tadr + 16; next = tadr + 16 + tqwc * 16; break;
+        case 2: data = tadr + 16; next = addr; break;
+        case 3: case 4: data = addr; next = tadr + 16; break;
+        case 5: data = tadr + 16; if (sp < 2) asr[sp++] = tadr + 16 + tqwc * 16; next = addr; break;
+        case 6: data = tadr + 16; if (sp > 0) next = asr[--sp]; else end = 1; break;
+        case 7: data = tadr + 16; end = 1; break;
+        }
+        if (tqwc) {
+            uint32_t da = data & 0x01FFFFF0u;
+            if (!(data & 0x80000000u) && da + tqwc * 16u <= IW_RAM_SIZE) {
+                dj_put(j, buf, cap, have, has ? mtte : NULL, g_ram + da, tqwc * 16, note);
+                has = 0;
+            }
+        }
+        if (has)
+            dj_put(j, buf, cap, have, mtte, NULL, 0, note);
+        tadr = next;
+        if (end || ((tag >> 31) & 1))   /* (an IRQ tag ends a chain whose TIE is on: the models' chains' never have) */
+            break;
+    }
+}
+/* the job walked, here if no one has begun it (1: walked here) */
+static int dj_finish(DeferJob *j) {
+    uint32_t one = 1;
+    if (__atomic_compare_exchange_n(&j->state, &one, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        dj_walk(j, &j->buf, &j->cap, &j->bytes, 1);
+        __atomic_store_n(&j->state, 3u, __ATOMIC_RELEASE);
+        return 1;
+    }
+    for (int spin = 0; __atomic_load_n(&j->state, __ATOMIC_ACQUIRE) != 3u; spin++) {
+#if defined(__arm__)
+        __asm__ volatile("yield");
+#endif
+        if (spin > 20000) { plat_sleep_us(20); spin = 0; }
+    }
+    return 0;
+}
+/* (hle_skin.c's helper, between its turns) the jobs queued, walked */
+void gs_defer_help(void) {
+    for (uint32_t k = 0; k < DJ_N; k++)
+        if (__atomic_load_n(&s_dj[k].state, __ATOMIC_ACQUIRE) == 1u) {
+            DeferJob *j = &s_dj[k];
+            uint32_t one = 1;
+            if (!__atomic_compare_exchange_n(&j->state, &one, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                continue;
+            dj_walk(j, &j->buf, &j->cap, &j->bytes, 1);
+#ifndef PLATFORM_VITA
+            if (s_defer_chk && (j->chk_bytes != j->bytes || memcmp(j->chk, j->buf, j->bytes))) {
+                g_defer_chk_bad++;
+                rt_log_once("deferchk", "DMA: a model's chain walked beside the game differs from its walk at the kick (%u / %u bytes, chain %08x)",
+                            j->bytes, j->chk_bytes, j->tadr);
+            }
+#endif
+            __atomic_store_n(&j->state, 3u, __ATOMIC_RELEASE);
+        }
+}
+int gs_defer_pending(void) {
+    for (uint32_t k = 0; k < DJ_N; k++) {
+        uint32_t st = __atomic_load_n(&s_dj[k].state, __ATOMIC_ACQUIRE);
+        if (st == 1u || st == 2u) return 1;
+    }
+    return 0;
+}
+/* (gs_ram_will_write) every queued walk done: their references noted */
+static void dj_walks_done(void) {
+    for (uint32_t k = 0; k < DJ_N; k++) {
+        uint32_t st = __atomic_load_n(&s_dj[k].state, __ATOMIC_ACQUIRE);
+        if (st == 1u || st == 2u)
+            dj_finish(&s_dj[k]);
+    }
+}
+/* (hw.c, a model's VIF1 chain kicked with the mixed entries on) 1: queued to be walked beside the game */
+int gs_vif1_defer(uint32_t tadr, int tte) {
+    if (s_defer_on < 0) {
+        const char *e = getenv("IW_DMA_DEFER");
+        s_defer_on = !(e && atoi(e) == 0);
+#ifndef PLATFORM_VITA
+        s_defer_chk = getenv("IW_DEFER_CHECK") && atoi(getenv("IW_DEFER_CHECK"));
+#endif
+        rt_log("DMA: the models' chains %s", s_defer_on ? "walked beside the game (IW_DMA_DEFER=0: at the kick)" : "walked at the kick (IW_DMA_DEFER=0)");
+    }
+    extern volatile uint32_t g_ab_mask3;
+    int skin_helper_on(void);
+    if (!s_defer_on || (g_ab_mask3 & 8192u) || !g_gs_threaded || s_cq_on || s_dma_ch != 1 || !skin_helper_on())
+        return 0;
+    DeferJob *j = &s_dj[s_dj_head % DJ_N];
+    if (__atomic_load_n(&j->state, __ATOMIC_ACQUIRE) != 0u) {   /* (the draw thread not yet through it: walked at the kick) */
+        g_defer_busy++;
+        return 0;
+    }
+    j->tadr = tadr;
+    j->tte = (uint32_t)tte;
+    j->xfer = s_xfer_no;
+    j->pk_lo = s_mix_pk_lo;
+    j->pk_hi = s_mix_pk_hi;
+    j->pk_lo0 = s_pk_lo0;
+    j->pk_hi0 = s_pk_hi0;
+    j->pk_now = s_pk_now;
+    j->pk_mirror = s_pk_mirror > 0;
+    j->bytes = 0;
+#ifndef PLATFORM_VITA
+    if (s_defer_chk)
+        dj_walk(j, &j->chk, &j->chk_cap, &j->chk_bytes, 0);
+#endif
+    uint32_t k = s_dj_head % DJ_N;
+    s_dj_head++;
+    s_ref_drawn = 1;
+    if (s_pk_now)   /* (its packets lie in this step's buffer, by reference as the walk would have noted) */
+        s_pk_used |= 1u << s_pk_half;
+    s_dma_refs++;   /* (the transfer ends as one with references: when the draw thread is through it) */
+    __atomic_store_n(&j->state, 1u, __ATOMIC_RELEASE);
+    enqueue(Q_DEFER, &k, 4);
+    void skin_helper_kick(void);
+    skin_helper_kick();
+    g_defer_jobs++;
+    return 1;
+}
+/* (the draw thread, Q_DEFER) the job's segments worked, the job free again */
+static void defer_process(uint32_t k) {
+    DeferJob *j = &s_dj[k % DJ_N];
+    uint64_t t0 = 0;
+    if (__atomic_load_n(&j->state, __ATOMIC_ACQUIRE) != 3u) {
+        t0 = rt_now_us();
+        if (dj_finish(j))
+            g_defer_by_draw++;
+        g_defer_draw_wait_us += rt_now_us() - t0;
+    }
+    mix_process(j->buf, j->bytes);
+    __atomic_store_n(&j->state, 0u, __ATOMIC_RELEASE);
+}
+void gs_defer_process_(uint32_t k) { defer_process(k); }
+/* (gs_dq_shadow, the game's thread) a deferred chain's references into the mirror, once it is walked */
+static void dj_shadow(uint32_t k) {
+    DeferJob *j = &s_dj[k % DJ_N];
+    if (__atomic_load_n(&j->state, __ATOMIC_ACQUIRE) == 0u)
+        return;   /* (the draw thread through it already) */
+    if (dj_finish(j))
+        g_defer_by_game++;
+    g_sh_bytes += shadow_segs(j->buf, j->buf + j->bytes);
 }
 /* hw.c's chain walk: a tag's two VIF codes (TTE) for the draw thread: kept to go with the reference to the tag's
    data, one queue entry for both (1), or not (0: the caller hands them on as before) */

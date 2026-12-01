@@ -545,6 +545,12 @@ static void live_scan_body(int ch, const uint8_t *p, uint32_t bytes) {
         gs_csr_event(2);
     }
 }
+/* (build 219) the kick is a model's chain (kernel.c's native queue send from FUN_00138900 / FUN_00138830) */
+extern int g_kick_model;
+static inline int hw_vif1_defer(uint32_t tadr, int tte) {
+    int gs_vif1_defer(uint32_t tadr, int tte);
+    return gs_vif1_defer(tadr, tte);
+}
 static void dma_kick_body(int ch) {
     uint32_t base = s_dma_base[ch];
     uint32_t chcr = REG(base + D_CHCR);
@@ -634,6 +640,15 @@ static void dma_kick_body(int ch) {
             drop_scan(ch, p, qwc);
         }
         REG(base + D_MADR) = madr + qwc * 16;
+        REG(base + D_QWC) = 0;
+    } else if (mode == 1 && mix && g_kick_model && !(REG(base + D_QWC) & 0xFFFF) && hw_vif1_defer(REG(base + D_TADR), tte)) {
+        /* (build 219, gs.c gs_vif1_defer: a model's chain walked beside the game; for the reads back's scan, as a long
+           transfer: the setting unknown after it) */
+        if (live && s_live_left) {
+            s_live_left = 0;
+            g_rb_trx.active = 0;
+            g_rb_trx.seq = 0;
+        }
         REG(base + D_QWC) = 0;
     } else if (mode == 1) {   /* source chain */
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;

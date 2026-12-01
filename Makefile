@@ -3,7 +3,7 @@ GEN := gen-usa
 RT := runtime
 GEN_SRC := $(wildcard $(GEN)/code_*.c) $(GEN)/table.c
 RT_COMMON := $(RT)/main.c $(RT)/kernel.c $(RT)/hw.c $(RT)/gs.c $(RT)/vif.c $(RT)/mmi.c $(RT)/vu0.c \
-             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c $(RT)/padscript.c $(RT)/movie.c $(RT)/hle_libc.c $(RT)/hle_skin.c $(RT)/wide.c $(RT)/upload_replace.c $(RT)/trace.c $(RT)/tasks.c $(RT)/plyworker.c $(RT)/qte.c $(RT)/tex_patch.c
+             $(RT)/iop.c $(RT)/cdimage.c $(RT)/pad.c $(RT)/mc.c $(RT)/cri.c $(RT)/ams.c $(RT)/audio.c $(RT)/ipu.c $(RT)/padscript.c $(RT)/movie.c $(RT)/hle_libc.c $(RT)/hle_skin.c $(RT)/hle_mesh.c $(RT)/wide.c $(RT)/upload_replace.c $(RT)/trace.c $(RT)/tasks.c $(RT)/plyworker.c $(RT)/qte.c $(RT)/tex_patch.c
 
 HOST_DIR := build/host
 HOST_CC := gcc
@@ -93,7 +93,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 02.18
+APP_VER ?= 02.20
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)

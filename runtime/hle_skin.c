@@ -417,13 +417,15 @@ static inline void ring_put(const Mat *M, uint32_t a3) {
     j->pad[1] = s_skc;
     s_rprod = i + 1u;
 }
+int gs_defer_pending(void);
+void gs_defer_help(void);
 static void skin_helper(void *arg) {
     (void)arg;
     uint32_t seen = 0;
     for (;;) {
         plat_mutex_lock(s_jmx);
         while (__atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE) == seen &&
-               __atomic_load_n(&s_rclaim, __ATOMIC_ACQUIRE) == __atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE))
+               __atomic_load_n(&s_rclaim, __ATOMIC_ACQUIRE) == __atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE) && !gs_defer_pending())
             plat_cond_wait(s_jcv, s_jmx);
         uint32_t g = __atomic_load_n(&s_jgen, __ATOMIC_ACQUIRE);
         plat_mutex_unlock(s_jmx);
@@ -439,7 +441,16 @@ static void skin_helper(void *arg) {
         for (int r; (r = ring_claim_one()) != 0;)
             mine += r == 2;
         __atomic_fetch_add(&g_skin_par_helped, mine, __ATOMIC_RELAXED);
+        gs_defer_help();   /* (build 219: the models' chains kicked, walked) */
     }
+}
+/* (gs.c, build 219) the helper there to walk the models' chains; woken for one */
+static int skin_par_on(void);
+int skin_helper_on(void) { return skin_par_on(); }
+void skin_helper_kick(void) {
+    plat_mutex_lock(s_jmx);
+    plat_cond_signal(s_jcv);
+    plat_mutex_unlock(s_jmx);
 }
 static int skin_par_on(void) {
     static int on = -1;

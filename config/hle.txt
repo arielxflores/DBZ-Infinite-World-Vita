@@ -117,3 +117,17 @@
 # CRI ADXM's lock / unlock: seven system calls a pair, ~2500 pairs a second in a fight (kernel.c)
 00157c90 hle_adxm_lock asguest
 00157d18 hle_adxm_unlock asguest
+# (build 219) the models' chains' sends (FUN_00138900's, FUN_00138830's queue send FUN_0013b760, from the same
+# file as it and so not through the link's wrap): the native send, the chain walked beside the game (kernel.c)
+site 00138a0c hle_qsend_model
+site 001388e0 hle_qsend_model
+# (build 219) the queue's next entry onto its channel (0x13b920): a model's chain queued by the guest's send walked
+# beside the game when it starts (kernel.c hle_qstart)
+0013b920 hle_qstart asguest
+# (build 220) a mesh's packets (FUN_001327f0) natively (runtime/hle_mesh.c)
+001327f0 hle_mesh_pk asguest
+# (build 220, the PC's check of hle_mesh.c: FUN_001327f0's texture lookups, recorded)
+site 00132a34 hle_mpk_lookup
+site 00132a80 hle_mpk_lookup
+site 00132ae8 hle_mpk_lookup
+site 00132ab8 hle_mpk_lookup2

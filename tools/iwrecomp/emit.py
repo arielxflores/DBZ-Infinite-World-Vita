@@ -1650,7 +1650,8 @@ class Emitter:
                 for l in ds_lines:
                     e('  ' + l)
                 e('  %s IW_SETPC(c, 0x%xu); %s %s' % (store(call_store(i.target, set(d_in) | dsw | {31}), sxp), a,
-                                                    call_target(i.target), call_reload(i.target)))
+                                                    ('%s(c, m);' % HLE_SITE[a]) if a in HLE_SITE else call_target(i.target),
+                                                    call_reload(i.target)))
                 continue
             if k == 'jalr':
                 e('  { uint32_t t_ = %s;' % R(i.rs))
@@ -1852,6 +1853,9 @@ def load_functions(path):
 
 HLE_ASGUEST = set()   # runtime functions standing in for guest code register for register ("asguest" in hle.txt):
                       # calls to them store and reload what calls to the guest function would
+HLE_SITE = {}         # ("site <call address> <runtime function>" in hle.txt) one call instruction's target replaced by a
+                      # runtime function standing in for the guest one register for register (stores and reloads as
+                      # the guest function's); the function itself is still called everywhere else
 
 def load_hle(path):
     hle = {}
@@ -1861,6 +1865,9 @@ def load_hle(path):
             if not line:
                 continue
             parts = line.split()
+            if parts[0] == 'site':
+                HLE_SITE[int(parts[1], 16)] = parts[2]
+                continue
             a, n = parts[0], parts[1]
             hle[int(a, 16)] = n
             if 'asguest' in parts[2:]:
@@ -1887,6 +1894,7 @@ def main():
     entries_path = None
     text_end = 0x382700
     boot = 'SLES_553.47'
+    merge_tails = False   # (build 221: --merge-tails)
     args = sys.argv[4:]
     while args:
         if args[0] == '--hle':
@@ -1904,6 +1912,9 @@ def main():
         elif args[0] == '--boot':
             boot = args[1]
             args = args[2:]
+        elif args[0] == '--merge-tails':
+            merge_tails = True
+            args = args[1:]
         else:
             raise SystemExit('unknown argument ' + args[0])
     prog = Program(elf)
@@ -1951,6 +1962,40 @@ def main():
             f.end = new_end
             grown += 1
     print('functions extended over their switch cases: %d' % grown)
+
+    # (build 221) a function the map ends too early: its code branches (a conditional branch) into the next piece of
+    # the map, which follows it within a few words and has no prologue: the boundary lies inside one function (the
+    # mesh loop FUN_001324a0, its loop's test in "gap_00132750"; ~1100 such pieces in the USA map). Each branch across
+    # was a tail call (every live register stored into the CPU state and loaded again), on each turn of a loop across
+    # the boundary: the function is extended over the piece (which stays a function of its own as well, for whatever
+    # else reaches it). --merge-tails
+    tails = 0
+    if merge_tails:
+        for k_, s_ in enumerate(starts):
+            f = funcs[s_]
+            k2 = k_ + 1
+            for _ in range(32):
+                while k2 < len(starts) and starts[k2] < f.end:
+                    k2 += 1
+                if k2 >= len(starts):
+                    break
+                g = funcs[starts[k2]]
+                if g.start - f.end > 16 or g.end <= g.start:
+                    break
+                first = decode(prog.word(g.start), g.start)
+                if first.op == 'addiu' and first.rt == 29 and first.rs == 29 and first.imm < 0:
+                    break
+                into = False
+                for pc in range(f.start, f.end, 4):
+                    i = decode(prog.word(pc), pc)
+                    if i.kind == 'branch' and g.start <= i.branch_target < g.end:
+                        into = True
+                        break
+                if not into:
+                    break
+                f.end = g.end
+                tails += 1
+    print('functions extended over the pieces of the map their branches reach: %d' % tails)
 
     def outside_targets(f):
         res = set()
@@ -2033,7 +2078,7 @@ def main():
     # the runtime functions standing in for library functions are declared where they are called (so that a
     # change to the list rebuilds only the files calling what changed, not everything through iwfuncs.h)
     def hle_protos(text):
-        return ['void %s(CPU *restrict c, uint8_t *restrict m);' % n for n in sorted(set(hle.values()))
+        return ['void %s(CPU *restrict c, uint8_t *restrict m);' % n for n in sorted(set(hle.values()) | set(HLE_SITE.values()))
                 if n + '(c, m)' in text]
     for gi, g in enumerate(groups):
         lines = []
