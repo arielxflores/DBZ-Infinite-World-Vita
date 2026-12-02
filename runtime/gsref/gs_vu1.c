@@ -699,12 +699,20 @@ static uint32_t sUpMemoN, sUpMemoNext;
 static int sUpMemoOn = -1;
 static uint64_t sUpMemoCover;   /* (micro memory's 256-byte stretches some entry covers: an upload elsewhere, as nearly
                                    all are in a fight, looks at none of the 64 entries) */
+/* (the stretches a .. b as two tables' masks ANDed: the A9 makes a 64-bit shift by a variable a branchy sequence) */
+static uint64_t sUpLoMask[64], sUpHiMask[64];   /* (bits a and up; bits b and down) */
 static inline uint64_t upmemo_bits(uint32_t lo, uint32_t hi) {
     if (hi <= lo) return 0;
     uint32_t a = lo >> 8, b = (hi - 1) >> 8;
     if (b > 63) b = 63;
     if (a > 63) return 0;
-    return (b - a == 63 ? ~0ull : ((1ull << (b - a + 1)) - 1)) << a;
+    if (!sUpLoMask[0]) {
+        for (int i = 0; i < 64; i++) {
+            sUpLoMask[i] = ~0ull << i;
+            sUpHiMask[i] = ~0ull >> (63 - i);
+        }
+    }
+    return sUpLoMask[a] & sUpHiMask[b];
 }
 static void upmemo_forget(uint32_t lo, uint32_t hi) {
     if (!(sUpMemoCover & upmemo_bits(lo, hi)))
@@ -4596,7 +4604,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
         static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
-                                             "placedpf", "idiom"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222) */
+                                             "placedpf", "idiom", "ixr"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }

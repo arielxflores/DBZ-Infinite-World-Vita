@@ -149,6 +149,7 @@ typedef struct Op {
     uint8_t stu;             /* hv: s t q not divided by w (the GPU interpolates them as they are) */
     uint8_t nk;              /* hv 3 / 4 (native: GsGpu_NV): the program's kind (hv_block.h's NV_); 0 otherwise */
     uint8_t q1;              /* native: q is 1 at every vertex (the texture read without a division, PV_BOX3) */
+    uint8_t ixr;             /* native: its indices in the index ring (s_ixr; ifirst there), not the list's ix */
     uint32_t nat;            /* native: its constants (List.nu) */
     uint32_t ifirst, icount;
     float xo, yo, zs;        /* hv: the GS's XYOFFSET / 16 and the depth scale (times 2), uniforms */
@@ -167,6 +168,8 @@ typedef struct List {
     uint32_t raw_end;        /* the raw ring's vertices handed out by then (the draw thread's, as its blocks said) */
     uint32_t narena;         /* homogeneous vertices of this list in the arena (hv 1; those in hv above: hv 2) */
     uint8_t arena_off;       /* this list has used half the arena: the rest of its vertices in hv (never waits on itself) */
+    uint8_t ixr_off;         /* this list has used half the index ring: the rest of its native indices in ix */
+    uint32_t ixr_end;        /* the index ring's indices handed out when the list was finished */
     DState *st;
     uint32_t nst, cap_st;
     Op *op;
@@ -263,8 +266,24 @@ static volatile uint32_t s_arena_free;   /* records the GPU is done with (counti
 /* lists drawn, with the fence of their last scene: the render thread's alone (build 55 had the GS thread take them
    off, only when it ran short of space: with no fast-path vertices it never did, the queue filled after 64 lists and
    the render thread waited for it for ever, the game stopped at its start-up warning) */
-static struct { uint32_t end, rend, fence; } s_fq[64];
+static struct { uint32_t end, rend, iend, fence; } s_fq[64];
 static uint32_t s_fq_w, s_fq_r;
+/* ---- The native draws' index ring (build 225; IW_IXR=0: not): the GS thread writes the native strips' indices
+   (GsGpu_NV: a fight's ~200 KB a picture) straight into GPU memory the element buffer reads where it is
+   (vglBufferData), instead of into the list, which the render thread then copied into vitaGL's pool (glBufferData)
+   on core 0. Freed by the arena's fences; a list past half the ring keeps the rest of its native indices in ix (it
+   never waits on itself). The general and fast-path draws' indices stay in the list (the CPU reads them: the
+   shadows' and the stats' passes). IW_IXR_K: its size in thousands of indices (a power of two, 64-4096; 512: 2 MB);
+   IW_AB=ixr: not every other period (the third mask's bit 17). ---- */
+static uint32_t *s_ixr;                  /* (NULL: none) */
+static uint32_t s_ixr_n;                 /* (indices; a power of two) */
+static uint32_t s_ixr_head;              /* GS thread: indices handed out (counting on) */
+static uint32_t s_ixr_list0;             /* GS thread: s_ixr_head when the list being filled began */
+static uint32_t s_ixr_last;              /* GS thread: the last index it wrote there (a strip's join: not read back from GPU memory) */
+static volatile uint32_t s_ixr_free;     /* render thread: the indices the GPU is done with (counting on) */
+static GLuint s_ixrbo;
+volatile uint32_t g_ixr_waits, g_ixr_lists_off;
+#define OPIX(L, o) (((o)->ixr ? s_ixr : (L)->ix) + (o)->ifirst)   /* (an op's indices, wherever they are) */
 static volatile int s_arena_flush;       /* the GS thread waits for space: the render thread ends its open scene */
 volatile uint32_t g_arena_waits, g_arena_wait_us, g_arena_lists_off;
 #ifdef PLATFORM_VITA
@@ -304,22 +323,57 @@ static uint32_t arena_reserve(uint32_t n) {
     s_arena_head += n;
     return phys;
 }
+/* n contiguous indices of the index ring for the GS thread (their place in it), once the GPU is done with them; what
+   it does not use it gives back (s_ixr_head -= ...: nothing else is handed out in between) */
+static uint32_t ixr_reserve(uint32_t n) {
+    uint32_t phys = s_ixr_head & (s_ixr_n - 1);
+    if (phys + n > s_ixr_n) {   /* (a block does not wrap: the rest of the ring left out) */
+        s_ixr_head += s_ixr_n - phys;
+        phys = 0;
+    }
+    uint64_t t0 = 0;
+    while (s_ixr_head + n - __atomic_load_n(&s_ixr_free, __ATOMIC_ACQUIRE) > s_ixr_n) {
+        if (!t0) {
+            t0 = rt_now_us();
+            g_ixr_waits++;
+        }
+        s_arena_flush = 1;   /* (the render thread looks every 2 ms) */
+        plat_sleep_us(200);
+    }
+    if (t0)
+        g_arena_wait_us += (uint32_t)(rt_now_us() - t0);
+    s_ixr_head += n;
+    return phys;
+}
+/* (the render thread, with the arena) the index ring's size: IW_IXR=0 none; IW_IXR_K thousands of indices */
+static uint32_t ixr_size(void) {
+    const char *e = getenv("IW_IXR"), *k = getenv("IW_IXR_K");
+    if (e && atoi(e) == 0)
+        return s_ixr_n = 0;
+    uint32_t n = k ? (uint32_t)atoi(k) : 512u;
+    while (n & (n - 1)) n &= n - 1;
+    if (n < 64) n = 64;
+    if (n > 4096) n = 4096;
+    return s_ixr_n = n << 10;
+}
 /* (the render thread) the lists the GPU has finished: their space to the GS thread */
 static void arena_poll(void) {
     /* (any one done, not only the oldest: an entry's fence is the scene open after its list, or the next one if none
        was (a list that drew nothing): a later entry done means every list before it is) */
-    uint32_t r = s_fq_r, free = s_arena_free, rfree = s_raw_free, done = gpu_done();
+    uint32_t r = s_fq_r, free = s_arena_free, rfree = s_raw_free, ifree = s_ixr_free, done = gpu_done();
     for (uint32_t i = r; i != s_fq_w; i++)
         if ((int32_t)(done - s_fq[i & 63].fence) >= 0) {
             free = s_fq[i & 63].end;
             rfree = s_fq[i & 63].rend;
+            ifree = s_fq[i & 63].iend;
             r = i + 1;
         }
     s_fq_r = r;
     __atomic_store_n(&s_arena_free, free, __ATOMIC_RELEASE);
     __atomic_store_n(&s_raw_free, rfree, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_ixr_free, ifree, __ATOMIC_RELEASE);
 }
-static void arena_push(uint32_t end, uint32_t rend, uint32_t fence) {
+static void arena_push(uint32_t end, uint32_t rend, uint32_t iend, uint32_t fence) {
     uint32_t w = s_fq_w;
     if (w - s_fq_r >= 64)   /* (full: the newest one stands for both, a later fence than its own) */
         w--;
@@ -327,22 +381,24 @@ static void arena_push(uint32_t end, uint32_t rend, uint32_t fence) {
         s_fq_w = w + 1;
     s_fq[w & 63].end = end;
     s_fq[w & 63].rend = rend;
+    s_fq[w & 63].iend = iend;
     s_fq[w & 63].fence = fence;
 }
 /* (the render thread, after it ended the open scene for the GS thread: the last list's space again, with the
    fence of what just ended) */
-static uint32_t s_fq_last_end, s_fq_last_rend;
+static uint32_t s_fq_last_end, s_fq_last_rend, s_fq_last_iend;
 static void arena_fence_refresh(void) {
-    arena_push(s_fq_last_end, s_fq_last_rend, gpu_fence_now());
+    arena_push(s_fq_last_end, s_fq_last_rend, s_fq_last_iend, gpu_fence_now());
     arena_poll();
 }
 /* (the render thread, after each list it drew: what the GPU must finish before that space is written again) */
 static void arena_fence(const List *L) {
     if (!s_arena)
         return;
-    arena_push(L->arena_end, L->raw_end, gpu_fence_next());
+    arena_push(L->arena_end, L->raw_end, L->ixr_end, gpu_fence_next());
     s_fq_last_end = L->arena_end;
     s_fq_last_rend = L->raw_end;
+    s_fq_last_iend = L->ixr_end;
     arena_poll();
 }
 
@@ -2479,8 +2535,23 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
             rt_log("GPU: native strips drawn as triangles one by one (IW_NV_TRI)");
     }
     uint8_t prim = (uint8_t)(type == 4 && !nv_tri ? GL_TRIANGLE_STRIP : GL_TRIANGLES);
+    /* where its indices go: the index ring (room for the most it can write, the rest given back after), or the list's */
+    uint32_t imax = 3 * n + 4 * u->ns, ipos;
+    extern volatile uint32_t g_ab_mask3;
+    uint8_t ring = s_ixr && !L->ixr_off && !(g_ab_mask3 & (1u << 17));   /* (IW_AB=ixr: not by turns) */
+    if (ring && s_ixr_head + imax + 64 - s_ixr_list0 > s_ixr_n / 2) {
+        L->ixr_off = 1;
+        ring = 0;
+        g_ixr_lists_off++;
+    }
+    if (ring)
+        ipos = ixr_reserve(imax);
+    else {
+        while (L->cap_ix < L->nix + imax) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
+        ipos = L->nix;
+    }
 #define NV_SAME(p) ((p)->hv == where && (p)->nk == u->kind && (p)->prim == prim && (p)->xo == xo && (p)->yo == yo && (p)->zs == zs && \
-                    (p)->cull == cull && (p)->stu == stu && (p)->ifirst + (p)->icount == L->nix && !memcmp(&L->nu[(p)->nat], u, NV_UCMP))
+                    (p)->cull == cull && (p)->stu == stu && (p)->ixr == ring && (p)->ifirst + (p)->icount == ipos && !memcmp(&L->nu[(p)->nat], u, NV_UCMP))
     if (L->nop >= 2 && o == &L->op[L->nop - 1] && o->kind == OP_DRAW && !o->count && !o->icount && !o->hv && hv_merge_on()) {
         Op *p = o - 1;
         const DState *ps = &L->st[p->state];
@@ -2507,9 +2578,10 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
         o->nk = (uint8_t)u->kind;
         o->q1 = stu ? 1 : 0;   /* (q times w 1: only with s t q as they are) */
         o->indexed = 1;
+        o->ixr = ring;
         o->first = base;
         o->count = 0;
-        o->ifirst = L->nix;
+        o->ifirst = ipos;
         o->icount = 0;
         o->xo = xo; o->yo = yo; o->zs = zs;
         o->cull = cull;
@@ -2519,9 +2591,10 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
 #undef NV_SAME
     /* the strips: their vertices (copied here, or where they went before) and triangles, each its own (a strip's
        every other one turned round when culling); none with the ADC bit */
-    while (L->cap_ix < L->nix + 3 * n + 4 * u->ns) { L->cap_ix = L->cap_ix ? L->cap_ix * 2 : 1024; L->ix = realloc(L->ix, sizeof(uint32_t) * L->cap_ix); }
-    uint32_t *ix = &L->ix[L->nix], ni = 0, put = 0, inl = 0;
+    uint32_t *ix = ring ? &s_ixr[ipos] : &L->ix[ipos], ni = 0, put = 0, inl = 0;
     uint32_t opn = o->icount;   /* (the op's indices before this block's: a strip's place in the op's strip) */
+    /* (the op's last index so far, for the join: kept, not read back from the ring's uncached memory) */
+    uint32_t lastix = !opn ? 0 : ring ? s_ixr_last : L->ix[ipos - 1];
     int adc = (u->fog >> 15) & 1, cel = u->kind == NV_CEL;
     for (uint32_t s = 0; s < u->ns; s++) {
         uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu, sb;
@@ -2559,6 +2632,8 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
             o->q1 &= q1;
         if (adc || c < 3)
             continue;
+        if (ni + 3 * c + 3 > imax)   /* (never, from the draw thread's blocks: the room reserved not overrun) */
+            break;
         if (type == 4 && nv_tri) {   /* (IW_NV_TRI: triangle k as the strip has it, the odd ones turned round) */
             for (uint32_t k = 0; k + 3 <= c; k++) {
                 ix[ni] = sb + k + (k & 1); ix[ni + 1] = sb + k + 1 - (k & 1); ix[ni + 2] = sb + k + 2; ni += 3;
@@ -2569,21 +2644,26 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
                a repeated index have no area. Culling: the GPU turns every other triangle of a strip itself, as the
                GS did) */
             if (opn + ni) {
-                uint32_t last = ni ? ix[ni - 1] : L->ix[L->nix - 1];
-                ix[ni++] = last;
+                ix[ni++] = lastix;
                 ix[ni++] = sb;
                 if ((opn + ni) & 1)
                     ix[ni++] = sb;
             }
             ix_seq(ix + ni, sb, c);
             ni += c;
+            lastix = sb + c - 1;
         } else {   /* (a list's whole triangles: its vertices in order) */
             uint32_t c3 = c - c % 3u;
             ix_seq(ix + ni, sb, c3);
             ni += c3;
         }
     }
-    L->nix += ni;
+    if (ring) {
+        s_ixr_head -= imax - ni;   /* (what it did not use, back) */
+        if (ni)
+            s_ixr_last = lastix;
+    } else
+        L->nix += ni;
     if (dir)
         L->nraw_dir++;
     if (need) {   /* (the span of the op's own copies: the PC's arena upload, IW_ARENA_HOST) */
@@ -2981,6 +3061,14 @@ void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint3
 /* ------------------------------------------------------------------------------------------------ the render thread */
 
 static GLuint s_vbo, s_ibo, s_hvbo, s_arenabo, s_white, s_black, s_blit_prog, s_grade_prog, s_copy_prog;
+static GLuint s_ebo_cur;   /* (the render thread: the element buffer bound now; 0: not known) */
+static inline void ebo_for(const Op *o) {   /* (an indexed op's: the index ring's or the list's) */
+    GLuint e = o->ixr ? s_ixrbo : s_ibo;
+    if (e != s_ebo_cur) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e);
+        s_ebo_cur = e;
+    }
+}
 /* the copy of a read back picture (GsGpu_ReadBack): its texture and frame buffer, its size, the GL rows it holds */
 static GLuint s_snap_tex, s_snap_fbo;
 static int s_snap_w, s_snap_h, s_snap_rows;
@@ -4874,7 +4962,7 @@ static int noop_draw(const List *L, uint32_t i) {
             return 0;
     }
     for (uint32_t k = 0; k < n; k++) {
-        const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+        const V *v = o->indexed ? &L->v[OPIX(L, o)[k]] : &L->v[o->first + k];
         if (black_src ? (v->r | v->g | v->b) != 0 : d->ba != d->bb && d->bc == 0 && v->a != 0)
             return 0;
     }
@@ -5059,6 +5147,12 @@ static void arena_host_upload(const List *L) {   /* (PC, IW_ARENA_HOST: the aren
                             (const uint8_t *)s_arena + L->op[i].first * 48u);
     if (L->nraw_dir)   /* (the arena and the raw ring whole: the PC's GL is quick enough for a test) */
         glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ARENA_RECS * sizeof(HV) + (s_raw_v + s_still_v + SKA_COPIES * s_ska_v) * 48u), s_arena);
+    if (s_ixr) {   /* (the index ring: each op's) */
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ixrbo);
+        for (uint32_t i = 0; i < L->nop; i++)
+            if (L->op[i].kind == OP_DRAW && L->op[i].ixr && L->op[i].icount)
+                glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr)(L->op[i].ifirst * 4u), (GLsizeiptr)(L->op[i].icount * 4u), &s_ixr[L->op[i].ifirst]);
+    }
 }
 #endif
 #ifdef PLATFORM_VITA
@@ -5116,7 +5210,7 @@ static void var_stat(const List *L, const Op *o, const DState *d) {
     for (uint32_t k = 0; k + 2 < n + 0 && k < n; k++) {
         int ok = 1;
         for (int j = 0; j < 3; j++) {
-            uint32_t vi = o->indexed ? L->ix[o->ifirst + k + j] : o->first + k + j;
+            uint32_t vi = o->indexed ? OPIX(L, o)[k + j] : o->first + k + j;
             if (o->hv) {
                 const HV *hv0 = o->hv == 1 && s_arena ? s_arena : L->hv;
                 if (!hv0 || o->hv >= 3) return;
@@ -5336,7 +5430,7 @@ static void draw_list(List *L) {
                     float px[3], py[3];
                     int bad = 0;
                     for (int k = 0; k < 3; k++) {
-                        uint32_t vi = o->indexed ? L->ix[o->ifirst + 3 * t + k] : o->first + 3 * t + k;
+                        uint32_t vi = o->indexed ? OPIX(L, o)[3 * t + k] : o->first + 3 * t + k;
                         if (o->hv) {
                             if ((o->hv == 1 && s_arena) || o->hv >= 3) { bad = 1; break; }
                             const HV *v = &L->hv[vi];
@@ -5393,7 +5487,7 @@ static void draw_list(List *L) {
                 const DState *d = &L->st[o->state];
                 uint32_t nv = o->indexed ? o->icount : o->count;
                 for (uint32_t k = 0; k < nv; k++) {
-                    uint32_t vi = o->indexed ? L->ix[o->ifirst + k] : o->first + k;
+                    uint32_t vi = o->indexed ? OPIX(L, o)[k] : o->first + k;
                     if (k % 3 == 0) { TH(d, sizeof *d); ntri++; }
                     if (o->hv) { TH(&L->hv[vi], 28); TH(&L->hv[vi].r, 4); }
                     else TH(&L->v[vi], 28);
@@ -5478,6 +5572,7 @@ static void draw_list(List *L) {
 #ifndef PLATFORM_VITA
     arena_host_upload(L);
 #endif
+    s_ebo_cur = 0;   /* (bound again at the first indexed draw) */
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
@@ -5727,7 +5822,7 @@ static void draw_list(List *L) {
             if (!o->hv && d->tex != -1) {
                 uint32_t n = o->indexed ? o->icount : o->count, with = 0, q1 = 0;
                 for (uint32_t k = 0; k < n; k++) {
-                    const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+                    const V *v = o->indexed ? &L->v[OPIX(L, o)[k]] : &L->v[o->first + k];
                     with += v->pad[0] != 0;
                     q1 += v->q == 1.0f;
                 }
@@ -5966,7 +6061,7 @@ static void draw_list(List *L) {
             gc_u1(U_NFOG, (float)((nu->fog >> 4) & 0xFFu) / 255.0f);
             g_rt_nat_draws++;
         }
-#define DRAW_OP() (o->indexed ? glDrawElements(o->prim == (uint8_t)GL_TRIANGLE_STRIP ? GL_TRIANGLE_STRIP : GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u)) \
+#define DRAW_OP() (o->indexed ? (ebo_for(o), glDrawElements(o->prim == (uint8_t)GL_TRIANGLE_STRIP ? GL_TRIANGLE_STRIP : GL_TRIANGLES, (GLsizei)o->icount, GL_UNSIGNED_INT, (const void *)(uintptr_t)(o->ifirst * 4u))) \
                               : glDrawArrays(mode, (GLint)o->first, (GLsizei)o->count))
         if (date3) {   /* (date_mode's two passes: the frame's alpha made P * As, then the colour blended by it) */
             gc_masks(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
@@ -6020,7 +6115,7 @@ static void draw_list(List *L) {
                 float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e30f, z1 = -1e30f;
                 uint32_t n = o->indexed ? o->icount : o->count, a1 = 0;
                 for (uint32_t k = 0; k < n; k++) {
-                    const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+                    const V *v = o->indexed ? &L->v[OPIX(L, o)[k]] : &L->v[o->first + k];
                     if (v->x < x0) x0 = v->x;
                     if (v->x > x1) x1 = v->x;
                     if (v->y < y0) y0 = v->y;
@@ -6030,14 +6125,14 @@ static void draw_list(List *L) {
                     if (v->a > a1) a1 = v->a;
                 }
                 rt_log("area: list %u op %u: z %.6f-%.6f, alpha up to %u", s_rframe, i, z0, z1, a1);
-                const V *v0 = o->indexed ? &L->v[L->ix[o->ifirst]] : &L->v[o->first];
+                const V *v0 = o->indexed ? &L->v[OPIX(L, o)[0]] : &L->v[o->first];
                 rt_log("area: list %u op %u: fbp %03x fbw %u tex %d prim %u %u vertices%s, x %.2f-%.2f y %.2f-%.2f (%.0f px) abe %u (%u%u%u%u) tfx %u tcc %u ate %u/%u/%u/%u z %u/%u mask %u%u%u%u fge %u st0 %.4f %.4f %.4f rgba %u %u %u %u linear %u wrap %u%u date %u sharp %u",
                        s_rframe, i, d->fbp, d->fbw, d->tex, o->prim, n, v0->pad[1] == 6 ? " (sprites)" : "", x0, x1, y0, y1, (x1 - x0) * (y1 - y0), d->abe,
                        d->ba, d->bb, d->bc, d->bd, d->tfx, d->tcc, d->ate, d->atst, d->aref, d->afail, d->ztst, d->zmsk,
                        d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->fge, v0->s, v0->t, v0->q, v0->r, v0->g, v0->b, v0->a, d->linear, d->wrap_s, d->wrap_t, d->date, sharp);
                 if (getenv("IW_GPU_AREA_V") && (atoi(getenv("IW_GPU_AREA_V")) <= 1 || atoi(getenv("IW_GPU_AREA_V")) == d->tex))   /* (=n > 1: only texture slot n's) */
                     for (uint32_t k = 0; k < n && k < 96; k++) {
-                        const V *v = o->indexed ? &L->v[L->ix[o->ifirst + k]] : &L->v[o->first + k];
+                        const V *v = o->indexed ? &L->v[OPIX(L, o)[k]] : &L->v[o->first + k];
                         rt_log("  v%u: %.3f %.3f  st %.5f %.5f q %.3f box%s %.5f %.5f %.5f %.5f", k, v->x, v->y, v->s, v->t, v->q,
                                v->pad[0] ? "" : "(off)", v->box[0], v->box[1], v->box[2], v->box[3]);
                     }
@@ -6702,6 +6797,18 @@ static void render_thread(void *arg) {
                    a ? "on" : "not allocated: copies", (unsigned)(ARENA_RECS * sizeof(HV) >> 10), (unsigned)(s_raw_v >> 10), (unsigned)(s_raw_v * 48u >> 10),
                    (unsigned)(s_still_v >> 10), (unsigned)(s_still_v * 48u >> 10));
             rt_log("GPU: the skinned strips' arena %u K vertices a copy, %u copies (IW_NV_SKA_KV; IW_NV_SKA=0: none)", (unsigned)(s_ska_v >> 10), SKA_COPIES);
+            if (a && ixr_size()) {   /* the native draws' index ring (ixr_reserve) */
+                uint32_t *r = (uint32_t *)vglAlloc(s_ixr_n * 4u, VGL_MEM_RAM);
+                if (r) {
+                    glGenBuffers(1, &s_ixrbo);
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ixrbo);
+                    vglBufferData(GL_ELEMENT_ARRAY_BUFFER, r);   /* (read where it is: no copy) */
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+                    __atomic_store_n(&s_ixr, r, __ATOMIC_RELEASE);
+                }
+                rt_log("GPU: the native draws' index ring %s (%u K indices, %u KB; IW_IXR=0: in the list, copied)", r ? "on" : "not allocated",
+                       (unsigned)(s_ixr_n >> 10), (unsigned)(s_ixr_n * 4u >> 10));
+            }
         }
     }
 #else
@@ -6734,6 +6841,26 @@ static void render_thread(void *arg) {
         }
         if (!a)
             a = (HV *)calloc(1, asz);
+        if (ixr_size()) {   /* (the index ring: after the arena at IW_ARENA_AT, uncached in the ARM model as on the Vita) */
+            uint32_t *r = NULL;
+            if (getenv("IW_ARENA_AT")) {
+                void *want = (void *)(uintptr_t)(strtoul(getenv("IW_ARENA_AT"), NULL, 16) + ((asz + 0xFFFFu) & ~0xFFFFu));
+                void *got = mmap(want, s_ixr_n * 4u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (got != MAP_FAILED && got != want) {
+                    munmap(got, s_ixr_n * 4u);
+                    got = MAP_FAILED;
+                }
+                r = got == MAP_FAILED ? NULL : (uint32_t *)got;
+            }
+            if (!r)
+                r = (uint32_t *)calloc(s_ixr_n, 4);
+            glGenBuffers(1, &s_ixrbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ixrbo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, s_ixr_n * 4u, NULL, GL_STREAM_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            __atomic_store_n(&s_ixr, r, __ATOMIC_RELEASE);
+            rt_log("GPU: the native draws' index ring at %p (%u K indices)", (void *)r, (unsigned)(s_ixr_n >> 10));
+        }
         glGenBuffers(1, &s_arenabo);
         glBindBuffer(GL_ARRAY_BUFFER, s_arenabo);
         glBufferData(GL_ARRAY_BUFFER, asz, NULL, GL_STREAM_DRAW);
@@ -6824,7 +6951,7 @@ static void render_thread(void *arg) {
                     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
                     uint32_t n = o->indexed ? o->icount : o->count;
                     for (uint32_t k = 0; k < n; k++) {
-                        uint32_t vi = o->indexed ? L->ix[o->ifirst + k] : o->first + k;
+                        uint32_t vi = o->indexed ? OPIX(L, o)[k] : o->first + k;
                         float x, y, z;
                         if (!o->hv) { if (vi >= L->nv) break; x = L->v[vi].x; y = L->v[vi].y; z = L->v[vi].z; }
                         else if (o->hv <= 2) { const HV *hb = o->hv == 1 && s_arena ? s_arena : L->hv;
@@ -6900,6 +7027,7 @@ static void render_thread(void *arg) {
             free(L->op[i].pixels);
         L->nv = L->nst = L->nop = L->nix = L->nhv = L->narena = L->nraw = L->nnu = L->nraw_dir = 0;
         L->arena_off = 0;
+        L->ixr_off = 0;
         plat_mutex_lock(s_mx);
         s_qh = (s_qh + 1) % NLISTS;
         s_qn--;
@@ -7058,6 +7186,30 @@ void GsGpu_FrameEnd(void) {
     if (!s_ready)
         return;
     List *L = &s_lists[s_fill];
+#ifndef PLATFORM_VITA
+    {   /* (PC, IW_LIST_BYTES=1, build 225: what a list hands the render thread to copy, a mean over 60 lists) */
+        static int on = -1;
+        static uint64_t nv, nix, nhv, nraw, nop, n, nixn, nixmax;
+        if (on < 0) on = getenv("IW_LIST_BYTES") != NULL;
+        if (on) {
+            nv += L->nv; nix += L->nix; nhv += L->nhv; nraw += L->nraw; nop += L->nop;
+            uint32_t ln = 0;
+            for (uint32_t i = 0; i < L->nop; i++)
+                if (L->op[i].kind == OP_DRAW && L->op[i].hv >= 3 && L->op[i].indexed)
+                    ln += L->op[i].icount;
+            nixn += ln;
+            if (ln > nixmax) nixmax = ln;
+            if (++n % 60 == 0) {
+                rt_log("list bytes: %llu general vertices (%llu KB), %llu indices (%llu KB; native ops' %llu, most %llu), %llu homogeneous (%llu KB), %llu raw (%llu KB); %llu ops a list",
+                       (unsigned long long)(nv / 60), (unsigned long long)(nv / 60 * sizeof(V) / 1024), (unsigned long long)(nix / 60),
+                       (unsigned long long)(nix / 60 * 4 / 1024), (unsigned long long)(nixn / 60), (unsigned long long)nixmax,
+                       (unsigned long long)(nhv / 60), (unsigned long long)(nhv / 60 * sizeof(HV) / 1024),
+                       (unsigned long long)(nraw / 60), (unsigned long long)(nraw / 60 * 48 / 1024), (unsigned long long)(nop / 60));
+                nv = nix = nhv = nraw = nop = nixn = nixmax = 0;
+            }
+        }
+    }
+#endif
     uint32_t pmode = gs_disp_read32(0x12000000);
     uint32_t off = (pmode & 2) ? 0x90 : 0x70;
     {
@@ -7139,6 +7291,8 @@ void GsGpu_FrameEnd(void) {
     L->arena_end = direct_on() ? s_arena_seen : s_arena_head;
     L->raw_end = s_raw_seen;
     s_arena_list0 = s_arena_head;
+    L->ixr_end = s_ixr_head;
+    s_ixr_list0 = s_ixr_head;
     extern volatile int g_perf_where;
     int was = g_perf_where;
     if (!g_gs_threaded)

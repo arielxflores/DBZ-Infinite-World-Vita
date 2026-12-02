@@ -1,6 +1,37 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-02, build 224.
+Updated 2026-12-02, build 225.
+
+## Build 225 (2026-12-02): the native draws' indices written straight into GPU memory; the models' TLBs and pipeline
+
+- The native draws' index ring (gs_gles.c s_ixr, ixr_reserve; IW_IXR=0: not; IW_IXR_K: its size in thousands, 512
+  = 2 MB by default; IW_AB=ixr, the third mask's bit 17: not every other period): the GS thread writes the native
+  strips' indices (GsGpu_NV) into GPU memory the element buffer reads where it is (vglBufferData on
+  GL_ELEMENT_ARRAY_BUFFER), not into the list for the render thread to copy into vitaGL's pool with glBufferData on
+  core 0. A list's indices before: 52 K (204 KB) a fight picture (PC replay, IW_LIST_BYTES=1), 45 K of them the native
+  draws'; now 7 K (27 KB) copied. Freed by the arena's fences (s_fq's iend); a list past half the ring keeps the rest
+  of its native indices in ix (it never waits on itself); a strip's join index kept, not read back from uncached
+  memory; an op's indices from either place for the CPU's passes (OPIX). The render thread binds the ring's or the
+  list's element buffer per op (ebo_for). The kernel's perf line: "index ring: waits/s, lists/s too big".
+  - PC (IW_ARENA_HOST=1, the dq3 replay with GL, 58 pictures shot): the same pictures bit for bit with the ring
+    (512 K), without it, and with a 64 K ring (lists over half of it, the ring wrapping). The GS stream the same as
+    224's with and without (120 pictures).
+  - Vita3K (vpgo225, the instrumented build): the ring allocated ("on", 2 MB), the stage intro and the fight drawn
+    right.
+- The upload memo's 64-bit masks from two tables (gs_vu1.c upmemo_bits: bits a and up AND bits b and down; checked
+  against the shift's for every lo / hi to 0x4400).
+- PC: IW_LIST_BYTES=1 (gs_gles.c GsGpu_FrameEnd): what a list hands the render thread, a mean over 60 lists.
+- The models:
+  - tools/prof/qemu/iwcache.c tlb=on (armbench.sh / armgame.sh TLB=1, TLBW=cycles a walk, 80 by default): the A9's
+    micro TLBs (32 + 32, fully associative) and main TLB (2 x 64, LRU), 4 KB pages; walks counted per instruction
+    and function. 224's code: the draw thread 7.2 K data + 1.4 K instruction walks a picture (+1.5 ms at 80 cycles,
+    +0.5 at 30), the GS thread 1.3 K (+0.2 ms), the game's thread 1.9 K + 1.0 K a step (+0.5 ms). Not the game's
+    1.7 times on the Vita.
+  - tools/prof/armmca.py BIN ADDRS: the model's per-instruction counts through llvm-mca's Cortex-A9 model block by
+    block (dual issue, latencies): the draw thread 0.78 instructions a cycle one pass a block / 1.47 looped, the
+    game's 0.79 / 1.33: the same, so the game's code is not slower per instruction than the draw thread's. What the
+    Vita's game core does beyond the model (the waits it spins in: the skinning's helper on core 0 behind the render
+    thread; the sound's work on core 2) is for r224 / r225's profiles of the game's core.
 
 ## Build 224 (2026-12-02): the profile taken again on the fixed code; small things off the draw thread
 

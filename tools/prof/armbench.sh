@@ -57,7 +57,7 @@ if [ -n "${GS:-}" ]; then
 fi
 : > "$DATA/log.txt"
 env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
-  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=${EVICT:-lru},cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}$LF" \
+  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=${EVICT:-lru},cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}${TLB:+,tlb=on}$LF" \
   -d plugin -D "$DQ/armcache-$TAG.log" "$BIN" > /dev/null 2>&1
 python3 - "$DQ/armcache-$TAG.log" "$((N * (PASSES - ${FROM:-0})))" >> "$OUT" <<'PY'
 import sys, re
@@ -68,6 +68,13 @@ uc = int(m.group(5) or 0)
 est = I + 20 * (d + i - l2) + 120 * l2 + uc   # (cycles, roughly: an L2 hit ~20, main memory ~120 at 444 MHz; uncached as the plugin has them)
 print(f"a picture: {I/n/1e6:.2f} M instructions, L1D misses {d/n/1e3:.1f} k, L1I misses {i/n/1e3:.1f} k, L2 misses {l2/n/1e3:.1f} k; "
       f"uncached {uc/n/1e6:.2f} M cycles; model {est/n/1e6:.2f} M cycles = {est/n/444e3:.1f} ms at 444 MHz")
+import os
+W = float(os.environ.get('TLBW', '80'))   # (build 225, TLB=1: a page-table walk's cycles)
+mt = re.search(r"iwcache TLB: data walks (\d+), instruction walks (\d+), main TLB hits data (\d+), instruction (\d+)", t)
+if mt:
+    dw, iw, dm, im = map(int, mt.groups())
+    print(f"TLB: walks data {dw/n/1e3:.1f} k, instruction {iw/n/1e3:.1f} k a picture (main TLB hits {dm/n/1e3:.1f} k / {im/n/1e3:.1f} k); "
+          f"with {W:.0f} cycles a walk: model {(est + W*(dw+iw))/n/444e3:.1f} ms")
 sec = t[t.index("by function"):]
 print("\n".join(sec.splitlines()[:41]))
 PY

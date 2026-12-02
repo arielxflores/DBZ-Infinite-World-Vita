@@ -117,6 +117,7 @@ typedef struct {
     uint64_t l2_misses;
     uint64_t execs;
     uint64_t ucyc;       /* (uncached=LO-HI: the modelled cycles of its accesses there, which bypass the caches) */
+    uint64_t tlbw;       /* (tlb=on: the page-table walks its accesses / its fetch caused: the main TLB missed) */
     int leaf;            /* (leaf=LO-HI: inside one of the ranges, its costs go to the caller too) */
 } InsnData;
 /* (build 208) leaf=LO-HI (repeatable) and leafout=FILE: the instructions in those ranges (memcpy, say) counted for the
@@ -126,6 +127,50 @@ static uint64_t leaf_lo[16], leaf_hi[16];
    placed there by IW_ARENA_AT): its accesses leave the caches alone and cost what the Vita's start-up bench measured,
    a store about a cycle a byte (the write buffer, ~440-530 MB/s), a load 40 cycles (~186 MB/s) */
 static uint64_t unc_lo[8], unc_hi[8];
+/* (build 225) tlb=on: the Cortex-A9's TLBs, 4 KB pages (the Vita's: build 120's bench found no bigger ones): a data and
+   an instruction micro TLB (32 entries each, fully associative, round robin) in front of the main TLB (2-way, 64
+   sets, unified, LRU); a main TLB miss is a page-table walk (the bench: a read a page apart over 32 MB ~180 ns more than
+   one a line apart, ~80 cycles). Counted per instruction (tlbw) and in total; the caches are not touched by the walk. */
+static int use_tlb;
+#define UTLB_N 32
+#define MTLB_SETS 64
+static uint32_t s_dutlb[UTLB_N], s_iutlb[UTLB_N];   /* (page + 1; 0: empty) */
+static int s_dutlb_next, s_iutlb_next;
+static uint32_t s_dut_last, s_iut_last;
+static uint32_t s_mtlb[MTLB_SETS][2];
+static uint8_t s_mtlb_old[MTLB_SETS];   /* (the way to replace) */
+static uint64_t tlb_dwalks, tlb_iwalks, tlb_dmain, tlb_imain;
+/* 1: a walk (the main TLB missed); 0: a hit somewhere */
+static int tlb_access(uint32_t *ut, int *next, uint32_t *last, uint64_t *mainhits, uint32_t page)
+{
+    uint32_t key = page + 1;
+    if (key == *last) {
+        return 0;
+    }
+    for (int k = 0; k < UTLB_N; k++) {
+        if (ut[k] == key) {
+            *last = key;
+            return 0;
+        }
+    }
+    ut[*next] = key;
+    *next = (*next + 1) % UTLB_N;
+    *last = key;
+    uint32_t set = page & (MTLB_SETS - 1);
+    if (s_mtlb[set][0] == key) {
+        s_mtlb_old[set] = 1;
+        (*mainhits)++;
+        return 0;
+    }
+    if (s_mtlb[set][1] == key) {
+        s_mtlb_old[set] = 0;
+        (*mainhits)++;
+        return 0;
+    }
+    s_mtlb[set][s_mtlb_old[set]] = key;
+    s_mtlb_old[set] ^= 1;
+    return 1;
+}
 static int n_unc;
 static uint64_t unc_total;
 static int n_leaf;
@@ -460,6 +505,14 @@ static void vcpu_mem_access(unsigned int vcpu_index, qemu_plugin_meminfo_t info,
     if (!gate[vcpu_index & 255]) {
         return;
     }
+    if (use_tlb && tlb_access(s_dutlb, &s_dutlb_next, &s_dut_last, &tlb_dmain, (uint32_t)(vaddr >> 12))) {
+        insn = userdata;
+        insn->tlbw++;
+        if (insn->leaf) {
+            caller_of(vcpu_index)->tlbw++;
+        }
+        tlb_dwalks++;
+    }
     for (int k = 0; k < n_unc; k++) {
         if (vaddr >= unc_lo[k] && vaddr < unc_hi[k]) {
             unsigned bytes = 1u << qemu_plugin_mem_size_shift(info);
@@ -524,6 +577,10 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
     }
     insn_addr = ((InsnData *) userdata)->addr;
     __atomic_fetch_add(&((InsnData *) userdata)->execs, 1, __ATOMIC_RELAXED);
+    if (use_tlb && tlb_access(s_iutlb, &s_iutlb_next, &s_iut_last, &tlb_imain, (uint32_t)(insn_addr >> 12))) {
+        ((InsnData *) userdata)->tlbw++;
+        tlb_iwalks++;
+    }
     if (n_leaf) {
         if (((InsnData *) userdata)->leaf) {
             caller_of(vcpu_index)->execs++;
@@ -824,7 +881,7 @@ finish:
     g_list_free(miss_insns);
 }
 
-typedef struct SymSum { const char *sym; uint64_t execs, l1d, l1i, l2, uc; } SymSum;
+typedef struct SymSum { const char *sym; uint64_t execs, l1d, l1i, l2, uc, tw; } SymSum;
 static gint symcmp(gconstpointer a, gconstpointer b)
 {
     const SymSum *x = a, *y = b;
@@ -838,7 +895,7 @@ static void log_by_symbol(void)
     uint64_t te = 0, td = 0, ti = 0, t2 = 0;
     for (GList *l = vals; l; l = l->next) {
         InsnData *d = l->data;
-        if (!d->execs && !d->l1_dmisses && !d->l1_imisses && !d->l2_misses && !d->ucyc) {
+        if (!d->execs && !d->l1_dmisses && !d->l1_imisses && !d->l2_misses && !d->ucyc && !d->tlbw) {
             continue;
         }
         const char *sym = d->symbol ? d->symbol : "?";
@@ -848,19 +905,27 @@ static void log_by_symbol(void)
             ss->sym = sym;
             g_hash_table_insert(by, (gpointer)sym, ss);
         }
-        ss->execs += d->execs; ss->l1d += d->l1_dmisses; ss->l1i += d->l1_imisses; ss->l2 += d->l2_misses; ss->uc += d->ucyc;
+        ss->execs += d->execs; ss->l1d += d->l1_dmisses; ss->l1i += d->l1_imisses; ss->l2 += d->l2_misses; ss->uc += d->ucyc; ss->tw += d->tlbw;
         te += d->execs; td += d->l1_dmisses; ti += d->l1_imisses; t2 += d->l2_misses;
     }
     g_list_free(vals);
     GList *sums = g_list_sort(g_hash_table_get_values(by), symcmp);
     GString *rep = g_string_new("");
     g_string_append_printf(rep, "\niwcache totals: instructions %" PRIu64 ", L1D misses %" PRIu64 ", L1I misses %" PRIu64
-                           ", L2 misses %" PRIu64 ", uncached cycles %" PRIu64 "\nby function (instructions, L1D, L1I, L2 misses, uncached cycles):\n",
-                           te, td, ti, t2, unc_total);
+                           ", L2 misses %" PRIu64 ", uncached cycles %" PRIu64 "\n", te, td, ti, t2, unc_total);
+    if (use_tlb) {
+        g_string_append_printf(rep, "iwcache TLB: data walks %" PRIu64 ", instruction walks %" PRIu64 ", main TLB hits data %" PRIu64
+                               ", instruction %" PRIu64 "\n", tlb_dwalks, tlb_iwalks, tlb_dmain, tlb_imain);
+    }
+    g_string_append_printf(rep, "by function (instructions, L1D, L1I, L2 misses, uncached cycles%s):\n", use_tlb ? ", page-table walks" : "");
     int n = 0;
     for (GList *l = sums; l && n < 60; l = l->next, n++) {
         SymSum *ss = l->data;
-        g_string_append_printf(rep, "%12" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 "  %s\n", ss->execs, ss->l1d, ss->l1i, ss->l2, ss->uc, ss->sym);
+        if (use_tlb) {
+            g_string_append_printf(rep, "%12" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 " %9" PRIu64 "w  %s\n", ss->execs, ss->l1d, ss->l1i, ss->l2, ss->uc, ss->tw, ss->sym);
+        } else {
+            g_string_append_printf(rep, "%12" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 "  %s\n", ss->execs, ss->l1d, ss->l1i, ss->l2, ss->uc, ss->sym);
+        }
     }
     qemu_plugin_outs(rep->str);
     g_string_free(rep, true);
@@ -882,8 +947,8 @@ static void log_addrs(void)
     GList *vals = g_hash_table_get_values(miss_ht);
     for (GList *l = vals; l; l = l->next) {
         InsnData *d = l->data;
-        if (d->execs || d->l1_dmisses || d->l1_imisses || d->l2_misses || d->ucyc) {
-            fprintf(f, "%" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", d->addr, d->execs, d->l1_dmisses, d->l1_imisses, d->l2_misses, d->ucyc);
+        if (d->execs || d->l1_dmisses || d->l1_imisses || d->l2_misses || d->ucyc || d->tlbw) {
+            fprintf(f, "%" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", d->addr, d->execs, d->l1_dmisses, d->l1_imisses, d->l2_misses, d->ucyc, d->tlbw);
         }
     }
     g_list_free(vals);
@@ -1001,6 +1066,8 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
             l1_dassoc = STRTOLL(tokens[1]);
         } else if (g_strcmp0(tokens[0], "dcachesize") == 0) {
             l1_dcachesize = STRTOLL(tokens[1]);
+        } else if (g_strcmp0(tokens[0], "tlb") == 0) {
+            use_tlb = g_strcmp0(tokens[1], "on") == 0 || g_strcmp0(tokens[1], "1") == 0;
         } else if (g_strcmp0(tokens[0], "addrs") == 0) {
             addrs_file = g_strdup(tokens[1]);
         } else if (g_strcmp0(tokens[0], "uncached") == 0 && n_unc < 8) {
