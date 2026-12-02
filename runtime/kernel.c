@@ -1996,6 +1996,14 @@ static void iw_syscall_body(CPU *c, uint8_t *m, uint32_t pc) {
         }
         LOGV("CreateThread -> %d entry %08x (%s) stack %08x+%x prio %d", id, t->entry, guest_fn_name(t->entry),
              t->stack, t->stack_size, t->prio);
+        if (t->stack < 0x1000u || t->stack + t->stack_size > IW_RAM_SIZE)   /* (build 226: IW_SP_RAW takes every stack in main memory) */
+            rt_log("CreateThread %d: its stack %08x+%x is not in main memory%s", id, t->stack, t->stack_size,
+#ifdef IW_SP_RAW
+                   ": this build (IW_SP_RAW) reads and writes it unchecked, wrongly"
+#else
+                   ""
+#endif
+                   );
         ret = (uint32_t)id;
         break;
     }

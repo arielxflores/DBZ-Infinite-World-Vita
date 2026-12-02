@@ -10,6 +10,10 @@ HOST_CC := gcc
 HOST_CFLAGS := -std=gnu11 -O1 -g -fno-strict-aliasing -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_TRACK_PC -w -MMD -MP
 HOST_EXTRA ?=
 HOST_CFLAGS += $(HOST_EXTRA)
+# (build 226) the recompiled code's sp-relative accesses unchecked (iwcpu.h LWs ...; gen made with emit.py --sp-names)
+SP_RAW ?= 1
+SP_RAW_FLAG := $(if $(filter 1,$(SP_RAW)),-DIW_SP_RAW)
+HOST_CFLAGS += $(SP_RAW_FLAG)
 HOST_OBJS := $(patsubst %.c,$(HOST_DIR)/%.o,$(GEN_SRC) $(RT_COMMON) $(RT)/plat_host.c $(RT)/selftest.c $(RT)/calltrace.c \
              $(RT)/gsref/gs_core.c $(RT)/gsref/gs_vu1.c $(RT)/gsref/gsref_shim.c $(RT)/gpu/gs_gles.c $(RT)/gpu/movie_gl.c $(GEN)/vu1_rec.c $(GEN)/vu1_native.c $(wildcard $(GEN)/vu1_native_p*.c) $(wildcard $(GEN)/vu1_words.c))
 
@@ -28,6 +32,7 @@ VITASDK ?= /root/vita/sdk
 VITA_CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 VITA_CFLAGS := -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
                -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DPLATFORM_VITA -w -ffunction-sections -MMD -MP
+VITA_CFLAGS += $(SP_RAW_FLAG)
 # VITA_TC=clang: compiled with clang (as Grarak's MH3 port: 7x faster to build here, and its profile-guided
 # optimization, VITA_PGO=file.profdata from the PC build's runs, make host-pgogen); linked by the SDK's gcc as before
 VITA_TC ?= gcc
@@ -106,7 +111,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 02.25
+APP_VER ?= 02.26
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
@@ -143,7 +148,7 @@ ARM_CLANG ?= /root/llvm21/LLVM-21.1.8-Linux-X64/bin/clang
 ARM_CFLAGS := --target=arm-linux-gnueabihf -std=gnu11 -O2 -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
               -munaligned-access -I$(RT) -I$(GEN) -I$(RT)/gsref -DIW_GSREF -DIW_NO_PC_DEBUG -DIW_DQPLAY_BUILD -DIW_NO_FNPROF -w -Wno-everything -MMD -MP
 ARM_EXTRA ?=
-ARM_CFLAGS += $(ARM_EXTRA)
+ARM_CFLAGS += $(ARM_EXTRA) $(SP_RAW_FLAG)
 ifneq ($(ARM_PGO),)
 ARM_CFLAGS += -fprofile-instr-use=$(abspath $(ARM_PGO))
 endif

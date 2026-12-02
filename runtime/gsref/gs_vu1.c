@@ -1100,6 +1100,25 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
     }
     unpack_body(cmd, num, imm, data);
 }
+/* (build 226) gs_core.c vif_idiom's mesh unpacks (its STCYCL 4 4 just set, then UNPACK V4-32 to a fixed place: the
+   constants, the header): GsVu1_Unpack's V4-32 case without its checks, sampling and statistics. 225's profile no
+   longer inlined GsVu1_Unpack into the VIF loop (+21 K instructions a picture in the ARM model); this one is small
+   enough to be inlined whatever the profile says. */
+void GsVu1_UnpackV4(uint32_t num, uint32_t imm, const uint32_t *data) {
+    if (__builtin_expect(vu.mode != 0 || vu_wk_active(), 0)) {
+        GsVu1_Unpack(0x6C, num, imm, data);
+        return;
+    }
+    uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), cnt = num ? num : 256, pf = upld();
+    const uint8_t *src = (const uint8_t *)data;
+    for (uint32_t k = 0; k < cnt;) {
+        uint32_t at = (addr + k) & 0x3FF, run = 0x400 - at;
+        if (run > cnt - k)
+            run = cnt - k;
+        qcopy_pf(&vu.mem[at * 16], src + k * 16, run, pf);
+        k += run;
+    }
+}
 static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, masked = (cmd >> 4) & 1, usn = (imm >> 14) & 1;
     uint32_t addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0), n = num ? num : 256;

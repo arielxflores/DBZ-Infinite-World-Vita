@@ -126,3 +126,37 @@ void armgate_step(int fight, int drawn) {
     }
 }
 #endif
+
+/* (build 226, PC) the callee-saved registers' elision checked (tools/iwrecomp/emit.py --cs-elide-check): at each restore
+   the elision would leave out, c's copy of the register against its slot in the frame (w bytes: 8, or 16 with the
+   upper half). A difference is a function the elision would get wrong: logged (the first 40, then a count every
+   2^20 checks). */
+#include <string.h>
+static uint64_t s_csn, s_csbad;
+void iw_cs_check(CPU *c, uint8_t *m, uint32_t fn, int r, uint32_t a, int w) {
+    s_csn++;
+    if (a + 16u > IW_RAM_SIZE)
+        return;
+    int bad = memcmp(&c->r[r], m + a, (size_t)w) != 0;
+    if (bad) {
+        s_csbad++;
+        /* (each function and register once, whatever the count) */
+        static uint32_t seen[4096];
+        uint32_t key = fn << 5 | (uint32_t)r, h = (key * 0x9E3779B1u) >> 20;
+        int fresh = 0;
+        for (uint32_t k = 0; k < 4096; k++) {
+            uint32_t *sl = &seen[(h + k) & 4095];
+            if (*sl == key + 1) break;
+            if (!*sl) { *sl = key + 1; fresh = 1; break; }
+        }
+        if (fresh || s_csbad <= 40) {
+            uint32_t sv[4], cv[4];
+            memcpy(sv, m + a, 16);
+            memcpy(cv, &c->r[r], 16);
+            rt_log("cs check: F_%08x r%d: c %08x %08x %08x %08x, slot %08x %08x %08x %08x (%d bytes, check %llu)", fn, r,
+                   cv[0], cv[1], cv[2], cv[3], sv[0], sv[1], sv[2], sv[3], w, (unsigned long long)s_csn);
+        }
+    }
+    if ((s_csn & ((1u << 20) - 1)) == 0)
+        rt_log("cs check: %llu restores checked, %llu wrong", (unsigned long long)s_csn, (unsigned long long)s_csbad);
+}

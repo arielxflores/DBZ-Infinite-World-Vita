@@ -1,6 +1,55 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-02, build 225.
+Updated 2026-12-02, build 226.
+
+## Build 226 (2026-12-02): fewer saves in the recompiled game code; the stack's accesses unchecked
+
+- Where the game's thread goes (the ARM model's drawn step, 224's code, by the recompiled line each instruction
+  comes from: tools/prof/armgame.sh ADDRS=1 and the symbolizer): 10% of its instructions are loads and stores
+  relative to sp, 7% the quadword saves and restores of s0-s7 / fp (SQ / LQ: the upper half read from or written to
+  the CPU state, the address checked) and 2% ra's (SD / LD); ~4700 calls a step, ~20 K saves and restores.
+- The callee-saved registers' saves left out (tools/iwrecomp/emit.py --cs-elide, cs_elide_set; gen-usa made with it):
+  a function that saves s0-s7 / fp in its frame, restores them at its returns and never hands the CPU state a value
+  of one of them (no callee reads it (sin) or changes it without restoring it (sout), no indirect call or tail jump,
+  no system call) leaves the state's copy as it found it, its caller keeping the register in a C local anyway
+  (analyze_cs): the save, the restore and the store of the restored value at the return do nothing anyone sees.
+  Also required: the slot touched by nothing else (sp- or fp-relative accesses; the frame's address taken only
+  below the save area), every return restoring the register in straight-line code with nothing reading or writing
+  it after, the saves before anything writes the register, no instruction writing its upper 64 bits, no call into
+  the function's own middle. ra too, unless a callee may return with ra changed in the state (analyze_ra_out: a
+  tail jump stores ra into the state and the piece it jumps to restores it only into its local, 0x14b490 ->
+  0x14b9d8; HLE calls; anything unknown). 3517 functions, 8737 registers; in the fight's drawn step ~9.6 K of the
+  ~20 K saves and restores.
+  - Checked (PC, emit.py --cs-elide-check, runtime/calltrace.c iw_cs_check): the code made as before, and at each
+    restore the elision would leave out the state's copy compared with the slot. The first rules (ra by the same
+    tests as the others) failed there: 42 K of 354 M restores in a fight run, the 40 logged all ra in F_0014afe0
+    (its callee 0x14b490's tail jump), hence analyze_ra_out (and the check's log now each function and register
+    once). With the final rules: the fight sequence 1500 s (the fight looped 9
+    times, step 86518) 706 M restores checked, none wrong; Dragon Mission 1200 s (step 6230) 341 M, none wrong.
+  - hbuild/host-226 (gen made with both, IW_SP_RAW): the dq3 replay's GS stream the same as 224's (120 pictures); the
+    fight sequence with the GL drawing (f226, 1100 s): the fight looped 7 times (step 61129), drawn right; the PC
+    binary 296 -> 262 MB.
+- The stack's accesses unchecked (emit.py --sp-names: sp-relative loads and stores through LWs / SWs / LDs / SDs /
+  LQs / SQs / LWC1s / SWC1s; iwcpu.h with IW_SP_RAW, the Makefile's SP_RAW=1 by default: no address check, no
+  uncached mirror; without it the checked helpers). Every guest thread's stack is in main memory (the PC's log:
+  0x1f00000 the main thread, 0x424a00-0x49c700 the others, the interrupt stack below the main one); kernel.c's
+  CreateThread logs a stack outside it.
+- vif_idiom's mesh unpacks (gs_core.c, the constants' and the header's UNPACK V4-32 after STCYCL 4 4) through
+  GsVu1_UnpackV4 (gs_vu1.c: GsVu1_Unpack's V4-32 case without its checks, sampling and statistics): 225's profile no
+  longer inlined GsVu1_Unpack into the VIF loop (+21 K instructions a picture in the ARM model).
+- The ARM models (hbuild/arm-226: gen made with both, IW_SP_RAW, 225's profile): the game's thread 8.9 -> 7.8 ms a
+  drawn step (2.16 -> 1.83 M instructions, L1I misses 34.1 -> 25.4 K: its functions smaller), the fight's steps
+  from 1200 run under qemu as before; the draw thread 16.2 -> 15.9 ms a picture (L1I misses 36.6 -> 29.9 K).
+- Where the game's thread still goes (224's model by recompiled line): the lines with a call (the arguments stored
+  into the CPU state, the call, the results read back) 20% of its instructions, the returns' 4.8%, the entries' loads
+  2.5%: the calling convention's traffic through the CPU state is the next lever (the registers' upper halves stored
+  at every call whether the callee reads them or not).
+- Next (from the models; the Vita's rounds decide): the calling convention's traffic (the registers' upper halves
+  stored at ~34 K argument stores a drawn step whether the callee reads them or not: an analysis of the upper halves
+  read, hin, and stores of the low word alone, with the upper half's own dirty state); the GS thread's native indices
+  (ix_seq 7% of its model: 16-bit indices would halve the ring's uncached stores, but vitaGL's
+  glDrawElementsBaseVertex adds the base to the index format (draw.c), so a base would mean per-op attribute
+  offsets); the skinning on the GPU (the game's thread ~7% and the helper).
 
 ## Build 225 (2026-12-02): the native draws' indices written straight into GPU memory; the models' TLBs and pipeline
 

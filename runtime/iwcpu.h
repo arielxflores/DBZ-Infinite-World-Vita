@@ -187,6 +187,28 @@ IW_INLINE void SQ(uint8_t *m, uint32_t a, const Q *v) {
 /* the same for addresses known to be in main memory (stack, small data) */
 #define LWr(m, a) (*(uint32_t *)((m) + (a)))
 #define SWr(m, a, v) (*(uint32_t *)((m) + (a)) = (v))
+/* (build 226) the recompiled code's sp-relative accesses (tools/iwrecomp/emit.py --sp-names): with IW_SP_RAW, no
+   address check (every thread's stack lies in main memory: kernel.c refuses a thread whose stack does not); else the
+   helpers above */
+#ifdef IW_SP_RAW
+IW_INLINE uint32_t LWs(uint8_t *m, uint32_t a) { uint32_t v; memcpy(&v, m + a, 4); return v; }
+IW_INLINE void SWs(uint8_t *m, uint32_t a, uint32_t v) { memcpy(m + a, &v, 4); }
+IW_INLINE uint64_t LDs(uint8_t *m, uint32_t a) { uint64_t v; memcpy(&v, m + a, 8); return v; }
+IW_INLINE void SDs(uint8_t *m, uint32_t a, uint64_t v) { memcpy(m + a, &v, 8); }
+IW_INLINE void LQs(uint8_t *m, uint32_t a, Q *out) { memcpy(out, m + (a & ~15u), 16); }
+IW_INLINE void SQs(uint8_t *m, uint32_t a, const Q *v) { memcpy(m + (a & ~15u), v, 16); }
+IW_INLINE float LWC1s(uint8_t *m, uint32_t a) { float f; memcpy(&f, m + a, 4); return f; }
+IW_INLINE void SWC1s(uint8_t *m, uint32_t a, float f) { memcpy(m + a, &f, 4); }
+#else
+#define LWs LW
+#define SWs SW
+#define LDs LD
+#define SDs SD
+#define LQs LQ
+#define SQs SQ
+#define LWC1s LWC1
+#define SWC1s SWC1
+#endif
 
 IW_INLINE float LWC1(uint8_t *m, uint32_t a) { uint32_t w = LW(m, a); float f; memcpy(&f, &w, 4); return f; }
 IW_INLINE void SWC1(uint8_t *m, uint32_t a, float f) { uint32_t w; memcpy(&w, &f, 4); SW(m, a, w); }

@@ -14,6 +14,7 @@ Design (see runtime/iwcpu.h):
 import collections
 import csv
 import os
+import re
 import struct
 import sys
 
@@ -270,6 +271,8 @@ class Emitter:
         self.hle_abi = {a: n for a, n in hle.items() if a not in HLE_ASGUEST}   # (those the analyses treat as library calls)
         self.entries = entries            # set of all callable addresses (function starts + entries)
         self.missing = collections.Counter()
+        self.elide_why = {}
+        self.ra_out = None
         self.jtables = 0
         self.unresolved_jr = []
         self.stats = collections.Counter()
@@ -463,7 +466,20 @@ class Emitter:
         """register r holds a sign-extended 32-bit value here"""
         return r == 0 or r in self.cur_sx
 
+    SP_ACC = re.compile(r'\b(LW|SW|LD|SD|LQ|SQ|LWC1|SWC1)\(m, ')
+
     def insn(self, i, out, fn):
+        """(build 226) a load or store relative to sp through the helpers' stack versions (LWs ...: iwcpu.h, plain
+        LW ... unless IW_SP_RAW: the stack always in main memory, no address check)"""
+        if i.kind in ('load', 'store') and i.rs == 29 and getattr(self, 'sp_names', False):
+            n0 = len(out)
+            self.insn_(i, out, fn)
+            for j in range(n0, len(out)):
+                out[j] = self.SP_ACC.sub(lambda m_: m_.group(1) + 's(m, ', out[j])
+            return
+        self.insn_(i, out, fn)
+
+    def insn_(self, i, out, fn):
         o, k = i.op, i.kind
         rs, rt, rd, sa = i.rs, i.rt, i.rd, i.sa
         e = out.append
@@ -1369,6 +1385,219 @@ class Emitter:
         self.stats['rw: functions touching fewer than all caller-saved registers'] = sum(1 for a in W if len(W[a] | R[a]) < len(NC))
         self.stats['rw: rounds'] = rounds
 
+    # -- (build 226, --cs-elide) the saves of callee-saved registers left out ------------------------------------
+    # A function that saves s0-s7 / fp in its frame and restores them at its returns, and never hands c a value of
+    # one of them (no callee reads it: sin; none changes it without restoring it: sout; no indirect or tail call, no
+    # HLE call), leaves c's copy of it as it found it: its caller keeps the register in a C local anyway (analyze_cs).
+    # The save (a quadword store with the upper half read from c), the restore (a quadword load, the upper half
+    # written to c) and the store of the restored value into c at the return then do nothing anyone sees, and are
+    # left out, when also: the slot is touched by nothing else (sp- or fp-relative accesses, the frame's address
+    # taken at or above the save area), every return restores the register in straight-line code with nothing
+    # reading it after, no instruction of the function writes its upper 64 bits, and no other entry point lies
+    # inside the function (a piece entered elsewhere would restore from a slot nobody wrote).
+    W_ACC = {'lb': 1, 'lbu': 1, 'sb': 1, 'lh': 2, 'lhu': 2, 'sh': 2, 'lw': 4, 'lwu': 4, 'sw': 4, 'lwc1': 4, 'swc1': 4,
+             'ld': 8, 'sd': 8, 'lq': 16, 'sq': 16, 'lqc2': 16, 'sqc2': 16}
+
+    def analyze_ra_out(self):
+        """(build 226, for --cs-elide) the functions that may return with c's ra other than it was: those that leave
+        by a tail jump (which stores ra into c when they saved it, and the piece they jump to restores it into its
+        local only: 0x14b490 -> 0x14b9d8), and those calling one of them or an HLE function (which may run guest code
+        with ra set: call_fn) or anything unknown. The analysis's sout leaves ra out."""
+        base, calls = {}, {}
+        for a0, fn in self.funcs.items():
+            insns, nodes, succ, labels, jtab, unknown_jr, ds_of = self.cfg(fn)
+            start, end = fn.start, fn.end
+            b, cs_ = False, []
+            for a, i in insns.items():
+                k = i.kind
+                if k in ('jalr', 'syscall') or (k == 'jr' and i.rs != 31):
+                    b = True
+                elif k == 'jump' and not (start <= i.target < end):
+                    b = True
+                elif k == 'branch' and not i.link and not (start <= i.branch_target < end):
+                    b = True
+                elif k == 'call' or (k == 'branch' and i.link):
+                    t = i.target if k == 'call' else i.branch_target
+                    if t in self.hle or a in HLE_SITE or t not in self.funcs:
+                        b = True
+                    else:
+                        cs_.append(t)
+            if nodes:
+                li = insns[nodes[-1]]
+                if li.kind not in ('jump', 'jr') and not (li.kind == 'branch' and li.op == 'beq' and li.rs == 0 and li.rt == 0):
+                    b = True
+            base[a0], calls[a0] = b, cs_
+        out = dict(base)
+        changed = True
+        while changed:
+            changed = False
+            for a0, cs_ in calls.items():
+                if not out[a0] and any(out.get(t, True) for t in cs_):
+                    out[a0] = True
+                    changed = True
+        self.ra_out = out
+        self.stats['cs elide: functions that may change ra for their caller'] = sum(1 for v in out.values() if v)
+
+    def cs_elide_set(self, fn, insns, nodes, labels, jtab=None, unknown_jr=()):
+        """(registers whose saves / restores are left out, {address: register} of those instructions)"""
+        none = (frozenset(), {})
+        if not getattr(self, 'cs_elide', False) or not nodes:
+            return none
+        start, end = fn.start, fn.end
+        saved = set(getattr(self, 'saved', {}).get(start, frozenset())) - {29}
+        if not getattr(self, 'cs_elide_ra', True):
+            saved.discard(31)
+        if not saved:
+            self.stats['cs elide no: no saved registers'] += 1; self.elide_why[fn.start] = 'no saved registers'
+            return none
+        cand = set(saved)
+        calls = []
+        any_hle_call = False
+        for a, i in insns.items():
+            k = i.kind
+            if k == 'jr' and i.rs != 31 and jtab and a in jtab and a not in unknown_jr and all(start <= t_ < end for t_ in jtab[a]):
+                continue   # (a switch within the function)
+            if k in ('jalr', 'syscall', 'break', 'trap', 'unknown', 'cop0') or (k == 'jr' and i.rs != 31):
+                self.stats['cs elide no: indirect call, system call or jump'] += 1; self.elide_why[fn.start] = 'indirect call, system call or jump'
+                return none
+            if k == 'jump' and not (start <= i.target < end):
+                self.stats['cs elide no: tail jump'] += 1; self.elide_why[fn.start] = 'tail jump'
+                return none
+            if k == 'branch' and not i.link and not (start <= i.branch_target < end):
+                self.stats['cs elide no: branch out'] += 1; self.elide_why[fn.start] = 'branch out'
+                return none
+            if k == 'call' or (k == 'branch' and i.link):
+                t = i.target if k == 'call' else i.branch_target
+                if start < t < end:   # (a call into its own middle: a piece of it run on another frame)
+                    self.stats['cs elide no: calls into itself'] += 1; self.elide_why[fn.start] = 'calls into itself'
+                    return none
+                if t in self.hle_abi and a not in HLE_SITE:
+                    any_hle_call = True
+                    continue   # (a library call: s0-s7 / fp left alone)
+                if t in self.hle or a in HLE_SITE or t not in self.entries or t not in getattr(self, 'sin', {}):
+                    self.stats['cs elide no: HLE or unknown call'] += 1; self.elide_why[fn.start] = 'HLE or unknown call'
+                    return none
+                calls.append(t)
+        for t in calls:
+            cand -= set(self.sin.get(t, ())) | set(self.sout.get(t, ()))
+        if 31 in cand:
+            if getattr(self, 'ra_out', None) is None:
+                self.analyze_ra_out()
+            if any_hle_call or any(self.ra_out.get(t, True) for t in calls):
+                cand.discard(31)
+        if not cand:
+            self.stats['cs elide no: callees read or change them'] += 1; self.elide_why[fn.start] = 'callees read or change them'
+        li = insns[nodes[-1]]
+        if li.kind not in ('jump', 'jr') and not (li.kind == 'branch' and li.op == 'beq' and li.rs == 0 and li.rt == 0):
+            return none   # (falls off the end: a tail call)
+        # fp: set from sp (move fp, sp / addiu fp, sp, k) or not at all (then the caller's frame, above this one)
+        fp_delta = None
+        for a, i in insns.items():
+            if 30 in regs_of(i)[1]:
+                if i.kind == 'load' and i.rs == 29:
+                    continue   # (its restore)
+                if i.op in ('addu', 'daddu', 'or') and i.rd == 30 and {i.rs, i.rt} == {29, 0}:
+                    d_ = 0
+                elif i.op in ('addiu', 'daddiu') and i.rs == 29 and i.rt == 30:
+                    d_ = i.imm
+                else:
+                    self.stats['cs elide no: fp set otherwise'] += 1; self.elide_why[fn.start] = 'fp set otherwise'
+                    return none
+                if fp_delta not in (None, d_):
+                    self.stats['cs elide no: fp set two ways'] += 1; self.elide_why[fn.start] = 'fp set two ways'
+                    return none
+                fp_delta = d_
+        # the slots: each candidate's saves and restores at one offset, one width (8 or 16 bytes)
+        slot, sites = {}, {}
+        for a, i in sorted(insns.items()):
+            if i.kind in ('store', 'load') and i.rs == 29 and i.rt in cand:
+                w_ = self.W_ACC.get(i.op)
+                if w_ not in (8, 16) or slot.setdefault(i.rt, (i.imm, w_)) != (i.imm, w_):
+                    cand.discard(i.rt)
+                else:
+                    sites[a] = i.rt
+        cand &= set(slot)
+        if not cand:
+            self.stats['cs elide no: slots not one offset and width'] += 1; self.elide_why[fn.start] = 'slots not one offset and width'
+            return none
+        # saves only while the register still holds what the caller left there: nothing before writes it, no loop
+        # back to before the save
+        for a, r in sites.items():
+            if insns[a].kind == 'store':
+                if any(x <= a for x in labels) or any(r in regs_of(insns[x])[1] for x in insns if x < a):
+                    cand.discard(r)
+        lo_slot = min(slot[r][0] for r in cand) if cand else 0
+        for a, i in insns.items():
+            if not cand:
+                break
+            if i.kind in ('load', 'store') and i.rs in (29, 30) and sites.get(a) not in cand:
+                if i.rs == 30 and fp_delta is None:
+                    if i.imm < 0:
+                        self.stats['cs elide no: fp below its frame'] += 1; self.elide_why[fn.start] = 'fp below its frame'
+                        return none
+                    continue   # (the caller's frame)
+                off = i.imm + (fp_delta if i.rs == 30 else 0)
+                w_ = self.W_ACC.get(i.op)
+                if w_ is None:   # (lwl / lwr / ldl / ldr / sdl ...: the aligned doubleword around it, and the next)
+                    off, w_ = (off & ~7) - 8, 24
+                for r in list(cand):
+                    so, sw_ = slot[r]
+                    if off < so + sw_ and so < off + w_:
+                        cand.discard(r)
+            rd_, wr = regs_of(i)
+            # the frame's address taken: below the save area only
+            if i.kind not in ('load', 'store') and not (wr & {29, 30}) and (29 in rd_ or (30 in rd_ and fp_delta is not None)):
+                if i.op in ('addiu', 'daddiu') and i.rs in (29, 30):
+                    if i.imm + (fp_delta if i.rs == 30 else 0) >= lo_slot:
+                        self.stats['cs elide no: frame address taken at the save area'] += 1; self.elide_why[fn.start] = 'frame address taken at the save area'
+                        return none
+                elif i.op in ('addu', 'daddu', 'or') and 0 in (i.rs, i.rt) and ({i.rs, i.rt} & {29, 30}):
+                    if (fp_delta if 30 in (i.rs, i.rt) else 0) >= lo_slot:   # (move rd, sp: the frame's bottom)
+                        self.stats['cs elide no: frame address taken at the save area'] += 1; self.elide_why[fn.start] = 'frame address taken at the save area'
+                        return none
+                else:
+                    self.stats['cs elide no: frame address taken otherwise'] += 1; self.elide_why[fn.start] = 'frame address taken otherwise'
+                    return none
+            # the upper halves
+            if (i.kind == 'mmi' or i.op in ('lq', 'qmfc2')) and (wr & cand) and sites.get(a) is None:
+                cand -= wr
+        if not cand:
+            self.stats['cs elide no: slots touched otherwise or upper halves written'] += 1; self.elide_why[fn.start] = 'slots touched otherwise or upper halves written'
+            return none
+        # every return: each register restored in straight-line code before it (or in its delay slot), nothing
+        # reading it after; every restore one of those
+        used_restores = set()
+        for j in [a for a, i in insns.items() if i.kind == 'jr' and i.rs == 31]:
+            if (j + 4) in labels:
+                self.stats['cs elide no: branch into a return delay slot'] += 1; self.elide_why[fn.start] = 'branch into a return delay slot'
+                return none
+            win = [j, j + 4]
+            if j not in labels:
+                p = j - 4
+                while p >= start and p in insns:
+                    q = insns[p]
+                    if has_delay_slot(q) or ((p - 4) in insns and has_delay_slot(insns[p - 4])):
+                        break
+                    win.insert(0, p)
+                    if p in labels:
+                        break
+                    p -= 4
+            for r in list(cand):
+                rs_ = [x for x in win if sites.get(x) == r and insns[x].kind == 'load']
+                if not rs_:
+                    cand.discard(r)
+                    continue
+                used_restores.update(rs_)
+                if any(r in (regs_of(insns[x])[0] | regs_of(insns[x])[1]) for x in win if x > rs_[-1] and x in insns and not (r == 31 and x == j)):
+                    cand.discard(r)
+        for a, r in sites.items():
+            if insns[a].kind == 'load' and a not in used_restores:
+                cand.discard(r)
+        if not cand:
+            self.stats['cs elide no: returns without straight-line restores'] += 1; self.elide_why[fn.start] = 'returns without straight-line restores'
+            return none
+        return frozenset(cand), {a: r for a, r in sites.items() if r in cand}
+
     def call_regs(self, t):
         """(caller-saved registers a call to t must store when dirty, those it reads back) or None: all"""
         rw = getattr(self, 'rw', None)
@@ -1382,6 +1611,13 @@ class Emitter:
         sout_f = self.sout.get(start, frozenset())
         saved_f = getattr(self, 'saved', {}).get(start, frozenset())
         node_set = set(nodes)
+        elide, elide_at = self.cs_elide_set(fn, insns, nodes, labels, jtab, unknown_jr)
+        if elide:
+            self.elide_why[start] = 'elided %s' % ','.join(str(x) for x in sorted(elide))
+            self.stats['cs elide: functions'] += 1
+            self.stats['cs elide: registers'] += len(elide)
+            if not getattr(self, 'cs_elide_check', False):
+                saved_f = saved_f - elide
         # registers
         used = set()
         for a, i in insns.items():
@@ -1542,6 +1778,16 @@ class Emitter:
         e('  IW_FN_ENTER(c, 0x%xu);' % start)
 
         def body(i, sink):
+            if i.pc in elide_at:
+                if getattr(self, 'cs_elide_check', False):
+                    # (the check, PC: done as before, and at each restore c's copy compared with the slot: what the
+                    # elision takes for granted)
+                    if i.kind == 'load':
+                        sink.append('iw_cs_check(c, m, 0x%xu, %d, %s, %d);' % (start, elide_at[i.pc], self.addr(i), self.W_ACC[i.op]))
+                    self.insn(i, sink, fn)
+                    return
+                sink.append('/* %s %s: its save / restore left out (cs-elide) */' % (i.op, 'r%d' % elide_at[i.pc]))
+                return
             self.insn(i, sink, fn)
 
         post = [frozenset()]   # (the registers known sign-extended after the current node's branch and delay slot)
@@ -1895,6 +2141,9 @@ def main():
     text_end = 0x382700
     boot = 'SLES_553.47'
     merge_tails = False   # (build 221: --merge-tails)
+    cs_elide = bool(os.environ.get('IW_CS_ELIDE'))
+    cs_elide_check = False
+    sp_names = False
     args = sys.argv[4:]
     while args:
         if args[0] == '--hle':
@@ -1914,6 +2163,15 @@ def main():
             args = args[2:]
         elif args[0] == '--merge-tails':
             merge_tails = True
+            args = args[1:]
+        elif args[0] == '--sp-names':   # (build 226: sp-relative accesses through LWs / SWs ..., iwcpu.h IW_SP_RAW)
+            sp_names = True
+            args = args[1:]
+        elif args[0] == '--cs-elide':   # (build 226)
+            cs_elide = True
+            args = args[1:]
+        elif args[0] == '--cs-elide-check':   # (build 226, PC: the elision's assumption checked at every restore)
+            cs_elide = cs_elide_check = True
             args = args[1:]
         else:
             raise SystemExit('unknown argument ' + args[0])
@@ -2047,6 +2305,9 @@ def main():
             work.append(ef)
     pending = added
     em = Emitter(prog, funcs, hle, entries)
+    em.cs_elide = cs_elide
+    em.sp_names = sp_names
+    em.cs_elide_check = cs_elide_check
     em.analyze_cs()
     em.analyze_rw()
     em.analyze_ret_sx()
@@ -2069,6 +2330,8 @@ def main():
     import io
     with io.StringIO() as h:
         h.write('/* generated by tools/iwrecomp/emit.py */\n#include "iwcpu.h"\nextern volatile uint32_t iw_pending;\n')
+        if em.cs_elide_check:
+            h.write('void iw_cs_check(CPU *c, uint8_t *m, uint32_t fn, int r, uint32_t a, int w);\n')
         h.write('uint32_t iw_cfc2(CPU *c, int r);\nvoid iw_ctc2(CPU *c, uint8_t *m, int r, uint32_t v);\n')
         h.write('void iw_vclip(CPU *c, int fs, int ft);\nvoid iw_vu0_misc(CPU *c, uint8_t *m, uint32_t w);\nint iw_cpcond0(CPU *c);\n')
         h.write('#include "mmi_ops.h"\n')
@@ -2107,6 +2370,10 @@ def main():
         write_if_changed(os.path.join(outdir, 'table.c'), f.getvalue())
     print('functions %d (entries added %d), files %d, jump tables %d, unresolved jr %d, missing targets %d'
           % (len(allf), len(pending), len(groups), em.jtables, len(em.unresolved_jr), len(em.missing)))
+    if em.cs_elide and os.environ.get('IW_CS_ELIDE_WHY'):
+        with open(os.environ['IW_CS_ELIDE_WHY'], 'w') as f_:
+            for a_, w_ in sorted(em.elide_why.items()):
+                f_.write('%08x %s\n' % (a_, w_))
     for k, v in sorted(em.stats.items()):
         print('  %s %d' % (k, v))
     if em.unresolved_jr:

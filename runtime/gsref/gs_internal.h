@@ -59,6 +59,7 @@ void GsVu1_SetCol(const uint32_t *v);
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count);
 uint32_t GsVu1_UnpackWords(uint32_t cmd, uint32_t num);
 void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
+void GsVu1_UnpackV4(uint32_t num, uint32_t imm, const uint32_t *data);   /* (build 226: vif_idiom's, STCYCL 4 4 set) */
 void GsVu1_Call(int addr);
 void GsVu1_FrameEnd(void);
 

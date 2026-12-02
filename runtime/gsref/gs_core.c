@@ -3108,7 +3108,7 @@ static int vif_idiom(const uint32_t *w, uint32_t count) {
         s_vif_wlgt = 0;
         if (!g_vu_skip_unpack) {
             g_draw_where = DRW_UNPACK;
-            GsVu1_Unpack(0x6C, 28, 0, &w[i + 3]);
+            GsVu1_UnpackV4(28, 0, &w[i + 3]);
         }
         g_draw_where = DRW_VU;
         GsVu1_Call(0);
@@ -3131,7 +3131,7 @@ static int vif_idiom(const uint32_t *w, uint32_t count) {
         s_vif_wlgt = 0;
         if (!g_vu_skip_unpack) {
             g_draw_where = DRW_UNPACK;
-            GsVu1_Unpack(0x6C, 11, 0x4030, &w[i + 2]);
+            GsVu1_UnpackV4(11, 0x4030, &w[i + 2]);
         }
         g_draw_where = DRW_PARSE;
         sStat[2] += q;
