@@ -40,10 +40,10 @@ static void run_one(CPU *c, uint8_t *m, const CPU *base, uint32_t player) {
 }
 #endif
 
+void qte_test_hook(CPU *restrict c, uint8_t *restrict m);
 void __wrap_F_002383a0(CPU *restrict c, uint8_t *restrict m) {
 #ifndef PLATFORM_VITA
     {
-        void qte_test_hook(CPU *restrict c, uint8_t *restrict m);
         if (g_in_fight) qte_test_hook(c, m);
     }
     if (s_chk < 0) {

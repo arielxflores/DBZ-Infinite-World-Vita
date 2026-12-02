@@ -42,6 +42,7 @@ void rt_log(const char *fmt, ...) {
     va_end(ap);
 }
 
+void plat_log_flush(void);
 void rt_fatal(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -49,7 +50,6 @@ void rt_fatal(const char *fmt, ...) {
     rt_logv(fmt, ap);
     va_end(ap);
     {
-        void plat_log_flush(void);
         plat_log_flush();
     }
     plat_present_text();
@@ -183,11 +183,11 @@ const char *guest_fn_name(uint32_t a) {
     return best >= 0 ? iw_fn_name[best] : "?";
 }
 
+extern void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f);
 void iw_call(CPU *c, uint8_t *m, uint32_t target, uint32_t from) {
     GuestFn f = guest_fn(target);
     if (IW_LIKELY(f != NULL)) {
         if (IW_UNLIKELY(from == 0x14023cu)) {   /* (0x140200: the game's task list, tasks.c) */
-            extern void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f);
             task_call(c, m, target, f);
             return;
         }
@@ -302,6 +302,9 @@ static int disc_search(const char *dir) {
     return 0;
 }
 
+void plat_startup_report(void);
+void selftest_run(void);
+int gs_dqplay(void);
 int iw_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -312,7 +315,6 @@ int iw_main(int argc, char **argv) {
         g_log_level = atoi(lvl);
     rt_log("=== Infinite World (recompiled) new run ===");
     {
-        void plat_startup_report(void);
         plat_startup_report();
     }
     g_ram = plat_alloc_ram(IW_RAM_SIZE);
@@ -378,13 +380,11 @@ int iw_main(int argc, char **argv) {
     iop_init();
 #ifndef PLATFORM_VITA
     if (getenv("IW_SELFTEST")) {
-        void selftest_run(void);
         selftest_run();
         return 0;
     }
 #if defined(IW_PC_DEBUG) || defined(IW_DQPLAY_BUILD)
     if (getenv("IW_DQPLAY")) {   /* (gs.c: the draw thread's recorded work replayed, instead of the game) */
-        int gs_dqplay(void);
         int r = gs_dqplay();
         fflush(NULL);
         _exit(r);

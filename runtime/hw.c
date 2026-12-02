@@ -300,11 +300,11 @@ static void dmp_write(const uint8_t *p, uint32_t n) {
     }
     s_dmp_any = 1;
 }
+int gs_vif1_keep(const uint32_t *w, uint32_t nwords);
 static void dmp_flush(void) {
     if (!s_dmp_any)
         return;
     s_dmp_any = 0;
-    int gs_vif1_keep(const uint32_t *w, uint32_t nwords);
     static uint32_t buf[2 + 256 * 2 + 2];
     for (uint32_t q = 0; q < 0x800;) {
         if (!s_dmp_dirty[q >> 5]) { q = (q | 31) + 1; continue; }
@@ -358,11 +358,11 @@ static uint32_t vif_scan_events(const uint8_t *p, uint32_t bytes) {
     }
     return ev;
 }
+void gs_csr_event(uint32_t bits);
 static void drop_scan(int ch, const uint8_t *p, uint32_t qwc) {
     if (!p || !qwc) return;
     uint32_t ev = ch == 2 ? gif_scan_events(p, qwc * 16) : vif_scan_events(p, qwc * 16);
     if (ev) {
-        void gs_csr_event(uint32_t bits);
         g_drop_events++;
         gs_csr_event(ev);
     }
@@ -533,6 +533,7 @@ static inline __attribute__((always_inline)) void live_scan(int ch, const uint8_
     }
     live_scan_body(ch, p, bytes);
 }
+void gs_csr_event(uint32_t bits);
 static void live_scan_body(int ch, const uint8_t *p, uint32_t bytes) {
     if (ch == 1)
         s_live_left -= bytes;
@@ -542,16 +543,20 @@ static void live_scan_body(int ch, const uint8_t *p, uint32_t bytes) {
     if (ev & 2) {
         __atomic_fetch_add(&g_finish_early, 1, __ATOMIC_ACQ_REL);
         g_finish_early_n++;
-        void gs_csr_event(uint32_t bits);
         gs_csr_event(2);
     }
 }
 /* (build 219) the kick is a model's chain (kernel.c's native queue send from FUN_00138900 / FUN_00138830) */
 extern int g_kick_model;
+int gs_vif1_defer(uint32_t tadr, int tte);
 static inline int hw_vif1_defer(uint32_t tadr, int tte) {
-    int gs_vif1_defer(uint32_t tadr, int tte);
     return gs_vif1_defer(tadr, tte);
 }
+void gs_dma_begin(int ch);
+int gs_dma_end(int ch);
+int gs_vif1_mix_on(void);
+void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes);
+int gs_vif1_tte(const uint32_t *w);
 static void dma_kick_body(int ch) {
     uint32_t base = s_dma_base[ch];
     uint32_t chcr = REG(base + D_CHCR);
@@ -569,13 +574,9 @@ static void dma_kick_body(int ch) {
         return;
     }
     s_dma_depth++;
-    void gs_dma_begin(int ch);
-    int gs_dma_end(int ch);
     if ((ch == 1 || ch == 2) && !drop)
         gs_dma_begin(ch);
     /* (a decimated fight's VIF1 chain: each tag's codes and data to gs.c's mixed queue entry, IW_DMA_MIX) */
-    int gs_vif1_mix_on(void);
-    void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes);
     int mix = ch == 1 && !drop && (chcr & 1) && gs_vif1_mix_on();
     extern volatile uint32_t g_ab_mask;
     extern int g_dec_active;
@@ -703,7 +704,6 @@ static void dma_kick_body(int ch) {
                 w[2] = w[3] = 0;
                 if (live && ch == 1)
                     live_scan(ch, (const uint8_t *)w, 8);
-                int gs_vif1_tte(const uint32_t *w);
                 if (mix) {
                     mtte[0] = w[0];
                     mtte[1] = w[1];
@@ -907,6 +907,7 @@ uint32_t hw_read32(uint32_t a) {
     return REG(a);
 }
 
+void ipu_dma_write(int ch, uint32_t reg, uint32_t v);
 void hw_write32(uint32_t a, uint32_t v) {
     a &= 0x1000FFFF;
     a |= 0x10000000;
@@ -938,7 +939,6 @@ void hw_write32(uint32_t a, uint32_t v) {
     if (a >= 0x10008000 && a < 0x1000E000) {
         REG(a) = v;
         if ((a & 0xFFFFF800u) == 0x1000B000u) {   /* the IPU's channels: it keeps their registers */
-            void ipu_dma_write(int ch, uint32_t reg, uint32_t v);
             ipu_dma_write((a & 0x400) ? 4 : 3, a & 0xF0, v);
         }
         if ((a & 0xFF) == 0) {   /* CHCR */

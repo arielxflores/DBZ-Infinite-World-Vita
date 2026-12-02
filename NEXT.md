@@ -1,6 +1,69 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-02, build 222.
+Updated 2026-12-02, build 223.
+
+## Build 223 (2026-12-02): the profile's hottest functions no longer taken as never run; the running code together
+
+- The profile had the hottest functions as never run (since build 205's profile-guided builds): clang's front-end PGO
+  gives a block-scope function declaration (`uint64_t rt_now_us(void);` inside a function) a counter of its own,
+  never incremented, under the same key as the function's entry count, so every function holding one got entry
+  count 0 from the profile whatever its counts said (checked on a 10-line test: 1000 calls, entry count 0). Among
+  them iw_call (2.1 G calls in the profile), dma_kick_body, hw_write32, task_call and dec_flip_due (the game's
+  thread), ring_claim_one (the skinning), GsVu1_Call / GsVu1_Unpack / GsVu1_Program / nv_strip_dir / ska_strip /
+  ref_process (the draw thread), Gs_Gif / hv_block / texture_slot / transfer_* (the GS thread): 59 functions
+  compiled as cold code (for size, their callees kept out of line), and with the outlining below marked cold and
+  minsize (Gs_Gif's 64-bit shifts became library calls). The 128 declarations moved to file scope
+  (tools/pgo/hoistdecl.py; tools/pgo/nestdecl.py lists any left: none); the profile fitted to the moved code
+  (tools/pgo/pgofix.py with tools/pgo/pgogaps.sh: each such function's unused counter, found as the counter with no
+  increment in the old code's instrumented IR, taken out of its record: all zero in the profile, the hash unchanged;
+  59 records): pgo/iw-mix223.profdata, the same counts otherwise. (r167 found clang's PGO build no faster than gcc's:
+  this may be much of why.)
+- The game's functions the profile never saw run (8389 of 12727: one fight on the Plains, so another stage's or
+  character's code among them) were built as cold code too, and with the outlining would have been built for size
+  (minsize: library calls for 64-bit shifts): pgofix.py --unrun-game leaves them without a record, so that they are
+  built as the rest (-O2); the runtime's never-run functions stay cold. pgo/iw-mix223u.profdata (the Vita builds').
+- The outlining takes a function as cold by its entry count alone (the profile's cold line ~600) and then builds all
+  of it for size: a thread's own function, entered once, loops and all (draw_thread, gs_thread, render_thread, the
+  timer's, the sound's, the skinning helper's, the game's main loops: 32, none of them in the ARM models' replays).
+  pgofix.py --warm-loops gives a function entered under 2000 times whose counters reach a million entry count 2000:
+  above the cold line, the rest of its profile as it was. pgo/iw-mix223w.profdata (--unrun-game --warm-loops): the
+  Vita builds'.
+- The ARM models with the fitted profile (pgo/iw-mix223.profdata, with the outlining and the programs' entries):
+  the draw thread 16.3 -> 16.0 ms a picture (4.07 -> 4.03 M instructions, instruction misses 32.7 -> 29.1 K; random
+  replacement 18.9 -> 18.5); the GS thread 10.2 -> 9.8 (3.19 -> 3.14 M, 8.5 -> 6.5 K); the game's thread (armgame.sh,
+  drawn steps from 1200) 9.4 -> 9.3 (2.16 -> 2.14 M, 34.7 -> 32.4 K).
+- make declcheck (a prerequisite of make vita): no block-scope function declaration may come back.
+- Where the draw thread's time went after 222 (the ARM model, dq3, FROM=1, 17.2 ms a picture): its code touched
+  178 KB a picture, 90% of its instructions in 37 KB, 99% in 92 KB, against the A9's 32 KB 4-way instruction cache:
+  48.6 K misses a picture (~2.2 ms), and 37-55 K from build to build as the layout moved.
+- The cold blocks outlined (Makefile VITA_HCS=1 / ARM_HCS=1, the default with LTO: LLVM's hot-cold splitting at
+  ThinLTO's back end, -mllvm -hot-cold-split=true, from the profile: the blocks it never saw run moved into functions
+  of their own, ~1000 in the model's build, so that the parts that run lie together; its own ThinLTO cache folder,
+  ltocache-hcs: the option is not in the cache's key). The draw thread's instruction misses 48.6 -> 35.1 K a picture,
+  17.2 -> 16.6 ms; with the A9's random replacement in the model (below) 56.6 -> 44.7 K, 19.7 -> 19.2 ms. The outlined
+  code run in a picture: 4.7 K instructions (0.1%). The game's thread (armgame.sh, drawn steps from 1200) 9.5 -> 9.4
+  ms; the GS thread's the same (its count moves with the replay's polling: clock_gettime and its 64-bit helpers).
+- Tried, not used: a symbol ordering file from the model's own counts (tools/prof/mkorder.py BIN OUT ADDRS..., lld
+  --symbol-ordering-file through the new ARM_LDEXTRA / VITA_LDEXTRA): the hottest functions first. Without the
+  outlining 48.5 -> 39.4 K, with it 35.1 -> 41.3 K (worse); lld's cdsort the same as its default. What lasts across
+  layouts is the code that runs taking less room.
+- The model's caches: armbench.sh EVICT=rand (the Cortex-A9's L1 replacement is pseudo-random by default, the
+  plugin's LRU the default here as before; iwcache.c's random now seeded, so that runs compare).
+- The recompiled VU programs' entries in functions of their own (tools/vu/vurecomp.py, gen-usa/vu1_rec.c): a
+  program's function loaded all 32 VF and 15 VI registers at its start and stored every one it writes anywhere at its
+  end, behind a dispatch on the entry; its subroutines return through JR (a register), so all of its code was
+  reachable from every entry. Now each entry whose JRs' targets are known (the return address a BAL or JALR left in
+  the register, the same on every path to the JR: followed through the code) gets a function with only that entry's
+  code: the registers it reads loaded (the compiler drops the rest), those it writes stored, the JR a jump. 108 of
+  the 289 entries, among them every mesh's constants (MSCAL 0, ~226 a picture). VUREC_NO_SPEC=1: as before.
+  - The PC (hbuild/host-221, the dq3 replay, 120 pictures): the GS stream the same as before; IW_VU_CHECK=1 (each
+    compiled call against the interpreter): the same 32 of 20000 differ as before (5108cf4a from 0, VF1's last
+    bits: rounding).
+  - The model: the vp_ functions 0.142 -> 0.070 M instructions a picture, their instruction misses 5.1 -> 2.5 K; the
+    draw thread 16.6 -> 16.3 ms.
+- The ARM models, 222 -> 223 (dq3; the game's thread: armgame.sh, the fight's drawn steps from 1200): the draw thread
+  17.2 -> 16.0 ms a picture (4.17 -> 4.03 M instructions, instruction misses 48.6 -> 29.1 K), with random replacement
+  19.7 -> 18.5; the GS thread 9.9 -> 9.8 (random 10.4 -> 10.3); the game's thread 9.5 -> 9.3.
 
 ## Build 222 (2026-12-02): the four cores rebalanced; the draw queue's mesh pieces taken whole; the models made honest
 

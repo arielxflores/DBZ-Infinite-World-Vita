@@ -68,13 +68,13 @@ static uint32_t ps_buttons(const char *sc, size_t len) {
    landed). For screens whose timing differs between runs and machines (loads, the attract loop). */
 typedef struct { uint8_t type, neg; uint32_t path[4], np, val; } PsCond;   /* type: 0 task, 1 memory word, 2 / 3 float below / above */
 typedef struct { uint8_t kind; PsCond c; uint32_t arg, bits, hold, times; } PsItem;   /* kind: 0 wait, 2 steps, 3 press, 4 press till, 6/7 loop */
+uint32_t kernel_main_gp(void);
 static const char *ps_cond_parse(const char *q, PsCond *c) {
     memset(c, 0, sizeof *c);
     if (*q == '#') {
         c->type = 1;
         q++;
         while (c->np < 4) {
-            uint32_t kernel_main_gp(void);
             if (c->np == 0 && !strncmp(q, "gp-", 3)) {
                 c->path[c->np++] = 0x80000000u | (uint32_t)strtoul(q + 3, (char **)&q, 16);   /* (gp-relative) */
             } else
@@ -98,10 +98,10 @@ static const char *ps_cond_parse(const char *q, PsCond *c) {
     }
     return q;
 }
+uint32_t kernel_main_gp(void);
 static int ps_cond(const PsCond *c) {
     if (c->type == 0)
         return ps_task_present(c->path[0]) != c->neg;
-    uint32_t kernel_main_gp(void);
     uint32_t a = c->path[0] & 0x80000000u ? kernel_main_gp() - (c->path[0] & 0x7FFFFFFFu) : c->path[0];
     for (uint32_t i = 1; i < c->np; i++)
         a = ps_w(a) + c->path[i];
@@ -195,6 +195,7 @@ uint32_t pad_script_buttons(void) {
     return (seq ? pad_seq_buttons() : 0) | pad_script_timed();
 }
 
+uint32_t kernel_main_gp(void);
 static uint32_t pad_script_timed(void) {
     /* IW_PAD_SCRIPT="1500=start,1700=cross+down,...": buttons held for 8 frames from the given frame (vblank count);
        IW_PAD_AUTO=1: press START now and then (to get through title screens unattended) */
@@ -247,7 +248,6 @@ static uint32_t pad_script_timed(void) {
                 line[0] = 0;   /* (nothing new, or a line not written whole yet) */
             if (!strncmp(line, "peek ", 5)) {   /* "peek gp-7064 358 ..": words, each path step a pointer read (PC) */
                 cmdpos = ftell(cf);
-                uint32_t kernel_main_gp(void);
                 char *q = line + 5;
                 uint32_t a = 0;
                 int first = 1;

@@ -1002,6 +1002,15 @@ static void perf_sample(void) {
     plat_cond_signal(s_perf_cv);
     plat_mutex_unlock(s_perf_mx);
 }
+extern void tasks_report(double secs);
+void GsGpu_MemInfo(char *buf, int n);
+int GsVu1_Report(char *buf, int n, double secs);
+int plat_cpu_report(char *buf, int n, uint64_t wall_us);
+int plat_vsync_report(char *buf, int n, uint64_t wall_us);
+int kernel_threads_report(char *buf, int n), ipu_report(char *buf, int n), cri_report(char *buf, int n);
+int kernel_irq_report(char *buf, int n);
+int kernel_idle_report(char *buf, int n, uint64_t wall_us);
+int kernel_waits_report(char *buf, int n, uint64_t wall_us);
 static void perf_report_fn(void) {
     uint32_t *const n = s_perf_n;
     static uint32_t vbl0, pic0, lists0;
@@ -1020,7 +1029,6 @@ static void perf_report_fn(void) {
         return;
     double s = (double)(now - t0) / 1e6;
     {
-        extern void tasks_report(double secs);
         tasks_report(s);
     }
 #ifndef PLATFORM_VITA
@@ -1326,7 +1334,6 @@ static void perf_report_fn(void) {
         static uint64_t rd0, rp0, rx0;
         static uint32_t rs0, rt0, ru0, rc0, rfl0, rq0, rz0, rf0, rn0, ra0, rm0, rh0, rl0, rci0, rco0, rw0, rzc0;
         double nl = lists * s;
-        void GsGpu_MemInfo(char *buf, int n);
         char mem[160];
         GsGpu_MemInfo(mem, sizeof mem);
         if (nl > 0)
@@ -1401,20 +1408,16 @@ static void perf_report_fn(void) {
         dw0 = g_draw_wait_gs_us; gw0 = g_gs_wait_render_us;
     }
     {
-        int GsVu1_Report(char *buf, int n, double secs);
         char vb[1000];   /* (rt_log takes up to 1 KB a line) */
         if (GsVu1_Report(vb, sizeof vb, s) > 0)
             rt_log("%s", vb);
     }
     {
-        int plat_cpu_report(char *buf, int n, uint64_t wall_us);
         char cb[512];
         if (plat_cpu_report(cb, sizeof cb, now - t0) > 0)
             rt_log("%s", cb);
-        int plat_vsync_report(char *buf, int n, uint64_t wall_us);
         if (plat_vsync_report(cb, sizeof cb, now - t0) > 0)
             rt_log("%s", cb);
-        int kernel_threads_report(char *buf, int n), ipu_report(char *buf, int n), cri_report(char *buf, int n);
         char tb[1200];
         if (kernel_threads_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
@@ -1422,7 +1425,6 @@ static void perf_report_fn(void) {
             rt_log("%s", tb);
         if (cri_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
-        int kernel_irq_report(char *buf, int n);
         if (kernel_irq_report(tb, sizeof tb) > 0)
             rt_log("%s", tb);
         {
@@ -1455,10 +1457,8 @@ static void perf_report_fn(void) {
             de0 = g_dec_early;
             da0 = g_dec_ahead;
         }
-        int kernel_idle_report(char *buf, int n, uint64_t wall_us);
         if (kernel_idle_report(tb, sizeof tb, now - t0) > 0)
             rt_log("%s", tb);
-        int kernel_waits_report(char *buf, int n, uint64_t wall_us);
         if (kernel_waits_report(tb, sizeof tb, now - t0) > 9)
             rt_log("%s", tb);
     }
@@ -1575,6 +1575,7 @@ uint64_t kernel_dec_nominal_us(void) {
     return s_dec_t0 + (uint64_t)((double)(s_dec_steps - 1) * period);
 }
 static int s_dec_why;   /* (dec_flip_due's: 0 the step late, 1 early for a step to be drawn, 2 the game ahead) */
+extern int dec_draw_ready(void);
 static int dec_flip_due(uint64_t now) {   /* the step just done is late: its blank now */
     const double period = IW_NTSC ? 16683.0 : 20000.0;
     if (!s_dec_was || !g_dec_active)
@@ -1582,7 +1583,6 @@ static int dec_flip_due(uint64_t now) {   /* the step just done is late: its bla
     uint64_t due = s_dec_t0 + (uint64_t)((double)s_dec_steps * period);
     if (now < due) {
         /* (on time: early by up to a step when the next step can be drawn at once, IW_DEC_EARLY=0: not) */
-        extern int dec_draw_ready(void);
         static int early = -1, ahead = -1;
         if (early < 0) early = getenv("IW_DEC_EARLY") ? atoi(getenv("IW_DEC_EARLY")) : 1;
         /* (and the game ahead of the clock by up to IW_DEC_AHEAD steps whatever the draw thread's state: the time

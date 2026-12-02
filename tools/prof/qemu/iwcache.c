@@ -944,7 +944,7 @@ static void policy_init(void)
         metadata_destroy = fifo_destroy;
         break;
     case RAND:
-        rng = g_rand_new();
+        rng = g_rand_new_with_seed(20261202);   /* (fixed: runs comparable) */
         break;
     default:
         g_assert_not_reached();

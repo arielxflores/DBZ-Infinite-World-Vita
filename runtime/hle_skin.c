@@ -327,6 +327,7 @@ static int s_async = -1, s_async_delay;
 volatile uint32_t g_skin_async_calls, g_skin_draw_helped, g_skin_game_helped, g_skin_draw_waits, g_skin_game_waits, g_skin_ska_off;
 volatile uint64_t g_skin_draw_wait_us, g_skin_game_wait_us;
 /* one group of the ring taken and done: 2; another thread took the one looked at: 1; none left to take: 0 */
+extern uint8_t *gpu_ska_at(uint32_t c, uint32_t i);
 static int ring_claim_one(void) {
     uint32_t c = __atomic_load_n(&s_rclaim, __ATOMIC_ACQUIRE);
     if (c == __atomic_load_n(&s_rpub, __ATOMIC_ACQUIRE))
@@ -336,7 +337,6 @@ static int ring_claim_one(void) {
     SkinRJob *j = &s_rj[c & (SKR_N - 1u)];
     uint8_t *ska = NULL;
     if (j->pad[1]) {
-        extern uint8_t *gpu_ska_at(uint32_t c, uint32_t i);
         ska = gpu_ska_at(j->pad[1] - 1u, 0);
     }
     skin_group_(s_rm, &j->M, j->a3, ska, j->pad[0]);
@@ -472,6 +472,7 @@ static int skin_par_on(void) {
     return on && !(g_ab_mask & (1u << 28));
 }
 /* (build 217) this call's groups left to the helper (above): in a decimated fight, the draw thread on its own */
+int gs_skin_fence_ok(void);
 static int skin_async_now(void) {
     if (s_async < 0) {
         const char *e = getenv("IW_SKIN_ASYNC");
@@ -488,7 +489,6 @@ static int skin_async_now(void) {
     }
     extern int g_dec_active;
     extern volatile uint32_t g_ab_mask3;
-    int gs_skin_fence_ok(void);
     return s_async > 0 && g_dec_active && !(g_ab_mask3 & 2048u) && skin_par_on() && gs_skin_fence_ok();
 }
 /* the groups noted, done by both threads */
@@ -610,6 +610,9 @@ volatile uint32_t g_skin_calls;
 static int s_orig = 0;   /* (IW_SKIN_CHECK: the recompiled code's run, its recursive calls included) */
 void F_00139150(CPU *restrict c, uint8_t *restrict m);
 
+extern uint32_t gpu_ska_cap(void);
+extern int gpu_raw_done(uint32_t mark);
+void gs_skin_fence(uint32_t target, uint32_t step);
 static void native(CPU *restrict c, uint8_t *restrict m) {
     Mat M;
     for (int i = 0; i < 4; i++)
@@ -641,8 +644,6 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
             hle_skin_sync();
             /* (build 218: the step's number, and the arena's copy its groups write when the draw thread's picture is not
                drawing from it and the GPU is past the last picture that did) */
-            extern uint32_t gpu_ska_cap(void);
-            extern int gpu_raw_done(uint32_t mark);
             extern volatile uint32_t g_ska_busy[4], g_ska_draw_c;
             s_skp++;
             if (!s_skp)
@@ -659,7 +660,6 @@ static void native(CPU *restrict c, uint8_t *restrict m) {
         s_collect = 0;
         if (s_rprod != s_rpub) {
             ring_publish();
-            void gs_skin_fence(uint32_t target, uint32_t step);
             gs_skin_fence(s_rprod, s_skc ? s_skp : 0u);
         }
         g_skin_async_calls++;

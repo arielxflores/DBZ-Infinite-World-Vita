@@ -716,11 +716,11 @@ void gs_imgset_forget(uint32_t off, uint32_t bytes) {
             __atomic_store_n(&s_imgset[k], 0, __ATOMIC_RELAXED);
     }
 }
+void hle_skin_sync(void);
 void gs_ram_will_write(uint32_t off, uint32_t bytes) {
     if (off >= IW_RAM_SIZE || !bytes)
         return;
     {   /* (build 217: the skinning's groups still to do write main memory too: done first) */
-        void hle_skin_sync(void);
         hle_skin_sync();
     }
     dj_walks_done();   /* (build 219: the models' chains walked beside the game: their references noted first) */
@@ -1009,6 +1009,9 @@ static inline void test_draw_entry(uint32_t kind) { (void)kind; }
 static inline void test_draw_frame(void) {}
 #endif
 /* (no PLATFORM_VITA blocks inside: the PGO profile taken on the PC applies to it; see pc_debug.h) */
+void gs_defer_process_(uint32_t k);
+void hle_skin_wait(uint32_t target, int who);
+void GsVu1_SkaFence(uint32_t p);
 static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
     tr_ev('r', (uint8_t)kind, kind == Q_VIF1REF || kind == Q_GIFREF ? ((const DmaRef *)p)->bytes : bytes);
     test_draw_entry(kind);
@@ -1034,15 +1037,12 @@ static void ref_process(uint32_t kind, const uint8_t *p, uint32_t bytes) {
         break;
     }
     case Q_DEFER: {   /* (build 219: a model's chain walked beside the game) */
-        void gs_defer_process_(uint32_t k);
         uint32_t k;
         memcpy(&k, p, 4);
         gs_defer_process_(k);
         break;
     }
     case Q_SKINWAIT: {
-        void hle_skin_wait(uint32_t target, int who);
-        void GsVu1_SkaFence(uint32_t p);
         uint32_t t[2];
         memcpy(t, p, 8);
         hle_skin_wait(t[0], 1);
@@ -2531,6 +2531,8 @@ static void dj_walks_done(void) {
     }
 }
 /* (hw.c, a model's VIF1 chain kicked with the mixed entries on) 1: queued to be walked beside the game */
+int skin_helper_on(void);
+void skin_helper_kick(void);
 int gs_vif1_defer(uint32_t tadr, int tte) {
     if (s_defer_on < 0) {
         const char *e = getenv("IW_DMA_DEFER");
@@ -2541,7 +2543,6 @@ int gs_vif1_defer(uint32_t tadr, int tte) {
         rt_log("DMA: the models' chains %s", s_defer_on ? "walked beside the game (IW_DMA_DEFER=0: at the kick)" : "walked at the kick (IW_DMA_DEFER=0)");
     }
     extern volatile uint32_t g_ab_mask3;
-    int skin_helper_on(void);
     if (!s_defer_on || (g_ab_mask3 & 8192u) || !g_gs_threaded || s_cq_on || s_dma_ch != 1 || !skin_helper_on())
         return 0;
     DeferJob *j = &s_dj[s_dj_head % DJ_N];
@@ -2571,7 +2572,6 @@ int gs_vif1_defer(uint32_t tadr, int tte) {
     s_dma_refs++;   /* (the transfer ends as one with references: when the draw thread is through it) */
     __atomic_store_n(&j->state, 1u, __ATOMIC_RELEASE);
     enqueue(Q_DEFER, &k, 4);
-    void skin_helper_kick(void);
     skin_helper_kick();
     g_defer_jobs++;
     return 1;
@@ -3294,6 +3294,7 @@ uint64_t g_stg_b[6], g_stg_n[6];   /* (PC: bytes staged raw by why: 0 short runs
 #else
 #define STG(k, b) ((void)0)
 #endif
+extern void stg_kind_note(const uint8_t *p, uint32_t qwc);
 void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
     struct { uint32_t left, flg, total; } st = {s_gscan.left, s_gscan.flg, s_gscan.total};   /* (the walk before this run) */
     uint32_t img = gif_scan(p, qwc);
@@ -3327,7 +3328,6 @@ void gs_stage_gif(const uint8_t *p, uint32_t qwc) {
             static int on = -1;
             if (on < 0) on = getenv("IW_STG_KINDS") != NULL;
             if (on && st.left == 0 && qwc) {
-                extern void stg_kind_note(const uint8_t *p, uint32_t qwc);
                 stg_kind_note(p, qwc);
             }
         }
@@ -3436,6 +3436,7 @@ static void stage_raw(const uint8_t *p, uint32_t qwc) {
    registers as they were; the draw thread stays at most two frames ahead of the GS thread */
 extern void nv_frame_reset(void);   /* (gs_vu1.c, gs_gles.c: the native strips' ids from 0 again, each picture) */
 extern void nv_gs_frame(void);
+extern void gpu_arena_frame(void);
 static void gs_stage_frame(int skipped) {
     if (!g_gs_split) {
         if (__builtin_expect(g_hv_co_open, 0))
@@ -3454,7 +3455,6 @@ static void gs_stage_frame(int skipped) {
     g_draw_where = w;
     gq_size_frame();
     s_gq.frames_in++;
-    extern void gpu_arena_frame(void);
     gpu_arena_frame();
     uint8_t *d = ring_reserve(&s_gq, G_FRAME, sizeof s_disp);
     ((QHead *)d - 1)->pad = (uint32_t)skipped;
@@ -3617,6 +3617,7 @@ static void wk_run(VuJob *j) {
 }
 static int wk_on(void);
 int vu_wk_copies(void) { return wk_on() > 0 && s_wk_copy; }
+extern int GsGpu_RenderPending(void);
 static void vu_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -3626,7 +3627,6 @@ static void vu_worker(void *arg) {
             /* (a while spinning: in a fight the next batch comes within microseconds, and waking a sleeping thread
                on another core takes longer than that; but not while the render thread, on this core and below the
                worker, has a list to draw: it gets the core between batches then) */
-            extern int GsGpu_RenderPending(void);
             for (int spin = 0; __atomic_load_n(&s_wk_head, __ATOMIC_ACQUIRE) == t;) {
                 if (++spin < s_wk_spin && !(s_wk_rp && (spin & 63) == 1 && GsGpu_RenderPending())) { cpu_relax(); continue; }
                 plat_mutex_lock(s_wk_mx);
@@ -3924,6 +3924,8 @@ void gs_imgset_forget(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
 void gs_ram_will_write(uint32_t off, uint32_t bytes) { (void)off; (void)bytes; }
 #endif
 
+int GsRef_GpuMode(void);
+extern void hw_rb_scan_budget(uint32_t bytes);
 void gs_init(void) {
 #if defined(IW_PC_DEBUG) || defined(IW_DQPLAY_BUILD)
     dqrec_setup();
@@ -3931,10 +3933,8 @@ void gs_init(void) {
 #ifdef IW_GSREF
     s_ref = GsRef_On();
     {
-        int GsRef_GpuMode(void);
         const char *e = getenv("IW_RB_FAST");
         g_rb_fast = e ? atoi(e) : (s_ref && GsRef_GpuMode());
-        extern void hw_rb_scan_budget(uint32_t bytes);
         if (getenv("IW_RB_SCAN")) hw_rb_scan_budget((uint32_t)atoi(getenv("IW_RB_SCAN")));
         rt_log("GS: reads back of pages the GPU's drawing alone holds %s", g_rb_fast > 0 ?
                "answered at once (zeros), FINISH signalled at the transfer's kick (IW_RB_FAST=0: not)" : "wait for the GS");
@@ -4135,6 +4135,7 @@ static inline void gsh_add(const void *p, uint32_t n) {
     if (s_gsh_dump) fwrite(d, 1, n, s_gsh_dump);
 #endif
 }
+extern const uint8_t *gpu_raw_at(uint32_t idx);
 static void gsh_walk(const uint8_t *p, uint32_t qwc) {
     uint32_t q = 0;
     while (q < qwc) {
@@ -4163,7 +4164,6 @@ static void gsh_walk(const uint8_t *p, uint32_t qwc) {
             gsh_add(hdr, 12);
             const uint8_t *data = p + (q + 3) * 16;
             if (q + 3 + hdr[1] <= qwc && (hdr[2] & NV_DIRECT)) {   /* (its strips' vertices in the raw ring: as they are there) */
-                extern const uint8_t *gpu_raw_at(uint32_t idx);
                 NvHead u;
                 memcpy(&u, data, sizeof u);
                 gsh_add(data, NV_UCMP);
@@ -4348,6 +4348,8 @@ static int cmp_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y;
 }
+extern void nv_stats_log(void);
+extern void stg_kind_log(void);
 int gs_dqplay(void) {
     char path[512];
     snprintf(path, sizeof path, "%s", getenv("IW_DQPLAY"));
@@ -4424,7 +4426,6 @@ int gs_dqplay(void) {
         ring_drain(&s_gq);
         uint64_t t = rt_now_us() - t0;
         {
-            extern void nv_stats_log(void);
             nv_stats_log();
             {
                 extern volatile uint32_t g_flips_elided, g_flips_made;
@@ -4441,7 +4442,6 @@ int gs_dqplay(void) {
                 memset(g_stg_b, 0, sizeof g_stg_b);
                 memset(g_stg_n, 0, sizeof g_stg_n);
                 {
-                    extern void stg_kind_log(void);
                     stg_kind_log();
                 }
             }

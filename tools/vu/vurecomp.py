@@ -22,6 +22,7 @@ program's words from that instruction address.
 import os, re, struct, sys
 sys.path.insert(0, os.path.dirname(__file__))
 import vuscan
+NO_SPEC = bool(os.environ.get('VUREC_NO_SPEC'))
 
 COMP = 'xyzw'
 
@@ -558,29 +559,32 @@ class Prog:
                 for r in ((lo >> 16) & 31, (lo >> 11) & 31, (lo >> 6) & 31):
                     regs_f.add(r); regs_i.add(r & 15)
         regs_f.discard(0); regs_i.discard(0)
-        w('static uint32_t vp_%s(uint32_t pc) {' % self.name)
-        w('    switch (pc) {')
-        w('    %s break;' % ' '.join('case %d:' % e for e in sorted(self.entries)))
-        w('    default: return VU_REC_INTERP | pc;   /* (not an entry point: the pipelines are only known from those) */')
-        w('    }')
-        for r in sorted(regs_f):
-            w('    v4sf V%d = LDQ((const uint8_t *)&gVu1.vf[%d]);' % (r, r))
-        for r in sorted(regs_i):
-            w('    uint32_t i%d = gVu1.vi[%d];' % (r, r))
-        w('    v4sf ACC = LDQ((const uint8_t *)&gVu1.acc), r;')
-        w('    float I = gVu1.i;')
-        w('    uint32_t cyc = gVu1.cycle, next = 0, bt = 0, jt = 0;')
-        w('    float Q_ = gVu1.qReady ? gVu1.qPending : gVu1.q, QP_ = gVu1.qPending;   /* settled at the entry */')
-        w('    uint32_t QRX_ = 0, CPX_ = 0;')
-        if self.uses_clip:
-            w('    uint64_t CH_ = gVu1.clipLatest;   /* the clipping results so far, six bits each, the latest lowest */')
-        w('    (void)r; (void)bt; (void)jt; (void)QRX_; (void)CPX_;')
-        w('dispatch:')
-        w('    switch (pc) {')
-        for l in sorted(self.labels):
-            w('    case %d: goto L%d;' % (l, l))
-        w('    default: next = VU_REC_INTERP | pc; goto out;')
-        w('    }')
+        # (build 223) the function's head: the registers in, then the jump to the entry (dispatch: a JR's target)
+        def head(fname, entry, disp):
+            H = ['static uint32_t %s(uint32_t pc) {' % fname] + entry
+            for r in sorted(regs_f):
+                H.append('    v4sf V%d = LDQ((const uint8_t *)&gVu1.vf[%d]);' % (r, r))
+            for r in sorted(regs_i):
+                H.append('    uint32_t i%d = gVu1.vi[%d];' % (r, r))
+            H.append('    v4sf ACC = LDQ((const uint8_t *)&gVu1.acc), r;')
+            H.append('    float I = gVu1.i;')
+            H.append('    uint32_t cyc = gVu1.cycle, next = 0, bt = 0, jt = 0;')
+            H.append('    float Q_ = gVu1.qReady ? gVu1.qPending : gVu1.q, QP_ = gVu1.qPending;   /* settled at the entry */')
+            H.append('    uint32_t QRX_ = 0, CPX_ = 0;')
+            if self.uses_clip:
+                H.append('    uint64_t CH_ = gVu1.clipLatest;   /* the clipping results so far, six bits each, the latest lowest */')
+            H.append('    (void)r; (void)bt; (void)jt; (void)QRX_; (void)CPX_;')
+            if not isinstance(disp, set):
+                H.append('    goto L%d;' % disp[0])
+                disp = disp[1]
+            H.append('dispatch:')
+            H.append('    switch (pc) {')
+            for l in sorted(disp):
+                H.append('    case %d: goto L%d;' % (l, l))
+            H.append('    default: next = VU_REC_INTERP | pc; goto out;')
+            H.append('    }')
+            return H
+        L += head('vp_%s' % self.name, [], self.labels)
         gotos = set()
 
         def emit_instr(pc, indent='    '):
@@ -641,28 +645,116 @@ class Prog:
         w('    %s next = VU_REC_INTERP | %d;' % (self.exit_code(self.end() - 1), self.end() & 0x7FF))
         # labels: only where something jumps
         used = self.labels | gotos
+        owner, cur = [], None
         for k in range(body_at, len(L)):
             if L[k].startswith('@L'):
-                t = int(L[k][2:])
-                L[k] = ('L%d:' % t) if t in used else ''
-        # the registers the program writes go back
-        wf, wi = set(), set()
-        for k in range(body_at, len(L)):
-            wf |= {int(x) for x in re.findall(r'\bV(\d+) = ', L[k])}
-            wi |= {int(x) for x in re.findall(r'\bi(\d+) = ', L[k])}
-        w('out:')
-        w('    gVu1.q = Q_; gVu1.qPending = QP_; gVu1.qReady = QRX_ ? cyc + QRX_ : 0;')
-        if self.uses_clip:
-            w('    vu_clip_put(cyc, CH_, CPX_);')
-        for r in sorted(regs_f & wf):
-            w('    STQ((uint8_t *)&gVu1.vf[%d], V%d);' % (r, r))
-        for r in sorted(regs_i & wi):
-            w('    gVu1.vi[%d] = (uint16_t)i%d;' % (r, r))
-        w('    STQ((uint8_t *)&gVu1.acc, ACC);')
-        w('    gVu1.i = I; gVu1.cycle = cyc;')
-        w('    return next;')
-        w('}')
-        return [l for l in L if l != '']
+                cur = int(L[k][2:])
+                L[k] = ('L%d:' % cur) if cur in used else ''
+            owner.append(cur)
+        body = L[body_at:]
+
+        # the registers the code writes go back
+        def tail(reach):
+            wf, wi = set(), set()
+            for k, line in enumerate(body):
+                if reach is None or owner[k] in reach:
+                    wf |= {int(x) for x in re.findall(r'\bV(\d+) = ', line)}
+                    wi |= {int(x) for x in re.findall(r'\bi(\d+) = ', line)}
+            T = ['out:', '    gVu1.q = Q_; gVu1.qPending = QP_; gVu1.qReady = QRX_ ? cyc + QRX_ : 0;']
+            if self.uses_clip:
+                T.append('    vu_clip_put(cyc, CH_, CPX_);')
+            for r in sorted(regs_f & wf):
+                T.append('    STQ((uint8_t *)&gVu1.vf[%d], V%d);' % (r, r))
+            for r in sorted(regs_i & wi):
+                T.append('    gVu1.vi[%d] = (uint16_t)i%d;' % (r, r))
+            T += ['    STQ((uint8_t *)&gVu1.acc, ACC);', '    gVu1.i = I; gVu1.cycle = cyc;', '    return next;', '}']
+            return T
+
+        # (build 223) a function of its own for each entry whose JRs' targets are known (a subroutine's return to
+        # its BAL): only that entry's code reached, its registers loaded only where read, stored only where written
+        # (a mesh's constants, MSCAL 0, loaded all 32 and stored back every one the program writes anywhere)
+        spec = {}
+        if not NO_SPEC:
+            for e in sorted(self.entries):
+                r = self.entry_paths(e)
+                if r:
+                    spec[e] = r
+        self.n_spec = len(spec)
+        out = []
+        for e, (reach, targets) in sorted(spec.items()):
+            mine = [line for k, line in enumerate(body) if owner[k] in reach]
+            out += head('vp_%s_e%d' % (self.name, e), [], (e, targets)) + mine + tail(reach) + ['']
+        if spec and len(spec) == len(self.entries):
+            out.append('static uint32_t vp_%s(uint32_t pc) {' % self.name)
+            out.append('    switch (pc) {')
+            for e in sorted(spec):
+                out.append('    case %d: return vp_%s_e%d(pc);' % (e, self.name, e))
+            out.append('    default: return VU_REC_INTERP | pc;   /* (not an entry point: the pipelines are only known from those) */')
+            out.append('    }')
+            out.append('}')
+        else:
+            entry = ['    switch (pc) {']
+            for e in sorted(spec):
+                entry.append('    case %d: return vp_%s_e%d(pc);' % (e, self.name, e))
+            rest = sorted(set(self.entries) - set(spec))
+            entry.append('    %s break;' % ' '.join('case %d:' % e for e in rest))
+            entry.append('    default: return VU_REC_INTERP | pc;   /* (not an entry point: the pipelines are only known from those) */')
+            entry.append('    }')
+            out += head('vp_%s' % self.name, entry, self.labels) + body + tail(None)
+        return [l for l in out if l != '']
+
+    def entry_paths(self, e):
+        """(build 223) (the instructions entry e reaches, the targets of its JRs) when each JR on the way finds one
+        link (a BAL's or JALR's return address) in its register on every path to it; None otherwise (the entry
+        then stays in the whole program's function)"""
+        n = self.end()
+        jr, wr, lk = {}, {}, {}
+        for pc in range(self.start, n):
+            k = self.lower_kind(pc)
+            if k and k[0] == 'jr' and not (self.at(pc)[1] & 0x40000000):
+                jr[pc] = k[1] & 15
+            code, br = self.lower(pc)
+            wr[pc] = {int(x) for x in re.findall(r'\bi(\d+) = ', '\n'.join(code))}
+            l = (br[3] if br[0] == 'cond' else br[2]) if br else None
+            lk[pc] = (l[0] & 15, l[1]) if l and l[0] & 15 else None
+        st = {e: (None,) * 16}
+        tgt = {}
+        work = [e]
+        while work:
+            pc = work.pop()
+            s = st[pc]
+            if pc in jr:
+                v = s[jr[pc]] if jr[pc] else 0
+                if v is None or v not in self.labels or (pc + 1) in self.labels:
+                    return None
+                tgt[pc] = v
+            s2 = list(s)
+            for r in wr[pc]:
+                s2[r] = None
+            if lk[pc]:
+                s2[lk[pc][0]] = lk[pc][1]
+            s2 = tuple(s2)
+            prev = pc - 1
+            if prev in jr and not (self.at(pc)[1] & 0x40000000):
+                succ = {tgt[prev]}
+            else:
+                succ = set(self.succ_all(pc))
+                # (a delay slot something jumps to: the generated code goes on to the next instruction from there)
+                if prev >= self.start and self.lower_kind(prev) and pc in self.labels and pc + 1 < n:
+                    succ.add(pc + 1)
+            for t in succ:
+                if t not in st:
+                    st[t] = s2
+                    work.append(t)
+                else:
+                    m = tuple(a if a == b else None for a, b in zip(st[t], s2))
+                    if m != st[t]:
+                        st[t] = m
+                        work.append(t)
+        for pc, v in tgt.items():
+            if (st[pc][jr[pc]] if jr[pc] else 0) != v:
+                return None
+        return set(st), set(tgt.values())
 
 PRELUDE = r'''#include <math.h>
 #include <stdint.h>
@@ -868,6 +960,7 @@ def main():
     table = []
     skipped = 0
     macs = 0
+    nspec = nent = 0
     for p in progs:
         words = p['words']
         h = fnv64(words)
@@ -884,6 +977,8 @@ def main():
             skipped += 1
             continue
         macs += len(prog.mac_ops)
+        nspec += prog.n_spec
+        nent += len(prog.entries)
         out += code + ['']
         table.append((p['start'], p['start'] + len(words) * 4, h, name))
     table.sort()
@@ -893,7 +988,7 @@ def main():
     out.append('};')
     out.append('const int gVu1RecCount = %d;' % len(table))
     open(outpath, 'w').write('\n'.join(out) + '\n')
-    print('%d programs compiled, %d not; %d instructions make MAC flags someone reads' % (len(table), skipped, macs))
+    print('%d programs compiled, %d not; %d instructions make MAC flags someone reads; %d of %d entries in functions of their own' % (len(table), skipped, macs, nspec, nent))
 
 if __name__ == '__main__':
     main()

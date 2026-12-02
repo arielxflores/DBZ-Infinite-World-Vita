@@ -12,12 +12,13 @@ static uint32_t s_root_lsn, s_root_size;
 
 volatile uint32_t g_cd_reads, g_cd_sectors;   /* (the perf report's disc line) */
 volatile uint64_t g_cd_us, g_cd_max_us;
+void gs_ram_will_write(uint32_t off, uint32_t bytes);
+void gs_imgset_forget(uint32_t off, uint32_t bytes);
 int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst) {
     if (!s_iso)
         return -1;
     {   /* (build 206: into main memory, once the draw thread is done with what is there: gs.c gs_ram_will_write) */
         extern uint8_t *g_ram;
-        void gs_ram_will_write(uint32_t off, uint32_t bytes);
         const uint8_t *d = (const uint8_t *)dst;
         if (g_ram && d >= g_ram && d < g_ram + IW_RAM_SIZE)
             gs_ram_will_write((uint32_t)(d - g_ram), count * 2048u);
@@ -46,7 +47,6 @@ int cd_read_sectors(uint32_t lsn, uint32_t count, void *dst) {
     plat_mutex_unlock(s_lock);
     {   /* (gs.c's mirror: what it took for pictures' bytes there is the disc's new bytes now) */
         extern uint8_t *g_ram;
-        void gs_imgset_forget(uint32_t off, uint32_t bytes);
         const uint8_t *d = (const uint8_t *)dst;
         if (g_ram && d >= g_ram && d < g_ram + IW_RAM_SIZE)
             gs_imgset_forget((uint32_t)(d - g_ram), count * 2048u);

@@ -544,8 +544,8 @@ static uint32_t page_gen_sum(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t 
    content hash finds a slot already decoded from the same bytes before anything is decoded again. */
 static unsigned s_slot_seq;   /* (slots given out or freed so far: state_for_cached's memo of a state's slot) */
 /* (once a list) a change of tex_patch.c's setting: the textures it changed decoded again */
+extern int tex_patch_gen(void);
 static void tex_patch_check(void) {
-    extern int tex_patch_gen(void);
     static int gen = -1;
     int g = tex_patch_gen();
     if (g != gen) {
@@ -664,6 +664,11 @@ static int text_relief(uint32_t *px, uint32_t tw, uint32_t th, uint32_t pw, uint
 }
 
 static int s_mip_hint;   /* (the state being looked up is a homogeneous (3D) draw's: its texture, if new, mipmapped) */
+extern void Gs_IdentityExplain(uint64_t t0);
+extern uint64_t Gs_TextureUploadHash(uint64_t t0);
+extern int pad_pic_hash(uint64_t h);
+extern int Gs_TextureUploadSize(uint64_t t0, uint32_t *w, uint32_t *h);
+extern int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th);
 static int texture_slot(uint64_t t0, uint64_t texa) {
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F;
     uint32_t tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15), cbp = (t0 >> 37) & 0x3FFF;
@@ -702,7 +707,6 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
             snprintf(k, sizeof k, "texmem_%llx", (unsigned long long)(key & 0xFFFFFFFFFFFFull));
             static int shown;
             if (shown++ < 12) {
-                extern void Gs_IdentityExplain(uint64_t t0);
                 rt_log("GPU: texture by memory: tbp %04x tbw %u psm %02x %ux%u cbp %04x cpsm %u", tbp, tbw, psm, tw, th, cbp,
                        (unsigned)((t0 >> 51) & 15));
                 Gs_IdentityExplain(t0);
@@ -742,10 +746,7 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     s->key_texa = ktexa;
     s->chash = ch;
     {
-        extern uint64_t Gs_TextureUploadHash(uint64_t t0);
-        extern int pad_pic_hash(uint64_t h);
         s->vita = bits == 8 && pad_pic_hash(Gs_TextureUploadHash(t0));
-        extern int Gs_TextureUploadSize(uint64_t t0, uint32_t *w, uint32_t *h);
         uint32_t uw, uh;
         Gs_TextureUploadSize(t0, &uw, &uh);
         s->pw = (uint16_t)(uw <= tw ? uw : 0);
@@ -775,7 +776,6 @@ static int texture_slot(uint64_t t0, uint64_t texa) {
     Gs_DecodeTexture(t0, texa, tw, th, o->pixels);
     s->relief = (uint8_t)text_relief(o->pixels, tw, th, s->pw, s->ph, bits);
     {   /* (tex_patch.c: the stick prompt as a Square button) */
-        extern int tex_patch_decoded(uint32_t *px, uint32_t tw, uint32_t th);
         s->patched = tex_patch_decoded(o->pixels, tw, th);
     }
     gGpuTexDecodes++;
@@ -1725,11 +1725,11 @@ static void sprite_bake_box(V *q, const DrawCtx *dc) {
    (pad_in_options: once a picture). x0: the sprite's left edge as drawn (GS pixels). The move's share 0..1. */
 #define PAD_X_PAGE 191.0f
 #define PAD_X_GRID 267.0f
+extern int pad_in_options(void);
 static float pad_shift(float x0) {
     static uint32_t frame = ~0u;
     static int in;
     if (frame != s_frame) {
-        extern int pad_in_options(void);
         in = pad_in_options();
         frame = s_frame;
     }
@@ -6302,9 +6302,9 @@ static void present(List *L) {
 static GLuint s_boot_tex;
 static int s_boot_gone;
 static void boot_gone(void);
+extern const uint32_t *plat_boot_image(void);
 static void boot_draw(void) {
 #ifdef PLATFORM_VITA
-    extern const uint32_t *plat_boot_image(void);
     static int again = -1;
     if (again < 0) again = getenv("IW_BOOT_GL") && atoi(getenv("IW_BOOT_GL")) != 0;
     if (!again) {
@@ -6326,6 +6326,7 @@ static void boot_draw(void) {
     blit_with(s_blit_prog, s_boot_tex, -1, 1, 1, -1, 0, 1, 0, 1);
 #endif
 }
+extern void plat_boot_done(void);
 static void boot_gone(void) {
 #ifdef PLATFORM_VITA
     if (s_boot_gone)
@@ -6335,7 +6336,6 @@ static void boot_gone(void) {
         glDeleteTextures(1, &s_boot_tex);
         s_boot_tex = 0;
     }
-    extern void plat_boot_done(void);
     plat_boot_done();
 #endif
 }
@@ -6389,6 +6389,7 @@ static void sweep_gxp_log(const char *name, const uint8_t *b, int len) {
     }
     rt_log("%s", line);
 }
+extern void plat_log_flush(void);
 static void shader_sweep(void) {
     const char *e = getenv("IW_SHADER_SWEEP");
     if (!e || !*e || !strcmp(e, "0"))
@@ -6460,7 +6461,6 @@ static void shader_sweep(void) {
     free(list);
     rt_log("sweep: done, %d programs, %d did not build", n, bad);
     if (!(getenv("IW_SHADER_SWEEP_EXIT") && atoi(getenv("IW_SHADER_SWEEP_EXIT")) == 0)) {
-        extern void plat_log_flush(void);
         plat_log_flush();
 #ifdef PLATFORM_VITA
         sceKernelDelayThread(500000);

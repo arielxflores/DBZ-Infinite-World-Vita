@@ -57,7 +57,7 @@ if [ -n "${GS:-}" ]; then
 fi
 : > "$DATA/log.txt"
 env $E IW_DQPLAY=$DQ/fight.dq:$PASSES timeout 3600 "$QEMU" \
-  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=lru,cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}$LF" \
+  -plugin "$PLUG,on=$ON,off=$OFF,icachesize=32768,iassoc=4,iblksize=32,dcachesize=32768,dassoc=4,dblksize=32,l2=on,l2cachesize=2097152,l2assoc=16,l2blksize=32,evict=${EVICT:-lru},cores=1,limit=1${ADDRS:+,addrs=$DQ/addrs-$TAG.txt}$LF" \
   -d plugin -D "$DQ/armcache-$TAG.log" "$BIN" > /dev/null 2>&1
 python3 - "$DQ/armcache-$TAG.log" "$((N * (PASSES - ${FROM:-0})))" >> "$OUT" <<'PY'
 import sys, re

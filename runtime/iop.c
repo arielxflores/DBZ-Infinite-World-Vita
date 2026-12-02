@@ -477,6 +477,7 @@ HLE(hle_sceClose) {
 }
 
 /* int sceRead(int fd, void *buf, int n) */
+void gs_ram_will_write(uint32_t off, uint32_t bytes);
 HLE(hle_sceRead) {
     (void)m;
     int fd = (int)A0;
@@ -500,7 +501,6 @@ HLE(hle_sceRead) {
     else if (n > f->size - f->pos)
         n = f->size - f->pos;
     if (n) {   /* (build 206: once the draw thread is done with what is there, gs.c) */
-        void gs_ram_will_write(uint32_t off, uint32_t bytes);
         extern uint8_t *g_ram;
         if (p >= g_ram && p < g_ram + IW_RAM_SIZE)
             gs_ram_will_write((uint32_t)(p - g_ram), n);

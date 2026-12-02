@@ -152,6 +152,7 @@ const uint8_t *upload_replacement(uint64_t h, const uint8_t *src, uint32_t len, 
     return res;
 }
 
+extern uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n);
 static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash) {
     int pv = -1;
     for (unsigned i = 0; k_paint8[i].len; i++) {
@@ -239,7 +240,6 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         *new_hash = e->new_hash;
 #ifndef PLATFORM_VITA
         if (getenv("IW_REPLACE_CHECK")) {
-            extern uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n);
             rt_log("pictures: %016llx changed: %s", (unsigned long long)h, Gs_BytesHash(ebuf, len) == e->new_hash ? "as made" : "DIFFERENT from controls.py's");
         }
 #endif
@@ -311,7 +311,6 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         *new_hash = r->new_hash;
 #ifndef PLATFORM_VITA
         if (getenv("IW_REPLACE_CHECK")) {   /* (PC: the same bytes as messages.py made) */
-            extern uint64_t Gs_BytesHash(const uint8_t *p, uint32_t n);
             uint64_t got = Gs_BytesHash(buf, len);
             rt_log("pictures: %016llx changed: %s", (unsigned long long)h, got == r->new_hash ? "as made" : "DIFFERENT from the tool's");
         }

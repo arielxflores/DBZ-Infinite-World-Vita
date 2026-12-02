@@ -86,10 +86,10 @@ static volatile int s_closing;   /* (player_close under way: no more memory hand
 static uint8_t s_blk_kept[32];
 static uint32_t s_keep_used;   /* (bytes handed out of the kept block) */
 static int s_keep_live;        /* (pieces of it the player holds) */
+extern void *plat_phycont_kept(uint32_t *size);
+extern void plat_phycont_probe(const char *when);
 static void *gpu_alloc(void *p, uint32_t align, uint32_t size) {
     (void)p;
-    extern void *plat_phycont_kept(uint32_t *size);
-    extern void plat_phycont_probe(const char *when);
     uint32_t req = size, ksize = 0;
     if (s_closing) {
         rt_log("movie: player picture memory %u bytes asked while the player closes: refused", req);

@@ -471,8 +471,8 @@ static void start_fast_step(uint32_t target) {
    has it out of sight, but the 16:9 one shows more at its sides (wide.c) and the left one's back foot stayed there,
    at the screen's edge, until stage select. In 16:9 the slide goes on to 32 at the same speed, and one coming back
    starts from 32. ---- */
+extern int iw_wide(void);
 static void model_slide_wide(uint8_t *m, uint32_t node) {
-    extern int iw_wide(void);
     if (!iw_wide())
         return;
     uint32_t w = gw(m, node + 0x30u) & (IW_RAM_SIZE - 1u);
@@ -494,6 +494,12 @@ static void model_slide_wide(uint8_t *m, uint32_t node) {
     memcpy(m + w + 0xb8u, &off, 4);
 }
 
+void hle_skin_sync(void);
+void GsVu1_SkaReset(void);
+void gs_fight_end_sync(void);
+void gs_frame_stamp(uint64_t us);
+uint64_t kernel_dec_nominal_us(void);
+extern void ctrl_lines_patch(uint8_t *m);
 void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     if (IW_UNLIKELY(s_on < 0)) tasks_init();
     uint32_t node = c->r[4].w[0];
@@ -582,16 +588,13 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 s_dec_shadow = !(getenv("IW_DEC_SHADOW") && atoi(getenv("IW_DEC_SHADOW")) == 0);
             int behind = kernel_dec_step_start(active);
             if (g_dec_active && !active) {
-                void hle_skin_sync(void);
                 hle_skin_sync();            /* (build 217: the skinning's groups left done too) */
                 gs_dq_wait(gs_dq_mark());   /* (the decimation ends: the draw thread done with what it referenced) */
                 {   /* (build 218: the skinned strips' arena's places forgotten, the draw thread and the skinning idle) */
-                    void GsVu1_SkaReset(void);
                     GsVu1_SkaReset();
                 }
                 g_rb_trx.active = 0;        /* (hw.c's notes of the reads back's setting, kept in a fight only) */
                 g_rb_trx.seq = 0;
-                void gs_fight_end_sync(void);
                 if (g_finish_early)
                     gs_fight_end_sync();
             }
@@ -775,8 +778,6 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             if (active && draw)
                 s_dec_start_next = gs_dq_mark();   /* (this step's picture begins here) */
             {   /* (the picture's step time for the render thread's pace: in the frame gs_dec_frame_end queues) */
-                void gs_frame_stamp(uint64_t us);
-                uint64_t kernel_dec_nominal_us(void);
                 if (!active) gs_frame_stamp(0);
                 else if (draw) gs_frame_stamp(kernel_dec_nominal_us());
             }
@@ -879,8 +880,6 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         s_dec_prev_draw = 1;
         s_dec_start_next = gs_dq_mark();
         {
-            void gs_frame_stamp(uint64_t us);
-            uint64_t kernel_dec_nominal_us(void);
             gs_frame_stamp(kernel_dec_nominal_us());
         }
         g_dec_undrawn--;
@@ -894,7 +893,6 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             s_dec_waited = 1;
             uint64_t w0 = rt_now_us();
             {   /* (build 217: the last drawn step's skinning done first: the mirror copies its vertices) */
-                void hle_skin_sync(void);
                 hle_skin_sync();
             }
             if (!(s_dec_shadow && !(g_ab_mask & 32768u) && gs_dq_shadow(s_dec_mark)))
@@ -904,7 +902,6 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     }
     if (IW_UNLIKELY(target == 0x2d2e80u)) {   /* (the Options' Controller page: its label lines to the Vita's buttons,
                                                  after its task each step) */
-        extern void ctrl_lines_patch(uint8_t *m);
         f(c, m);
         ctrl_lines_patch(m);
         return;

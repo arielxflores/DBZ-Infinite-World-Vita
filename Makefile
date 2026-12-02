@@ -65,7 +65,11 @@ VITA_LIBS := $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -lvitaG
              -lSceAppUtil_stub -lSceAppMgr_stub -lScePower_stub -lSceKernelThreadMgr_stub -lSceLibKernel_stub \
              -lSceIofilemgr_stub -lSceAudio_stub -lSceAvPlayer_stub -lSceTouch_stub -lSceProcessmgr_stub -lstdc++ -lpthread -lz -lm -lc
 
-vita: $(VITA_DIR)/iw.vpk
+vita: declcheck $(VITA_DIR)/iw.vpk
+# (build 223) no block-scope function declarations in the runtime: clang's front-end PGO gives a function holding one
+# entry count 0 from the profile, as if it never ran (tools/pgo/nestdecl.py lists them, hoistdecl.py moves them out)
+declcheck:
+	@d=$$(python3 tools/pgo/nestdecl.py $(RT)/*.c $(RT)/gsref/*.c $(RT)/gpu/*.c); if [ -n "$$d" ]; then echo "$$d"; echo "block-scope function declarations: move them to file scope (tools/pgo/hoistdecl.py)"; exit 1; fi
 # (__sce_headroom: room between the code and data segments for what vita-elf-create appends to the code one)
 # VITA_LD=lld (with VITA_TC=clang): linked by lld with tools/vita/ldscript-lld.ld, as MH3's port; VITA_LTO=1 adds
 # ThinLTO (the objects are LLVM bitcode, optimised across files at the link, with the profile if VITA_PGO)
@@ -75,16 +79,25 @@ ifeq ($(VITA_LD),lld)
 VITA_LINK = $(VITA_CLANG) --target=armv7a-none-eabihf --sysroot=$(VITASDK)/arm-vita-eabi -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb \
   -fuse-ld=lld -nostdlib -no-pie -Wl,-q -Wl,-z,nocopyreloc -Wl,-z,norelro -Wl,-z,max-page-size=4096 -Wl,--no-eh-frame-hdr \
   -Wl,--no-rosegment -Wl,--pic-veneer -Wl,--gc-sections -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40,--wrap=F_0027b450,--wrap=F_0013b760,--wrap=F_001281a0 \
-  $(VITA_LTO_LDFLAGS) \
+  $(VITA_LTO_LDFLAGS) $(VITA_LDEXTRA) \
   -o $@ $(VITASDK)/arm-vita-eabi/lib/crt0.o $(VITA_GCCLIB)/crti.o $(VITA_GCCLIB)/crtbegin.o $(VITA_OBJS) \
   $(VITA_GCCLIB)/crtend.o $(VITA_GCCLIB)/crtn.o -T tools/vita/ldscript-lld.ld $(if $(wildcard $(VITAGL_DIR)/libvitaGL.a),-L$(VITAGL_DIR)) -L$(VITA_GCCLIB) -L$(VITASDK)/arm-vita-eabi/lib \
   -Wl,--start-group $(VITA_PGO_LINK) $(VITA_LIBS) -lgcc -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceSysmem_stub -lSceKernelModulemgr_stub -Wl,--end-group
 else
 VITA_LINK = $(VITA_CC) -Wl,-q -Wl,--gc-sections -Wl,--defsym,__sce_headroom=0x4000 -Wl,--wrap=memcpy,--wrap=memset,--wrap=memmove,--wrap=F_002383a0,--wrap=F_00203470,--wrap=F_0011def8,--wrap=F_0011dd40,--wrap=F_0027b450,--wrap=F_0013b760,--wrap=F_001281a0 -o $@ $(VITA_OBJS) $(VITA_LIBS)
 endif
+# (build 223) VITA_HCS=1, the default: LLVM's hot-cold splitting at ThinLTO's back end, the blocks the profile says
+# never run moved out of their functions, so that the code that runs lies together (the draw thread's model touched
+# 178 KB of code a picture, 90% of its instructions in 37 KB, against the A9's 32 KB instruction cache: its misses
+# 48.6 -> 35.1 K a picture, 17.2 -> 16.6 ms; the GS thread's and the game's the same). Its own cache folder (the
+# option is not in the cache's key)
+VITA_HCS ?= 1
+HCS_FLAGS := -Wl,-mllvm,-hot-cold-split=true
+comma := ,
 ifneq ($(VITA_LTO),)
 VITA_CFLAGS += -flto=thin
-VITA_LTO_LDFLAGS := -flto=thin -Wl,--lto-O2 -Wl,--thinlto-jobs=2 -Wl,--thinlto-cache-dir=$(VITA_DIR)/ltocache
+VITA_LTO_LDFLAGS := -flto=thin -Wl,--lto-O2 -Wl,--thinlto-jobs=2 \
+  $(if $(filter 1,$(VITA_HCS)),$(HCS_FLAGS) -Wl$(comma)--thinlto-cache-dir=$(VITA_DIR)/ltocache-hcs,-Wl$(comma)--thinlto-cache-dir=$(VITA_DIR)/ltocache)
 endif
 $(VITA_DIR)/iw.elf: $(VITA_OBJS) $(wildcard $(VITAGL_DIR)/libvitaGL.a)
 	$(VITA_LINK)
@@ -93,7 +106,7 @@ $(VITA_DIR)/eboot.bin: $(VITA_DIR)/iw.elf
 	$(VITASDK)/bin/vita-make-fself -c -a 0x2800000000000001 $(VITA_DIR)/iw.velf $@
 TITLE_ID := DBIW00001
 # (the build's number as the app's version: an install over the last one is an update, the LiveArea read again)
-APP_VER ?= 02.22
+APP_VER ?= 02.23
 VITA_ICON := vita/sce_sys/icon0.png
 VITA_LA := vita/sce_sys/livearea/contents
 # (the LiveArea: the user's assets and template, ad0 style with frame1 — see vita/sce_sys)
@@ -134,14 +147,16 @@ ARM_CFLAGS += $(ARM_EXTRA)
 ifneq ($(ARM_PGO),)
 ARM_CFLAGS += -fprofile-instr-use=$(abspath $(ARM_PGO))
 endif
+ARM_HCS ?= 1
 ifneq ($(ARM_LTO),)
 ARM_CFLAGS += -flto=thin
-ARM_LTO_LDFLAGS := -flto=thin -Wl,--lto-O2 -Wl,--thinlto-jobs=2 -Wl,--thinlto-cache-dir=$(ARM_DIR)/ltocache
+ARM_LTO_LDFLAGS := -flto=thin -Wl,--lto-O2 -Wl,--thinlto-jobs=2 \
+  $(if $(filter 1,$(ARM_HCS)),$(HCS_FLAGS) -Wl$(comma)--thinlto-cache-dir=$(ARM_DIR)/ltocache-hcs,-Wl$(comma)--thinlto-cache-dir=$(ARM_DIR)/ltocache)
 endif
 ARM_OBJS := $(patsubst $(HOST_DIR)/%,$(ARM_DIR)/%,$(HOST_OBJS)) $(ARM_DIR)/tools/prof/armrep_glstub.o
 armrep: $(ARM_DIR)/iw
 $(ARM_DIR)/iw: $(ARM_OBJS)
-	$(ARM_CLANG) --target=arm-linux-gnueabihf -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -static -fuse-ld=lld $(ARM_LTO_LDFLAGS) \
+	$(ARM_CLANG) --target=arm-linux-gnueabihf -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -static -fuse-ld=lld $(ARM_LTO_LDFLAGS) $(ARM_LDEXTRA) \
 	  -Wl,--wrap=F_002383a0 -Wl,--wrap=F_00203470 -Wl,--wrap=F_0011def8 -Wl,--wrap=F_0011dd40 -Wl,--wrap=F_0027b450 -Wl,--wrap=F_0013b760 -Wl,--wrap=F_001281a0 \
 	  -o $@ $^ -lpthread -lm
 $(ARM_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h $(ARM_PGO)
@@ -150,7 +165,7 @@ $(ARM_DIR)/%.o: %.c $(RT)/iwcpu.h $(RT)/rt.h $(ARM_PGO)
 $(ARM_DIR)/$(GEN)/vu1_rec.o $(ARM_DIR)/$(GEN)/vu1_native.o: ARM_CFLAGS += -funsafe-math-optimizations
 $(ARM_DIR)/$(GEN)/vu1_native_p%.o: ARM_CFLAGS += -funsafe-math-optimizations
 
-.PHONY: host vita armrep
+.PHONY: host vita armrep declcheck
 # the compiled VU1 programs: NEON for float vectors needs this on ARMv7 (NEON is not IEEE; neither is the VU)
 $(VITA_DIR)/$(GEN)/vu1_rec.o $(VITA_DIR)/$(GEN)/vu1_native.o: VITA_CFLAGS += -funsafe-math-optimizations
 $(VITA_DIR)/$(GEN)/vu1_native_p%.o: VITA_CFLAGS += -funsafe-math-optimizations

@@ -494,6 +494,7 @@ matched_list:
 }
 
 /* runs the call in a recompiled program if the one in micro memory is one; 0: not (the interpreter runs it) */
+uint64_t rt_now_us(void);
 static int rec_call(uint32_t pc) {
     if (sRecOn < 0) {
         sRecOn = !(getenv("IW_VU_REC") && atoi(getenv("IW_VU_REC")) == 0);
@@ -617,7 +618,6 @@ static int rec_call(uint32_t pc) {
                                        (double)ent[j].us / ent[j].n, (double)ent[j].kq / ent[j].n,
                                        ent[j].mod3[0], ent[j].mod3[1], ent[j].mod3[2], ent[j].vi13[0], ent[j].vi13[1], ent[j].vi13[2], ent[j].vi13[3]);
                     if (e < 256) {
-                        uint64_t rt_now_us(void);
                         uint32_t kq0 = sVsKickQw[sVsCur];
                         uint64_t t0 = rt_now_us();
                         uint32_t r = p->fn(pc);
@@ -712,6 +712,7 @@ static void upmemo_forget(uint32_t lo, uint32_t hi) {
     sUpMemoNext = 0;
     sUpMemoCover = cover;
 }
+int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
 void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     uint32_t i;
     vu_wk_drain();   /* (as the VIF's MPG waits for the program to end) */
@@ -720,7 +721,6 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     sUploads++;
     extern uint8_t *g_ram;
     /* (the words' place in main memory, also when read from the decimation's mirror of it: the same data) */
-    int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
     uint32_t off = 0, lo = addr * 8, hi = addr * 8 + count * 4;
     int in_ram = gs_ram_offset(words, count * 4, &off);
     if (!in_ram) sUploadsCopy++;
@@ -988,6 +988,8 @@ int GsVu1_UnpackPart(uint32_t cmd, uint32_t imm, uint32_t first, const uint32_t 
 /* (the time in unpacks, one in 16 timed: the perf report's vu1 line) */
 static uint64_t sUnpackUs;
 static void unpack_body(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
+int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
+uint64_t rt_now_us(void);
 void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
     static unsigned n;
     if (vu_wk_active()) {   /* (the quadwords it writes, generously: not where a batch on the worker reads or writes) */
@@ -1045,7 +1047,6 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
 #ifdef IW_PC_DEBUG
     {   /* IW_BATCH_LOG=frame (PC): that list's unpacks and native calls, with where the data came from */
         if (g_batch_log > 0 && batch_log_now()) {
-            int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
             uint32_t a = 0xFFFFFFFFu;
             if (!gs_ram_offset(data, 16, &a)) a = 0xFFFFFFFFu;
             fprintf(stderr, "BL unpack %02x n %u imm %04x src %08x tops %u\n", cmd, num ? num : 256, imm, a, vu.tops);
@@ -1053,7 +1054,6 @@ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data
     }
 #endif
     if ((n++ & 63) == 0) {
-        uint64_t rt_now_us(void);
         uint64_t t0 = rt_now_us();
         unpack_body(cmd, num, imm, data);
         sUnpackUs += (rt_now_us() - t0) * 64;
@@ -1231,6 +1231,7 @@ void GsVu1_Kick(uint32_t addr) {
     kick_body(addr);
     g_draw_where = w;
 }
+uint64_t rt_now_us(void);
 static void kick_body(uint32_t addr) {
 #define kick GsVu1_Kick
     static uint8_t buf[0x4000];   /* (the unsplit path's only: on the stack it moved every kick's callees 16 KB away) */
@@ -1258,7 +1259,6 @@ static void kick_body(uint32_t addr) {
     }
     uint32_t a0 = (addr & 0x3FF) * 16, a = a0, len = 0;
     extern volatile uint64_t g_perf_kick_us;
-    uint64_t rt_now_us(void);
     static unsigned ks;
     int timed = (ks++ & 63) == 0;   /* (one in 64 timed: reading the clock is not free on the Vita, 0.7 us) */
     uint64_t k0 = timed ? rt_now_us() : 0;
@@ -2443,15 +2443,14 @@ static void ska_forget(void) {
     g_ska_resets++;
 }
 /* (the draw thread, a picture's end) the copy its picture drew from: busy till the GPU is past this picture */
+extern uint32_t gpu_raw_head(void);
 static void ska_frame(void) {
     if (s_ska_hold == 1) {
-        extern uint32_t gpu_raw_head(void);
         s_ska_hold_mark = gpu_raw_head();
         s_ska_hold = 2;
     }
     uint32_t c = g_ska_draw_c;
     if (c < 4u) {
-        extern uint32_t gpu_raw_head(void);
         __atomic_store_n(&g_ska_busy[c], gpu_raw_head(), __ATOMIC_RELEASE);
     }
 }
@@ -2471,10 +2470,12 @@ void GsVu1_SkaReset(void) {
     g_ska_draw_c = ~0u;
 }
 /* the strip's reference into the arena (1: *idx, *q1), or 0; a strip of the skinning's pages not yet placed is placed */
+extern uint32_t gpu_ska_cap(void);
+extern uint8_t *gpu_ska_at(uint32_t c, uint32_t i);
+extern uint32_t gpu_ska_index(uint32_t c, uint32_t i);
+int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
+extern int gpu_raw_done(uint32_t mark);
 static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1) {
-    extern uint32_t gpu_ska_cap(void);
-    extern uint8_t *gpu_ska_at(uint32_t c, uint32_t i);
-    extern uint32_t gpu_ska_index(uint32_t c, uint32_t i);
     extern uint8_t *g_ram;
     if (__builtin_expect(s_ska_on < 0, 0)) {
         if (!gpu_ska_cap())
@@ -2496,7 +2497,6 @@ static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1
     }
     uint32_t off = ~0u, p = g_ska_p;
     {   /* (the game's memory, or the decimation's mirror of it, where the last picture's rest is read from) */
-        int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
         if (!gs_ram_offset(raw, 48u * n, &off))
             return 0;
     }
@@ -2573,7 +2573,6 @@ static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1
         }
         if (!s_ska[i].used) {   /* (placed now: the four copies as the vertices are, each vertex's position quadword noted) */
             if (s_ska_hold) {
-                extern int gpu_raw_done(uint32_t mark);
                 if (s_ska_hold == 2 && gpu_raw_done(s_ska_hold_mark))
                     s_ska_hold = 0;
                 else
@@ -2618,6 +2617,7 @@ static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1
     return 0;
 }
 /* (a direct block) the strip's place in the raw ring: where it went earlier in the picture, or copied there now */
+extern int gs_src_stable(const void *p, uint32_t bytes);
 static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     uint32_t h = (uint32_t)(((uintptr_t)raw >> 4) * 2654435761u) >> 20, slot = ~0u;
     if (s_nv_dedup)
@@ -2711,7 +2711,6 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     }
 have:
     if (slot != ~0u) {
-        extern int gs_src_stable(const void *p, uint32_t bytes);
         if (gs_src_stable(raw, 48u * n)) {
             s_nvid[slot].gen = s_nv_gen;
             s_nvid[slot].p = raw;
@@ -2730,6 +2729,7 @@ have:
 }
 /* the strip's reference (an earlier strip's id) when its vertices went out already this picture, else NV_INLINE
    (an id given to it, remembered if it can be) */
+extern int gs_src_stable(const void *p, uint32_t bytes);
 static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
     uint32_t id = s_nv_nextid;
     if (s_nv_dedup && id < NV_IDS) {
@@ -2737,7 +2737,6 @@ static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
         for (uint32_t k = 0; k < 8; k++) {
             uint32_t i = (h + k) & (NV_IDTAB - 1);
             if (s_nvid[i].gen != s_nv_gen) {
-                extern int gs_src_stable(const void *p, uint32_t bytes);
                 if (gs_src_stable(raw, 48u * n)) {
                     s_nvid[i].gen = s_nv_gen;
                     s_nvid[i].p = raw;
@@ -4348,6 +4347,7 @@ int GsVu1_StripNext(const uint32_t *data, uint32_t num, uint32_t imm) {
     return 0;
 }
 
+uint64_t rt_now_us(void);
 void GsVu1_Call(int addr) {
     vu.top = vu.tops;
     vu.itop = vu.itops;
@@ -4502,7 +4502,6 @@ void GsVu1_Call(int addr) {
     {
         extern volatile int g_perf_where;
         extern volatile uint64_t g_perf_vu1_us;
-        uint64_t rt_now_us(void);
         extern int g_gs_threaded;
         int was = g_perf_where;
         if (!g_gs_threaded)
@@ -4549,6 +4548,10 @@ int g_vu_soa = 1;
 static int sSoaMode = -1;
 
 /* the perf report's vu1 line: the programs that took the most time since the last report */
+int gs_dma_report_toggle(int toggle);
+int gs_gq_report_toggle(void);
+int gs_dq_report_toggle(void);
+extern void plat_ab_apply(uint32_t mask2);
 int GsVu1_Report(char *buf, int n, double secs) {
     if (sSoaMode < 0) {
         const char *e = getenv("IW_VU_SOA");
@@ -4559,14 +4562,11 @@ int GsVu1_Report(char *buf, int n, double secs) {
 #endif
         g_vu_soa = sSoaMode != 0;
     }
-    int gs_dma_report_toggle(int toggle);
     static unsigned period;
     period++;
     /* (with the fast path on and off by turns too: the DMA way changes every other period, the four combinations) */
     int dma_was = gs_dma_report_toggle(sHfpMode != 2 || !(period & 1));
-    int gs_gq_report_toggle(void);
     int gq_was = gs_gq_report_toggle();
-    int gs_dq_report_toggle(void);
     int dq_was = gs_dq_report_toggle();
     int soa_was = g_vu_soa, hfp_was = g_vu_hfp > 0;
     /* IW_AB=name: that feature off every other period (gqpf: the GS queue's prefetch, vifpf: the VIF data's, tokens:
@@ -4593,7 +4593,6 @@ int GsVu1_Report(char *buf, int n, double secs) {
     if (ab_bit3)
         g_ab_mask3 ^= ab_bit3;
     extern volatile uint32_t g_ab_mask2;
-    extern void plat_ab_apply(uint32_t mask2);
     uint32_t ab_was = g_ab_mask, ab_was2 = g_ab_mask2;
     if (ab_bit)
         g_ab_mask ^= (uint32_t)ab_bit;

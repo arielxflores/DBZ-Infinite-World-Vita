@@ -697,6 +697,7 @@ static volatile uint64_t s_picture_time;   /* when the game last put a picture u
    or with IW_BOOT_TEXT=1 (env.txt). ---- */
 #include <zlib.h>
 static uint32_t *s_boot_px;          /* 960 x 544 RGBA */
+void *psvDebugScreenBase(void);
 static void boot_load(void) {
     SceUID fd = sceIoOpen("app0:boot.z", SCE_O_RDONLY, 0);
     if (fd < 0)
@@ -714,7 +715,6 @@ static void boot_load(void) {
     }
     free(z);
     sceIoClose(fd);
-    void *psvDebugScreenBase(void);
     uint32_t *fb = psvDebugScreenBase();
     if (s_boot_px && fb)
         memcpy(fb, s_boot_px, 960u * 544u * 4u);   /* (the text screen's frame buffer: 960 wide, RGBA bytes) */
@@ -1528,6 +1528,8 @@ void plat_init(void) {
 
 /* ------------------------------------------------------------------ buttons (SCE_PAD constants, pressed = 1) */
 
+extern int pad_dm_field(void);
+uint32_t pad_script_buttons(void);
 uint32_t plat_pad_buttons(void) {
     SceCtrlData d;
     memset(&d, 0, sizeof d);
@@ -1557,7 +1559,6 @@ uint32_t plat_pad_buttons(void) {
         static int on = -1;
         if (on < 0)
             on = !(getenv("IW_DM_SHOULDERS") && atoi(getenv("IW_DM_SHOULDERS")) == 0);
-        extern int pad_dm_field(void);
         if (on && (b & 0xFu) && pad_dm_field())
             b = (b & ~0xFu) | ((b & 0xCu) >> 2) | ((b & 0x3u) << 2);
     }
@@ -1566,7 +1567,6 @@ uint32_t plat_pad_buttons(void) {
         rt_log("quit (START + SELECT + L)");
         sceKernelExitProcess(0);
     }
-    uint32_t pad_script_buttons(void);
     return b | pad_script_buttons();   /* (env.txt: IW_PAD_SCRIPT / IW_PAD_CMD / IW_PAD_AUTO, for unattended tests) */
 }
 

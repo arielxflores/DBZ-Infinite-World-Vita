@@ -202,8 +202,9 @@ static struct { uint32_t *vram; GsState gs; uint32_t gen[512]; int valid; } sKep
 
 static uint32_t sMoved;
 
+extern void GsVu1_StateKeep(int restore);
 void Gs_StateKeep(void) {
-    extern void GsVu1_StateKeep(int restore); /* gs_vu1.c: the vertex unit's memory and programs */
+    /* gs_vu1.c: the vertex unit's memory and programs */
     if (sKept.vram == NULL) {
         sKept.vram = malloc(sizeof(sVram));
     }
@@ -214,8 +215,10 @@ void Gs_StateKeep(void) {
     GsVu1_StateKeep(0);
 }
 
+extern void GsVu1_StateKeep(int restore);
+void gs_regsig_reset(void);
+extern void GsGpu_PagesMoved(uint32_t delta);
 void Gs_StateBack(void) {
-    extern void GsVu1_StateKeep(int restore);
     int i;
     if (!sKept.valid) {
         return;
@@ -223,7 +226,6 @@ void Gs_StateBack(void) {
     memcpy(sVram, sKept.vram, sizeof(sVram));
     gGs = sKept.gs;
     {
-        void gs_regsig_reset(void);
         gs_regsig_reset();
     }
     /* The pages' upload generations as they were, all moved on by one amount that no page has had: nothing
@@ -237,7 +239,7 @@ void Gs_StateBack(void) {
     }
     GsVu1_StateKeep(1);
     if (sGpu) {
-        extern void GsGpu_PagesMoved(uint32_t delta); /* gs_gpu.c */
+        /* gs_gpu.c */
         GsGpu_PagesMoved(0x01000000u);
     }
 }
@@ -926,13 +928,13 @@ int GsRef_RectEmpty(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t
     return 1;
 }
 extern volatile uint32_t g_ab_mask;   /* (gs.c: the perf report's waits line, the reads' time writing uploads, reading) */
+extern uint64_t rt_now_us(void);
 uint32_t GsRef_ReadImage(uint8_t *dst, uint32_t bytes) {
     /* the deferred uploads into the pages read, into GS memory first (only those: all of them, at each of the
        mountains' and the islands' ~2.5 reads a second, were ~600 uploads' worth of pixels written one by one, 100 ms
        and more a read on the Vita; IW_RB_ALL=1: all, as before) */
     static int all = -1;
     if (all < 0) all = getenv("IW_RB_ALL") ? atoi(getenv("IW_RB_ALL")) : 0;
-    extern uint64_t rt_now_us(void);
     uint64_t t0 = rt_now_us();
     if (!sRead.active)
         ;
@@ -1021,6 +1023,8 @@ static uint8_t *sStage;           /* where the upload being collected goes: sSta
 static uint32_t sStageLen;
 static int sStaging;
 static void stage_release(void);
+extern void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+extern int rt_log_once(const char *key, const char *fmt, ...);
 static void transfer_begin(void) {
     if ((gs.trxdir & 3) == 1) {
         sRead.active = 1;
@@ -1035,15 +1039,12 @@ static void transfer_begin(void) {
         if (sGpu) {
             /* (the GPU's copy of the picture read, taken now, in draw order: gs.c answers the read with FB_MARKER words,
                which the GPU back end puts this copy in for when they are written back) */
-            extern void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
             GsGpu_ReadBack(sRead.sbp, sRead.sbw, sRead.spsm, sRead.sx, sRead.sy, sRead.w, sRead.h);
-            extern int rt_log_once(const char *key, const char *fmt, ...);
             rt_log_once("gsread", "GS: picture read back from GS memory (%ux%u at page %04x): the GPU's copy is not read",
                         sRead.w, sRead.h, sRead.sbp);
         }
     }
     if ((gs.trxdir & 3) == 2) {   /* (local -> local: not done; logged) */
-        extern int rt_log_once(const char *key, const char *fmt, ...);
         char key[64];
         snprintf(key, sizeof key, "l2l%llx%llx%llx", (unsigned long long)gs.bitbltbuf, (unsigned long long)gs.trxpos,
                  (unsigned long long)gs.trxreg);
@@ -1082,6 +1083,7 @@ static void transfer_begin(void) {
     }
 }
 
+extern void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src);
 static void transfer_write(const uint8_t *p, uint32_t bytes) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
     uint32_t bits, total, i;
@@ -1194,7 +1196,6 @@ static void transfer_write(const uint8_t *p, uint32_t bytes) {
         vram_rw(dbp, dbw, dpsm, x, y, 1, c);
     }
     if (sGpu && gs.tpos >= total) {
-        extern void GsGpu_Transfer(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src);
         extern int g_xfer_solid;
         extern uint32_t g_xfer_solid_c;
         g_xfer_solid = sUniKnown && whole && dpsm == 0x00;   /* (one colour all over: GsGpu_Transfer reads nothing) */
@@ -1540,6 +1541,7 @@ static struct { uint32_t seq; uint16_t fmt, w, h; } sCorner[16384];   /* (by blo
 
 uint32_t gGsIdFailX, gGsIdFailY, gGsIdFailBlk;   /* (debugging: where a texture stopped being known) */
 /* the blocks a rectangle of a buffer covers (32-bit layouts, 8-bit, 4-bit): marked with an id, or the ids folded */
+extern void rt_log(const char *fmt, ...);
 static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
                        uint32_t seq, uint64_t mark, uint64_t *fold) {
     uint32_t bwpx, bhpx;
@@ -1575,7 +1577,6 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
             int r2 = rect_blocks(bp, bw, psm, x0, y0, w, h, seq, mark, &f2);
             s_rb_fast = 1;
             if (r2 != 1 || f2 != f) {
-                extern void rt_log(const char *fmt, ...);
                 rt_log("rect_blocks fold check: %d %016llx against %016llx (bp %04x bw %u psm %02x %ux%u)", r2,
                        (unsigned long long)f2, (unsigned long long)f, bp, bw, psm, w, h);
             }
@@ -1603,7 +1604,6 @@ static int rect_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint
                 uint32_t blk = bn & 0x3FFF;
 #ifdef IW_PC_DEBUG
                 if (s_rb_check && blk != ((uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF)) {
-                    extern void rt_log(const char *fmt, ...);
                     rt_log("rect_blocks check: block %04x against %04x (bp %04x bw %u psm %02x at %u,%u)", blk,
                            (uint32_t)((Gs_BlockPtr(bp, bw, psm, x, y) - base) >> 8) & 0x3FFF, bp, bw, psm, x, y);
                 }
@@ -1912,6 +1912,10 @@ static void upload_count(uint32_t dbp, uint32_t dbw, uint32_t dpsm, char how, ui
 #else
 #define UPCOUNT(how) ((void)0)
 #endif
+extern int rt_log_once(const char *key, const char *fmt, ...);
+extern const uint8_t *upload_replacement(uint64_t hash, const uint8_t *src, uint32_t len, uint64_t *new_hash);
+extern void ps_task_list(char *out, size_t n);
+extern void rt_log(const char *fmt, ...);
 static void transfer_finish(void) {
     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
     uint64_t hint_h = sTokHintLen == sStageLen ? sTokHintH : 0;   /* (the draw thread's hash of these bytes) */
@@ -1924,7 +1928,6 @@ static void transfer_finish(void) {
     if (uplog) {   /* (debugging: each kind of upload once) */
         char key[64];
         snprintf(key, sizeof key, "up%x/%x/%x/%ux%u+%u+%u", dbp, dbw, dpsm, gs.tw, gs.th, gs.tx, gs.ty);
-        extern int rt_log_once(const char *key, const char *fmt, ...);
         rt_log_once(key, "upload: dbp %03x dbw %u psm %02x %ux%u at %u,%u (%u of %u bytes)%s", dbp, dbw, dpsm, gs.tw, gs.th,
                     gs.tx, gs.ty, sStageLen, sStageTotal, GsGpu_TargetAt(dbp) ? " into a target" : "");
     }
@@ -1975,13 +1978,11 @@ static void transfer_finish(void) {
     }
     uint64_t h = stage_hash_end();
     {   /* a picture of the game's changed (upload_replace.c: its message pictures without the PS2's name) */
-        extern const uint8_t *upload_replacement(uint64_t hash, const uint8_t *src, uint32_t len, uint64_t *new_hash);
         uint64_t nh;
         const uint8_t *rep = upload_replacement(h, sStage, sStageLen, &nh);
 #ifdef IW_PC_DEBUG
         if (h == 0x1fd05d12856851aaull && getenv("IW_PAD_UPLOAD_LOG"))
         {
-            extern void ps_task_list(char *out, size_t n);
             char tl[600];
             ps_task_list(tl, sizeof tl);
             rt_log("padpic: upload to dbp %x dbw %u psm %x at %u,%u %ux%u; tasks: %s", dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th, tl);
@@ -2022,7 +2023,6 @@ static void transfer_finish(void) {
         static int chk = -1;
         if (chk < 0) chk = getenv("IW_HASH_CHECK") != NULL;
         if (chk && h != bytes_hash(sStage, sStageLen)) {
-            extern void rt_log(const char *fmt, ...);
             rt_log("GS: upload hash mismatch (%u bytes)", sStageLen);
         }
     }
@@ -2041,7 +2041,6 @@ static void transfer_finish(void) {
             seen[k] = h;
             if (sStagePieces <= 1) onepiece++;
             if (g_frame_count - lastframe >= 300) {
-                extern void rt_log(const char *fmt, ...);
                 rt_log("uploads: %u (%llu KB), repeats %u (%llu KB), in one piece %u", n, (unsigned long long)(bytes >> 10), rep,
                        (unsigned long long)(repbytes >> 10), onepiece);
                 n = rep = onepiece = 0; bytes = repbytes = 0; lastframe = g_frame_count;
@@ -2159,8 +2158,8 @@ static int transfer_known(uint64_t h, uint32_t off, uint32_t len) {
 
 uint64_t gGsXferUs;   /* time in uploads (the perf line) */
 static void transfer_data_(const uint8_t *p, uint32_t bytes);
+extern uint64_t rt_now_us(void);
 static void transfer_data(const uint8_t *p, uint32_t bytes) {
-    extern uint64_t rt_now_us(void);
     uint64_t t0 = rt_now_us();
     uint8_t w = g_gs_where;
     g_gs_where = GSW_UPLOAD;
@@ -2426,9 +2425,10 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
 static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags);
 /* A native block (hv_block.h) the GPU's native path does not take: each strip's vertices made as the GPU's programs
    would make them (nv_vertex), a fast-path block of its own (PRIM written before each, as its batch's tag did) */
+extern const uint8_t *nv_seg_cpu(uint32_t id, uint32_t n);
+extern void nv_seg_keep(const uint8_t *v, uint32_t n);
+extern const uint8_t *gpu_raw_at(uint32_t idx);
 static void nv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags) {
-    extern const uint8_t *nv_seg_cpu(uint32_t id, uint32_t n);
-    extern void nv_seg_keep(const uint8_t *v, uint32_t n);
     NvHead u;
     memcpy(&u, data, sizeof u);
     const uint8_t *vx = data + NV_HEAD;
@@ -2440,7 +2440,6 @@ static void nv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
         uint32_t ref = st[s] >> 16, c = st[s] & 0xFFFFu;
         const uint8_t *v;
         if (flags & NV_DIRECT) {   /* (in the raw ring) */
-            extern const uint8_t *gpu_raw_at(uint32_t idx);
             c = st[2 * s] & 0x7FFFu;
             v = gpu_raw_at(st[2 * s + 1]);
         } else if (ref == NV_INLINE) {   /* (its vertices kept for the strips that refer to them later in the picture) */
@@ -2461,6 +2460,7 @@ static void nv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
         hv_block((rlo & ~0x7FFFull) | c, rhi, rec, c, flags & (HV_CULL | HV_STU));
     }
 }
+extern void *gpu_arena_at(uint32_t base);
 static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n, uint32_t flags) {
     if (((rlo >> 46) & 1) && ((rlo >> 58) & 3) == 0)
         reg_write(0, (rlo >> 47) & 0x7FF);
@@ -2483,7 +2483,6 @@ static void hv_block(uint64_t rlo, uint64_t rhi, const uint8_t *data, uint32_t n
             return;
     }
     if (flags & HV_ARENA) {   /* (the vertices in the GPU arena: read from there, one after another) */
-        extern void *gpu_arena_at(uint32_t base);
         uint32_t b;
         memcpy(&b, data + 16, 4);
         data = (const uint8_t *)gpu_arena_at(b);
@@ -2554,14 +2553,14 @@ static uint32_t sGifLoops, sGifReg;     /* loops left, register index within the
 static void transfer_data(const uint8_t *p, uint32_t bytes);
 /* a token for the next len bytes of IMAGE data (gs.c): the upload from the pool when its bytes are there, else from
    where they lay in the game's memory (src) */
+extern int rt_log_once(const char *key, const char *fmt, ...);
+extern uint64_t rt_now_us(void);
 void Gs_GifToken(uint64_t th, uint32_t len, const uint8_t *src) {
-    extern int rt_log_once(const char *key, const char *fmt, ...);
     if (sGifLoops == 0 || ((sGifTagLo >> 58) & 3) != 2 || len % 16 || len / 16 > sGifLoops) {
         rt_log_once("giftok", "GS: an upload token out of step with the GIF packets (%u bytes, %u loops left)", len, sGifLoops);
         Gs_Gif(src, len / 16);
         return;
     }
-    extern uint64_t rt_now_us(void);
     uint64_t t0 = rt_now_us();
     uint8_t w = g_gs_where;
     g_gs_where = GSW_UPLOAD;
@@ -2585,6 +2584,7 @@ void Gs_GifToken(uint64_t th, uint32_t len, const uint8_t *src) {
     g_gs_where = w;
     gGsXferUs += rt_now_us() - t0;
 }
+extern uint64_t rt_now_us(void);
 void Gs_Gif(const uint8_t *p, uint32_t qwc) {
 #define tag_lo sGifTagLo
 #define tag_hi sGifTagHi
@@ -2660,7 +2660,6 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
                 uint32_t nr = (uint32_t)(tag_lo >> 60) & 15;
                 extern volatile uint64_t g_gs_packed_us;
                 extern volatile uint32_t g_gs_packed_verts;
-                extern uint64_t rt_now_us(void);
                 static unsigned pk;
                 int timed = (pk++ & 63) == 0;
                 uint64_t pt0 = timed ? rt_now_us() : 0;
@@ -3165,6 +3164,8 @@ static void vif(const uint32_t *w, uint32_t count) {
 
 /* ------------------------------------------------------------------------------------------------ DMA and frames */
 
+extern void ScrXfade_RequestCapture(void);
+extern void ScrXfade_Start(int request, uint32_t seconds);
 static void screenshot(void) {
     static int every = -1;
     static uint64_t shown; /* FRAME register of the buffer that received the most pixels */
@@ -3192,8 +3193,7 @@ static void screenshot(void) {
             at = getenv("BT3_XFADE_AT") != NULL ? atoi(getenv("BT3_XFADE_AT")) : -1;
         }
         if (at >= 0 && (int)sFrame == at) {
-            extern void ScrXfade_RequestCapture(void);
-            extern void ScrXfade_Start(int request, uint32_t seconds); /* (the game's float, as its 32 bits) */
+            /* (the game's float, as its 32 bits) */
             ScrXfade_RequestCapture();
             ScrXfade_Start(1, 0x3F800000u);
         }
@@ -3621,8 +3621,10 @@ static void run_chain(uint32_t tadr, int tte) {
      - GPU back end: the frame buffer's picture is read from the card once and kept for the calls that follow in the
        same frame (two halves), reduced to the GS's 512 x 448;
      - nothing drawn (tests) or the back end on a thread of its own: black, and the game is not told otherwise. */
+extern int GsGpu_ReadFrame(uint32_t fbp, uint8_t *rgba);
+extern int GsGpu_Snapshot(uint32_t fbp);
 void Gs_StoreImage(unsigned bp, unsigned w, unsigned h, unsigned char *rgb) {
-    extern int GsGpu_ReadFrame(uint32_t fbp, uint8_t *rgba); /* gs_draw.c */
+    /* gs_draw.c */
     static uint8_t kept[512 * 448 * 4];
     static unsigned keptFrame = ~0u, keptFbp = ~0u;
     unsigned fbp = bp / 0xE00 * 0x70, y0 = bp % 0xE00 / 8, x, y;
@@ -3639,7 +3641,6 @@ void Gs_StoreImage(unsigned bp, unsigned w, unsigned h, unsigned char *rgb) {
         {
             /* First choice: the frame stays on the card as it was drawn and the cross-fade draws from that (the
                game is handed black, which it uploads and never shows). BT3_XFADE_READ=1: the game's own way. */
-            extern int GsGpu_Snapshot(uint32_t fbp);
             static unsigned snapFrame = ~0u, snapFbp = ~0u;
             if (getenv("BT3_XFADE_READ") == NULL) {
                 if (snapFrame == sFrame && snapFbp == fbp) {

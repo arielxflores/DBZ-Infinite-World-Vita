@@ -290,6 +290,7 @@ void plat_gl_screen(int *w, int *h) { *w = 960; *h = 544; }
 /* a GL extension's function (zmap_init: glClipControlEXT) */
 void *plat_gl_proc(const char *name) { return (void *)eglGetProcAddress(name); }
 /* IW_SHOW=n: every n-th frame shown is written to shots/gpu_<frame>.ppm */
+extern void rt_log(const char *fmt, ...);
 void plat_gl_present(int w, int h) {
     static int every = -1, count;
     if (every < 0)
@@ -332,7 +333,6 @@ void plat_gl_present(int w, int h) {
         uint64_t sum = 0;
         for (int i = 0; i < w * h; i += 7)
             sum += sp[i * 4] + sp[i * 4 + 1] + sp[i * 4 + 2];
-        extern void rt_log(const char *fmt, ...);
         rt_log("shown %u: brightness %.1f", g_frame_count, (double)sum / ((w * h + 6) / 7) / 3.0);
     }
     {   /* IW_SCREEN_GRID=step,n[,step,n]: as on the Vita (plat_vita.c), the screen's 32 x 18 grid of brightness, to
@@ -340,7 +340,6 @@ void plat_gl_present(int w, int h) {
         static int gon = -1, gwin;
         static unsigned gstep[2], gn[2];
         extern volatile uint32_t g_task_steps, g_present_frame;
-        extern void rt_log(const char *fmt, ...);
         if (gon < 0) {
             const char *e = getenv("IW_SCREEN_GRID");
             gon = e && sscanf(e, "%u,%u,%u,%u", &gstep[0], &gn[0], &gstep[1], &gn[1]) >= 2;

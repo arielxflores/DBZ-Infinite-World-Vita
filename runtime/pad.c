@@ -59,6 +59,7 @@ HLE(hle_scePadGetReqState) { (void)m; set_ret(c, 0); }
 HLE(hle_scePadSetReqState) { (void)m; set_ret(c, 0); }
 
 /* int scePadRead(int port, int slot, unsigned char *rdata) */
+extern uint32_t intro_pad(uint32_t b);
 HLE(hle_scePadRead) {
     (void)m;
     uint8_t *p = gptr(A2);
@@ -69,7 +70,6 @@ HLE(hle_scePadRead) {
         return;
     }
     uint32_t b = plat_pad_buttons();   /* active high, PS2 bit order */
-    extern uint32_t intro_pad(uint32_t b);
     b = intro_pad(b);   /* (tasks.c: Cross or START at the start skips to the title) */
 #ifndef PLATFORM_VITA
     if (getenv("IW_PAD_LOG"))
