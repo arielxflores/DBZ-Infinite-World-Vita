@@ -64,6 +64,16 @@ Updated 2026-12-02, build 223.
 - The ARM models, 222 -> 223 (dq3; the game's thread: armgame.sh, the fight's drawn steps from 1200): the draw thread
   17.2 -> 16.0 ms a picture (4.17 -> 4.03 M instructions, instruction misses 48.6 -> 29.1 K), with random replacement
   19.7 -> 18.5; the GS thread 9.9 -> 9.8 (random 10.4 -> 10.3); the game's thread 9.5 -> 9.3.
+- Vita3K (v223bfight-1, 223c, 450 s): to the Plains' stage intro as 222 (item 67, step 3605), drawn right (the
+  characters' cel shading and outlines, the stage).
+- iw-vita-223c.vpk (md5 edf50209), 223p (play, 932b63d5), 223m (play, 4x multisampling, 74af0422), 223n (223c without
+  the outlining, VITA_HCS=0: the round that compares them, e3b56fed), APP_VER 02.23, pgo/iw-mix223w.profdata, the
+  shader bank unchanged (131 programs); .text 25.85 MB (223n 26.17; 222p 25.42: the never-run game functions built
+  as the rest now). iw-src-223.bundle db2b63c4, the tools 223 f8c19271. Rounds held in iw-results/queue (r222b-j
+  superseded; r222a kept: 222c's fight, the comparison): r223a the fight; r223b IW_GS_ALONE=0; r223c IW_AB=idiom;
+  r223d IW_AB=meshpk; r223e IW_AB=defer; r223f / r223g psp2prof of the draw thread's / the game's core (0x2 / 0x4);
+  r223h psp2prof of core 0; r223i the same with the GS thread there (IW_GS_CORE0=1); r223j the GPU's time by pieces
+  (IW_GPU_PROF=300, IW_GPU_PROF_CHUNKS=12); r223k 223n's fight (against r223a: the outlining on the Vita).
 
 ## Build 222 (2026-12-02): the four cores rebalanced; the draw queue's mesh pieces taken whole; the models made honest
 
