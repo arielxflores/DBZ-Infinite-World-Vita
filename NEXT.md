@@ -53,10 +53,24 @@ Updated 2026-12-02, build 227.
   first that is not, and the runs after it, stay where they are, drawing into the target itself (the last taken run
   draws into a copy then, unless the run after it does not clear: then into the target itself, as that run finds
   it). Each target judged once, at its first run. PC (IW_TWICE=20,hoist, the frame and the shown target compared with
-  and without: hw1 / hw3, 330 s each in the two fights): 137 lists, none different.
+  and without: hw1 / hw3, 330 s each in the two fights): 137 lists, none different; IW_TWICE=1,hoistp (PC only: every
+  list hoisted in part, build 227's twice_check) on the Rocky Area (hp3, 420 s): 30 such lists, none different.
 - The report: "native:" a line of its own; a strip's first time (sNvDirVerts) told from those truly copied into the
   raw ring (sNvRawVerts): the stage's still region's and the arena's hits had been counted as copies (r226a: ~22 K
   vertices a picture "copied", ~1.2 K of them were).
+- Vita3K (v227rocky, 227c, 480 s, the Rocky Area's fight sequence: stg/env3.txt's): the native vertex programs 6 and 7
+  compiled by the Vita's compiler and linked, the Rocky Area's stage intro drawn right (its fog, its rocks).
+- iw-vita-227c.vpk (md5 22fc1bb1), 227p (play, 3ed1c7bb), 227m (play, 4x multisampling, 98426772), APP_VER 02.27, 226's
+  profile (pgo/iw-mix226w.profdata), the shader bank unchanged (131 programs; kinds 6 / 7 compiled on the Vita when
+  first wanted). iw-src-227.bundle 793a077f, the tools 227 5016c168. b227.sh: the objects of 226 renamed with their
+  directories (the .d files' targets too: play / msaa had vita-226's, so gs.c and gs_core.c were missed at first and
+  compiled again before the VPKs went out).
+- Rounds (the fight sequence on fixed stages, stg/envN.txt's IW_PAD_SEQ, so that profiles land in a fight: the fight
+  from ~60 s on): r227a the Rocky Area, psp2prof of the draw thread's core at 190 s; r227b the island, core 0 (the
+  render thread); r227c the Rocky Area IW_AB=stagef; r227d the Rocky Area IW_AB=hoistp; r227e the Rocky Area with the
+  GS thread on core 0 (IW_GS_CORE0=1), core 0's profile (psp2prof cannot sample the fourth core: r226l); r227f the
+  island, the GPU by chunks; r227g the Time Chamber IW_AB=stagef; r227h the island; r227i the Plains; r227j the attract
+  demo as before.
 
 ## Build 226 (2026-12-02): fewer saves in the recompiled game code; the stack's accesses unchecked
 
