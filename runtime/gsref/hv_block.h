@@ -59,13 +59,17 @@ static inline uint32_t hv_flags(uint32_t r) {
    after the block (counting on) */
 #define NV_DIRECT 128u
 /* the kinds (the programs, every entry): 6fcc31fd, 19b3e9d3 (the characters' cel shading), 5108cf4a (the stage), 9d7b9307
-   (x and y not divided by w: the shadow's map), d8bfbb85 (the outline: the position pushed out along the normal) */
-enum { NV_NONE, NV_FLAT, NV_CEL, NV_STAGE, NV_SCALED, NV_OUTLINE, NV_KINDS };
+   (x and y not divided by w: the shadow's map), d8bfbb85 (the outline: the position pushed out along the normal);
+   (build 227) 15b82280: a stage's as 5108cf4a's with its fog by the vertex's depth, max(min((M70.w - w) * M70.z, M70.x),
+   M70.y) in 12.4 (the stage of r223k / r226f, 14% of the draw thread's core in r226f's profile through the fast path; the
+   Rocky Area); 2d19851e: a stage's as 5108cf4a's with s and t moved by M65.x / y (the Time Chamber and two more) */
+enum { NV_NONE, NV_FLAT, NV_CEL, NV_STAGE, NV_SCALED, NV_OUTLINE, NV_STAGEF, NV_STAGEU, NV_KINDS };
 typedef struct NvHead {
     float m[4][4];      /* VF1-4: the position's matrix (columns) */
-    float l[4][4];      /* VF5-8: the cel ramp's matrix (NV_CEL; 0 otherwise) */
+    float l[4][4];      /* VF5-8: the cel ramp's matrix (NV_CEL); NV_STAGEF: l[0] M70 (the fog's constants); 0 otherwise */
     float c[4];         /* M73: the colour (NV_STAGE: the factor quadword 2 is multiplied by) */
-    float k[2];         /* NV_CEL: M155.w (the ramp's scale), M72.w (its t); NV_OUTLINE: M72.w (how far out); 0 otherwise */
+    float k[2];         /* NV_CEL: M155.w (the ramp's scale), M72.w (its t); NV_OUTLINE: M72.w (how far out); NV_STAGEU: M65.x / y
+                           (added to s / t); 0 otherwise */
     uint32_t fog;       /* M70.x & 0xFFFF: the fog byte at bits 4-11, ADC at bit 15 (no triangle drawn) */
     uint32_t kind;
     uint32_t ns, n;     /* (written as the block is finished: its strips and vertices) */
@@ -96,18 +100,27 @@ static inline void nv_vertex(const NvHead *u, const float *q, uint32_t w[9]) {
         st[0] = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
         st[1] = u->k[1];
         st[2] = 1.0f;
+    } else if (u->kind == NV_STAGEU) {
+        st[0] = q[8] + u->k[0]; st[1] = q[9] + u->k[1]; st[2] = q[10];
     } else {
         st[0] = q[8]; st[1] = q[9]; st[2] = q[10];
     }
     if (st[2] == 0.0f) st[2] = 1.0f;
     uint8_t cb[4];
     for (int i = 0; i < 4; i++) {
-        float c = u->kind == NV_STAGE ? q[4 + i] * u->c[i] : u->c[i];
+        float c = u->kind == NV_STAGE || u->kind == NV_STAGEF || u->kind == NV_STAGEU ? q[4 + i] * u->c[i] : u->c[i];
         cb[i] = (uint8_t)((int32_t)c & 0xFF);
     }
     memcpy(&w[0], p, 16);
     memcpy(&w[4], st, 12);
     memcpy(&w[7], cb, 4);
-    w[8] = ((u->fog >> 4) & 0xFFu) | ((u->fog >> 15) & 1u) << 8;
+    if (u->kind == NV_STAGEF) {   /* (FTOI4 of the clamped value: its bits 4-11 the GS's fog) */
+        float f = (u->l[0][3] - p[3]) * u->l[0][2];
+        f = f < u->l[0][0] ? f : u->l[0][0];
+        f = f > u->l[0][1] ? f : u->l[0][1];
+        int32_t fi = (int32_t)(f * 16.0f);
+        w[8] = ((uint32_t)fi >> 4) & 0xFFu;
+    } else
+        w[8] = ((u->fog >> 4) & 0xFFu) | ((u->fog >> 15) & 1u) << 8;
 }
 #endif

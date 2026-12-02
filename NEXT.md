@@ -1,6 +1,62 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-02, build 226.
+Updated 2026-12-02, build 227.
+
+## The Vita's rounds of 222-226 (2026-12-02, the user freed the Vita: r222a-r226l)
+
+- The "fight" rounds (IW_MC=mct alone) are the title screen's attract demo: a fight the game picks (stage and
+  characters at random), ~20 s at about 155-185 s into the run, so builds compare only as far as their demos match:
+  r226a / r226b the island (Raditz, an aura's sphere), r226c the Plains (two small fighters), r225a / r226e / r224a the
+  Time Chamber, r226f the Rocky Area. The pictures a second in the demo's fight: 30 in all of them but the Plains
+  (43-53); the draw thread 23.6-24.9 ms a drawn picture on the island, 17.7-22.6 in the Time Chamber, 15.2-17.1 on the
+  Plains: the decimation draws every other step because the draw thread is still busy ("undrawn because the draw
+  thread was busy" 150 a period). The game's thread is not the gate (r226g, its core: 46% busy, a spread of the game's
+  own functions, F_0013a1f0 3.9%, hle_mesh_pk 2.1%).
+- r226f (psp2prof, the draw thread's core, in the Rocky Area's fight): GsRef_Vif1 17.8% of the core, the stage program
+  15b82280 through the fast path 14% (vf_15b82280_78 / _152 / _8: not one of the native kinds), ring_next 7.1% (its
+  2 ms spin waiting for the game: idle time), GsVu1_UnpackCont 5.3%, gs_stage_gif 4.5%, mix_process 3.6%, the
+  kernel's ~5%, GsVu1_Program 1.9%. The VIF walk's samples spread over the loads of the stream's codes (misses).
+- The stages' programs (the PC: the fight sequence with N presses right at stage select, tools: stg/envN.txt; 0 the
+  Tournament, 1 the Time Chamber, 2 the island, 3 the Rocky Area, 4 the Plains, 5 a dark rainy waste, 6 the Tournament
+  again, 7 / 8 more): 5108cf4a (native since 207) on most; 15b82280 (the Rocky Area and 5: 5108cf4a's arithmetic with
+  its fog by the depth) and 2d19851e (the Time Chamber, 7, 8: s and t moved by M65) through the fast path; 97a70143
+  (a projected texture, the island and the Tournament) and 40562e15 (6fcc31fd's with two quadwords a vertex) too.
+- The GPU (one list sampled every 600; IW_GPU_PROF=300 with chunks in r226j): hoisted lists ~15-19 ms; but in fights
+  with auras (r224a, r226a, r226e) the sampled lists keep the side target 150 in the middle of the frame, 9-10
+  scenes (070 150 070 150 ...: the frame's colour and depth stored and loaded again at each), 31 ms. hoist_segments
+  takes a target only when each of its runs starts with a clear and reads no target; why not there: build 227's log.
+  The chunks' first scene also takes the GPU's work queued before the profiled list (its 6-10 ms are not its own).
+- r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
+  later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
+
+## Build 227 (2026-12-02): two more stage programs native; why the side targets stay in the frame
+
+- Native kinds 6 and 7 (hv_block.h NV_STAGEF / NV_STAGEU; gs_vu1.c native_kind, native_consts, nv_ok, nv_lean_entry;
+  gs_gles.c k_vs_nat NATK 6 / 7 and their uniforms): 15b82280 (the fog max(min((M70.w - w) * M70.z, M70.x), M70.y),
+  its whole part the GS's fog byte: u_l0 = M70) and 2d19851e (s t + M65.xy: u_nk), every entry (8, 78 / 82, 152 /
+  159; the lean strips 152 / 159). IW_NV_STAGEF=0: through the fast path as before; IW_AB=stagef (the third mask's bit
+  18): by turns.
+  - PC (hbuild/host-227, IW_NATIVE=0 IW_NATIVE_CHECK=1: every batch through the fast path, its vertices against
+    nv_vertex): the Rocky Area (sf3chk, 300 s) 207 K kind-6 batches, the Time Chamber (sf1chk) 189 K kind-7 batches,
+    no position, s t q, colour or fog different. The check now takes only batches read where their unpack has them, as
+    the native path does: 2d19851e's entry 8 writes its moved s t back into VU memory, which the check read moved twice.
+    Drawn natively (sf3nat, sf1nat): the stages right, the Rocky Area's distant rocks in their fog.
+- Why a list keeps a side target in its frame (gs_gles.c hoist_why / hoist_why_runs; IW_HOIST_WHY=0: not): the first
+  8 such lists of more than 100 ops and every 300th after, with each run's target, length, first op (prim, count,
+  blend, DATE, alpha test, masks, depth) and whether it clears, what it reads; or the op that stopped it (an upload, a
+  copy) or more than 64 runs. On the PC's fights (the Time Chamber, the Rocky Area) it showed at once: [070 ~400 ops]
+  [150: shadow map 1, clears] [070 reads 150] [150: shadow map 2, clears] [070 reads 150] [150: 1 op, the frame copied
+  into it (clears, reads 070)] [070: a grid of 912 vertices reading 150, a screen effect] (...). The copy reads the
+  frame, so it cannot go first, and before 227 one such run kept all of 150's runs in the frame.
+- A side target's runs hoisted as far as they go (gs_gles.c hoist_segments; IW_HOIST_PART=0: all or none, as before;
+  IW_AB=hoistp, the third mask's bit 19): from its first run, each cleared run that reads no target is taken; the
+  first that is not, and the runs after it, stay where they are, drawing into the target itself (the last taken run
+  draws into a copy then, unless the run after it does not clear: then into the target itself, as that run finds
+  it). Each target judged once, at its first run. PC (IW_TWICE=20,hoist, the frame and the shown target compared with
+  and without: hw1 / hw3, 330 s each in the two fights): 137 lists, none different.
+- The report: "native:" a line of its own; a strip's first time (sNvDirVerts) told from those truly copied into the
+  raw ring (sNvRawVerts): the stage's still region's and the arena's hits had been counted as copies (r226a: ~22 K
+  vertices a picture "copied", ~1.2 K of them were).
 
 ## Build 226 (2026-12-02): fewer saves in the recompiled game code; the stack's accesses unchecked
 

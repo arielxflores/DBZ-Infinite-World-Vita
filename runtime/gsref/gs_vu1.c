@@ -2151,6 +2151,18 @@ static inline int vf_on(void) {
 typedef NvHead NatU;
 /* (each program's entries: 8 the mesh's first batch, which copies its constants from 48-52 to 70-74 and 155 as well;
    then 150 / 160 / 153 / 150 / 180 its strips, 76 / 83 / 78 / 76 / 93 its other primitives, by VI13) */
+/* (build 227) the stage programs with their fog by the depth (15b82280) and their s t moved (2d19851e) as native kinds:
+   IW_NV_STAGEF=0: not (the fast path's vertices, as before); IW_AB=stagef: not by turns (the third mask's bit 18) */
+static int s_nv_stagef = -1;
+static inline int nv_stagef_on(void) {
+    if (__builtin_expect(s_nv_stagef < 0, 0)) {
+        s_nv_stagef = !(getenv("IW_NV_STAGEF") && atoi(getenv("IW_NV_STAGEF")) == 0);
+        rt_log("VU1: the stage programs with their fog by the depth (15b82280) and their s t moved (2d19851e) %s", s_nv_stagef ? "drawn by the GPU's own vertex programs (IW_NV_STAGEF=0: the fast path's vertices)" :
+               "through the fast path's vertices (IW_NV_STAGEF=0)");
+    }
+    extern volatile uint32_t g_ab_mask3;
+    return s_nv_stagef && !(g_ab_mask3 & (1u << 18));
+}
 static inline int native_kind(const VuNativeProg *np) {
     switch (np->hash) {
     case 0x6fcc31fd650f610full: return NV_FLAT;
@@ -2158,6 +2170,8 @@ static inline int native_kind(const VuNativeProg *np) {
     case 0x5108cf4a54c9c88bull: return NV_STAGE;
     case 0x9d7b9307e4522116ull: return NV_SCALED;
     case 0xd8bfbb855cbaed9cull: return NV_OUTLINE;
+    case 0x15b82280d8a55b01ull: return nv_stagef_on() ? NV_STAGEF : NV_NONE;   /* (build 227) */
+    case 0x2d19851eefae3358ull: return nv_stagef_on() ? NV_STAGEU : NV_NONE;
     default: return NV_NONE;
     }
 }
@@ -2174,15 +2188,21 @@ static void native_consts(int kind, NatU *u) {
     nv_qcopy(uw, &vu.vf[1], 4);                 /* m */
     if (kind == NV_CEL)
         nv_qcopy(uw + 16, &vu.vf[5], 4);        /* l */
-    else
+    else {
         for (int i = 16; i < 32; i++) uw[i] = 0;
+        if (kind == NV_STAGEF)
+            nv_qcopy(uw + 16, &vu.mem[70 * 16], 1);   /* (l[0]: M70, the fog's constants) */
+    }
     nv_qcopy(uw + 32, &vu.mem[73 * 16], 1);     /* c */
     const uint32_t *m72 = (const uint32_t *)&vu.mem[72 * 16], *m155 = (const uint32_t *)&vu.mem[155 * 16];
-    uw[36] = kind == NV_CEL ? m155[3] : kind == NV_OUTLINE ? m72[3] : 0u;   /* k[0] */
-    uw[37] = kind == NV_CEL ? m72[3] : 0u;                                  /* k[1] */
+    const uint32_t *m65 = (const uint32_t *)&vu.mem[65 * 16];
+    uw[36] = kind == NV_CEL ? m155[3] : kind == NV_OUTLINE ? m72[3] : kind == NV_STAGEU ? m65[0] : 0u;   /* k[0] */
+    uw[37] = kind == NV_CEL ? m72[3] : kind == NV_STAGEU ? m65[1] : 0u;                                  /* k[1] */
     uint32_t f = *(const uint32_t *)&vu.mem[70 * 16] & 0xFFFFu;
     if (kind == NV_OUTLINE)   /* (its fog word: 70.x + 1 and 70.x by turns, no ADC; nv_ok: only when the two give one fog byte) */
         f &= 0x7FFFu;
+    if (kind == NV_STAGEF)
+        f = 0;   /* (the fog the vertex's own; no ADC: nv_ok) */
     u->fog = f;
     u->kind = (uint32_t)kind;
     u->ns = u->n = u->ni = u->pad = 0;
@@ -2206,6 +2226,9 @@ static inline int nv_same_tag(const uint8_t *a, const uint8_t *b) {
 static inline int nv_ok(const NatU *u) {
     if (u->kind == NV_OUTLINE)
         return (u->fog & 0xFu) != 0xFu;
+    if (u->kind == NV_STAGEF)   /* (the fog's clamp within 0..255 and finite: no ADC bit, the byte the GPU's floor makes) */
+        return u->l[0][1] >= 0.0f && u->l[0][0] <= 255.0f && u->l[0][1] <= 255.0f && u->l[0][2] == u->l[0][2] && u->l[0][3] == u->l[0][3] &&
+               u->l[0][2] > -1e30f && u->l[0][2] < 1e30f && u->l[0][3] > -1e30f && u->l[0][3] < 1e30f;
     return 1;
 }
 #define native_vertex nv_vertex
@@ -2245,8 +2268,8 @@ static void native_check(int kind, const NatU *u, const uint8_t *raw, uint32_t n
     static uint64_t bk[NV_KINDS];
     bk[kind % NV_KINDS]++;
     if ((++nb & 0x3FFF) == 0)
-        rt_log("native check: %llu batches (by kind %llu %llu %llu %llu %llu), %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
-               (unsigned long long)bk[1], (unsigned long long)bk[2], (unsigned long long)bk[3], (unsigned long long)bk[4], (unsigned long long)bk[5],
+        rt_log("native check: %llu batches (by kind %llu %llu %llu %llu %llu %llu %llu), %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
+               (unsigned long long)bk[1], (unsigned long long)bk[2], (unsigned long long)bk[3], (unsigned long long)bk[4], (unsigned long long)bk[5], (unsigned long long)bk[6], (unsigned long long)bk[7],
                (unsigned long long)nv, (unsigned long long)bad[0], (unsigned long long)bad[1], (unsigned long long)bad[2], (unsigned long long)bad[3]);
 }
 static int native_check_on(void) {
@@ -2288,7 +2311,7 @@ static struct { const uint8_t *p; uint32_t n, gen, id, rec; } s_nvid[NV_IDTAB]; 
 static uint32_t g_nv_rec = ~0u, g_nv_slot, g_nv_remem;
 static uint32_t s_nv_gen = 1, s_nv_nextid;
 static int s_nv_dedup = -1;
-static unsigned sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts;
+static unsigned sNvRefs, sNvRefVerts, sNvDirect, sNvDirVerts, sNvRawVerts;
 extern int gpu_raw_ready(void);
 extern int gpu_raw_room(uint32_t n);
 extern uint8_t *gpu_raw_take(uint32_t n, uint32_t *idx);
@@ -2707,6 +2730,7 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     if (!d) {
         d = gpu_raw_take(n, &idx);
         s_nv.took += n;
+        sNvRawVerts += n;   /* (build 227: the report's "copied into the raw ring", truly; still / arena hits apart) */
     }
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     static int fused = -1;   /* (IW_NV_FUSED=0: the plain copy and test below, for the ARM model's comparison) */
@@ -3217,10 +3241,12 @@ static int hfp_call_x(const VuNativeProg *np, const uint8_t *src, uint32_t cnt) 
 #ifdef IW_PC_DEBUG
         if (g_vu_poison > 0)
             poison_scan_hv(out, n, flags, &g_poison_hv_hits, &g_poison_hv_nans);
-        if (native_check_on() && nk_pre) {
+        if (native_check_on() && nk_pre && src) {   /* (build 227: only batches read where their unpack has them, as the native
+                                                       path takes: a loop may write its vertices back into VU memory, 2d19851e's
+                                                       entry 8 its moved s t, which the check then read moved twice) */
             NatU u;
             native_consts(nk_pre, &u);
-            native_check(nk_pre, &u, src ? src : &vu.mem[top * 16], n, out, flags);
+            native_check(nk_pre, &u, src, n, out, flags);
         }
 #endif
         if (co) {
@@ -3969,6 +3995,8 @@ static inline int nv_lean_entry(const VuNativeProg *np) {   /* (the strip entrie
     case 0x6fcc31fd650f610full: return np->entry == 150;
     case 0x19b3e9d376c7abb6ull: return np->entry == 160;
     case 0x5108cf4a54c9c88bull: return np->entry == 153;
+    case 0x15b82280d8a55b01ull: return np->entry == 152;   /* (build 227: as 5108cf4a's 153) */
+    case 0x2d19851eefae3358ull: return np->entry == 159;
     case 0x9d7b9307e4522116ull: return np->entry == 150;
     case 0xd8bfbb855cbaed9cull: return np->entry == 180;
     }
@@ -4623,7 +4651,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
         static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
-                                             "placedpf", "idiom", "ixr"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225) */
+                                             "placedpf", "idiom", "ixr", "stagef", "hoistp"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4702,15 +4730,15 @@ int GsVu1_Report(char *buf, int n, double secs) {
                             (sCoBlocks - ck0) / secs);
         co0 = sCoBatches; ck0 = sCoBlocks;
         static unsigned nb0, nk0, nv0, np0, ns0;
-        static unsigned nr0, nd0;
+        static unsigned nr0, nd0, nw0;
         extern volatile uint32_t g_raw_waits, g_raw_wait_us;
         static uint32_t rw0, ru0;
-        if (len < n - 200 && s_nv_on > 0)
-            len += snprintf(buf + len, (size_t)(n - len), " [native: %.0f batches/s, %.0f vertices/s (%.0f/s of them references, %.0f/s copied into the raw ring), in %.0f blocks/s; %.0f/s not strips; "
-                            "the ring waited for %.0f times/s, %.1f ms/s]",
-                            (sNvBatches - nb0) / secs, (sNvVerts - nv0) / secs, (sNvRefVerts - nr0) / secs, (sNvDirVerts - nd0) / secs, (sNvBlocks - nk0) / secs, (sNvPlain - np0) / secs,
+        if (s_nv_on > 0)   /* (build 227: a line of its own) */
+            rt_log("native: %.0f batches/s, %.0f vertices/s (%.0f/s of them references to a strip sent before in the picture, %.0f/s a strip's first time: %.0f/s of those copied into the raw ring, the rest from the still region or the arena), in %.0f blocks/s; %.0f/s not strips; "
+                            "the ring waited for %.0f times/s, %.1f ms/s",
+                            (sNvBatches - nb0) / secs, (sNvVerts - nv0) / secs, (sNvRefVerts - nr0) / secs, (sNvDirVerts - nd0) / secs, (sNvRawVerts - nw0) / secs, (sNvBlocks - nk0) / secs, (sNvPlain - np0) / secs,
                             (g_raw_waits - rw0) / secs, (g_raw_wait_us - ru0) / 1000.0 / secs);
-        nb0 = sNvBatches; nk0 = sNvBlocks; nv0 = sNvVerts; np0 = sNvPlain; ns0 = sNvNoSrc; nr0 = sNvRefVerts; nd0 = sNvDirVerts;
+        nb0 = sNvBatches; nk0 = sNvBlocks; nv0 = sNvVerts; np0 = sNvPlain; ns0 = sNvNoSrc; nr0 = sNvRefVerts; nd0 = sNvDirVerts; nw0 = sNvRawVerts;
         rw0 = g_raw_waits; ru0 = g_raw_wait_us;
         {   /* (build 210: the still strips) */
             static uint32_t sh0, sp0, se0;

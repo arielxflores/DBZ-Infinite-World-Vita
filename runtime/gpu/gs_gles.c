@@ -3176,10 +3176,10 @@ static const char *k_vs_nat =
     "uniform vec4 u_m2;\n"
     "uniform vec4 u_m3;\n"
     "uniform vec4 u_nc;\n"
-    "#if NATK == 2\n"
+    "#if NATK == 2 || NATK == 6\n"
     "uniform vec4 u_l0;\n"
     "#endif\n"
-    "#if NATK == 2 || NATK == 5\n"
+    "#if NATK == 2 || NATK == 5 || NATK == 7\n"
     "uniform vec2 u_nk;\n"
     "#endif\n"
     "void main() {\n"
@@ -3201,20 +3201,26 @@ static const char *k_vs_nat =
     "#if VTEX\n"
     "#if NATK == 2\n"
     "  vec3 q3 = vec3(clamp((dot(u_l0, a_col) + 1.0) * u_nk.x, 0.0, 1.0), u_nk.y, 1.0);\n"
+    "#elif NATK == 7\n"   /* (build 227, NV_STAGEU: s t moved) */
+    "  vec3 q3 = vec3(a_tc.x + u_nk.x, a_tc.y + u_nk.y, a_tc.z == 0.0 ? 1.0 : a_tc.z);\n"
     "#else\n"
     "  vec3 q3 = vec3(a_tc.x, a_tc.y, a_tc.z == 0.0 ? 1.0 : a_tc.z);\n"
     "#endif\n"
     "  vec3 tc = vec3(q3.x * u_tscale.x, q3.y * u_tscale.y + q3.z * u_tscale.z, q3.z);\n"
     "  v_tc = u_hv > 1.5 ? tc : tc * w;\n"
     "#endif\n"
-    "#if NATK == 3\n"
+    "#if NATK == 3 || NATK == 6 || NATK == 7\n"
     "  vec4 c = floor(a_col * u_nc);\n"
     "  v_col = (c - 256.0 * floor(c / 256.0)) * (1.0 / 255.0) * u_cmul;\n"
     "#else\n"
     "  v_col = u_nc * u_cmul;\n"
     "#endif\n"
     "#if VFOG\n"
+    "#if NATK == 6\n"   /* (build 227, NV_STAGEF: the fog by the depth, the VU's FTOI4 of the clamp: its whole part) */
+    "  v_fog = floor(max(min((u_l0.w - w) * u_l0.z, u_l0.x), u_l0.y)) * (1.0 / 255.0);\n"
+    "#else\n"
     "  v_fog = u_nfog;\n"
+    "#endif\n"
     "#endif\n"
     "#if VBOX\n"
     "  v_box = vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
@@ -4687,6 +4693,54 @@ static uint32_t hoist_state(List *L, uint32_t si, uint32_t fbp, int tex) {
     if (tex != 0) n->tex = tex;
     return L->nst++;
 }
+/* (build 227) why a list keeps a side target's runs in the middle of its frame (each change of target a scene on the
+   Vita: the frame's colour and depth stored and loaded again). r224a / r226a / r226e: fights with auras, sampled lists
+   of 9 scenes (070 150 070 150 ...), 31 ms of the GPU against 15-19 hoisted. Every 300th such list (the first 8 too):
+   the runs, each with its first op and whether it clears, what it reads. IW_HOIST_WHY=0: not. */
+static int s_hoist_why = -1;
+static uint32_t s_hoist_why_n;
+static int hoist_why_now(void) {
+    if (s_hoist_why < 0)
+        s_hoist_why = !(getenv("IW_HOIST_WHY") && atoi(getenv("IW_HOIST_WHY")) == 0);
+    if (!s_hoist_why)
+        return 0;
+    uint32_t n = s_hoist_why_n++;
+    return n < 8 || n % 300 == 0;
+}
+static void hoist_why(const List *L, uint32_t at) {
+    if (!hoist_why_now())
+        return;
+    const Op *o = &L->op[at];
+    rt_log("hoist: list %u not reordered: op %u of %u is %s (%ux%u at %u,%u)", s_rframe, at, L->nop,
+           o->kind == OP_UPLOAD ? "an upload" : o->kind == OP_COPY_TO_TARGET ? "a copy into a target" : o->kind == OP_FREE ? "a texture freed" : o->kind == OP_SNAPSHOT ? "a snapshot" : "another op",
+           o->w, o->h, o->x, o->y);
+}
+static int hoist_clear_ok(const List *L, uint32_t a, uint32_t b);
+static void hoist_why_runs(const List *L, uint32_t nr, const uint32_t *rs, const uint32_t *re, const uint32_t *rf, const uint8_t *take, uint32_t main_fbp) {
+    if (!hoist_why_now())
+        return;
+    char b[1000];
+    int o = snprintf(b, sizeof b, "hoist: list %u, %u runs (the frame %03x):", s_rframe, nr, main_fbp);
+    for (uint32_t r = 0; r < nr && o < (int)sizeof b - 120; r++) {
+        const Op *f = &L->op[rs[r]];
+        const DState *d = &L->st[f->state];
+        int reads = 0;
+        uint32_t rd = 0;
+        for (uint32_t i = rs[r]; i < re[r]; i++)
+            if (L->st[L->op[i].state].tex <= -2) { reads++; rd = (uint32_t)(-2 - L->st[L->op[i].state].tex); }
+        o += snprintf(b + o, sizeof b - (size_t)o, " [%03x %u op%s%s, first: hv%u prim %u n %u%s abe %u date %u ate %u/%u mask %u%u%u%u z %u/%u, %s",
+                      rf[r], re[r] - rs[r], re[r] - rs[r] == 1 ? "" : "s", take[r] ? " taken" : "", f->hv, f->prim, f->indexed ? f->icount : f->count,
+                      f->indexed ? "i" : "", d->abe, d->date, d->ate, d->atst, d->mask_r, d->mask_g, d->mask_b, d->mask_a, d->ztst, d->zmsk,
+                      rf[r] == main_fbp ? "-" : hoist_clear_ok(L, rs[r], re[r]) ? "clears" : "no clear");
+        if (reads)
+            o += snprintf(b + o, sizeof b - (size_t)o, ", %d read%s a target (%03x)", reads, reads == 1 ? "s" : "", rd);
+        o += snprintf(b + o, sizeof b - (size_t)o, "]");
+    }
+    rt_log("%s", b);
+}
+#ifdef IW_PC_DEBUG
+static int s_hoist_partial;   /* (the last hoist_segments: a target taken in part; IW_TWICE=n,hoistp) */
+#endif
 static int hoist_segments(List *L, int apply) {
     extern volatile uint32_t g_ab_mask2;
     if (s_hoist < 0) {
@@ -4700,16 +4754,22 @@ static int hoist_segments(List *L, int apply) {
     /* runs of draws by target; another op after the first draw: not this list */
     for (uint32_t i = 0; i < L->nop;) {
         if (L->op[i].kind != OP_DRAW) {
-            if (first_draw != ~0u)
+            if (first_draw != ~0u) {
+                if (apply && L->nop > 100)   /* (a fight's list, not a menu's) */
+                    hoist_why(L, i);
                 return 0;
+            }
             i++;
             continue;
         }
         if (first_draw == ~0u) first_draw = i;
         uint32_t f = L->st[L->op[i].state].fbp, j = i;
         while (j < L->nop && L->op[j].kind == OP_DRAW && L->st[L->op[j].state].fbp == f) j++;
-        if (nr == MAXR)
+        if (nr == MAXR) {
+            if (apply && hoist_why_now())
+                rt_log("hoist: list %u not reordered: more than %d runs of draws by target", s_rframe, MAXR);
             return 0;
+        }
         rs[nr] = i; re[nr] = j; rf[nr] = f; nr++;
         i = j;
     }
@@ -4723,33 +4783,69 @@ static int hoist_segments(List *L, int apply) {
         if (c > cnt_main) { cnt_main = c; main_fbp = rf[r]; }
     }
     uint8_t take[MAXR] = {0};
-    int any = 0;
+    int any = 0, untaken_mid = 0;
+#ifdef IW_PC_DEBUG
+    s_hoist_partial = 0;
+#endif
+    /* (build 227) a target's runs taken as far as they go from its first: each a cleared one that reads no target; the
+       runs after the first that is not (r227's PC fights: the frame copied into 150 and drawn back over itself, a
+       screen effect, after the two shadow maps' runs: it reads the frame, so it stays where it is) stay where they
+       are, drawing into the target itself; nothing reads the target before its first run. (Before 227 one run of the
+       target not such a run left all of them in the frame: 9-10 scenes, r226a / r226e's sampled lists.)
+       IW_HOIST_PART=0: only when all of a target's runs are such runs, as before; IW_AB=hoistp (the third mask's bit
+       19): that by turns */
+    static int hoist_part_on = -1;
+    if (hoist_part_on < 0) {
+        hoist_part_on = !(getenv("IW_HOIST_PART") && atoi(getenv("IW_HOIST_PART")) == 0);
+        rt_log("GPU: a side target's runs drawn at the list's start %s", hoist_part_on ? "as far as they go from its first (IW_HOIST_PART=0: only when all of them can)" :
+               "only when all of them can (IW_HOIST_PART=0)");
+    }
+    extern volatile uint32_t g_ab_mask3;
+    int hoist_part = hoist_part_on && !(g_ab_mask3 & (1u << 19));
     for (uint32_t r = 0; r < nr; r++) {
         uint32_t T = rf[r];
-        if (T == main_fbp || (L->has_display && T == L->disp_fbp) || T >= 0x200 || take[r])
+        if (T == main_fbp || (L->has_display && T == L->disp_fbp) || T >= 0x200)
             continue;
-        /* every run of T a cleared one that reads no target; nothing reads T before its first run */
-        int ok = 1, nt = 0;
-        for (uint32_t q = 0; q < nr && ok; q++) {
-            if (rf[q] == T) {
-                nt++;
-                if (!hoist_clear_ok(L, rs[q], re[q]))
+        int seen = 0;
+        for (uint32_t q = 0; q < r && !seen; q++)
+            seen = rf[q] == T;
+        if (seen)
+            continue;   /* (each target judged at its first run) */
+        int ok = 1, nt = 0, pre = 1, ntake = 0;
+        for (uint32_t q = 0; q < r && ok; q++)   /* (nothing reads T before its first run) */
+            for (uint32_t i = rs[q]; i < re[q] && ok; i++)
+                if (L->st[L->op[i].state].tex == -2 - (int)T)
                     ok = 0;
-                for (uint32_t i = rs[q]; i < re[q] && ok; i++)
-                    if (L->st[L->op[i].state].tex <= -2)
-                        ok = 0;
-            } else if (!nt) {
-                for (uint32_t i = rs[q]; i < re[q] && ok; i++)
-                    if (L->st[L->op[i].state].tex == -2 - (int)T)
-                        ok = 0;
-            }
+        for (uint32_t q = r; q < nr && ok; q++) {
+            if (rf[q] != T)
+                continue;
+            nt++;
+            int h = hoist_clear_ok(L, rs[q], re[q]);
+            for (uint32_t i = rs[q]; i < re[q] && h; i++)
+                if (L->st[L->op[i].state].tex <= -2)
+                    h = 0;
+            if (pre && h)
+                ntake++;
+            else
+                pre = 0;
         }
-        if (!ok || (nt == 1 && r == 0))
+        if (ok && ntake < nt && !hoist_part)
+            ntake = 0;
+        if (!ok || !ntake || (ntake == 1 && r == 0)) {
+            untaken_mid |= nt > 1 || r > 0;
             continue;
-        for (uint32_t q = 0; q < nr; q++)
-            if (rf[q] == T) take[q] = 1;
+        }
+        untaken_mid |= ntake < nt;
+#ifdef IW_PC_DEBUG
+        if (ntake < nt)
+            s_hoist_partial = 1;
+#endif
+        for (uint32_t q = r, k = 0; q < nr && k < (uint32_t)ntake; q++)
+            if (rf[q] == T) { take[q] = 1; k++; }
         any = 1;
     }
+    if (apply && untaken_mid)
+        hoist_why_runs(L, nr, rs, re, rf, take, main_fbp);
     if (!any || !apply)
         return any;
     /* the renamed copies: each taken run but the last of its target draws into its own; the reads between it and the
@@ -4763,6 +4859,9 @@ static int hoist_segments(List *L, int apply) {
             if (rf[q] == T) { next = q; break; }
         if (next == nr)
             continue;   /* (the last: the target itself) */
+        if (!take[next] && !hoist_clear_ok(L, rs[next], re[next]))
+            continue;   /* (build 227: the last taken before a run left where it is that draws over what it leaves: the
+                           target itself, as that run finds it) */
         for (uint32_t q = 0; q < r; q++)
             if (rf[q] == T) k++;
         uint32_t vf = 0x10000u | (T << 4) | (k & 15);
@@ -5057,6 +5156,7 @@ static void seg_log(const List *L) {
 /* (s_twice_off: the feature IW_TWICE compares, off for its first drawing: 1 hoist, 2 date3, 3 mip, 4 sharp, 5 scull, 6 qw1,
    7 zbias) */
 static void draw_list(List *L);
+static int s_twice_part;
 static int twice_check(List *L) {
     static int every = -1, what;
     static unsigned seen, checked, differ, saved;
@@ -5066,10 +5166,14 @@ static int twice_check(List *L) {
         every = 0;
         if (getenv("IW_TWICE")) sscanf(getenv("IW_TWICE"), "%d,%31s", &every, w);
         what = !strcmp(w, "hoist") ? 1 : !strcmp(w, "date3") ? 2 : !strcmp(w, "mip") ? 3 : !strcmp(w, "sharp") ? 4 : !strcmp(w, "scull") ? 5 : !strcmp(w, "qw1") ? 6 : !strcmp(w, "zbias") ? 7 : 0;
+        if (!strcmp(w, "hoistp")) {   /* (build 227: hoist, on the lists it takes in part only) */
+            what = 1;
+            s_twice_part = 1;
+        }
         if (!what) every = 0;
         dir = getenv("IW_TWICE_DIR");
     }
-    if (every <= 0 || (what == 1 && !hoist_segments(L, 0)))
+    if (every <= 0 || (what == 1 && (!hoist_segments(L, 0) || (s_twice_part && !s_hoist_partial))))
         return 0;
     for (uint32_t i = 0; i < L->nop; i++)
         if (L->op[i].kind != OP_DRAW)
@@ -6049,14 +6153,16 @@ static void draw_list(List *L) {
             gc_u4(U_M1, nu->m[1][0], nu->m[1][1], nu->m[1][2], nu->m[1][3]);
             gc_u4(U_M2, nu->m[2][0], nu->m[2][1], nu->m[2][2], nu->m[2][3]);
             gc_u4(U_M3, nu->m[3][0], nu->m[3][1], nu->m[3][2], nu->m[3][3]);
-            if (o->nk == NV_STAGE)
+            if (o->nk == NV_STAGE || o->nk == NV_STAGEF || o->nk == NV_STAGEU)
                 gc_u4(U_NC, nu->c[0], nu->c[1], nu->c[2], nu->c[3]);
             else
                 gc_u4(U_NC, (float)((int32_t)nu->c[0] & 0xFF) / 255.0f, (float)((int32_t)nu->c[1] & 0xFF) / 255.0f,
                       (float)((int32_t)nu->c[2] & 0xFF) / 255.0f, (float)((int32_t)nu->c[3] & 0xFF) / 255.0f);
             if (o->nk == NV_CEL)
                 gc_u4(U_L0, nu->l[0][0], nu->l[1][0], nu->l[2][0], nu->l[3][0]);
-            if (o->nk == NV_CEL || o->nk == NV_OUTLINE)
+            else if (o->nk == NV_STAGEF)
+                gc_u4(U_L0, nu->l[0][0], nu->l[0][1], nu->l[0][2], nu->l[0][3]);
+            if (o->nk == NV_CEL || o->nk == NV_OUTLINE || o->nk == NV_STAGEU)
                 gc_u2(U_NK, nu->k[0], nu->k[1]);
             gc_u1(U_NFOG, (float)((nu->fog >> 4) & 0xFFu) / 255.0f);
             g_rt_nat_draws++;
