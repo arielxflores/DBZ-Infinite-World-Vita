@@ -29,7 +29,7 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
-## Build 228 (2026-12-02, in progress): the projected texture native; the still pieces' strips across pictures; the arena's every vertex
+## Build 228 (2026-12-02): the projected texture native; the still pieces' strips across pictures; the arena's every vertex
 
 - The Vita's 227 rounds so far: r227a (the Rocky Area's fight sequence, the draw thread's core): 30 pictures a second,
   the draw thread 21-23 ms a picture; its profile without the stage program's fast path now (vd_15b82280 0.4%):
@@ -60,11 +60,21 @@ Updated 2026-12-02, build 227.
   / IW_AB=srep, the third mask's bit 20): see the comment above sr_on. PC (dq3's recorded fight with the GL drawing,
   IW_ARENA_HOST=1, 58 pictures shot): the same pictures bit for bit on and off; on, 760 more strips drawn from the
   still region (22771 -> 23531) and the later passes' records 64221 -> 63749 strips (the still pieces' runs taken
-  first). The dqplay summary now prints the still pieces' totals.
+  first). The dqplay summary now prints the still pieces' totals and why a still strip is not followed by its
+  record (g_sr_why, after 228's Vita build): dq3 9507 strips (67 K vertices, 164 a picture) taken from records in
+  1136 runs, 288 recorded; not followed: 25 the last of their run, 17 the replay's checks, 8 a recording open, 280
+  never recorded (put in the still region where no record was made), 0 unlike.
 - The PC's replay with the GL drawing and the arena (IW_DQPLAY + IW_ARENA_HOST=1) needs IW_DQPLAY_GS=1: by default
   dqplay's GS thread throws its queue away, so nothing frees the raw ring and the draw thread waits for it forever
   ("waited 2 s for the raw ring ... the GS thread's furthest 0"). Not a fault of the builds (226 and 227 the same).
   scratchpad dqz228.sh sets it.
+- Vita3K (228c, the Rocky Area's fight sequence, 420 s): to the stage's intro, drawn right; the still pieces' replay
+  on there (379 strips a second from records); no crash (the one sceSysmoduleLoadModule error 227's run has too).
+- The files (iw-results, md5 checked): iw-vita-228c 9670caa4, 228p 577be7c2, 228m f44d60d5; elfs 228c c4c40e37,
+  228p d007b596, 228m 56e04019; iw-src-228.bundle 1123cf59, tools 228 5016c168. Rounds r228a-i queued (r227g-k set
+  aside as .superseded; r227f had been picked up): a / d the draw thread's core at 120 s (the Rocky Area / the
+  island), b IW_AB=srep, c the island, e IW_AB=hoistp, f the Time Chamber IW_AB=stagef, g the island's GPU in 12
+  chunks, h the Plains, i the demo.
 
 ## Build 227 (2026-12-02): two more stage programs native; why the side targets stay in the frame
 

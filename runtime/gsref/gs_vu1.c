@@ -4200,6 +4200,8 @@ static uint32_t s_sr_n, s_sr_gen, s_sr_cur = ~0u;
 static const uint32_t *s_sr_base;
 static int s_sr_on = -1;
 volatile uint32_t g_sr_strips, g_sr_verts, g_sr_runs, g_sr_recorded;   /* (the report) */
+volatile uint32_t g_sr_why[5];   /* (a still strip not followed by its record's: the last of its run, the replay's checks,
+                                    a recording run open, never recorded, its record unlike) */
 static inline int sr_on(void) {
     if (__builtin_expect(s_sr_on < 0, 0)) {
         s_sr_on = !(getenv("IW_NV_SREPLAY") && atoi(getenv("IW_NV_SREPLAY")) == 0);
@@ -4397,10 +4399,16 @@ static inline uint32_t lr_after(const uint32_t *data, uint32_t endw, uint32_t ro
             s_sr_cur = ~0u;
         }
         const uint32_t se = s_nvst[ss].srec;
-        if (se < s_sr_n && s_sr[se].st == st && s_sr[se].stx == stx && s_sr[se].endw == endw && s_sr_cur == ~0u) {
-            uint32_t adv = lr_replay_(s_sr, data, se, room, 1);
-            return adv ? adv : endw;
-        }
+        if (se < s_sr_n && s_sr[se].st == st && s_sr[se].stx == stx && s_sr[se].endw == endw) {
+            if (s_sr_cur == ~0u) {
+                uint32_t adv = lr_replay_(s_sr, data, se, room, 1);
+                if (!adv)
+                    g_sr_why[s_sr[se].last == ~0u || s_sr[se].last <= se ? 0 : 1]++;
+                return adv ? adv : endw;
+            }
+            g_sr_why[2]++;   /* (its record matches, but a recording run is open) */
+        } else
+            g_sr_why[se == ~0u ? 3 : 4]++;   /* (never recorded / its record unlike) */
         if (s_sr_n >= SR_POOL) {
             sr_run_end();
             return endw;
@@ -5070,6 +5078,9 @@ void nv_stats_log(void) {
     if (s_sr_on > 0)
         rt_log("native: still pieces: %u strips (%u vertices) taken from their runs' records of earlier pictures, in %u runs; %u strips recorded (%u in the pool)",
                g_sr_strips, g_sr_verts, g_sr_runs, g_sr_recorded, s_sr_n);
+    if (s_sr_on > 0)
+        rt_log("native: still strips not followed by their records: %u the last of their run, %u the replay's checks, %u a recording open, %u never recorded, %u their record unlike",
+               g_sr_why[0], g_sr_why[1], g_sr_why[2], g_sr_why[3], g_sr_why[4]);
     {
         extern volatile uint32_t g_vif_idiom[3];
         rt_log("VIF: runs taken whole (build 222, IW_VIF_IDIOM): %u meshes' constants, %u headers, %u DIRECT alone", g_vif_idiom[0], g_vif_idiom[1], g_vif_idiom[2]);
