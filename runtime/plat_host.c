@@ -63,7 +63,8 @@ volatile uint64_t g_plat_vblank_us;   /* (no display to follow on the PC: 0) */
 uint64_t plat_time_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint32_t)ts.tv_nsec / 1000u;   /* (32-bit: the ARM model's threads called the C
+                                                                               library's 64-bit division here; the Vita's clock is in us) */
 }
 void plat_sleep_us(uint32_t us) { usleep(us); }
 void plat_copy(void *dst, const void *src, size_t n) { memcpy(dst, src, n); }

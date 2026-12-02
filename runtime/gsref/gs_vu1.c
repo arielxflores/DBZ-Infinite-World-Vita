@@ -2268,6 +2268,9 @@ extern void gpu_raw_frame(void);
 const uint8_t *g_nvs_base;    /* (gs.c, the draw thread: the piece being walked: its base, place and length; length 0: */
 uint32_t g_nvs_off, g_nvs_len;   /* not a reference of the game's memory) */
 int g_nvs_state;              /* (0 not asked yet, 1 still, 2 not) */
+int g_nv_lastplaced;          /* (build 222: the last direct strip's vertices were in the arena or the still region already:
+                                 not read, but for its first and last s t q: gs_core.c's run of strips reads only the next
+                                 strip's head ahead, not a kilobyte of vertices) */
 int g_nv_lastref;             /* (build 211: the last direct strip went as a reference to one sent before in the picture:
                                  gs_core.c's run of strips then does not read the next one's vertices ahead) */
 static uint32_t s_nvs_fp;     /* (the piece's sample, once asked) */
@@ -2646,6 +2649,7 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     g_nv_remem = 0;
     uint32_t idx, q1, sslot = ~0u;
     uint8_t *d = NULL;
+    g_nv_lastplaced = 1;
     if (ska_strip(raw, n, &idx, &q1))   /* (build 218: a character's strip, from the skinned strips' arena) */
         goto have;
     int sf = nvs_find(raw, n, &idx, &q1, &sslot);
@@ -2654,6 +2658,7 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
         g_nvst_hit_verts += n;
         goto have;
     }
+    g_nv_lastplaced = 0;
     if (sf == 0) {
         d = gpu_still_take(n, &idx);
         if (!d) {
@@ -2761,6 +2766,7 @@ static inline void nv_strip_put(const uint8_t *raw, uint32_t n) {
         return;
     }
     g_nv_lastref = 0;
+    g_nv_lastplaced = 0;
     uint32_t ref = nv_strip_ref(raw, n);
     if (ref == NV_INLINE) {
         memcpy(s_nv.d + 48 + NV_HEAD + 48u * s_nv.ni, raw, 48u * n);
@@ -2788,6 +2794,7 @@ static inline int nv_want(void) {
 void nv_close(void) {
     g_hv_co_open = 0;
     g_nv_lastref = 0;
+    g_nv_lastplaced = 0;
     uint8_t *d = s_nv.d;
     static const uint64_t magic[2] = {IW_HV_MAGIC_LO, IW_HV_MAGIC_HI};
     memcpy(d, magic, 16);
@@ -2877,8 +2884,8 @@ static int nv_call(const VuNativeProg *np, int kind, const uint8_t *src, uint32_
 /* (nv_call, GsVu1_NativeNext) the batch whose vd_ / vk_ returned r: into a native block (the open one if it is its
    mesh's, else a new one), or a plain one of the fast path's vertices (jd's loop) when it is not such a strip */
 static int nv_take(const VuNativeProg *np, int kind, uint32_t r, const uint8_t *src, uint32_t n, VuJob *jdp) {
-    VuJob jd_ = *jdp;
-    #define jd jd_
+    #define jd (*jdp)   /* (build 222: not copied: only the fallback's loop reads it; the copy was 13% of the draw thread's
+                           library time in the ARM model, d221) */
     uint32_t top = vu.top & 0x3FF;
     NvHead u;
     uint32_t flags = hv_flags(r) & (HV_CULL | HV_STU);
@@ -4577,7 +4584,8 @@ int GsVu1_Report(char *buf, int n, double secs) {
         static const char *const names2[] = {"dmah", "gs0", "gsalone", "gsswap", "hvaos", "vifpf2", "rbgpu", "mdrop", "masync", "mdec", "meven", "mwait", "vifnext", "shstill", "vlazy", "vmpgpf", "gssig", "kinl", "vcall", "mip", "date3", "hoist", "scull", "hvmerge", "qw1", "hvco", "vdsrc", "dsend", "strip", "gsmall", "vfused", "native"};   /* (g_ab_mask2) */
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
-        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220) */
+        static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
+                                             "placedpf", "idiom"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4824,6 +4832,10 @@ void nv_stats_log(void) {
                g_nvst_hits, g_nvst_hit_verts, g_nvst_puts, g_nvst_put_verts, gpu_still_used() >> 10, g_nvst_empties);
     if (s_lr_on > 0)
         rt_log("native: later passes: %u strips (%u vertices) taken from the first pass's record, in %u runs", g_lr_strips, g_lr_verts, g_lr_runs);
+    {
+        extern volatile uint32_t g_vif_idiom[3];
+        rt_log("VIF: runs taken whole (build 222, IW_VIF_IDIOM): %u meshes' constants, %u headers, %u DIRECT alone", g_vif_idiom[0], g_vif_idiom[1], g_vif_idiom[2]);
+    }
     uint64_t tot = 0;
     for (int j = 0; j < 256 && j < gVu1NativeCount; j++)
         tot += sNatPCalls[j];

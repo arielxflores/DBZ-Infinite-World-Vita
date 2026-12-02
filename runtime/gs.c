@@ -454,6 +454,21 @@ static int ring_spin(Ring *r, uint32_t t) {
         __asm__ volatile("yield");
     return spin < 3000;
 }
+#elif defined(IW_DQPLAY_BUILD)
+/* (build 222, the ARM model's replay: the GS queue's reader looks again for a while before it sleeps, as the Vita's GS
+   thread mostly does (r216a: 141 wakes a second, it is busy or looking); the replay's reader, throwing its queue away,
+   slept at every entry, and the draw thread's model counted a condition's signal and its mutex at nearly every
+   publish: ~1 ms a picture the Vita does not have) */
+static int ring_spin(Ring *r, uint32_t t) {
+    if (r != &s_gq)
+        return 0;
+    for (int k = 0; k < 2000; k++) {
+        if (__atomic_load_n(&r->head, __ATOMIC_ACQUIRE) != t)
+            return 1;
+        plat_sleep_us(20);
+    }
+    return 0;
+}
 #else
 static inline int ring_spin(Ring *r, uint32_t t) { (void)r; (void)t; return 0; }
 #endif
@@ -3099,11 +3114,26 @@ static uint32_t gif_scan(const uint8_t *p, uint32_t qwc) {   /* (returns the IMA
         }
         if (s_gscan.left && s_gscan_mode != 2 && fast) {   /* (PACKED, its registers all A+D or none) */
             uint32_t n = s_gscan.left < qwc - q ? s_gscan.left : qwc - q;
-            if (s_gscan_mode == 1)
-                for (uint32_t k = 0; k < n; k++)
+            if (s_gscan_mode == 1) {
+                uint32_t k = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                /* (build 222: four quadwords' register bytes looked at in one; a FRAME among them, one by one: this loop
+                   was ~15% of the draw thread's work on the queue's DIRECT pieces in the ARM model, d222c3) */
+                for (; k + 4 <= n; k += 4) {
+                    uint32x4x4_t v = vld4q_u32((const uint32_t *)(const void *)(p + 16 * k));
+                    uint32x4_t m = vceqq_u32(vandq_u32(v.val[2], vdupq_n_u32(0xFEu)), vdupq_n_u32(0x4Cu));
+                    uint32x2_t o = vorr_u32(vget_low_u32(m), vget_high_u32(m));
+                    if (__builtin_expect(vget_lane_u32(vpmax_u32(o, o), 0) != 0, 0))
+                        for (uint32_t j = k; j < k + 4; j++)
+                            if ((p[16 * j + 8] & 0xFEu) == 0x4Cu)
+                                gscan_ad(p + 16 * j);
+                }
+#endif
+                for (; k < n; k++)
                     if ((p[16 * k + 8] & 0xFEu) == 0x4Cu)
                         gscan_ad(p + 16 * k);
-            s_gscan.reg = (s_gscan.reg + n) % s_gscan.nreg;
+            }
+            s_gscan.reg = s_gscan.nreg == 1 ? 0 : (s_gscan.reg + n) % s_gscan.nreg;   /* (A+D packets: one register, no division) */
             s_gscan.left -= n;
             q += n - 1;
             p += (n - 1) * 16;
@@ -4205,11 +4235,32 @@ void armrep_on(void);
 void armrep_off(void);
 extern volatile int g_dqp_pass;
 static int s_dqp_from = -1;
+static int s_rng_kind = -1;   /* (build 222, IW_ARMREP_KIND=k with the range 0:0: only the copied runs whose first command
+                                  with data is k: 1 an UNPACK to VU address 0 (a mesh's constants), 2 an UNPACK elsewhere,
+                                  3 DIRECT, 4 MPG (a program's piece), 5 none of those, 6 an UNPACK to TOPS (strips)) */
 static void rng_init(void) {
     if (s_rng_on < 0) {
         const char *e = getenv("IW_ARMREP_RANGE");
         s_rng_on = e && sscanf(e, "%x:%x", &s_rng_lo, &s_rng_hi) == 2;
+        e = getenv("IW_ARMREP_KIND");
+        s_rng_kind = e ? atoi(e) : 0;
     }
+}
+static int rng_kind(const uint32_t *w, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t c = (w[i] >> 24) & 0x7Fu;
+        if (c >= 0x60u)
+            return (w[i] & 0x8000u) ? 6 : (w[i] & 0x3FFu) == 0 ? 1 : 2;
+        if (c == 0x50u || c == 0x51u)
+            return 3;
+        if (c == 0x4Au)
+            return 4;
+        if (c == 0x20u)
+            i += 1;
+        else if (c == 0x30u || c == 0x31u)
+            i += 4;
+    }
+    return 5;
 }
 __attribute__((noinline)) void dqplay_pic(uint32_t k) {
     rng_init();
@@ -4218,7 +4269,8 @@ __attribute__((noinline)) void dqplay_pic(uint32_t k) {
         uint32_t bytes = r->op == DQR_VIF1 ? r->n * 4 : r->op == DQR_GIF ? r->n * 16 : r->n;
         const uint8_t *d = r->ramoff != ~0u && r->op != DQR_FRAME ? g_ram + r->ramoff : (const uint8_t *)(r + 1);
         int rng = s_rng_on > 0 && g_dqp_pass >= s_dqp_from && r->op == DQR_VIF1 &&
-                  (s_rng_lo == s_rng_hi ? r->ramoff == ~0u : r->ramoff != ~0u && r->ramoff >= s_rng_lo && r->ramoff < s_rng_hi);
+                  (s_rng_lo == s_rng_hi ? r->ramoff == ~0u : r->ramoff != ~0u && r->ramoff >= s_rng_lo && r->ramoff < s_rng_hi) &&
+                  (!s_rng_kind || rng_kind((const uint32_t *)d, r->n) == s_rng_kind);
         if (rng) armrep_on();
         gVuSkipFrame = (int)(r->flags & 1);
         g_vu_skip_unpack = (int)((r->flags >> 1) & 1);

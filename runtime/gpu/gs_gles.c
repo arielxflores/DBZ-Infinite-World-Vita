@@ -2375,6 +2375,24 @@ static inline uint8_t nv_q1(const uint8_t *v, uint32_t n) {
    through the fast path's vertices (the GS thread making them as the GPU's programs would: nv_vertex). */
 static int s_nv_gpu = -1;
 volatile uint32_t g_gs_nv_blocks, g_gs_nv_refs;
+/* (build 222) c indices from sb on (a strip's, or a list's whole triangles), four at a time on the A9 (the strips'
+   index loops were ~7% of the GS thread's ARM model, gs221) */
+static inline void ix_seq(uint32_t *ix, uint32_t sb, uint32_t c) {
+    uint32_t k = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (c >= 8) {
+        static const uint32_t step[4] = {0, 1, 2, 3};
+        uint32x4_t v = vaddq_u32(vdupq_n_u32(sb), vld1q_u32(step));
+        const uint32x4_t four = vdupq_n_u32(4);
+        for (; k + 4 <= c; k += 4) {
+            vst1q_u32(ix + k, v);
+            v = vaddq_u32(v, four);
+        }
+    }
+#endif
+    for (; k < c; k++)
+        ix[k] = sb + k;
+}
 int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, uint32_t flags) {
     if (s_nv_gpu < 0) {
         s_nv_gpu = !(getenv("IW_NATIVE_GPU") && atoi(getenv("IW_NATIVE_GPU")) == 0);
@@ -2557,12 +2575,13 @@ int GsGpu_NV(uint64_t tag_lo, uint64_t tag_hi, const uint8_t *data, uint32_t n, 
                 if ((opn + ni) & 1)
                     ix[ni++] = sb;
             }
-            for (uint32_t k = 0; k < c; k++)
-                ix[ni++] = sb + k;
-        } else
-            for (uint32_t k = 0; k + 3 <= c; k += 3) {
-                ix[ni] = sb + k; ix[ni + 1] = sb + k + 1; ix[ni + 2] = sb + k + 2; ni += 3;
-            }
+            ix_seq(ix + ni, sb, c);
+            ni += c;
+        } else {   /* (a list's whole triangles: its vertices in order) */
+            uint32_t c3 = c - c % 3u;
+            ix_seq(ix + ni, sb, c3);
+            ni += c3;
+        }
     }
     L->nix += ni;
     if (dir)

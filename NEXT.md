@@ -1,6 +1,40 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-01, build 221.
+Updated 2026-12-02, build 222.
+
+## Build 222 (2026-12-02): the four cores rebalanced; the draw queue's mesh pieces taken whole; the models made honest
+
+- Where each core stands (r216a, the last Vita fight, 44 pictures a second; the ARM models since): core 0 50% busy
+  (render 44%, the skinning's helper 6%), core 1 97% (the draw thread), core 2 95% (the game 89%, its other threads
+  6%), core 3 75% (the GS thread 62%, sound 8%, timer 3%, prof 2%). At 60 the draw thread is the gate (its model ~19 ms
+  a picture at 221 against 16.7 to spare), then the GS thread with the sound on core 3 (~97%).
+- The cores rebalanced (plat_vita.c role_mask, IW_GS_ALONE, now 1 by default): the GS thread alone on the fourth core;
+  the sound, the timer, the sampler, the text screen and the vertical blank's thread beside the render thread on core
+  0 (the movies' decoder and sound stay on the fourth: no fight then). At 60 that is ~85% on core 0 and ~85% on core
+  3 against ~70% / ~97%. IW_GS_ALONE=0: as before; IW_GS_ALONE=2: the movies' threads on core 0 too; IW_AB=gsalone
+  (the second mask's bit 2): the other layout by turns (sceKernelChangeThreadCpuAffinityMask; whether a running
+  thread moves is what r222's rounds say).
+- The models made honest (no Vita there): the ARM replay's GS reader slept at every entry (it throws its queue away),
+  so the draw thread's model counted a condition's signal and a mutex at nearly every publish: ~1 ms a picture the
+  Vita does not have (r216a: 141 wakes of the GS thread a second). gs.c ring_spin (IW_DQPLAY_BUILD): the replay's
+  GS reader looks again for a while before it sleeps, as the Vita's does. plat_host.c's clock without the 64-bit
+  division the A9 makes a library call (the GS thread's model counted 0.11 M instructions a picture in it). Recalibrated
+  against r216a: 216's model without those ~19.6 ms a picture against the Vita's ~19.5 (97% busy, 11% waiting).
+- The draw queue's mesh pieces taken whole (gs_core.c vif_idiom; IW_VIF_IDIOM=0: not; IW_AB=idiom, the third mask's bit
+  16): of a fight picture's ~1800 runs, ~1300 are three shapes: a mesh's constants (FLUSHA, STCYCL 4 4, UNPACK V4-32
+  28 to 0, MSCAL 0: 226 a picture), its header (STCYCL 4 4, UNPACK V4-32 11 to 0x30, DIRECT n: 266) and a DIRECT run
+  alone (the materials, the uploads' registers, the HUD: 803). Matched word for word (NOPs after them), done as
+  vif_body would without its command loop. PC: the dq3 replay's GS stream the same with and without (120 pictures);
+  ARM: 222's GS stream hashes the same as 221's.
+- The A+D scan four quadwords at a time (gs.c gif_scan, NEON: the register bytes of four quadwords compared at once, a
+  FRAME among them one by one), no division for one-register packets; the GS thread's strip indices four at a time
+  (gs_gles.c ix_seq, NEON; checked under qemu); nv_take's VU job no longer copied; vertex()'s offsets 32-bit.
+- After a strip drawn from the arena or the still region (a fight's characters), only the next strip's head read
+  ahead, not a kilobyte of vertices it will not read (gs_vu1.c g_nv_lastplaced; IW_AB=placedpf, bit 15).
+- ARM models (dq3, steady state, ska sim): the draw thread 19.3 (221) -> 16.7 ms a picture (5.10 -> 4.19 M
+  instructions; ~1.3 ms of it the replay's signals); the queue's pieces 7.5 -> 6.1; the GS thread 10.4 -> 10.0 (its
+  0.5 ms of textures hashed by memory is the replay's: r216a hashed none). IW_ARMREP_KIND=k (gs.c, with the range 0:0):
+  the copied runs by their first command, to measure each shape.
 
 ## Builds 220 / 221 (2026-12-01): the models' chains walked beside the game (219); a mesh's packets natively; the map's split functions merged (221)
 

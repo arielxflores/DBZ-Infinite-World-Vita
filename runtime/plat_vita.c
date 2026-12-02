@@ -73,6 +73,14 @@ static int core3_ok(void) {
     return s_core3;
 }
 
+static int gs_alone(void) {   /* (IW_GS_ALONE: role_mask) */
+    static int alone = -1;
+    if (alone < 0) {
+        const char *e = getenv("IW_GS_ALONE");
+        alone = e ? atoi(e) : 1;
+    }
+    return alone;
+}
 static int role_mask(const char *name) {
     /* (IW_GS_CORE0=1, for profiles: psp2prof samples cores 0-2 only, so the GS thread moved to the render thread's) */
     if (!strcmp(name, "gs") && getenv("IW_GS_CORE0"))
@@ -88,9 +96,21 @@ static int role_mask(const char *name) {
     /* (IW_GS_ALONE=1: the GS thread alone on the fourth core, the sound, movie, timer and screen threads beside the
        render thread on core 0 (r99a, a fight: core 0 35% busy, core 3 76% with the GS thread 62%, which the draw
        thread waited for 11% of its time)) */
-    if (strcmp(name, "gs") && getenv("IW_GS_ALONE") && atoi(getenv("IW_GS_ALONE")) &&
-        (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "prof")))
+    /* (build 222: on by default, without the movies' threads. r216a, a fight at 44 pictures a second: core 0 50% busy
+       (render 44%, the skinning's helper 6%), core 3 75% (the GS thread 62%, sound 8%, the timer 3%, prof 2%): at 60
+       the GS thread alone would take ~85% of its core and core 0 ~70% with the render thread and the helper; with the
+       sound, the timer, the sampler, the text screen and the vertical blank's thread beside the render thread, ~85%
+       each. The movies' decoder and sound stay on the fourth core (no fight then). IW_GS_ALONE=0: all of them on the
+       fourth core as before; IW_GS_ALONE=2: the movies' threads on core 0 too, as build 140's) */
+    int alone = gs_alone();
+    if (alone > 0 && (!strcmp(name, "audio") || !strcmp(name, "vsync") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "prof") ||
+                      (alone >= 2 && (!strcmp(name, "mvaudio") || !strcmp(name, "ipu")))) &&
+        core3_ok()) {   /* (the names first: core3_ok's probe and its log line only for these, as before; the log thread's own
+                           creation came through here before the log was ready, and its line was lost) */
+        rt_log_once("gs_alone", "Vita: the GS thread alone on the fourth core; sound, timer, screen and vertical blank beside the render thread "
+                    "on core 0 (IW_GS_ALONE=0: on the fourth core)");
         return SCE_KERNEL_CPU_MASK_USER_0;
+    }
     if (!strcmp(name, "audio") || !strcmp(name, "mvaudio") || !strcmp(name, "vsync") || !strcmp(name, "ipu") || !strcmp(name, "timer") || !strcmp(name, "screen") || !strcmp(name, "gs") || !strcmp(name, "prof"))
         return core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0;
     return SCE_KERNEL_CPU_MASK_USER_2;   /* the game's threads */
@@ -144,7 +164,7 @@ void plat_ab_apply(uint32_t mask2) {
     if (ch & 4u) {
         static const char *const nm[] = {"audio", "mvaudio", "vsync", "ipu", "timer", "screen", "prof"};
         for (int i = 0; i < (int)(sizeof nm / sizeof nm[0]); i++)
-            set_core(nm[i], (mask2 & 4u) ? SCE_KERNEL_CPU_MASK_USER_0 : role_mask(nm[i]));
+            set_core(nm[i], !(mask2 & 4u) ? role_mask(nm[i]) : gs_alone() > 0 && core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_0);   /* (build 222: with IW_GS_ALONE on by default, the A/B's other half is the fourth core) */
     }
 }
 

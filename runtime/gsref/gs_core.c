@@ -736,8 +736,8 @@ static void vertex(uint32_t x, uint32_t y, uint32_t z, int kick, uint32_t f) {
         return;
     }
     sStat[5]++;
-    v.x = ((float)(int)x - (float)(gs.xyoffset[ctx] & 0xFFFF)) / 16.0f;
-    v.y = ((float)(int)y - (float)((gs.xyoffset[ctx] >> 32) & 0xFFFF)) / 16.0f;
+    v.x = ((float)(int)x - (float)(uint32_t)(gs.xyoffset[ctx] & 0xFFFF)) / 16.0f;   /* (32-bit: a 64-bit one is a library call on the A9) */
+    v.y = ((float)(int)y - (float)(uint32_t)((gs.xyoffset[ctx] >> 32) & 0xFFFF)) / 16.0f;
     v.z = z;
     v.r = gs.rgbaq & 0xFF; v.g = (gs.rgbaq >> 8) & 0xFF; v.b = (gs.rgbaq >> 16) & 0xFF; v.a = (gs.rgbaq >> 24) & 0xFF;
     memcpy(&v.s, &gs.st, 4);
@@ -2765,6 +2765,7 @@ static inline uint32_t vif_pf_ahead(void) {
 }
 extern int g_nvs_state;   /* (gs_vu1.c, build 210: 1 while walking a piece whose strips are drawn from the still region) */
 extern int g_nv_lastref;  /* (gs_vu1.c, build 211: the last strip went as a reference) */
+extern int g_nv_lastplaced;   /* (gs_vu1.c, build 222: the last strip's vertices in the arena or the still region already) */
 extern volatile uint32_t g_ab_mask3;
 static inline void vif_prefetch(const uint32_t *w, uint32_t i, uint32_t count, uint32_t bytes) {
     if (g_nvs_state == 1)
@@ -2827,7 +2828,16 @@ static uint32_t vif_strip_run_(const uint32_t *w, uint32_t i, uint32_t count, ui
         /* (build 211: not after a strip sent as a reference: a mesh's second to fourth passes in a picture (its cel shading,
            outline and shadow; 3 in 4 of a fight's character strips) need only the strips' codes, their vertices were
            read ahead for nothing, ~1.2 MB a picture; IW_AB=refpf: read ahead anyway by turns) */
-        if (s_vif_pf && !(g_ab_mask & 2) && (!g_nv_lastref || (g_ab_mask3 & 128u))) vif_prefetch(w, m + 1, count, vif_pf_ahead());
+        if (s_vif_pf && !(g_ab_mask & 2) && (!g_nv_lastref || (g_ab_mask3 & 128u))) {
+            /* (build 222: nor after a strip drawn from the arena or the still region (a fight's characters since 218): its
+               next one will most likely be too, and of its vertices only the first and last s t q are read; its
+               head (the count) asked for, not a kilobyte. IW_AB=placedpf: the kilobyte by turns) */
+            if (g_nv_lastplaced && !(g_ab_mask3 & 32768u)) {
+                __builtin_prefetch(&w[m + 1]);
+                __builtin_prefetch((const uint8_t *)&w[m + 1] + 32);
+            } else
+                vif_prefetch(w, m + 1, count, vif_pf_ahead());
+        }
         uint32_t adv;
         if (g_hv_co_open == 2 && (adv = GsVu1_NativeLean(&w[j + 1], num, m - j, count - (j + 1))) != 0) {
             sStat[1] += 2;
@@ -2921,7 +2931,13 @@ static void vif_body(const uint32_t *w, uint32_t count) {
                 uint32_t nc = i + s_vif_need < count ? (w[i + s_vif_need] >> 24) & 0x7F : 0;
                 if (c == 0x6C && (nc == 0x17 || nc == 0x14 || nc == 0x15)) {   /* (MSCNT, MSCAL, MSCALF) */
                     uint32_t nx = i + s_vif_need + 1;
-                    if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) vif_prefetch(w, nx, count, vif_pf_ahead());
+                    if (s_vif_pf && !(g_ab_mask & 2) && !gVuSkipFrame) {
+                        if (g_nv_lastplaced && !(g_ab_mask3 & 32768u)) {   /* (build 222: as in the run of strips below) */
+                            __builtin_prefetch(&w[nx]);
+                            __builtin_prefetch((const uint8_t *)&w[nx] + 32);
+                        } else
+                            vif_prefetch(w, nx, count, vif_pf_ahead());
+                    }
                     if (GsVu1_UnpackCont(b, pn, pend & 0xFFFF, nc == 0x17 ? -1 : (int)(w[i + s_vif_need] & 0xFFFF))) {
                         sStat[1]++;
                         i = nx;
@@ -3057,11 +3073,93 @@ static void vif_body(const uint32_t *w, uint32_t count) {
     }
 }
 
+/* ---- (build 222) The draw queue's three shapes of a mesh's pieces, each a run of its own, taken whole: what vif_body
+   does with them, without its command loop (the ARM model, d222c1 / c2 / c3: of a fight picture's 1800 runs ~800 are
+   these, the meshes' constants (NOPs, FLUSHA, STCYCL 4 4, UNPACK V4-32 28 to 0, its words, MSCAL 0), their headers'
+   (NOPs, STCYCL 4 4, UNPACK V4-32 11 to 0x30, its words, DIRECT n, its quadwords) and their materials (NOPs, DIRECT n,
+   its quadwords); vif_body's loop over them, its command's data waiting and its checks, a fifth of their cost). Only
+   when the VIF waits for nothing, only these words exactly, NOPs after them; anything else to vif_body.
+   IW_VIF_IDIOM=0: not; IW_AB=idiom: by turns. ---- */
+static int s_idiom_on = -1;
+volatile uint32_t g_vif_idiom[3];   /* (the runs taken so: constants, headers, DIRECT alone; the report) */
+static int vif_idiom(const uint32_t *w, uint32_t count) {
+    if (__builtin_expect(s_idiom_on < 0, 0)) {
+        s_idiom_on = !(getenv("IW_VIF_IDIOM") && atoi(getenv("IW_VIF_IDIOM")) == 0);
+#ifdef IW_PC_DEBUG
+        if (getenv("IW_VIF_LOG") || sDumpFrame >= 0)
+            s_idiom_on = 0;
+#endif
+    }
+    if (!s_idiom_on || (s_vif_direct | s_vif_need) != 0 || (g_ab_mask3 & 65536u))
+        return 0;
+    uint32_t i = 0;
+    while (i < count && i < 4 && w[i] == 0)
+        i++;
+    if (i >= count)
+        return 0;
+    const uint32_t c0 = w[i];
+    if (c0 == 0x13000000u) {   /* FLUSHA STCYCL 4 4 UNPACK V4-32 28 to 0 [112 words] MSCAL 0 */
+        const uint32_t e = i + 4u + 112u;
+        if (e > count || w[i + 1] != 0x01000404u || w[i + 2] != 0x6C1C0000u || w[i + 3 + 112] != 0x14000000u)
+            return 0;
+        for (uint32_t k = e; k < count; k++)
+            if (w[k])
+                return 0;
+        GsVu1_SetCycle(4, 4);
+        s_vif_wlgt = 0;
+        if (!g_vu_skip_unpack) {
+            g_draw_where = DRW_UNPACK;
+            GsVu1_Unpack(0x6C, 28, 0, &w[i + 3]);
+        }
+        g_draw_where = DRW_VU;
+        GsVu1_Call(0);
+        g_vif_idiom[0]++;
+        return 1;
+    }
+    if (c0 == 0x01000404u && i + 2 < count && w[i + 1] == 0x6C0B4030u) {   /* STCYCL 4 4 UNPACK V4-32 11 to 0x30 [44 words] DIRECT n [n qw] */
+        uint32_t d = i + 2u + 44u;
+        while (d < count && d < i + 2u + 48u && w[d] == 0)   /* (NOPs: the DIRECT's quadwords aligned) */
+            d++;
+        if (d >= count || (w[d] & 0xFFFF0000u) != 0x50000000u)
+            return 0;
+        const uint32_t q = w[d] & 0xFFFFu;
+        if (!q || d + 1u + 4u * q > count)
+            return 0;
+        for (uint32_t k = d + 1u + 4u * q; k < count; k++)
+            if (w[k])
+                return 0;
+        GsVu1_SetCycle(4, 4);
+        s_vif_wlgt = 0;
+        if (!g_vu_skip_unpack) {
+            g_draw_where = DRW_UNPACK;
+            GsVu1_Unpack(0x6C, 11, 0x4030, &w[i + 2]);
+        }
+        g_draw_where = DRW_PARSE;
+        sStat[2] += q;
+        gs_stage_gif((const uint8_t *)&w[d + 1], q);
+        g_vif_idiom[1]++;
+        return 1;
+    }
+    if ((c0 & 0xFFFF0000u) == 0x50000000u) {   /* DIRECT n [n qw] */
+        const uint32_t q = c0 & 0xFFFFu;
+        if (!q || i + 1u + 4u * q > count)
+            return 0;
+        for (uint32_t k = i + 1u + 4u * q; k < count; k++)
+            if (w[k])
+                return 0;
+        sStat[2] += q;
+        gs_stage_gif((const uint8_t *)&w[i + 1], q);
+        g_vif_idiom[2]++;
+        return 1;
+    }
+    return 0;
+}
 /* (the draw thread's sampled place: its VIF commands told from the rest of a queue entry's handling) */
 static void vif(const uint32_t *w, uint32_t count) {
     uint8_t was = g_draw_where;
     g_draw_where = DRW_PARSE;
-    vif_body(w, count);
+    if (!vif_idiom(w, count))
+        vif_body(w, count);
     g_draw_where = was;
 }
 
