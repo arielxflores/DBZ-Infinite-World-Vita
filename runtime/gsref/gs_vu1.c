@@ -75,6 +75,15 @@ static int bytes_equal(const void *a, const void *b, uint32_t n) {
 static int bytes_equal(const void *a, const void *b, uint32_t n) { return memcmp(a, b, n) == 0; }
 #endif
 
+/* (build 224) 16 bytes the same, inline: the library's memcmp a call each, ~1200 a picture (the placed strips' s t q
+   checks, the lean hint's quadword) */
+static inline int eq16(const void *a, const void *b) {
+    uint32_t x[4], y[4];
+    memcpy(x, a, 16);
+    memcpy(y, b, 16);
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) == 0;
+}
+
 /* quadwords copied inline (the unpacks into VU memory, the kicks out of it: some 10000 copies a picture of a few
    hundred bytes each, through the library's memcpy a call and its size checks each) */
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -684,7 +693,8 @@ static unsigned sUploads, sUploadsSame, sUploadsMemo, sUploadsCopy, sUploadsHeld
    needs neither the compare nor the copy (a fight sends some 300 a picture, 1.5 KB each, from memory the caches do
    not have: the compare waited for each line). Any upload over one of them forgets it. IW_UPMEMO=0: not. */
 #define UPM_N 64
-static struct { uint32_t off, lo, hi; } sUpMemo[UPM_N];   /* (source offset in main memory; micro memory bytes) */
+static struct { uint64_t bits; uint32_t off, lo, hi; } sUpMemo[UPM_N];   /* (source offset in main memory; micro memory
+                                                                         bytes; their 256-byte stretches, upmemo_bits) */
 static uint32_t sUpMemoN, sUpMemoNext;
 static int sUpMemoOn = -1;
 static uint64_t sUpMemoCover;   /* (micro memory's 256-byte stretches some entry covers: an upload elsewhere, as nearly
@@ -706,7 +716,7 @@ static void upmemo_forget(uint32_t lo, uint32_t hi) {
         if ((sUpMemo[k].lo < hi && lo < sUpMemo[k].hi) || sUpMemo[k].hi <= sUpMemo[k].lo)
             continue;
         sUpMemo[n++] = sUpMemo[k];
-        cover |= upmemo_bits(sUpMemo[k].lo, sUpMemo[k].hi);
+        cover |= sUpMemo[k].bits;
     }
     sUpMemoN = n;
     sUpMemoNext = 0;
@@ -931,7 +941,8 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
         sUpMemo[k].off = off;
         sUpMemo[k].lo = lo;
         sUpMemo[k].hi = hi;
-        sUpMemoCover |= upmemo_bits(lo, hi);   /* (an entry replaced keeps its old bits till the next forget: only more looking) */
+        sUpMemo[k].bits = upmemo_bits(lo, hi);
+        sUpMemoCover |= sUpMemo[k].bits;   /* (an entry replaced keeps its old bits till the next forget: only more looking) */
     }
 }
 
@@ -2527,7 +2538,7 @@ static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1
     for (uint32_t k = 0; k < 16; k++) {
         uint32_t i = (h + k) & (SKA_HT - 1u);
         if (s_ska[i].used && s_ska[i].off == off) {
-            if (s_ska[i].n != n || memcmp(s_ska[i].st0, raw + 32, 16) || memcmp(s_ska[i].st1, raw + 48u * (n - 1u) + 32u, 16)) {
+            if (s_ska[i].n != n || !eq16(s_ska[i].st0, raw + 32) || !eq16(s_ska[i].st1, raw + 48u * (n - 1u) + 32u)) {
                 s_ska[i].used = 0;   /* (another strip there now, or the model read in again: placed anew below) */
                 g_ska_moved++;
                 k--;
@@ -4002,7 +4013,7 @@ static int lean_from_hint(uint32_t n, uint32_t top) {
         return 0;
     }
     int k = h->top[0] == top ? 0 : h->maxn[1] && h->top[1] == top ? 1 : -1;
-    if (k < 0 || n < 1 || n > h->maxn[k] || memcmp(vu.mem + 74u * 16u, h->m74, 16)) {
+    if (k < 0 || n < 1 || n > h->maxn[k] || !eq16(vu.mem + 74u * 16u, h->m74)) {
         LHR(k < 0 ? 5 : n < 1 || n > h->maxn[k] ? 6 : 7);
         return 0;
     }

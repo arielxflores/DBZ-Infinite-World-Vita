@@ -3133,7 +3133,14 @@ static uint32_t gif_scan(const uint8_t *p, uint32_t qwc) {   /* (returns the IMA
                     if ((p[16 * k + 8] & 0xFEu) == 0x4Cu)
                         gscan_ad(p + 16 * k);
             }
-            s_gscan.reg = s_gscan.nreg == 1 ? 0 : (s_gscan.reg + n) % s_gscan.nreg;   /* (A+D packets: one register, no division) */
+            {   /* (A+D packets: one register, no division; the others' by a reciprocal, build 224: the library's division
+                   ~430 a picture; exact for t < 2^28, the register count at most 16) */
+                static const uint32_t rcp[17] = {0, 0, 0x80000000u, 0x55555556u, 0x40000000u, 0x33333334u, 0x2AAAAAABu, 0x24924925u,
+                                                 0x20000000u, 0x1C71C71Du, 0x1999999Au, 0x1745D175u, 0x15555556u, 0x13B13B14u,
+                                                 0x12492493u, 0x11111112u, 0x10000000u};
+                uint32_t d = s_gscan.nreg, t = s_gscan.reg + n;
+                s_gscan.reg = d == 1 ? 0 : t - (uint32_t)(((uint64_t)t * rcp[d]) >> 32) * d;
+            }
             s_gscan.left -= n;
             q += n - 1;
             p += (n - 1) * 16;

@@ -1,6 +1,21 @@
 # Where the Vita port stands (performance), and what to test next
 
-Updated 2026-12-02, build 223.
+Updated 2026-12-02, build 224.
+
+## Build 224 (2026-12-02): the profile taken again on the fixed code; small things off the draw thread
+
+- The PGO profile retaken on 224's code (pgo/iw-mix224w.profdata): its instrumented build (VITA_PGO_GEN=1,
+  build/vita-pgogen224) in Vita3K with the fight sequence (vpgo224, 1800 s), mixed with the PC's (tools/pgo/pgomix.py,
+  ring_spin and audio_thread dropped), then pgofix.py --unrun-game --warm-loops. The first profile taken with the
+  block-scope declarations gone: every function's entry count its own, and the code changed since 221 (222's queue
+  pieces, 223's programs' entries) profiled at last.
+- The upload memo's stretches' bits kept with each entry (gs_vu1.c sUpMemo[].bits): upmemo_forget worked each entry's
+  out again (64-bit shifts by a variable) at every upload over a remembered stretch.
+- 16-byte compares inline (gs_vu1.c eq16: the placed strips' s t q checks, the lean hint's quadword): the library's
+  memcmp a call each, ~1200 a picture.
+- The GIF scan's register position after a PACKED run by a reciprocal (gs.c gif_scan, exact below 2^28 for up to 16
+  registers): the library's division ~430 a picture.
+- The PC (hbuild/host-221, the dq3 replay): the GS stream the same as 223's (120 pictures).
 
 ## Build 223 (2026-12-02): the profile's hottest functions no longer taken as never run; the running code together
 
