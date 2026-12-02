@@ -35,6 +35,15 @@ Updated 2026-12-02, build 222.
   instructions; ~1.3 ms of it the replay's signals); the queue's pieces 7.5 -> 6.1; the GS thread 10.4 -> 10.0 (its
   0.5 ms of textures hashed by memory is the replay's: r216a hashed none). IW_ARMREP_KIND=k (gs.c, with the range 0:0):
   the copied runs by their first command, to measure each shape.
+- Vita3K (v222fight-1, 222c, 450 s): to the Plains' stage intro as 221 (item 67, step 3607), drawn right; there the
+  fourth core is not to be had ("fourth CPU core not available"), so the layout is the Vita's to show.
+- iw-vita-222c.vpk (md5 90b9c12e), 222p (play, c8da70c6), 222m (play, 4x multisampling, 53c6ef07), APP_VER 02.22, 221's
+  profile, the shader bank unchanged (131 programs); iw-src-222.bundle cd0d4f5b, the tools 222 e14b76db. Rounds held in
+  iw-results/queue (r221a-e and r220a superseded): r222a the fight; r222b IW_GS_ALONE=0 (the old layout); r222c
+  IW_AB=idiom; r222d IW_AB=meshpk; r222e IW_AB=defer; r222f / r222g psp2prof of the draw thread's / the game's core
+  (0x2 / 0x4); r222h psp2prof of core 0 (the render thread, now with the sound: never profiled before); r222i the same
+  with the GS thread moved there (IW_GS_CORE0=1: psp2prof cannot sample the fourth core); r222j the GPU's time by
+  pieces of a picture (IW_GPU_PROF=300, IW_GPU_PROF_CHUNKS=12: where the 070 scene's ~11 ms go).
 
 ## Builds 220 / 221 (2026-12-01): the models' chains walked beside the game (219); a mesh's packets natively; the map's split functions merged (221)
 
