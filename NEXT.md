@@ -37,9 +37,20 @@ Updated 2026-12-02, build 226.
 - vif_idiom's mesh unpacks (gs_core.c, the constants' and the header's UNPACK V4-32 after STCYCL 4 4) through
   GsVu1_UnpackV4 (gs_vu1.c: GsVu1_Unpack's V4-32 case without its checks, sampling and statistics): 225's profile no
   longer inlined GsVu1_Unpack into the VIF loop (+21 K instructions a picture in the ARM model).
-- The ARM models (hbuild/arm-226: gen made with both, IW_SP_RAW, 225's profile): the game's thread 8.9 -> 7.8 ms a
-  drawn step (2.16 -> 1.83 M instructions, L1I misses 34.1 -> 25.4 K: its functions smaller), the fight's steps
-  from 1200 run under qemu as before; the draw thread 16.2 -> 15.9 ms a picture (L1I misses 36.6 -> 29.9 K).
+- The ARM models (hbuild/arm-226: gen made with both, IW_SP_RAW): with 225's profile the game's thread 8.9 -> 7.8 ms
+  a drawn step (2.16 -> 1.83 M instructions, L1I misses 34.1 -> 25.4 K: its functions smaller), the fight's steps
+  from 1200 run under qemu as before, the draw thread 16.2 -> 15.9 ms a picture (L1I misses 36.6 -> 29.9 K); with
+  226's own profile the game's thread 7.9 ms (1.87 M), the draw thread 16.0 (GsVu1_UnpackV4 inlined into the VIF
+  loop now, NativeLean's helpers out of it: L1I 36.2 K), the GS thread 10.2.
+- The PGO profile retaken on 226's code (vpgo226, 1800 s: the stage intro (item 67) reached; the PC's records with the
+  Vita's name and hash 60.1% of its counts, as with 225: the elision leaves the functions' hashes as they were, no
+  control flow changed).
+- Vita3K (226c, 450 s each): the fight sequence to the Plains' stage intro (item 67, step 3607), Dragon Mission to item
+  57 (step 5127), both drawn right; no stack outside main memory logged.
+- iw-vita-226c.vpk, 226p (play), 226m (play, 4x multisampling), APP_VER 02.26, pgo/iw-mix226w.profdata, the shader bank
+  unchanged (131 programs); .text 25.89 -> 20.87 MB (the VPK 16.4 -> 14.2 MB). Rounds held in iw-results/queue:
+  r226a-l as r225a-l on 226c (r226a the fight; r226k IW_AB=ixr; r226g the game's core's profile); r225b-l
+  superseded, r225a kept (225's fight, the comparison).
 - Where the game's thread still goes (224's model by recompiled line): the lines with a call (the arguments stored
   into the CPU state, the call, the results read back) 20% of its instructions, the returns' 4.8%, the entries' loads
   2.5%: the calling convention's traffic through the CPU state is the next lever (the registers' upper halves stored
