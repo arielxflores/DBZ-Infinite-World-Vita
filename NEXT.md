@@ -16,11 +16,29 @@ Updated 2026-12-02, build 225.
   - PC (IW_ARENA_HOST=1, the dq3 replay with GL, 58 pictures shot): the same pictures bit for bit with the ring
     (512 K), without it, and with a 64 K ring (lists over half of it, the ring wrapping). The GS stream the same as
     224's with and without (120 pictures).
-  - Vita3K (vpgo225, the instrumented build): the ring allocated ("on", 2 MB), the stage intro and the fight drawn
-    right.
+  - Vita3K (vpgo225, the instrumented build, 1800 s): the ring allocated ("on", 2 MB), no waits, the stage intro and
+    the fight drawn right; v225bfight-1 (225c, 450 s): to the Plains' stage intro (item 67, step 3608), drawn right.
+  - The ARM model of the GS thread (gs225 against gs225x, IW_IXR=0, the replay with the arena and the ring where the
+    Vita has them, uncached): 10.0 ms a picture both; the ring's stores +0.18 M uncached cycles, the list's indices'
+    L1D misses -6 K and L2 -0.7 K: a wash there, the render thread's copy (core 0, ~0.75 ms a picture estimated:
+    204 KB read cached, written uncached) gone.
 - The upload memo's 64-bit masks from two tables (gs_vu1.c upmemo_bits: bits a and up AND bits b and down; checked
   against the shift's for every lo / hi to 0x4400).
 - PC: IW_LIST_BYTES=1 (gs_gles.c GsGpu_FrameEnd): what a list hands the render thread, a mean over 60 lists.
+- The ARM models of 225 (its own profile, pgo/iw-mix225w.profdata; TLB=1): the draw thread 16.2 ms a picture (224:
+  15.9; 3.93 M instructions, L1I misses 32.1 -> 36.6 K): the new profile's inlining moved, GsVu1_Unpack no longer
+  inlined into the VIF loop (vif_idiom +21 K instructions a picture) and a cold part of GsRef_Vif1 run (1.8 K
+  instructions a picture); the GS thread 10.0 (224: 10.2); the game's thread 8.9 ms a drawn step (224: 8.8). The
+  profile's layout moves the draw thread by +-0.3 ms from build to build.
+- The PGO profile retaken on 225's code (vpgo225: mixed weight 240, the PC's records with the Vita's name and hash 60.5%
+  of its counts).
+- iw-vita-225c.vpk (md5 0b3fbe06), 225p (play, 5e87013a), 225m (play, 4x multisampling, 48125b2f), APP_VER 02.25,
+  pgo/iw-mix225w.profdata, the shader bank unchanged (131 programs); .text 25.89 MB. iw-src-225.bundle 8f57bc99, the
+  tools 225 5016c168. Rounds held in iw-results/queue: r225a the fight; r225b IW_GS_ALONE=0; r225c IW_AB=idiom;
+  r225d IW_AB=meshpk; r225e IW_AB=defer; r225f / g / h psp2prof of the draw thread's / the game's / the render
+  thread's core (0x2 / 0x4 / 0x1); r225i IW_GS_CORE0=1 with core 0's profile; r225j the GPU's profile
+  (IW_GPU_PROF); r225k IW_AB=ixr; r225l psp2prof of the GS thread's core (0x8). r224b-j superseded; kept: r222a,
+  r223a, r223k, r224a (the earlier builds' fights).
 - The models:
   - tools/prof/qemu/iwcache.c tlb=on (armbench.sh / armgame.sh TLB=1, TLBW=cycles a walk, 80 by default): the A9's
     micro TLBs (32 + 32, fully associative) and main TLB (2 x 64, LRU), 4 KB pages; walks counted per instruction
