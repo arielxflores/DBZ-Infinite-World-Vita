@@ -16,6 +16,16 @@ Updated 2026-12-02, build 224.
 - The GIF scan's register position after a PACKED run by a reciprocal (gs.c gif_scan, exact below 2^28 for up to 16
   registers): the library's division ~430 a picture.
 - The PC (hbuild/host-221, the dq3 replay): the GS stream the same as 223's (120 pictures).
+- The ARM models (224's code and profile, against 223's with pgo/iw-mix223): the draw thread 16.0 -> 15.9 ms a picture
+  (4.03 -> 3.89 M instructions; random replacement 18.5 -> 18.4), the GS thread 9.8 -> 10.2 (random 10.3 -> 10.6:
+  the texture paths' inlining moved, Gs_GifToken no longer outlined, texture_slot inlined into Gs_TextureIdentity;
+  the replay hashes textures by memory where the Vita did not), the game's thread 9.3 -> 9.4: a wash in the model.
+  The profile is the Vita build's own (Vita3K), the model runs the PC's code for ARM.
+- Vita3K (v224bfight-1, 224c, 450 s): to the Plains' stage intro (item 67, step 3612), drawn right.
+- iw-vita-224c.vpk (md5 74936bcd), 224p (play, 5156fa4b), 224m (play, 4x multisampling, fae6378f), APP_VER 02.24,
+  pgo/iw-mix224w.profdata, the shader bank unchanged (131 programs); .text 25.89 MB. iw-src-224.bundle 8cec2208, the
+  tools 224 f8c19271. Rounds held in iw-results/queue: r224a the fight; r224b-j as r223b-j (superseded) on 224c;
+  kept: r222a (222c's fight), r223a (223c's) and r223k (223n's: the outlining's comparison).
 
 ## Build 223 (2026-12-02): the profile's hottest functions no longer taken as never run; the running code together
 
