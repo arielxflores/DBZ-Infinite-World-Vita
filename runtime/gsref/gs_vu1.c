@@ -2151,8 +2151,9 @@ static inline int vf_on(void) {
 typedef NvHead NatU;
 /* (each program's entries: 8 the mesh's first batch, which copies its constants from 48-52 to 70-74 and 155 as well;
    then 150 / 160 / 153 / 150 / 180 its strips, 76 / 83 / 78 / 76 / 93 its other primitives, by VI13) */
-/* (build 227) the stage programs with their fog by the depth (15b82280) and their s t moved (2d19851e) as native kinds:
-   IW_NV_STAGEF=0: not (the fast path's vertices, as before); IW_AB=stagef: not by turns (the third mask's bit 18) */
+/* (build 227) the stage programs with their fog by the depth (15b82280) and their s t moved (2d19851e) as native kinds;
+   (228) the projected texture's (97a70143). IW_NV_STAGEF=0: not (the fast path's vertices, as before); IW_AB=stagef:
+   not by turns (the third mask's bit 18) */
 static int s_nv_stagef = -1;
 static inline int nv_stagef_on(void) {
     if (__builtin_expect(s_nv_stagef < 0, 0)) {
@@ -2172,6 +2173,7 @@ static inline int native_kind(const VuNativeProg *np) {
     case 0xd8bfbb855cbaed9cull: return NV_OUTLINE;
     case 0x15b82280d8a55b01ull: return nv_stagef_on() ? NV_STAGEF : NV_NONE;   /* (build 227) */
     case 0x2d19851eefae3358ull: return nv_stagef_on() ? NV_STAGEU : NV_NONE;
+    case 0x97a70143ccf0e1a2ull: return nv_stagef_on() ? NV_PROJ : NV_NONE;   /* (build 228) */
     default: return NV_NONE;
     }
 }
@@ -2186,7 +2188,7 @@ static inline void nv_qcopy(uint32_t *d, const void *s, int nq) {
 static void native_consts(int kind, NatU *u) {
     uint32_t *uw = (uint32_t *)u;
     nv_qcopy(uw, &vu.vf[1], 4);                 /* m */
-    if (kind == NV_CEL)
+    if (kind == NV_CEL || kind == NV_PROJ)
         nv_qcopy(uw + 16, &vu.vf[5], 4);        /* l */
     else {
         for (int i = 16; i < 32; i++) uw[i] = 0;
@@ -2203,6 +2205,8 @@ static void native_consts(int kind, NatU *u) {
         f &= 0x7FFFu;
     if (kind == NV_STAGEF)
         f = 0;   /* (the fog the vertex's own; no ADC: nv_ok) */
+    else if (kind == NV_PROJ)
+        f = 16u;   /* (FTOI4 of w times 1 / w: the fog byte 1) */
     u->fog = f;
     u->kind = (uint32_t)kind;
     u->ns = u->n = u->ni = u->pad = 0;
@@ -2268,8 +2272,8 @@ static void native_check(int kind, const NatU *u, const uint8_t *raw, uint32_t n
     static uint64_t bk[NV_KINDS];
     bk[kind % NV_KINDS]++;
     if ((++nb & 0x3FFF) == 0)
-        rt_log("native check: %llu batches (by kind %llu %llu %llu %llu %llu %llu %llu), %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
-               (unsigned long long)bk[1], (unsigned long long)bk[2], (unsigned long long)bk[3], (unsigned long long)bk[4], (unsigned long long)bk[5], (unsigned long long)bk[6], (unsigned long long)bk[7],
+        rt_log("native check: %llu batches (by kind %llu %llu %llu %llu %llu %llu %llu %llu), %llu vertices; different: position %llu, s t q %llu, colour %llu, fog %llu", (unsigned long long)nb,
+               (unsigned long long)bk[1], (unsigned long long)bk[2], (unsigned long long)bk[3], (unsigned long long)bk[4], (unsigned long long)bk[5], (unsigned long long)bk[6], (unsigned long long)bk[7], (unsigned long long)bk[8],
                (unsigned long long)nv, (unsigned long long)bad[0], (unsigned long long)bad[1], (unsigned long long)bad[2], (unsigned long long)bad[3]);
 }
 static int native_check_on(void) {
@@ -2343,7 +2347,9 @@ uint64_t g_v4q[8];
 uint64_t g_lean_rej[8], g_nn_ref[2], g_lh_rej[8];   /* (PC: NativeLean's refusals by why; NativeNext's strips, sent as references or not) */
 #endif
 #define NVS_TAB 8192u
-static struct { uint32_t off, n, fp, gen, idx; } s_nvst[NVS_TAB];   /* (idx: bit 31 q 1 at all its vertices) */
+static struct { uint32_t off, n, fp, gen, idx, srec; } s_nvst[NVS_TAB];   /* (idx: bit 31 q 1 at all its vertices; srec,
+                                                                             build 228: its place in s_sr, ~0 none) */
+uint32_t g_nv_still_slot = ~0u;   /* (build 228, nv_strip_dir: the still region's entry of the strip just put, ~0 none) */
 static uint32_t s_nvst_gen = 1;
 static int s_nvst_on = -1, s_nvst_closing, s_nvst_full;
 static uint32_t s_nvst_mark;
@@ -2417,6 +2423,7 @@ static __attribute__((noinline)) int nvs_find_(const uint8_t *raw, uint32_t n, u
         if (s_nvst[i].off == off && s_nvst[i].n == n && s_nvst[i].fp == s_nvs_fp) {
             *idx = s_nvst[i].idx & 0x7FFFFFFFu;
             *q1 = s_nvst[i].idx >> 31;
+            *slot = i;   /* (build 228: the strip's entry, for its record across pictures) */
             return 1;
         }
     }
@@ -2477,6 +2484,16 @@ volatile uint32_t g_ska_p;                       /* (the draw thread) the skinni
 volatile uint32_t g_ska_busy[4], g_ska_draw_c = ~0u;   /* (hle_skin.c's test of a copy: the raw ring's head at the end of the
                                                      last picture that drew from it; the copy the draw thread's picture draws from) */
 volatile uint32_t g_ska_refs, g_ska_ref_verts, g_ska_placed, g_ska_placed_verts, g_ska_stale, g_ska_moved;   /* (the report) */
+volatile uint32_t g_ska_stale_mid;   /* (build 228: the first, middle and last written, another vertex not) */
+static int s_ska_all = -1;   /* (build 228) IW_SKA_ALL=0: only the first, middle and last vertices' stamps looked at, as before */
+static inline int ska_all_on(void) {
+    if (__builtin_expect(s_ska_all < 0, 0)) {
+        s_ska_all = !(getenv("IW_SKA_ALL") && atoi(getenv("IW_SKA_ALL")) == 0);
+        rt_log("VU1: a strip from the skinned strips' arena only when the step's skinning wrote %s", s_ska_all ? "every vertex of it (IW_SKA_ALL=0: its first, middle and last)" :
+               "its first, middle and last vertices (IW_SKA_ALL=0)");
+    }
+    return s_ska_all;
+}
 extern uint8_t g_skin_pages[];
 static inline uint32_t ska_hash(uint32_t off) { return (off >> 4) * 2654435761u >> 19; }
 /* (hle_skin.c's fence, through gs.c) the skinning step whose vertices the draw thread's strips from here on are */
@@ -2601,6 +2618,17 @@ static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1
                 g_ska_stale++;
                 return 0;
             }
+            if (ska_all_on() && !s_ska_sim) {   /* (build 228: every vertex, not three: r227c's fighters' glitches, a strip of which
+                                                   the skinning wrote the three looked at and not all the rest) */
+                uint32_t bad = 0;
+                for (uint32_t k = 1; k + 1 < n; k++)
+                    bad |= vs[b + k] ^ p;
+                if (bad) {
+                    g_ska_stale++;
+                    g_ska_stale_mid++;
+                    return 0;
+                }
+            }
             *idx = gpu_ska_index(p & 3u, s_ska[i].base);
             *q1 = s_ska[i].q1;
 #ifndef PLATFORM_VITA
@@ -2618,10 +2646,21 @@ static int ska_strip(const uint8_t *raw, uint32_t n, uint32_t *idx, uint32_t *q1
                         float g[4], r[4];
                         memcpy(g, raw + 48u * v + 16u * q, 16);
                         memcpy(r, a + 48u * v + 16u * q, 16);
-                        rt_log("ska check: %08x (%u vertices, step %u, placed at %u): differs from the guest's (%u of %u checks): %u quadwords, the first vertex %u "
-                               "quadword %u (table %08x, wanted %08x; its stamp %u): guest %g %g %g %g arena %g %g %g %g", off, n, p,
-                               s_ska[i].regp, nbad, nchk, nv, v, q, t ? t[(pa & 4095u) >> 4] : 0xdeadu, s_ska[i].base + v, g_ska_vst[p & 3u][s_ska[i].base + v],
-                               g[0], g[1], g[2], g[3], r[0], r[1], r[2], r[3]);
+                        rt_log("ska check: %08x (%u vertices, step %u, placed at %u): differs from the guest's (%u of %u checks)", off, n, p, s_ska[i].regp, nbad, nchk);
+                        {   /* (build 228: the rest on lines of their own; the stamps of every vertex of the strip) */
+                            uint32_t tw = t ? t[(pa & 4095u) >> 4] : 0xdeadu, st = g_ska_vst[p & 3u][s_ska[i].base + v];
+                            rt_log("ska check:   %u quadwords differ, the first vertex %u quadword %u (table %08x, wanted %08x; its stamp %u)", nv, v, q, tw,
+                                   s_ska[i].base + v, st);
+                            rt_log("ska check:   guest %g %g %g %g, arena %g %g %g %g", (double)g[0], (double)g[1], (double)g[2], (double)g[3],
+                                   (double)r[0], (double)r[1], (double)r[2], (double)r[3]);
+                            char sb[600];
+                            int so = snprintf(sb, sizeof sb, "ska check:   stamps (step %u):", p);
+                            for (uint32_t k = 0; k < n && so < (int)sizeof sb - 24; k++) {
+                                int dk = memcmp(a + 48u * k, raw + 48u * k, 48) != 0;
+                                so += snprintf(sb + so, sizeof sb - (size_t)so, " %u%s", g_ska_vst[p & 3u][s_ska[i].base + k], dk ? "*" : "");
+                            }
+                            rt_log("%s", sb);
+                        }
                     }
                 }
                 if (nchk % 20000 == 0)
@@ -2711,12 +2750,14 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
     uint32_t idx, q1, sslot = ~0u;
     uint8_t *d = NULL;
     g_nv_lastplaced = 1;
+    g_nv_still_slot = ~0u;
     if (ska_strip(raw, n, &idx, &q1))   /* (build 218: a character's strip, from the skinned strips' arena) */
         goto have;
     int sf = nvs_find(raw, n, &idx, &q1, &sslot);
     if (sf == 1) {   /* (in the still region already) */
         g_nvst_hits++;
         g_nvst_hit_verts += n;
+        g_nv_still_slot = sslot;
         goto have;
     }
     g_nv_lastplaced = 0;
@@ -2768,6 +2809,8 @@ static inline void nv_strip_dir(const uint8_t *raw, uint32_t n) {
         s_nvst[sslot].fp = s_nvs_fp;
         s_nvst[sslot].gen = s_nvst_gen;
         s_nvst[sslot].idx = idx | q1 << 31;
+        s_nvst[sslot].srec = ~0u;
+        g_nv_still_slot = sslot;
         g_nvst_puts++;
         g_nvst_put_verts += n;
     }
@@ -2822,6 +2865,7 @@ static inline uint32_t nv_strip_ref(const uint8_t *raw, uint32_t n) {
 }
 /* a strip into the open block: its vertices, or the reference to them */
 static inline void nv_strip_put(const uint8_t *raw, uint32_t n) {
+    g_nv_still_slot = ~0u;
     if (s_nv.direct) {
         nv_strip_dir(raw, n);
         return;
@@ -4132,22 +4176,96 @@ void GsVu1_NativeLeanFlush(void) {
    picture (the ids are the picture's), only strips the dedup holds (the game's memory or its mirror: the same bytes
    each pass), only within the piece being walked. IW_NV_REPLAY=0 / IW_AB=lrep: off. ---- */
 #define LR_POOL 8192u
-static struct { uint32_t st, stx, pos, endw, last; } s_lr[LR_POOL];   /* (pos: words from the run's first strip's data;
-                                                                          endw: from this strip's data to past its MSCNT) */
+typedef struct { uint32_t st, stx, pos, endw, last; } LrRec;
+static LrRec s_lr[LR_POOL];   /* (pos: words from the run's first strip's data; endw: from this strip's data to past its
+                                 MSCNT) */
 static uint32_t s_lr_n, s_lr_gen, s_lr_cur = ~0u;
 static const uint32_t *s_lr_base;
 static int s_lr_on = -1;
 volatile uint32_t g_lr_strips, g_lr_verts, g_lr_runs;   /* (the report) */
+/* ---- (build 228) A still piece's runs recorded across pictures: the stage's strips (still pieces: the same bytes picture
+   after picture, their vertices in the still region) were walked code by code in every picture's first pass (the
+   later passes replayed from s_lr since 211), ~1800 strips a fight's picture on the island and the Rocky Area, the
+   VIF walk's loads of their codes the draw thread's biggest share (r227a: GsRef_Vif1 15%, UnpackCont 6.7%,
+   nv_strip_put 3.5%, nvs_find 1.4% of its core). Now the lean strips of a run whose strips are in the still region
+   are also recorded in s_sr, which lasts as long as the still region's entries (s_nvst_gen), each strip's entry
+   pointing at its record (s_nvst.srec); in a later picture, the first strip of such a run found in the still region
+   (its piece's sampled bytes the same: nvs_check, the entry's fp) has the strips after it taken from that record as
+   lr_replay takes a later pass's (the same checks: the halves' most vertices, the block's room, the 64th call, the
+   piece's words), noted as this picture's strips (s_nvid, s_lr) so that the later passes still find them.
+   IW_NV_SREPLAY=0: not; IW_AB=srep (the third mask's bit 20): not by turns. ---- */
+#define SR_POOL 16384u
+static LrRec s_sr[SR_POOL];
+static uint32_t s_sr_n, s_sr_gen, s_sr_cur = ~0u;
+static const uint32_t *s_sr_base;
+static int s_sr_on = -1;
+volatile uint32_t g_sr_strips, g_sr_verts, g_sr_runs, g_sr_recorded;   /* (the report) */
+static inline int sr_on(void) {
+    if (__builtin_expect(s_sr_on < 0, 0)) {
+        s_sr_on = !(getenv("IW_NV_SREPLAY") && atoi(getenv("IW_NV_SREPLAY")) == 0);
+        rt_log("VU1: the still pieces' strips %s", s_sr_on ? "recorded across pictures and taken from the record after a run's first (IW_NV_SREPLAY=0: walked in every picture)" :
+               "walked in every picture (IW_NV_SREPLAY=0)");
+    }
+    extern volatile uint32_t g_ab_mask3;
+    return s_sr_on && !(g_ab_mask3 & (1u << 20));
+}
+static void sr_run_end(void) {
+    if (s_sr_cur == ~0u)
+        return;
+    for (uint32_t k = s_sr_cur; k < s_sr_n; k++)
+        s_sr[k].last = s_sr_n - 1;
+    s_sr_cur = ~0u;
+}
 void GsVu1_LeanRunEnd(void) {
+    sr_run_end();
     if (s_lr_cur == ~0u)
         return;
     for (uint32_t k = s_lr_cur; k < s_lr_n; k++)
         s_lr[k].last = s_lr_n - 1;
     s_lr_cur = ~0u;
 }
+/* (lr_replay_ from s_sr) the strips just taken from a still piece's record, as this picture's: each in s_nvid (its
+   vertices' id, for the later passes' references) and in this picture's records (s_lr, the run going on) */
+static void sr_note_replayed(const uint32_t *base, const LrRec *r, uint32_t took) {
+    for (uint32_t k = 0; k < took; k++) {
+        const uint32_t *d = base + r[k].pos;
+        const uint8_t *raw = (const uint8_t *)d + 16;
+        uint32_t n = r[k].st & 0x7FFFu, q1 = (r[k].st >> 15) & 1u;
+        uint32_t h = (uint32_t)(((uintptr_t)raw >> 4) * 2654435761u) >> 20, slot = ~0u;
+        for (uint32_t j = 0; j < 8; j++) {
+            uint32_t i = (h + j) & (NV_IDTAB - 1);
+            if (s_nvid[i].gen != s_nv_gen || (s_nvid[i].p == raw && s_nvid[i].n == n)) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == ~0u || !gs_src_stable(raw, 48u * n))
+            continue;
+        s_nvid[slot].gen = s_nv_gen;
+        s_nvid[slot].p = raw;
+        s_nvid[slot].n = n;
+        s_nvid[slot].id = 0x80000000u | q1 << 30 | r[k].stx;
+        s_nvid[slot].rec = ~0u;
+        if (s_lr_n >= LR_POOL)
+            continue;
+        uint32_t i = s_lr_n++;
+        if (s_lr_cur == ~0u || d < s_lr_base) {
+            s_lr_cur = i;
+            s_lr_base = d;
+        }
+        s_lr[i].st = r[k].st;
+        s_lr[i].stx = r[k].stx;
+        s_lr[i].pos = (uint32_t)(d - s_lr_base);
+        s_lr[i].endw = r[k].endw;
+        s_lr[i].last = ~0u;
+        s_nvid[slot].rec = i;
+    }
+}
 /* the strips after the recorded one at e (data: its data, room: the piece's words left from there) taken from its run's
    record as NativeLean would take them; the words from data to go on by (0: none taken) */
-static __attribute__((noinline)) uint32_t lr_replay(const uint32_t *data, uint32_t e, uint32_t room) {
+static void sr_note_replayed(const uint32_t *base, const LrRec *r, uint32_t took);
+static __attribute__((noinline)) uint32_t lr_replay_(const LrRec *const s_lr_, const uint32_t *data, uint32_t e, uint32_t room, int still) {
+#define s_lr s_lr_   /* (build 228: this picture's records, or the still pieces' across pictures, s_sr) */
     extern volatile uint32_t g_perf_vu1_calls;
     uint32_t last = s_lr[e].last, calls = g_perf_vu1_calls;
     uint32_t lim = (calls & 63u) ? 64u - (calls & 63u) : 0u;   /* (NativeLean leaves every 64th call to the full path) */
@@ -4208,13 +4326,26 @@ static __attribute__((noinline)) uint32_t lr_replay(const uint32_t *data, uint32
     g_perf_vu1_calls = calls + took;
     s_lean_k += took;
     s_lean_v += v;
-    sNvRefs += took;
-    sNvRefVerts += v;
-    g_lr_strips += took;
-    g_lr_verts += v;
-    g_lr_runs++;
+    if (still) {   /* (a strip's first time in the picture, from the still region: as nv_strip_dir counts it) */
+        sNvDirect += took;
+        sNvDirVerts += v;
+        g_nvst_hits += took;
+        g_nvst_hit_verts += v;
+        g_sr_strips += took;
+        g_sr_verts += v;
+        g_sr_runs++;
+        sr_note_replayed(data - pe, &s_lr[e + 1], took);
+    } else {
+        sNvRefs += took;
+        sNvRefVerts += v;
+        g_lr_strips += took;
+        g_lr_verts += v;
+        g_lr_runs++;
+    }
     return lr->pos - pe + lr->endw;
+#undef s_lr
 }
+static inline uint32_t lr_replay(const uint32_t *data, uint32_t e, uint32_t room) { return lr_replay_(s_lr, data, e, room, 0); }
 /* (NativeLean) the strip just put: recorded, or the strips after it taken from the record; the words to go on by */
 static inline uint32_t lr_after(const uint32_t *data, uint32_t endw, uint32_t room) {
     extern volatile uint32_t g_ab_mask3;
@@ -4247,12 +4378,46 @@ static inline uint32_t lr_after(const uint32_t *data, uint32_t endw, uint32_t ro
         s_lr_cur = i;
         s_lr_base = data;
     }
-    s_lr[i].st = s_nv.st[s_nv.ns - 1];
-    s_lr[i].stx = s_nv.stx[s_nv.ns - 1];
+    const uint32_t st = s_nv.st[s_nv.ns - 1], stx = s_nv.stx[s_nv.ns - 1];
+    s_lr[i].st = st;
+    s_lr[i].stx = stx;
     s_lr[i].pos = (uint32_t)(data - s_lr_base);
     s_lr[i].endw = endw;
     s_lr[i].last = ~0u;
     s_nvid[g_nv_slot].rec = i;
+    {   /* (build 228) a still strip: the strips after it from its run's record of an earlier picture, or it recorded */
+        const uint32_t ss = g_nv_still_slot;
+        if (ss == ~0u || !sr_on()) {
+            sr_run_end();
+            return endw;
+        }
+        if (s_sr_gen != s_nvst_gen) {   /* (the still region emptied since: its records go with it) */
+            s_sr_gen = s_nvst_gen;
+            s_sr_n = 0;
+            s_sr_cur = ~0u;
+        }
+        const uint32_t se = s_nvst[ss].srec;
+        if (se < s_sr_n && s_sr[se].st == st && s_sr[se].stx == stx && s_sr[se].endw == endw && s_sr_cur == ~0u) {
+            uint32_t adv = lr_replay_(s_sr, data, se, room, 1);
+            return adv ? adv : endw;
+        }
+        if (s_sr_n >= SR_POOL) {
+            sr_run_end();
+            return endw;
+        }
+        uint32_t k = s_sr_n++;
+        if (s_sr_cur == ~0u || data < s_sr_base) {
+            s_sr_cur = k;
+            s_sr_base = data;
+        }
+        s_sr[k].st = st;
+        s_sr[k].stx = stx;
+        s_sr[k].pos = (uint32_t)(data - s_sr_base);
+        s_sr[k].endw = endw;
+        s_sr[k].last = ~0u;
+        s_nvst[ss].srec = k;
+        g_sr_recorded++;
+    }
     return endw;
 }
 /* (gs_core.c's run of strips) the strip at data, its codes ending endw words on, the piece's words from data room: 0 not
@@ -4651,7 +4816,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
         static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
-                                             "placedpf", "idiom", "ixr", "stagef", "hoistp"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227) */
+                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
@@ -4751,14 +4916,19 @@ int GsVu1_Report(char *buf, int n, double secs) {
                 rt_log("native: later passes: %.0f strips/s (%.0f vertices/s) taken from the first pass's record, in %.0f runs/s",
                        (g_lr_strips - lr0) / secs, (g_lr_verts - lv0) / secs, (g_lr_runs - ln0) / secs);
             lr0 = g_lr_strips; lv0 = g_lr_verts; ln0 = g_lr_runs;
-            static uint32_t kr0, kv0, kp0, kq0, ks0, ko0;   /* (build 218: the skinned strips' arena) */
+            static uint32_t sr0, sv0, sn0, sc0;   /* (build 228: the still pieces' runs across pictures) */
+            if (s_sr_on > 0)
+                rt_log("native: still pieces: %.0f strips/s (%.0f vertices/s) taken from their runs' records of earlier pictures, in %.0f runs/s; %.0f strips/s recorded (%u in the pool)",
+                       (g_sr_strips - sr0) / secs, (g_sr_verts - sv0) / secs, (g_sr_runs - sn0) / secs, (g_sr_recorded - sc0) / secs, s_sr_n);
+            sr0 = g_sr_strips; sv0 = g_sr_verts; sn0 = g_sr_runs; sc0 = g_sr_recorded;
+            static uint32_t kr0, kv0, kp0, kq0, ks0, ko0, km0;   /* (build 218: the skinned strips' arena) */
             extern volatile uint32_t g_skin_ska_off;
             if (s_ska_on > 0)
                 rt_log("native: the characters' strips from the skinned strips' arena: %.0f/s (%.0f vertices/s), %.0f/s placed (%.0f vertices/s; %u K of %u K), "
-                       "%.0f/s not written by the step's skinning yet; the skinning's steps without a copy free %.0f/s; emptied %u times, %u placed again",
+                       "%.0f/s not written by the step's skinning yet (%.0f/s of them only past the first, middle and last vertices); the skinning's steps without a copy free %.0f/s; emptied %u times, %u placed again",
                        (g_ska_refs - kr0) / secs, (g_ska_ref_verts - kv0) / secs, (g_ska_placed - kp0) / secs, (g_ska_placed_verts - kq0) / secs,
-                       s_ska_next >> 10, s_ska_cap >> 10, (g_ska_stale - ks0) / secs, (g_skin_ska_off - ko0) / secs, g_ska_resets, g_ska_moved);
-            kr0 = g_ska_refs; kv0 = g_ska_ref_verts; kp0 = g_ska_placed; kq0 = g_ska_placed_verts; ks0 = g_ska_stale; ko0 = g_skin_ska_off;
+                       s_ska_next >> 10, s_ska_cap >> 10, (g_ska_stale - ks0) / secs, (g_ska_stale_mid - km0) / secs, (g_skin_ska_off - ko0) / secs, g_ska_resets, g_ska_moved);
+            kr0 = g_ska_refs; kv0 = g_ska_ref_verts; kp0 = g_ska_placed; kq0 = g_ska_placed_verts; ks0 = g_ska_stale; ko0 = g_skin_ska_off; km0 = g_ska_stale_mid;
         }
         static uint64_t db0, dr0, ds0;
         if (len < n - 120)
@@ -4897,6 +5067,9 @@ void nv_stats_log(void) {
                g_nvst_hits, g_nvst_hit_verts, g_nvst_puts, g_nvst_put_verts, gpu_still_used() >> 10, g_nvst_empties);
     if (s_lr_on > 0)
         rt_log("native: later passes: %u strips (%u vertices) taken from the first pass's record, in %u runs", g_lr_strips, g_lr_verts, g_lr_runs);
+    if (s_sr_on > 0)
+        rt_log("native: still pieces: %u strips (%u vertices) taken from their runs' records of earlier pictures, in %u runs; %u strips recorded (%u in the pool)",
+               g_sr_strips, g_sr_verts, g_sr_runs, g_sr_recorded, s_sr_n);
     {
         extern volatile uint32_t g_vif_idiom[3];
         rt_log("VIF: runs taken whole (build 222, IW_VIF_IDIOM): %u meshes' constants, %u headers, %u DIRECT alone", g_vif_idiom[0], g_vif_idiom[1], g_vif_idiom[2]);

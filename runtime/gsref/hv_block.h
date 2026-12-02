@@ -62,11 +62,14 @@ static inline uint32_t hv_flags(uint32_t r) {
    (x and y not divided by w: the shadow's map), d8bfbb85 (the outline: the position pushed out along the normal);
    (build 227) 15b82280: a stage's as 5108cf4a's with its fog by the vertex's depth, max(min((M70.w - w) * M70.z, M70.x),
    M70.y) in 12.4 (the stage of r223k / r226f, 14% of the draw thread's core in r226f's profile through the fast path; the
-   Rocky Area); 2d19851e: a stage's as 5108cf4a's with s and t moved by M65.x / y (the Time Chamber and two more) */
-enum { NV_NONE, NV_FLAT, NV_CEL, NV_STAGE, NV_SCALED, NV_OUTLINE, NV_STAGEF, NV_STAGEU, NV_KINDS };
+   Rocky Area); 2d19851e: a stage's as 5108cf4a's with s and t moved by M65.x / y (the Time Chamber and two more);
+   (build 228) 97a70143: a texture projected on the stage (the island, the Tournament): s t q the second matrix VF5-8
+   times the position, the colour M73, the fog byte 1 (the program's FTOI4 of w / w) */
+enum { NV_NONE, NV_FLAT, NV_CEL, NV_STAGE, NV_SCALED, NV_OUTLINE, NV_STAGEF, NV_STAGEU, NV_PROJ, NV_KINDS };
 typedef struct NvHead {
     float m[4][4];      /* VF1-4: the position's matrix (columns) */
-    float l[4][4];      /* VF5-8: the cel ramp's matrix (NV_CEL); NV_STAGEF: l[0] M70 (the fog's constants); 0 otherwise */
+    float l[4][4];      /* VF5-8: the cel ramp's matrix (NV_CEL), s t q's (NV_PROJ); NV_STAGEF: l[0] M70 (the fog's constants);
+                           0 otherwise */
     float c[4];         /* M73: the colour (NV_STAGE: the factor quadword 2 is multiplied by) */
     float k[2];         /* NV_CEL: M155.w (the ramp's scale), M72.w (its t); NV_OUTLINE: M72.w (how far out); NV_STAGEU: M65.x / y
                            (added to s / t); 0 otherwise */
@@ -100,6 +103,9 @@ static inline void nv_vertex(const NvHead *u, const float *q, uint32_t w[9]) {
         st[0] = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
         st[1] = u->k[1];
         st[2] = 1.0f;
+    } else if (u->kind == NV_PROJ) {
+        for (int i = 0; i < 3; i++)
+            st[i] = u->l[0][i] * q[0] + u->l[1][i] * q[1] + u->l[2][i] * q[2] + u->l[3][i] * q[3];
     } else if (u->kind == NV_STAGEU) {
         st[0] = q[8] + u->k[0]; st[1] = q[9] + u->k[1]; st[2] = q[10];
     } else {

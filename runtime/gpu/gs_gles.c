@@ -3176,8 +3176,13 @@ static const char *k_vs_nat =
     "uniform vec4 u_m2;\n"
     "uniform vec4 u_m3;\n"
     "uniform vec4 u_nc;\n"
-    "#if NATK == 2 || NATK == 6\n"
+    "#if NATK == 2 || NATK == 6 || NATK == 8\n"
     "uniform vec4 u_l0;\n"
+    "#endif\n"
+    "#if NATK == 8\n"
+    "uniform vec4 u_l1;\n"
+    "uniform vec4 u_l2;\n"
+    "uniform vec4 u_l3;\n"
     "#endif\n"
     "#if NATK == 2 || NATK == 5 || NATK == 7\n"
     "uniform vec2 u_nk;\n"
@@ -3201,6 +3206,9 @@ static const char *k_vs_nat =
     "#if VTEX\n"
     "#if NATK == 2\n"
     "  vec3 q3 = vec3(clamp((dot(u_l0, a_col) + 1.0) * u_nk.x, 0.0, 1.0), u_nk.y, 1.0);\n"
+    "#elif NATK == 8\n"   /* (build 228, NV_PROJ: s t q the second matrix times the position) */
+    "  vec4 pt = u_l0 * a_pos.x + u_l1 * a_pos.y + u_l2 * a_pos.z + u_l3 * a_pos.w;\n"
+    "  vec3 q3 = vec3(pt.x, pt.y, pt.z == 0.0 ? 1.0 : pt.z);\n"
     "#elif NATK == 7\n"   /* (build 227, NV_STAGEU: s t moved) */
     "  vec3 q3 = vec3(a_tc.x + u_nk.x, a_tc.y + u_nk.y, a_tc.z == 0.0 ? 1.0 : a_tc.z);\n"
     "#else\n"
@@ -3791,10 +3799,10 @@ static struct {
 /* the programs: the general one and the variants (made when first wanted; one that does not build is not tried
    again and the general one stands in), each with its uniforms' locations and the values last given them */
 enum { U_TEXTURED, U_TSCALE, U_TFX, U_TCC, U_ATE, U_ATST, U_AREF, U_FIX, U_FOG, U_XY, U_OFS, U_HV, U_TEX, U_CMUL, U_TSZ, U_ATV,
-       U_M0, U_M1, U_M2, U_M3, U_L0, U_NK, U_NC, U_NFOG, NU };
+       U_M0, U_M1, U_M2, U_M3, U_L0, U_NK, U_NC, U_NFOG, U_L1, U_L2, U_L3, NU };
 static const char *const k_unames[NU] = {"u_textured", "u_tscale", "u_tfx", "u_tcc", "u_ate", "u_atst", "u_aref",
                                          "u_fix", "u_fog", "u_xy", "u_ofs", "u_hv", "u_tex", "u_cmul", "u_tsz", "u_atv",
-                                         "u_m0", "u_m1", "u_m2", "u_m3", "u_l0", "u_nk", "u_nc", "u_nfog"};
+                                         "u_m0", "u_m1", "u_m2", "u_m3", "u_l0", "u_nk", "u_nc", "u_nfog", "u_l1", "u_l2", "u_l3"};
 typedef struct Prog { GLuint p; int st; GLint loc[NU]; float u[NU][4]; } Prog;
 /* PV_BOX1: every vertex of the draw has its box (2D, q 1: the coordinates clamped, not divided); PV_BOX2: none has
    (divided, not clamped); neither: some have (both, as the general one) */
@@ -6162,6 +6170,12 @@ static void draw_list(List *L) {
                 gc_u4(U_L0, nu->l[0][0], nu->l[1][0], nu->l[2][0], nu->l[3][0]);
             else if (o->nk == NV_STAGEF)
                 gc_u4(U_L0, nu->l[0][0], nu->l[0][1], nu->l[0][2], nu->l[0][3]);
+            else if (o->nk == NV_PROJ) {   /* (build 228: VF5-8, the s t q matrix's columns) */
+                gc_u4(U_L0, nu->l[0][0], nu->l[0][1], nu->l[0][2], nu->l[0][3]);
+                gc_u4(U_L1, nu->l[1][0], nu->l[1][1], nu->l[1][2], nu->l[1][3]);
+                gc_u4(U_L2, nu->l[2][0], nu->l[2][1], nu->l[2][2], nu->l[2][3]);
+                gc_u4(U_L3, nu->l[3][0], nu->l[3][1], nu->l[3][2], nu->l[3][3]);
+            }
             if (o->nk == NV_CEL || o->nk == NV_OUTLINE || o->nk == NV_STAGEU)
                 gc_u2(U_NK, nu->k[0], nu->k[1]);
             gc_u1(U_NFOG, (float)((nu->fog >> 4) & 0xFFu) / 255.0f);

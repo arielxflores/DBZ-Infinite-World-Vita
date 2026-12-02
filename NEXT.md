@@ -29,6 +29,43 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 228 (2026-12-02, in progress): the projected texture native; the still pieces' strips across pictures; the arena's every vertex
+
+- The Vita's 227 rounds so far: r227a (the Rocky Area's fight sequence, the draw thread's core): 30 pictures a second,
+  the draw thread 21-23 ms a picture; its profile without the stage program's fast path now (vd_15b82280 0.4%):
+  ring_next 16.4% (idle), GsRef_Vif1 15.0%, gs_stage_gif 7.0%, GsVu1_UnpackCont 6.7%, nv_strip_put 3.5%, nvs_check
+  3.2%, mix_process 3.2%, GsVu1_Program 2.5%, rec_match 1.4%, nvs_find 1.4%. r227c (IW_AB=stagef): the draw thread
+  20.4-22.7 ms a picture with the native kinds 6 / 7, 25.0-27.8 without: ~4.5 ms. r227b (the island, core 0): the
+  profile mostly the fight's end (KO) and its kernel side swollen by the sampler itself (the timer thread 32% with
+  psp2prof on core 0, 6% without); the render thread 62% busy at 30 pictures a second, 580-690 draws a list; the GPU
+  12.7-15.9 ms a hoisted list. r227d: no data (the Vita's agent had an uncertain command pending: the settings not
+  sent); queued again as r227k.
+- r227c's screenshot of a super attack's close-up (cap26) and the user, watching: a fighter's geometry glitchy
+  (shards, a sliver past the face). The characters' strips come from the skinned strips' arena (218) when the step's
+  skinning stamped the strip's first, middle and last vertices; a vertex between them that this step's skinning did not
+  write is drawn from the copy's older contents (four steps back) while the guest's memory has the newest. Fix
+  (gs_vu1.c ska_strip; IW_SKA_ALL=0: the three as before): every vertex's stamp looked at; a strip with one not written
+  is copied from the guest's memory as before (the report: "of them only past the first, middle and last vertices").
+  PC (the Rocky Area's fight sequence, IW_SKIN_PAR=1 IW_SKIN_ASYNC=1 IW_SKA_CHECK=1 IW_ARENA_HOST=1; the PC's arena
+  is only used with the skinning's helper on): IW_SKA_ALL=0 (skp3x) 455 of 320 K references unlike the guest's (the
+  stamps logged: runs of middle vertices from older steps, the three current); 228's default (skp3fix, 420 s)
+  1.22 M references, none unlike; 28-54 strips a second caught past the three in the periods with super attacks.
+- Native kind 8 (hv_block.h NV_PROJ, k_vs_nat NATK 8, u_l0-u_l3): 97a70143, a texture projected on the stage (the
+  island, the Tournament: the stage's ground drawn again with the players' shadows on it): s t q VF5-8 times the
+  position, the colour M73, the fog byte 1 (the program's FTOI4 of w times 1 / w). PC check (pj2chk, the attract
+  demo's stage that has it): 17.8 K kind-8 batches, the positions, s t q and colours the same; the fog byte 1 against
+  the fast path's 0 for ~1 vertex in 3 (w times 1 / w rounding just under 1). The sweep in Vita3K (the Vita's compiler):
+  kinds 3, 6, 7, 8 with fragment programs 019 / 0d9, all built (kind 8: 36-40 vertex instructions).
+- The still pieces' strips recorded across pictures (gs_vu1.c s_sr, sr_note_replayed, lr_after, lr_replay_; IW_NV_SREPLAY=0
+  / IW_AB=srep, the third mask's bit 20): see the comment above sr_on. PC (dq3's recorded fight with the GL drawing,
+  IW_ARENA_HOST=1, 58 pictures shot): the same pictures bit for bit on and off; on, 760 more strips drawn from the
+  still region (22771 -> 23531) and the later passes' records 64221 -> 63749 strips (the still pieces' runs taken
+  first). The dqplay summary now prints the still pieces' totals.
+- The PC's replay with the GL drawing and the arena (IW_DQPLAY + IW_ARENA_HOST=1) needs IW_DQPLAY_GS=1: by default
+  dqplay's GS thread throws its queue away, so nothing frees the raw ring and the draw thread waits for it forever
+  ("waited 2 s for the raw ring ... the GS thread's furthest 0"). Not a fault of the builds (226 and 227 the same).
+  scratchpad dqz228.sh sets it.
+
 ## Build 227 (2026-12-02): two more stage programs native; why the side targets stay in the frame
 
 - Native kinds 6 and 7 (hv_block.h NV_STAGEF / NV_STAGEU; gs_vu1.c native_kind, native_consts, nv_ok, nv_lean_entry;
@@ -54,7 +91,8 @@ Updated 2026-12-02, build 227.
   draws into a copy then, unless the run after it does not clear: then into the target itself, as that run finds
   it). Each target judged once, at its first run. PC (IW_TWICE=20,hoist, the frame and the shown target compared with
   and without: hw1 / hw3, 330 s each in the two fights): 137 lists, none different; IW_TWICE=1,hoistp (PC only: every
-  list hoisted in part, build 227's twice_check) on the Rocky Area (hp3, 420 s): 30 such lists, none different.
+  list hoisted in part, build 227's twice_check; hp3, 420 s, meant for the Rocky Area's fight but the attract demo's:
+  hostfight2.sh reads ENVF after its cd, a relative path is not found): 30 such lists, none different.
 - The report: "native:" a line of its own; a strip's first time (sNvDirVerts) told from those truly copied into the
   raw ring (sNvRawVerts): the stage's still region's and the arena's hits had been counted as copies (r226a: ~22 K
   vertices a picture "copied", ~1.2 K of them were).
