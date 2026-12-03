@@ -31,11 +31,35 @@ typedef struct {
     uint16_t sy0, sy1, shift; uint8_t fill;          /* (then rows sy0..sy1 moved right by shift, fill from the left) */
 } Edit;
 #include "upload_replace_ctl.h"
+#include "upload_replace_vs.h"
 
 static inline int px_get(const uint8_t *b, uint32_t i) { return (b[i >> 1] >> ((i & 1) * 4)) & 15; }
 static inline void px_set(uint8_t *b, uint32_t i, int v) {
     uint8_t *p = &b[i >> 1];
     *p = (i & 1) ? (uint8_t)((*p & 0x0F) | (v << 4)) : (uint8_t)((*p & 0xF0) | v);
+}
+
+static void edit_apply(const Edit *e, uint8_t *ebuf) {
+    const uint32_t w = e->w;
+    if (e->bits == 8) {
+        for (uint32_t y = 0; y < e->ph; y++)
+            memcpy(ebuf + (e->py0 + y) * w + e->px0, e->pix + y * e->pw, e->pw);
+        for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
+            uint8_t *row = ebuf + y * w;
+            memmove(row + e->shift, row, (size_t)(w - e->shift));
+            memset(row, e->fill, e->shift);
+        }
+    } else {
+        for (uint32_t y = 0; y < e->ph; y++)
+            for (uint32_t x = 0; x < e->pw; x++)
+                px_set(ebuf, (e->py0 + y) * w + e->px0 + x, e->pix[y * e->pw + x]);
+        for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
+            for (uint32_t x = w - 1; x >= e->shift; x--)
+                px_set(ebuf, y * w + x, px_get(ebuf, y * w + x - e->shift));
+            for (uint32_t x = 0; x < e->shift; x++)
+                px_set(ebuf, y * w + x, e->fill);
+        }
+    }
 }
 
 static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, uint32_t len, uint64_t *new_hash);
@@ -202,48 +226,40 @@ static const uint8_t *upload_replacement_make(uint64_t h, const uint8_t *src, ui
         *new_hash = r->new_hash;
         return pbuf;
     }
-    for (unsigned i = 0; k_edit[i].len; i++) {
-        const Edit *e = &k_edit[i];
-        if (e->hash != h || e->len != len || (e->bits != 8 && e->bits != 4) || (uint32_t)e->w * e->h * e->bits / 8u != len ||
-            e->px0 + e->pw > e->w || e->py0 + e->ph > e->h || e->sy1 > e->h || e->shift >= e->w)
-            continue;
+    {   /* the edits: controls.py's (k_edit), then vitasettings.py's (k_edit_vs, build 239: "Screen" as "Vita Settings"),
+           each one whose picture this is applied in turn to the one copy; the hash given is the last one's (made over
+           the whole result) */
         static uint8_t *ebuf;
         static uint32_t ecap;
-        if (ecap < len) {
-            free(ebuf);
-            ebuf = malloc(len);
-            ecap = ebuf ? len : 0;
-        }
-        if (!ebuf)
-            return NULL;
-        memcpy(ebuf, src, len);
-        const uint32_t w = e->w;
-        if (e->bits == 8) {
-            for (uint32_t y = 0; y < e->ph; y++)
-                memcpy(ebuf + (e->py0 + y) * w + e->px0, e->pix + y * e->pw, e->pw);
-            for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
-                uint8_t *row = ebuf + y * w;
-                memmove(row + e->shift, row, (size_t)(w - e->shift));
-                memset(row, e->fill, e->shift);
+        const Edit *last = NULL;
+        for (unsigned t = 0; t < 2; t++)
+            for (unsigned i = 0; (t ? k_edit_vs : k_edit)[i].len; i++) {
+                const Edit *e = &(t ? k_edit_vs : k_edit)[i];
+                if (e->hash != h || e->len != len || (e->bits != 8 && e->bits != 4) || (uint32_t)e->w * e->h * e->bits / 8u != len ||
+                    e->px0 + e->pw > e->w || e->py0 + e->ph > e->h || e->sy1 > e->h || e->shift >= e->w)
+                    continue;
+                if (!last) {
+                    if (ecap < len) {
+                        free(ebuf);
+                        ebuf = malloc(len);
+                        ecap = ebuf ? len : 0;
+                    }
+                    if (!ebuf)
+                        return NULL;
+                    memcpy(ebuf, src, len);
+                }
+                edit_apply(e, ebuf);
+                last = e;
             }
-        } else {
-            for (uint32_t y = 0; y < e->ph; y++)
-                for (uint32_t x = 0; x < e->pw; x++)
-                    px_set(ebuf, (e->py0 + y) * w + e->px0 + x, e->pix[y * e->pw + x]);
-            for (uint32_t y = e->sy0; y < e->sy1 && e->shift; y++) {
-                for (uint32_t x = w - 1; x >= e->shift; x--)
-                    px_set(ebuf, y * w + x, px_get(ebuf, y * w + x - e->shift));
-                for (uint32_t x = 0; x < e->shift; x++)
-                    px_set(ebuf, y * w + x, e->fill);
-            }
-        }
-        *new_hash = e->new_hash;
+        if (last) {
+            *new_hash = last->new_hash;
 #ifndef PLATFORM_VITA
-        if (getenv("IW_REPLACE_CHECK")) {
-            rt_log("pictures: %016llx changed: %s", (unsigned long long)h, Gs_BytesHash(ebuf, len) == e->new_hash ? "as made" : "DIFFERENT from controls.py's");
-        }
+            if (getenv("IW_REPLACE_CHECK")) {
+                rt_log("pictures: %016llx changed: %s", (unsigned long long)h, Gs_BytesHash(ebuf, len) == last->new_hash ? "as made" : "DIFFERENT from the tools'");
+            }
 #endif
-        return ebuf;
+            return ebuf;
+        }
     }
     for (unsigned t = 0; t < 2; t++)
     for (unsigned i = 0; (t ? k_rep_ctl : k_rep)[i].len; i++) {

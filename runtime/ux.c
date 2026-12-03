@@ -510,9 +510,12 @@ static uint32_t s_ov_prev;
 static uint32_t s_ov_swallow;              /* the buttons held as the screen closed: not the game's till let go */
 static int s_saved_menus, s_saved_hud, s_saved_unlock, s_saved_cheat[32];
 static int s_ov_top;                       /* (build 238) the first line shown: the list scrolls */
+static int s_ov_from_options;              /* (build 239) opened from the Options menu's "Vita Settings" row */
+static int s_inject_cross;                 /* (build 239) CROSS given to the game for this many reads: its Screen page */
+static uint32_t s_ov_cross_prev;           /* (build 239) the last read's buttons, for CROSS's press on that row */
 
 /* (build 238) the screen's lines: section titles, the port's three settings and the extras and cheats (cheats.c) */
-enum { L_HEAD, L_MENUS, L_HUD, L_UNLOCK, L_CHEAT };
+enum { L_HEAD, L_MENUS, L_HUD, L_UNLOCK, L_CHEAT, L_GAMESCREEN };
 typedef struct {
     int kind;
     const char *name;   /* (a title's text) */
@@ -520,6 +523,7 @@ typedef struct {
 } OvLine;
 static const OvLine k_lines[] = {
     {L_HEAD, "DISPLAY", 0}, {L_MENUS, "Menus", 0}, {L_HUD, "Fight HUD", 0}, {L_CHEAT, 0, 0},
+    {L_GAMESCREEN, "Game's Screen page", 0},
     {L_HEAD, "EXTRAS", 0}, {L_UNLOCK, "Unlock All", 0}, {L_CHEAT, 0, 1}, {L_CHEAT, 0, 2}, {L_CHEAT, 0, 3},
     {L_HEAD, "CHEATS: PLAYER 1 (YOU)", 0}, {L_CHEAT, 0, 4}, {L_CHEAT, 0, 5}, {L_CHEAT, 0, 6}, {L_CHEAT, 0, 7},
     {L_CHEAT, 0, 8}, {L_CHEAT, 0, 9},
@@ -598,7 +602,9 @@ static void ov_render(void) {
         else if (L->kind == L_UNLOCK) {
             if (s_ov_pend >= 0 && s_ov_pend != s_unlock) snprintf(v, sizeof v, "%s? CROSS: yes", s_ov_pend ? "On" : "Off");
             else snprintf(v, sizeof v, "< %s >", s_unlock ? "On" : "Off");
-        } else
+        } else if (L->kind == L_GAMESCREEN)
+            snprintf(v, sizeof v, "%s", s_ov_from_options ? "CROSS: open" : "(from Options)");
+        else
             snprintf(v, sizeof v, "< %s >", cheats_label(L->ch, *cheats_var(L->ch)));
         ov_text(b, 40, y, L->kind == L_CHEAT ? cheats_name(L->ch) : L->name, c);
         ov_text(b, 344, y, v, *v == '<' && L->kind == L_CHEAT && *cheats_var(L->ch) ? C_SEL : c);
@@ -622,6 +628,9 @@ static void ov_render(void) {
                  ? (s_ov_pend ? "Press CROSS to unlock everything for the save you load (your own unlocks are copied aside first)."
                               : "Press CROSS: your save's own unlocks and Zenni come back from the copy made when it was turned on.")
                  : "Every fighter, stage, costume and capsule, and 9,999,999 Zenni, for the save loaded. Save in the game to keep it.";
+    else if (R->kind == L_GAMESCREEN)
+        help = s_ov_from_options ? "The game's own Screen page: Brightness, Screen Display Mode, No Flicker Mode. CROSS opens it."
+                                 : "The game's own Screen page (Brightness, Screen Display Mode): open this screen from Options > Vita Settings to reach it.";
     else
         help = cheats_help(R->ch);
     ov_para(b, 24, hy + 12, 46, help, C_TEXT);
@@ -666,12 +675,34 @@ static void ov_close(uint32_t held) {
 }
 
 /* (pad.c's scePadRead) the buttons the game gets (PS2 bits, pressed = 1) */
+/* (build 239) The game's Options menu (task "Option Main", its state at *(gp - 0x716c)): its main page's rows are
+   Save/Load, Controls, Screen, Sound (the cursor at +0x374, 0-3; its input function at +0x340 is Options_MainMenuInput
+   0x2d1540 while the page takes buttons). The third row is "Vita Settings" on the Vita (upload_replace.c draws the
+   name and its help line): CROSS there opens this settings screen instead of the game's Screen page, which this
+   screen's "Game's Screen page" row opens (CROSS given to the game on that row, the screen closed), as the Tenkaichi
+   3 Vita port's Vita Settings holds the console's Screen page. */
+static int options_vita_row(void) {
+    uint32_t st = g_r32(IW_GP - 0x716cu);
+    if (!st || st >= 0x02000000u - 0x400u) return 0;
+    return g_r32(st + 0x340u) == 0x2d1540u && g_r32(st + 0x374u) == 2u;
+}
 uint32_t ux_pad(uint32_t b) {
     uint64_t now = rt_now_us();
+    if (!g_ux_ov_on && s_inject_cross > 0) {   /* (the game's own Screen page asked for: CROSS for a few reads) */
+        s_inject_cross--;
+        return (b & ~0x0100u) | 0x0040u;
+    }
     if (!g_ux_ov_on) {
         s_ov_swallow &= b;
         b &= ~s_ov_swallow;
     }
+    if (!g_ux_ov_on && (b & 0x0040u) && !(s_ov_cross_prev & 0x0040u) && options_vita_row()) {
+        s_ov_cross_prev = b;
+        s_ov_from_options = 1;
+        ov_open(b);
+        return 0;
+    }
+    s_ov_cross_prev = b;
     int sel = (b & 0x0100u) != 0;
     if (!g_ux_ov_on) {
         if (sel) {
@@ -680,6 +711,7 @@ uint32_t ux_pad(uint32_t b) {
                 s_sel_t0 = now;
             } else if (s_sel_state == 1 && now - s_sel_t0 >= 700000u) {
                 s_sel_state = 2;
+                s_ov_from_options = 0;
                 ov_open(b);
                 return 0;
             }
@@ -719,6 +751,13 @@ uint32_t ux_pad(uint32_t b) {
             int n = cheats_values(R->ch), *var = cheats_var(R->ch);
             *var = (*var + n + d) % n;
         }
+    }
+    if ((press & 0x0040u) && R->kind == L_GAMESCREEN && s_ov_from_options && options_vita_row()) {
+        ov_close(b & ~0x0040u);   /* (CROSS not held back: the game is given it) */
+        s_sel_state = 0;
+        s_inject_cross = 4;
+        rt_log("settings screen: the game's Screen page asked for");
+        return 0;
     }
     if ((press & 0x0040u) && R->kind == L_UNLOCK && s_ov_pend >= 0) {
         if (s_ov_pend != s_unlock) ux_unlock_toggle(s_ov_pend);

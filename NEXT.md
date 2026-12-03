@@ -29,6 +29,21 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 239 (2026-12-03): the settings screen in the game's Options menu ("Vita Settings")
+
+- Asked by the user: the port's settings as part of the game's own Options, as the Tenkaichi 3 Vita port has them.
+  The Options' main page (state *(gp - 0x716c); rows Save/Load, Controls, Screen, Sound at +0x374; its input
+  function at +0x340 is Options_MainMenuInput 0x2d1540 while the page takes buttons) has its third row, Screen, as
+  "Vita Settings": CROSS there opens the settings screen (ux.c options_vita_row) instead of the game's Screen page
+  (Brightness, Screen Display Mode, No Flicker Mode), which the settings screen's new "Game's Screen page" row opens
+  (the screen closed, CROSS given to the game for 4 reads). Hold SELECT still opens it anywhere.
+- The name and the help line drawn by tools/replace/vitasettings.py (runtime/upload_replace_vs.h): "Vita Settings" in
+  the list and the panel title (Nunito Black in the game's red lettering, the band of rows "Screen" had, all ours),
+  "Settings for the PS Vita: / the menus, the HUD, / extras and cheats." (Liberation Sans fitted to the help
+  lettering). upload_replace.c now applies every edit of a picture in turn (controls.py's then these). PC: opt3 (the
+  flow: opened, the game's page reached), opt4 (IW_REPLACE_CHECK: the four pictures "as made"; the captures).
+- The Vita turned off during r238a (the log ends in the fight at 158 s, nothing wrong in it); r238f queued again.
+
 ## Build 238 (2026-12-03): extras and cheats in the settings screen (Grognougnou's codes)
 
 - Asked by the user (grognougnou.com's codes for Infinite World and Budokai 3, "everything that could serve as an
