@@ -694,7 +694,8 @@ uint8_t *ux_png_decode(const unsigned char *png, int n, int *w, int *h);
 #define VP_OY 100
 #define VP_W 800
 #define VP_H 430
-#define VP_ROWS 4
+#define VP_ROWS 3   /* (build 248, asked by the user: nothing over Pan. A fourth row at y 378 put its value (to x ~910) over Pan's
+                       head (from x ~830, y ~365): three rows, as the game's own Screen page has) */
 static uint32_t s_vp_buf[2][VP_W * VP_H];
 static volatile int s_vp_pub = -1;   /* (the buffer to draw, -1 none) */
 static volatile uint32_t s_vp_ver;
