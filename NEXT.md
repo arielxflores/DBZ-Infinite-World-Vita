@@ -35,6 +35,15 @@ Updated 2026-12-02, build 227.
   fights' periods (33 / 23 periods: different moments of the fight, the noise bigger than the gain). So tasks.c's
   IW_AB_STEP=<name> (skel): the native code and the recompiled one step by step in turn in the same round, each
   half's tasks' time kept (drawn and undrawn steps), in the decimation's report ("A/B by steps"). Queued r242a.
+- Where 60 stands (r241a / r238f): the game thread's drawn step is 12.9 ms of tasks (+0.4 the other threads), under
+  16.7 already with every step drawn; the draw thread's 17.4 - 17.8 ms a drawn picture is the gate (the game's packets
+  in two buffers by turns: the two run a picture apart). Its profile is flat (r238d: ring_spin 17% waiting for the
+  game; then nothing above 4.4%: VIF parsing, strip lookups, quadword copies, staging, upload tokens). So the game
+  thread's decompilation (hle_skel.c, then the beam particles 0x273320: its rare death path calls F_00276b20 and keeps
+  a ring of 1920 free slots at 0x559450) shortens the time to a picture (the draw thread waits on the game's entries)
+  but not the draw thread's own work. Next for 60: take work off core 1: the GS thread (core 3, 53% busy) and core 0
+  (render 28% + skin 21%) have room; candidates are the draw thread's late stages (gs_stage_gif / stage_raw, the
+  upload tokens' fingerprints tok_fp) handed to the GS thread, or the VIF parsing of the next entry done ahead.
 
 ## Build 241 (2026-12-03): the game thread's decompilation, from its profile
 
