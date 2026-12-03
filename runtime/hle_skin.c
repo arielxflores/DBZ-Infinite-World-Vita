@@ -166,6 +166,19 @@ static int s_skin_at = -1;
    meanwhile): IW_SKIN_STM=2 (1: each vertex copied out at once, the stores in the same order as NEON's), or the B
    half of IW_AB_STEP=skinpf with IW_SKIN_STM_B=1 / 2 */
 static int s_skin_stm = -1, s_skin_stm_b;
+/* (build 251) the vertices' places asked for by a read prefetch (PLD), not for writing (PLDW): r244a/b and r250a, the
+   distance and the store kind made no difference (~930 ns a vertex), as if PLDW did nothing on the Vita's A9 and each
+   vertex's stores waited for its line from memory. IW_SKIN_PLD=1, or IW_SKIN_PLD_B=1 (the A/B by steps' B half) */
+static int s_skin_pld, s_skin_pld_b;
+static inline void touch_line(const uint8_t *p) {   /* (IW_SKIN_PLD=2: a load whose result goes unused: the A9 goes on past it) */
+#if defined(__arm__)
+    uint32_t v;
+    __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(p));
+#else
+    (void)p;
+#endif
+}
+#define PF_OUT(p) do { if (pld == 2) touch_line(p); else if (pld) __builtin_prefetch((p), 0); else __builtin_prefetch((p), 1); } while (0)
 static inline void copy16_core(uint8_t *d, const void *s) {
 #if defined(__arm__)
     __asm__ volatile("ldm %1, {r0, r1, r2, r3}\n\tstm %0, {r0, r1, r2, r3}" : : "r"(d), "r"(s) : "r0", "r1", "r2", "r3", "memory");
@@ -187,8 +200,8 @@ static uint32_t s_pfab_v[2];
 /* (tasks.c's report) the A/B's two halves since the last call */
 void hle_skin_ab_report(void) {
     rt_log("skinning: A/B by steps (IW_AB_STEP=skinpf): %d ahead%s%s %.1f ns a vertex (%u vertices), %d ahead%s%s %.1f ns a vertex (%u)",
-           s_skin_pf, s_skin_at ? ", place by the core" : "", s_skin_stm == 1 ? ", core stores" : s_skin_stm ? ", core stores a vertex on" : "", s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0],
-           s_skin_pf_b, s_skin_at_b ? ", place by the core" : "", s_skin_stm_b == 1 ? ", core stores" : s_skin_stm_b ? ", core stores a vertex on" : "", s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
+           s_skin_pf, s_skin_at ? ", place by the core" : "", s_skin_stm == 1 ? ", core stores" : s_skin_stm ? ", core stores a vertex on" : s_skin_pld == 2 ? ", loads" : s_skin_pld ? ", PLD" : "", s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0],
+           s_skin_pf_b, s_skin_at_b ? ", place by the core" : "", s_skin_stm_b == 1 ? ", core stores" : s_skin_stm_b ? ", core stores a vertex on" : s_skin_pld_b == 2 ? ", loads" : s_skin_pld_b ? ", PLD" : "", s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
     memset(s_pfab_us, 0, sizeof s_pfab_us);
     memset(s_pfab_v, 0, sizeof s_pfab_v);
 }
@@ -225,6 +238,8 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         s_skin_at = getenv("IW_SKIN_AT") ? atoi(getenv("IW_SKIN_AT")) != 0 : 0;
         s_skin_stm = getenv("IW_SKIN_STM") ? atoi(getenv("IW_SKIN_STM")) : 0;
         s_skin_stm_b = getenv("IW_SKIN_STM_B") ? atoi(getenv("IW_SKIN_STM_B")) : 0;
+        s_skin_pld = getenv("IW_SKIN_PLD") ? atoi(getenv("IW_SKIN_PLD")) : 0;
+        s_skin_pld_b = getenv("IW_SKIN_PLD_B") ? atoi(getenv("IW_SKIN_PLD_B")) : 0;
         s_skin_at_b = getenv("IW_SKIN_AT_B") ? atoi(getenv("IW_SKIN_AT_B")) != 0 : 0;
     }
     extern volatile uint32_t g_ab_mask;
@@ -237,6 +252,7 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
     uint32_t pfd = (g_ab_mask & 1024u) ? 1u : (uint32_t)(half ? s_skin_pf_b : s_skin_pf);
     const int core_at = half ? s_skin_at_b : s_skin_at;
     const int stm = half ? s_skin_stm_b : s_skin_stm;
+    const int pld = half ? s_skin_pld_b : s_skin_pld;
     VV slot[2][2] __attribute__((aligned(32)));   /* (stm: two vertices' results, the one written last copied out a vertex on) */
     uint32_t pend_u = ~0u;
     int ps = 0;
@@ -246,7 +262,7 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
        fifth of the game thread's fight, which starts each picture alone, the draw thread waiting for its packets) */
     if (pfd > 1)   /* (the first ones' places, before the loop asks for those pfd on) */
         for (uint32_t k = 1; k < pfd && k < t1; k++)
-            __builtin_prefetch(m + ((LW(m, t2 + 32 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)), 1);
+            PF_OUT(m + ((LW(m, t2 + 32 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)));
     /* (the matrix in registers, the vertices read and written where they are when the whole group's inputs and
        each output lie in main memory: the helpers went through a quadword on the stack each way, and the matrix was
        read again each vertex, the compiler not knowing the stores leave it alone; the same operations in the same
@@ -256,7 +272,7 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
     for (; t1; t1--, t2 += 32) {
         if (t1 > pfd) {
             uint32_t na = (LW(m, t2 + 32 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
-            __builtin_prefetch(m + na, 1);
+            PF_OUT(m + na);
             __builtin_prefetch(m + ((t2 + in1) & (IW_RAM_SIZE - 1u)));
         } else if (t1 > 1)
             __builtin_prefetch(m + ((t2 + in1) & (IW_RAM_SIZE - 1u)));
@@ -316,12 +332,12 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
     }
     if (pfd > 1)
         for (uint32_t k = 1; k < pfd && k < t4; k++)
-            __builtin_prefetch(m + ((LW(m, t5 + 16 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)), 1);
+            PF_OUT(m + ((LW(m, t5 + 16 * k + 12) | UNC) & (IW_RAM_SIZE - 1u)));
     int fast4 = !(t5 & 15u) && t5 < IW_RAM_SIZE && t4 <= (IW_RAM_SIZE - t5) / 16u;
     for (; t4; t4--, t5 += 16) {
         if (t4 > pfd) {
             uint32_t na = (LW(m, t5 + 16 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
-            __builtin_prefetch(m + na, 1);
+            PF_OUT(m + na);
             __builtin_prefetch(m + ((t5 + in4) & (IW_RAM_SIZE - 1u)));
         } else if (t4 > 1)
             __builtin_prefetch(m + ((t5 + in4) & (IW_RAM_SIZE - 1u)));
