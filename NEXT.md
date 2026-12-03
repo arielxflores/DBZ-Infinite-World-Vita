@@ -47,6 +47,17 @@ Updated 2026-12-02, build 227.
   running: on core 0 it shares with audio (64), the timer (96) and prof (96) above it. The timer polls every 200 us
   while a decimated game waits for its flip (kernel.c s_dec_poll_us, IW_DEC_POLL_US): up to 5000 wakes a second, and
   r242d's samples put 35% of core 0 in the timer thread (kernel time the run clocks do not count).
+- r244d (the draw thread's core, 12 s of the fight; lines through a -g twin made in a worktree at 10a4fc4, /root/iw244g:
+  its .text 1360 bytes shorter (105 functions of the recompiled game a few bytes apart: the LTO's inlining of the
+  runtime's -g bitcode), so samples mapped by function and offset where a function's size is the same in both,
+  scratchpad iwprof_lines_map.py): core 1 73% the draw thread, 26% idle. Of the draw thread's samples: ring_spin
+  15.8% (waiting for the game's next entry), then flat: vif_body 4.7, nv_strip_dir 3.7, ska_strip 3.4, qcopy_pf 2.4,
+  mix_process 2.1, vif_strip_run_ 1.8, GsVu1_UnpackCont 1.8, gs_stage_gif 1.8, mix_pf_step 1.8, vif_idiom 1.7,
+  gif_scan 1.7, lr_replay_ 1.6, GsVu1_Program 1.6. Outermost: GsRef_Vif1 16.7, ring_next 16.5, GsVu1_UnpackCont 8.9,
+  gs_stage_gif 6.7, nv_strip_put 5.3, ref_process 4.5, GsVu1_Program 4.3, lr_replay_ 2.3. ~20 ms of work a picture:
+  60 needs ~16, with every core near 80-100% at 60 (core 0 render 2 x 25% + skin 20% + audio 7% + timer 6%; core 2
+  the game 77% + 4%; core 3 the GS thread 82-100%).
+- r245a (the place by the core's load, A/B by steps): no difference (both ~1000 ns a vertex in the fight).
 - Build 245: IW_SKIN_AT (the vertex's place by an ARM load, not out of the NEON vector: vmov r, d[1] waits for the NEON
   queue on the A9), IW_SKIN_CORE (the helper's core). Queued: r244d (the draw thread's profile, core 1), r245a
   (IW_SKIN_AT_B=1 A/B), r245b (IW_SKIN_CORE=2), r245c (as r245a with IW_DEC_POLL_US=1000).
