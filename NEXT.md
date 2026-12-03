@@ -29,6 +29,30 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 243 (planned, asked 2026-12-03 13:19): Vita Settings as its own page in the game's Options, its own look
+
+The user: "nest the vita settings menu inside its own screen with the game's own menu text and assets with options
+and toggles that you can scroll sideways through, the way Controls opens into a new screen with its own list".
+The game's Screen page (shot: scratchpad screenpage_full.png): the right panel (green grid scope) with the page's
+title on a lime band (red lettering: our "Vita Settings" title picture already), rows in olive lettering with a dark
+outline (the row under the cursor on a lime gradient bar fading right), values at the right in teal lettering ("ON"),
+the help line in Pan's bubble below. Plan:
+1. CROSS on the Vita Settings row opens our page instead of the 800 x 440 settings screen (SELECT keeps the old
+   screen for fights): the game's input held back (0) while it is open; CIRCLE / TRIANGLE back to the main page.
+2. The panel's own contents for row 2 (the Screen page's preview: Brightness / Screen Display Mode / No Flicker Mode
+   and its picture; state +0x2c0 is the shown page's node, changed with the cursor) hidden while our page is open
+   (its nodes' drawn copies moved away, or the per-cursor render dispatch skipped for row 2), the panel and its
+   title kept: the game's own assets.
+3. Our rows drawn over the panel (ux.c's overlay picture, placed by the game's 640 x 448 layout through the menus
+   mode's stretch / 4:3): label and value pictures pre-rendered at build time in lettering fitted to the game's
+   (tools/replace style: olive with outline for labels, teal for values, "< value >" arrows), an atlas PNG of ours
+   in the program (stb_image as bars.c); the lime bar under the selected row; 5-6 rows shown, scrolling; the
+   sections as rows of their own (Display / Extras / Player 1 / Player 2); Left / Right change a value at once.
+4. The help line drawn in Pan's bubble (a white panel over the game's text there, ours in the fitted help
+   lettering), per row.
+- r242c (psp2prof cores 0x8): only the profiler's own sampler thread on core 3 (8992 samples): core 3 cannot be
+  profiled this way. r242b failed (the Vita off Wi-Fi at its start); r242d (cores 0x1) queued again.
+
 ## Build 242 (2026-12-03): a game-thread A/B by steps
 
 - r242a (IW_AB_STEP=skel, 20 fight periods): drawn steps' tasks native 13.01 ms, recompiled 13.23: -0.17 ms (spread
