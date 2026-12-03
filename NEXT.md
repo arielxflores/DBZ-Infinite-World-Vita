@@ -41,8 +41,15 @@ Updated 2026-12-02, build 227.
   loop runs at the memory's latency, ~0.5 us a vertex, 3.3 ms a step for ~6500). IW_SKIN_PF now up to 32 (the inputs
   twice as far ahead); IW_AB_STEP=skinpf: IW_SKIN_PF_B every other step, each half's ns a vertex in the decimation's
   report ("skinning: A/B by steps"). Queued r244a (4 vs 12), r244b (4 vs 24).
-- If the prefetch does not cut it: the helper could move to core 2 beside the game (12.9 ms a step of 16.7) and free
-  core 0 for the render thread.
+- r244a (4 vs 12 ahead) / r244b (4 vs 24): no gain (12: +0-3%, 24: +2-3%): 4 kept. In the fight ~900-1000 ns a
+  vertex by the clock, ~300 before it (the same vertices' count): 3x slower while the fight's threads run, though the
+  helper's run clocks (skin 20% of core 0 at 30 pictures a second, 3.3 ms a step) say half of that wall time it is not
+  running: on core 0 it shares with audio (64), the timer (96) and prof (96) above it. The timer polls every 200 us
+  while a decimated game waits for its flip (kernel.c s_dec_poll_us, IW_DEC_POLL_US): up to 5000 wakes a second, and
+  r242d's samples put 35% of core 0 in the timer thread (kernel time the run clocks do not count).
+- Build 245: IW_SKIN_AT (the vertex's place by an ARM load, not out of the NEON vector: vmov r, d[1] waits for the NEON
+  queue on the A9), IW_SKIN_CORE (the helper's core). Queued: r244d (the draw thread's profile, core 1), r245a
+  (IW_SKIN_AT_B=1 A/B), r245b (IW_SKIN_CORE=2), r245c (as r245a with IW_DEC_POLL_US=1000).
 
 ## Build 243 (2026-12-03): Vita Settings as its own page in the game's Options, its own look
 
