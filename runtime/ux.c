@@ -731,6 +731,17 @@ static void options_bar_fix(uint32_t st) {
         }
     }
 }
+/* (build 243) the Options' Screen page as the panel shows it under its row (Menu_RenderMainMenuScreen 0x2ca3a0, for
+   cursor 2: Brightness / Screen Display Mode / No Flicker Mode and their picture), left out while the Vita Settings
+   page of ours is open over the panel */
+static int s_vs_page;   /* (the Vita Settings page open) */
+void F_002ca3a0(CPU *restrict c, uint8_t *restrict m);
+void hle_opt_screen_page(CPU *restrict c, uint8_t *restrict m) {
+    static int probe = -1;
+    if (probe < 0) probe = getenv("IW_OPT_HIDE") ? atoi(getenv("IW_OPT_HIDE")) : 0;
+    if (s_vs_page || probe == 2) return;
+    F_002ca3a0(c, m);
+}
 void F_001b87e0(CPU *restrict c, uint8_t *restrict m);
 void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
     uint32_t st = s_opt_active;
@@ -738,6 +749,12 @@ void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
         uint32_t node = c->r[4].w[0];
         if (node == g_r32(st + 0x10u) || node == g_r32(st + 0x28u))
             options_bar_fix(st);
+#ifndef PLATFORM_VITA
+        static int probe = -1;
+        if (probe < 0) probe = getenv("IW_OPT_HIDE") ? atoi(getenv("IW_OPT_HIDE")) : 0;
+        if (probe == 1 && g_r32(st + 0x374u) == 2u && node == g_r32(st + 0x2c0u))
+            return;   /* (the test: the shown page's preview left out) */
+#endif
     }
     F_001b87e0(c, m);
 }

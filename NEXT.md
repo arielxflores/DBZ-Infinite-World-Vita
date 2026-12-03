@@ -50,6 +50,16 @@ the help line in Pan's bubble below. Plan:
    sections as rows of their own (Display / Extras / Player 1 / Player 2); Left / Right change a value at once.
 4. The help line drawn in Pan's bubble (a white panel over the game's text there, ours in the fitted help
    lettering), per row.
+- Found: the panel's contents under each main row are drawn by Menu_RenderScreenByState378 0x2cc620's dispatch by
+  the cursor (3 Menu_RenderOptionsScreen = Sound, 2 Menu_RenderMainMenuScreen 0x2ca3a0 = Screen, 1
+  Menu_RenderTitleBarTransition = Controls, 0 Menu_RenderScreen98Dispatch = Save/Load). Menu_RenderMainMenuScreen is
+  hooked (ux.c hle_opt_screen_page, config/hle.txt): left out, the panel keeps its green grid and the title's lime
+  band, without the title's text and the three rows (PC: IW_OPT_HIDE=2, opt9c). Menu_TextureRenderFunc_ recurses
+  through the hook (8 calls of hle_tex_render in it): a subtree can be left out by its root node.
+- The page's layout in the stretched menus (960 x 544, scratchpad screenpage_full.png): the title band centre y 143,
+  its text centred at x 683; rows centred at y 236, 284, 331 (47.5 apart: 4 rows fit above Pan's bubble at ~398);
+  labels from x 455; values centred at x 815; the lime bar under a row from x ~440 fading out by ~700. In the game's
+  640 x 448: x / 1.5, y / 1.214 (4:3 menus: x = 117.3 + x_game * 1.133).
 - r242c (psp2prof cores 0x8): only the profiler's own sampler thread on core 3 (8992 samples): core 3 cannot be
   profiled this way. r242b failed (the Vita off Wi-Fi at its start); r242d (cores 0x1) queued again.
 
