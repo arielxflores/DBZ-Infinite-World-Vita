@@ -4849,7 +4849,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         ab_pic = getenv("IW_AB_PIC") && atoi(getenv("IW_AB_PIC"));
         if (ab_pic && ab_bit3)
             g_ab_pic_bit3 = ab_bit3;
-        if (ab_pic && ab_bit > 0)
+        if (ab_pic && ab_bit != 0 && ab_bit != -1)   /* (bit 31, mixpf, is a negative int: build 230 missed it with > 0) */
             g_ab_pic_bit1 = (uint32_t)ab_bit;
     }
     if (ab_bit3 && !ab_pic)
