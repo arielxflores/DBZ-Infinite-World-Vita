@@ -29,6 +29,32 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 230 (2026-12-02): the Vita's samples by line; the samples' loads asked for ahead; the pieces counted
+
+- The Vita's profiles by line: an ELF with -g whose .text is byte for byte the profiled build's (the build folder
+  copied, the runtime objects made again with VITA_EXTRA+=-g from that build's sources, relinked: build/vita-228g's
+  .text md5 5e77d7ccd390 = 228c's, vita-229g's 551e9bb82ca0 = 229c's) and tools/prof/iwprof_lines.py (llvm-symbolizer
+  --inlining: by the innermost function, the line, the outermost). r228j (the Rocky Area, 12 s, the draw thread's
+  6755 samples): ring_spin 17.1% (gs.c:448, the draw thread spinning for the game's next entry), nvs_check 4.3%
+  (4.2% on the line calling nvs_fp: its samples' loads, each a miss the next waited behind), vif_body 4.3%,
+  vif_prefetch 3.7% (2.3% on the prefetches themselves: 32 a batch at 1 KB), ska_strip 2.9%, nv_strip_dir 3.0%,
+  tok_fp 2.7% (2.6% on its loads), mix_pf_step 2.4% (1.9% reading the next segment's head, a line the game thread
+  wrote), UnpackCont 2.0%, lr_replay_ 1.6%, gif_scan 1.6%, gs_stage_gif 1.6%, vif_strip_run_ 1.6%, qcopy_pf 1.5%,
+  vif_idiom 1.4%, GsVu1_Program 1.2%, nvs_find_ 1.2%, sr_note_replayed 1.1%, hash_blocks / blk_upload 0.9% each.
+- The game's thread at 60 (229's logs, the Rocky Area: "decimation:"): 60 steps a second, every other drawn
+  (undrawn "because the draw thread was busy"); a drawn step 16.8 ms (its tasks 14.3, the EE idle 1.4), an undrawn
+  one 16.6 (tasks 3.6, idle 12.0): the drawing's tasks ~10.7 ms of a drawn step on the game's core. At 60 every step
+  drawn: ~16.5 ms, at the edge: the game thread's drawing work (the node walks, the matrices, the packets, the DMA
+  kicks) needs cutting too, beside the draw thread's 21 ms.
+- nvs_fp (the still pieces' samples) and tok_fp (the uploads'): the samples asked for ahead (nvs_fp: the first eight
+  at once, then eight on; tok_fp, which asked eight on already: its first eight too). IW_FP_PF=0: nvs_fp's not;
+  IW_AB=fppf (the third mask's bit 23): neither, by turns.
+- mix_pf_step: the entry's buffer asked for 256 and 512 bytes on (IW_AB=mixseq, bit 22: not, by turns).
+- IW_AB=pfhalf (bit 21): vif_prefetch half as far (512 bytes), by turns.
+- IW_AB_PIC=1 now flips a first-mask A/B by pictures too (e.g. IW_AB=mixpf), not only the third mask's.
+- IW_PIECE_STAT=1 (above, the renderer's plan 3a): the "pieces:" line.
+- PC: the dq3 GS stream the same as 228's (180 pictures); dq3 with the GL drawing and the arena: the same 58 pictures.
+
 ## Build 229 (2026-12-02): the draw thread's time a picture measured exactly; the A/B by pictures
 
 - The perf line's "draw thread busy" times one queue entry in 64 and multiplies by 64 (gs.c draw_thread), and the

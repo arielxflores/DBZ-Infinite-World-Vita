@@ -2361,9 +2361,22 @@ extern int gpu_raw_done(uint32_t mark);
 extern void gpu_still_empty(void);
 #define DST_N 2048u
 static struct { uint32_t off, len, fp, n; } s_dst[DST_N];   /* (the pieces' samples, picture to picture) */
+static int s_fp_pf = -1;   /* (build 230: IW_FP_PF=0, the samples not asked for ahead) */
 static uint32_t nvs_fp(const uint8_t *p, uint32_t n) {   /* (gs.c still_fp's) */
     uint32_t a = 2166136261u ^ n;
+    /* (build 230: the samples asked for ahead, the first eight at once, then eight on: each sample was a miss the next
+       one waited behind, the hash using it at once; r228j's 12 s profile mapped by line (228c's code rebuilt with -g,
+       byte for byte the same, tools/prof/iwprof_lines.py): 4.2% of the draw thread's samples on the line calling this) */
+    if (__builtin_expect(s_fp_pf < 0, 0))
+        s_fp_pf = !(getenv("IW_FP_PF") && atoi(getenv("IW_FP_PF")) == 0);
+    extern volatile uint32_t g_ab_mask3;
+    const int pf = s_fp_pf && !(g_ab_mask3 & (1u << 23));   /* (IW_AB=fppf: not, by turns) */
+    if (pf)
+        for (uint32_t k = 0; k < 8u * 256u && k + 32 <= n; k += 256)
+            __builtin_prefetch(p + k);
     for (uint32_t k = 0; k + 32 <= n; k += 256) {
+        if (pf && k + 8u * 256u + 32u <= n)
+            __builtin_prefetch(p + k + 8u * 256u);
         uint32_t w[8];
         memcpy(w, p + k, 32);
         a = (a ^ w[0] ^ (w[2] << 1) ^ w[4] ^ (w[6] << 3)) * 16777619u;
@@ -4824,24 +4837,26 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
         static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
-                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228) */
+                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep", "pfhalf", "mixseq", "fppf"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228, pfhalf / mixseq / fppf 230) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
-    extern volatile uint32_t g_ab_mask3, g_ab_pic_bit3;
+    extern volatile uint32_t g_ab_mask3, g_ab_pic_bit3, g_ab_pic_bit1;
     static int ab_pic = -1;   /* (build 229, IW_AB_PIC=1: a third-mask A/B flipped by the draw thread each drawn picture,
                                  each half's draw time apart in the "draw:" line: the periods' own swing, 12-32 ms in a
-                                 fight, hid ~1 ms effects) */
+                                 fight, hid ~1 ms effects; build 230: the first mask's too, e.g. mixpf) */
     if (ab_pic < 0) {
         ab_pic = getenv("IW_AB_PIC") && atoi(getenv("IW_AB_PIC"));
         if (ab_pic && ab_bit3)
             g_ab_pic_bit3 = ab_bit3;
+        if (ab_pic && ab_bit > 0)
+            g_ab_pic_bit1 = (uint32_t)ab_bit;
     }
     if (ab_bit3 && !ab_pic)
         g_ab_mask3 ^= ab_bit3;
     extern volatile uint32_t g_ab_mask2;
     uint32_t ab_was = g_ab_mask, ab_was2 = g_ab_mask2;
-    if (ab_bit)
+    if (ab_bit && !ab_pic)
         g_ab_mask ^= (uint32_t)ab_bit;
     if (ab_bit2) {
         g_ab_mask2 ^= ab_bit2;

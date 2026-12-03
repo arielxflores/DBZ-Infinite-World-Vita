@@ -859,6 +859,14 @@ static inline const uint8_t *mix_seg_next(const uint8_t *q) {
 static inline const uint8_t *mix_pf_step(const uint8_t *la, const uint8_t *end, const uint8_t *base) {
     if (la + MIXSEG_DATA_HDR > end)
         return la;
+    /* (build 230: the entry's own buffer asked for further on: the read of the segment's head here, a line the game
+       thread wrote on its core, was 1.9% of the draw thread's samples on the Vita (r228j mapped by line);
+       IW_AB=mixseq: not, by turns) */
+    extern volatile uint32_t g_ab_mask3;
+    if (!(g_ab_mask3 & (1u << 22))) {
+        if (la + 256 < end) __builtin_prefetch(la + 256);
+        if (la + 512 < end) __builtin_prefetch(la + 512);
+    }
     const MixSeg *sg = (const MixSeg *)la;
     if (sg->type != MIX_DATA) {
         const uint8_t *d = base + sg->off;
@@ -1326,13 +1334,14 @@ static void draw_thread(void *arg) {
             g_draw_pic_sum_us += d;   /* (build 229: the report's exact draw time a drawn picture, not the 1-in-64 sample) */
             g_draw_pic_n++;
             gs_piece_stat_frame();
-            extern volatile uint32_t g_ab_pic_bit3, g_ab_mask3;
-            const uint32_t abp = g_ab_pic_bit3;
-            if (abp) {   /* (IW_AB_PIC=1: the third mask's A/B flipped each drawn picture, each half's time kept) */
-                const int off = (g_ab_mask3 & abp) != 0;
+            extern volatile uint32_t g_ab_pic_bit3, g_ab_pic_bit1, g_ab_mask3, g_ab_mask;
+            const uint32_t abp = g_ab_pic_bit3, abp1 = g_ab_pic_bit1;
+            if (abp | abp1) {   /* (IW_AB_PIC=1: the third or first mask's A/B flipped each drawn picture, each half's time kept) */
+                const int off = (g_ab_mask3 & abp) != 0 || (g_ab_mask & abp1) != 0;
                 g_draw_ab_us[off] += d;
                 g_draw_ab_n[off]++;
                 g_ab_mask3 ^= abp;
+                g_ab_mask ^= abp1;
             }
             pic_t0 = now;
             pic_idle = 0;
@@ -2975,6 +2984,7 @@ static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines 
 volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this period) */
 volatile uint32_t g_ab_mask3;  /* (build 208: names3, IW_AB=nvdir) */
 volatile uint32_t g_ab_pic_bit3;   /* (build 229, IW_AB_PIC=1: the draw thread flips this bit of g_ab_mask3 each drawn picture) */
+volatile uint32_t g_ab_pic_bit1;   /* (build 230: and this bit of g_ab_mask) */
 volatile uint32_t g_ab_mask2;  /* (the same, the names past the first 32) */
 static int s_gq_pfon = -1;
 static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */
@@ -3271,6 +3281,12 @@ volatile uint32_t g_tfp_hits, g_tfp_miss;
 static uint32_t tok_fp(const uint8_t *p, uint32_t n) {
     uint32_t a = 2166136261u ^ n, b = 0x9E3779B1u;
     uint32_t nb = n / 32;
+    /* (build 230: the first eight samples asked for at once too, not only eight on from each: most uploads are 16-64
+       samples; this function's loads 2.6% of the draw thread's samples on the Vita, r228j mapped by line) */
+    extern volatile uint32_t g_ab_mask3;
+    if (!(g_ab_mask3 & (1u << 23)))   /* (IW_AB=fppf: not, by turns) */
+        for (uint32_t k = 0; k < nb && k < 64; k += 8)
+            __builtin_prefetch(p + k * 32);
     for (uint32_t k = 0; k < nb; k += 8) {
         const uint8_t *q = p + k * 32;
         __builtin_prefetch(q + 8 * 256);

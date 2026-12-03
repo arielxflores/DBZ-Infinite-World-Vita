@@ -2760,6 +2760,11 @@ static const uint8_t *s_vif_pf_lo, *s_vif_pf_hi;   /* the lines already asked fo
 static uint32_t s_vif_pf_ahead = 1024u;   /* (IW_VIF_PF_BYTES: set as vif_body first runs) */
 static inline uint32_t vif_pf_ahead(void) {
     extern volatile uint32_t g_ab_mask2;
+    extern volatile uint32_t g_ab_mask3;
+    /* (build 230, IW_AB=pfhalf: half as far by turns: the prefetches' own lines 2.3% of the draw thread's samples on
+       the Vita (r228j mapped by line), 32 a batch at 1 KB: the A9's line fills may run out) */
+    if (g_ab_mask3 & (1u << 21))
+        return s_vif_pf_ahead / 2u;
     return (g_ab_mask2 & 32u) ? s_vif_pf_ahead * 2u : s_vif_pf_ahead;
 }
 extern int g_nvs_state;   /* (gs_vu1.c, build 210: 1 while walking a piece whose strips are drawn from the still region) */

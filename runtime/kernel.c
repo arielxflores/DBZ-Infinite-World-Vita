@@ -1079,11 +1079,11 @@ static void perf_report_fn(void) {
     {   /* (build 229) the draw thread's exact time a drawn picture (gs.c draw_thread; its waits for work left out), and
            with IW_AB_PIC=1 each A/B half's, the halves taking turns picture by picture */
         extern volatile uint64_t g_draw_pic_sum_us, g_draw_ab_us[2];
-        extern volatile uint32_t g_draw_pic_n, g_draw_ab_n[2], g_ab_pic_bit3;
+        extern volatile uint32_t g_draw_pic_n, g_draw_ab_n[2], g_ab_pic_bit3, g_ab_pic_bit1;
         static uint64_t ds0, da0[2];
         static uint32_t dn0, dan0[2];
         const uint32_t dn = g_draw_pic_n - dn0, an0 = g_draw_ab_n[0] - dan0[0], an1 = g_draw_ab_n[1] - dan0[1];
-        if (g_ab_pic_bit3)
+        if (g_ab_pic_bit3 | g_ab_pic_bit1)
             rt_log("draw: %.2f ms a drawn picture, its waits left out (%u pictures) [A/B by pictures: on %.2f ms (%u), off %.2f ms (%u)]",
                    dn ? (double)(g_draw_pic_sum_us - ds0) / 1000.0 / dn : 0.0, dn,
                    an0 ? (double)(g_draw_ab_us[0] - da0[0]) / 1000.0 / an0 : 0.0, an0, an1 ? (double)(g_draw_ab_us[1] - da0[1]) / 1000.0 / an1 : 0.0, an1);
