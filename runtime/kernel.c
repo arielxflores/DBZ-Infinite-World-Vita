@@ -88,6 +88,14 @@ static uint32_t s_gs_imr = 0x7F00;
 static CPU s_irq_cpu;
 static uint32_t s_irq_stack_top;
 static PlatCond *s_idle_cond;
+/* (build 247, gs.c's draw thread) the timer thread woken (it waits on s_idle_cond under K) */
+void kernel_timer_kick(void) {
+    if (!K || !s_idle_cond)
+        return;
+    plat_mutex_lock(K);
+    plat_cond_broadcast(s_idle_cond);
+    plat_mutex_unlock(K);
+}
 static uint32_t s_irq_bits;      /* raised INTC lines */
 static uint32_t s_dmac_bits;     /* raised DMA channels */
 static uint64_t s_start_us;
@@ -1574,6 +1582,10 @@ static uint64_t s_dec_t0;
 static uint32_t s_dec_steps;
 static int s_dec_was, s_dec_cap = -1;
 static uint32_t s_dec_poll_us = 2000;   /* (IW_DEC_POLL_US: the timer's look again while the game waits for its flip) */
+static int s_dec_wake = 1;              /* (build 247: the draw thread wakes the timer at the step's mark; IW_DEC_WAKE=0: not) */
+extern volatile uint32_t g_dq_wake_mark;   /* (gs.c) */
+extern volatile int g_dq_wake_on;
+uint32_t tasks_dec_mark(void);             /* (tasks.c: the mark dec_draw_ready waits for the draw thread to pass) */
 volatile uint32_t g_dec_catchups, g_dec_early, g_dec_ahead;
 int kernel_dec_step_start(int active) {
     if (!active) {
@@ -1585,8 +1597,10 @@ int kernel_dec_step_start(int active) {
     if (s_dec_cap < 0) {
         const char *e = getenv("IW_DECIMATE_CAP");
         s_dec_cap = e ? atoi(e) : 8;
+        e = getenv("IW_DEC_WAKE");
+        s_dec_wake = e ? atoi(e) != 0 : 1;
         e = getenv("IW_DEC_POLL_US");
-        s_dec_poll_us = e ? (uint32_t)atoi(e) : 200;
+        s_dec_poll_us = e ? (uint32_t)atoi(e) : s_dec_wake ? 2000 : 200;
         if (s_dec_poll_us < 50) s_dec_poll_us = 50;
     }
     if (!s_dec_was) {
@@ -1704,10 +1718,19 @@ static void timer_thread(void *arg) {
                 g_ram[(s_main_gp & (IW_RAM_SIZE - 1u)) - 0x75e8] != 0) {
                 /* (decimation, the game waiting for its flip: looked at again soon, not at the next tick 2 ms on: the
                    catch-up blank's conditions (its DMA done, the 1.2 ms since the last blank) come true without an
-                   interrupt to wake this thread; host r99: 2.1 ms of each undrawn step was this wait) */
+                   interrupt to wake this thread; host r99: 2.1 ms of each undrawn step was this wait)
+                   (build 247: r245c, polled every 1000 us instead of 200: a fight's pictures 37.3 a second against 32.4,
+                   the timer 3% of core 0 against 6% (and in r242d's samples a third of the core in the kernel for it).
+                   What it waited for without a wake was the draw thread passing the step's mark (dec_draw_ready): the
+                   draw thread now wakes it there (gs.c g_dq_wake_mark), the game's own flags and DMA ends already did
+                   (the game going idle, kernel_raise_*); so the poll is 2000 us, IW_DEC_POLL_US) */
                 uint64_t gap = s_last_vb + 1200;
                 cap = gap > now ? gap - now + 10 : s_dec_poll_us;
                 if (cap > 2000) cap = 2000;
+                if (s_dec_wake) {
+                    __atomic_store_n(&g_dq_wake_mark, tasks_dec_mark(), __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_dq_wake_on, 1, __ATOMIC_RELEASE);
+                }
             } else if (phase == 0 && g_start_fast)
                 cap = 250;   /* (the dark start, fast: the game's wait for its flip seen soon) */
             plat_mutex_lock(K);

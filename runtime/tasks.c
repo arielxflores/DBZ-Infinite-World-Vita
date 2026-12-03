@@ -283,6 +283,7 @@ static void shadow_pass(CPU *c, uint8_t *m) {
 /* (kernel.c's timer thread) the step under way is undrawn and the draw thread is done with the last picture: the
    next step may begin at once to be drawn (its blank given up to a step early: no idle draw thread till the next
    due blank) */
+uint32_t tasks_dec_mark(void) { return s_dec_mark; }   /* (build 247: kernel.c's timer, woken by the draw thread there) */
 int dec_draw_ready(void) {
     return g_dec_active && s_dec_async_now && !s_step_draw && gs_dq_reached(s_dec_mark);   /* (not s_dec_mark0: the
                                              mirror's copy is cheaper the further the draw thread is) */

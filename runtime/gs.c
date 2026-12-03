@@ -1291,6 +1291,9 @@ volatile uint64_t g_draw_pic_start_us;   /* (tasks.c) when the draw thread began
    work counted in the next drawn one's) and count; with IW_AB_PIC=1, each A/B half's (0 on, 1 off) */
 volatile uint64_t g_draw_pic_sum_us, g_draw_ab_us[2];
 volatile uint32_t g_draw_pic_n, g_draw_ab_n[2];
+volatile uint32_t g_dq_wake_mark;   /* (build 247, kernel.c's timer: wake it once past this mark, while g_dq_wake_on) */
+volatile int g_dq_wake_on;
+void kernel_timer_kick(void);
 static void draw_thread(void *arg) {
     (void)arg;
     plat_pmon_thread(0);   /* (IW_PMON) */
@@ -1348,6 +1351,13 @@ static void draw_thread(void *arg) {
             pic_vc0 = g_perf_vu1_calls;
         }
         ring_done(&s_dq, h, h->kind == Q_FRAME);
+        /* (build 247: the timer thread waiting for this thread to pass a mark (kernel.c, a decimated game waiting for its
+           flip): woken as it does, not by polling) */
+        if (__atomic_load_n(&g_dq_wake_on, __ATOMIC_ACQUIRE) &&
+            (int32_t)(__atomic_load_n(&s_dq.tail, __ATOMIC_ACQUIRE) - __atomic_load_n(&g_dq_wake_mark, __ATOMIC_ACQUIRE)) >= 0) {
+            __atomic_store_n(&g_dq_wake_on, 0, __ATOMIC_RELEASE);
+            kernel_timer_kick();
+        }
     }
 }
 
