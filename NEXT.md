@@ -59,7 +59,10 @@ Updated 2026-12-02, build 227.
 - r234f (IW_AB=l2pf): on - off -0.14 ms a drawn picture (spread 0.19); r234g (gqpf): +0.30 (spread 0.26): both noise,
   left as they are. r234h (IW_RES=1): the render thread's time a list in the fights 8.95 ms against 10.5-12.2 at the
   full size, the draw thread no faster (19.8-20.3 ms): the GPU's fill is not what holds the fights at 30.
-- Queued: r237a (plain), r237b (IW_AB=sparse), r237c (IW_MENUS=border, the border's captures).
+- Queued (on 238c, which has all of 237 and the extras off): r238a (plain), r238b (IW_AB=sparse), r238c
+  (IW_MENUS=border, the border's captures). Vita3K (v238-1): the gold sides drawn at the title with IW_MENUS=border.
+- r235a (plain 235c): the draw thread 18.00 ms a drawn picture in the fights' periods (31). r235b (IW_AB=upld):
+  on - off -0.69 ms (median -0.54, spread 0.20): the deferred uploads earn their keep, left on.
 
 ## Build 236 (2026-12-03): the samples sparse once a piece or a picture has been the same 30 times
 
