@@ -31,6 +31,17 @@ Updated 2026-12-02, build 227.
 
 ## Build 242 (2026-12-03): a game-thread A/B by steps
 
+- r242a (IW_AB_STEP=skel, 20 fight periods): drawn steps' tasks native 13.01 ms, recompiled 13.23: -0.17 ms (spread
+  0.17, median -0.10). The native bone chains kept; small, as their 6% share said.
+- The other pending picture A/Bs: r234e dqpf +0.14 (0.21), r235c picmemo -0.03 (0.28), r235d gscan -0.21 (0.25),
+  r235e lhint -0.44 (0.22, on better): all left on.
+- The budget for 60 in a fight, per drawn picture (r238f, 30-34 pictures a second): core 1 the draw thread 17.4 ms
+  of work; core 0 the render thread 9.95 ms a list + the skin helper ~6.6 ms a picture (20% at 30) + audio / timer
+  ~2.2 ms a 16.7 ms frame = ~18.8; core 3 the GS thread ~14.3 ms (busy 41-51%; sampled: GIF 17%, homogeneous
+  blocks 10%, draw states 11%, uploads 4-5%); core 2 the game 12.9 + 0.4. All four cores' work ~64 ms of the 66.8 a
+  60 Hz frame gives: 60 needs the picture work cut by some 15-20% and kept balanced: core 0 (the render thread's
+  GXM calls: 946 state calls and ~400 draws a list) and core 1 most.
+
 - r241a (native bone chains) / r241b (IW_NATIVE_SKEL=0), separate rounds: drawn steps' tasks 12.86 / 12.54 ms in the
   fights' periods (33 / 23 periods: different moments of the fight, the noise bigger than the gain). So tasks.c's
   IW_AB_STEP=<name> (skel): the native code and the recompiled one step by step in turn in the same round, each
