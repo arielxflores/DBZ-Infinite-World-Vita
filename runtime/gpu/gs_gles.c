@@ -6484,6 +6484,36 @@ static void overlay_draw(void) {
     blit_with(s_copy_prog, s_ov_tex, -x1, x1, y1, -y1, 0, 1, 0, 1);
     glDisable(GL_BLEND);
 }
+/* (build 243, ux.c) the Vita Settings page over the Options' panel: its picture, laid out in the stretched menus' pixels
+   (960 x 544), drawn where those pixels are on the screen (the picture's half-width dw: the whole width, or 4:3 in the
+   middle), blended by its alpha */
+static GLuint s_vp_tex;
+static uint32_t s_vp_tver;
+extern const uint32_t *ux_page_pixels(int *w, int *h, uint32_t *ver, int *ox, int *oy);
+static void page_draw(float dw) {
+    int w, h, ox, oy;
+    uint32_t ver;
+    const uint32_t *px = ux_page_pixels(&w, &h, &ver, &ox, &oy);
+    if (!px || !s_copy_prog)
+        return;
+    if (!s_vp_tex) {
+        glGenTextures(1, &s_vp_tex);
+        s_vp_tver = ver - 1u;
+    }
+    glBindTexture(GL_TEXTURE_2D, s_vp_tex);
+    if (ver != s_vp_tver) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        s_vp_tver = ver;
+    }
+    float x0 = ((float)ox / 480.0f - 1.0f) * dw, x1 = ((float)(ox + w) / 480.0f - 1.0f) * dw;
+    float y0 = 1.0f - (float)oy / 272.0f, y1 = 1.0f - (float)(oy + h) / 272.0f;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    blit_with(s_copy_prog, s_vp_tex, x0, x1, y0, y1, 0, 1, 0, 1);
+    glDisable(GL_BLEND);
+}
 static uint64_t s_present_nominal;
 static void present(List *L) {
     g_present_frame = L->frame;
@@ -6568,6 +6598,8 @@ static void present(List *L) {
         } else {
             boot_draw();
         }
+        if (t)
+            page_draw(full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w);
         overlay_draw();
         pace_before_swap(s_present_nominal);
         plat_gl_present(s_screen_w, s_screen_h);
@@ -6601,6 +6633,7 @@ static void present(List *L) {
             border_draw(dw);
         blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
         boot_gone();
+        page_draw(dw);
     } else {
         boot_draw();
     }

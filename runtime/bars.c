@@ -178,3 +178,9 @@ int bars_make(int scr_h, int side_w, uint8_t **trim, int *tw, uint8_t **fill, in
            *fw, scr_h);
     return 1;
 }
+
+/* (build 243) a PNG of the program's own decoded to RGBA (the Vita Settings page's words, ux.c); free() it */
+uint8_t *ux_png_decode(const unsigned char *png, int n, int *w, int *h) {
+    int c;
+    return stbi_load_from_memory(png, n, w, h, &c, 4);
+}

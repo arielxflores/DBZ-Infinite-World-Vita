@@ -105,7 +105,7 @@ void ux_settings_save(void) {
         rt_log("settings: %s could not be written", t);
         return;
     }
-    fprintf(f, "# Infinite World: the port's settings (changed in the game: hold SELECT)\n");
+    fprintf(f, "# Infinite World: the port's settings (changed in the game: Options > Vita Settings, or hold SELECT)\n");
     fprintf(f, "# menus=stretched|border|black  hud=edges|middle|stretched  unlock_all=0|1\n");
     fprintf(f, "menus=%s\nhud=%s\nunlock_all=%d\n", k_menus[s_menus], k_hud[s_hud], s_unlock);
     fprintf(f, "# extras and cheats (cheats.c): the first word of each choice is the game as it is\n");
@@ -515,6 +515,7 @@ static int s_ov_top;                       /* (build 238) the first line shown: 
 static int s_ov_from_options;              /* (build 239) opened from the Options menu's "Vita Settings" row */
 static int s_inject_cross;                 /* (build 239) CROSS given to the game for this many reads: its Screen page */
 static uint32_t s_ov_cross_prev;           /* (build 239) the last read's buttons, for CROSS's press on that row */
+static volatile int s_vs_page;             /* (build 243) the Vita Settings page: 0 not shown, 1 shown under its row, 2 open */
 
 /* (build 238) the screen's lines: section titles, the port's three settings and the extras and cheats (cheats.c) */
 enum { L_HEAD, L_MENUS, L_HUD, L_UNLOCK, L_CHEAT, L_GAMESCREEN };
@@ -677,12 +678,246 @@ static void ov_close(uint32_t held) {
 }
 
 /* (pad.c's scePadRead) the buttons the game gets (PS2 bits, pressed = 1) */
+
+/* ------------------------------------------------------------------ (build 243) the Vita Settings page
+   Asked by the user: the settings as a page of the game's Options, in its own look, like Controls opens into its own
+   list. On the Options' main page the panel shows the page under the Vita Settings row (the game's Screen page left
+   out: hle_opt_screen_page); CROSS goes into it: Up / Down a row (the sections' titles passed over), Left / Right
+   change it at once, CROSS where a row asks (Unlock All's confirmation, the game's own Screen page), CIRCLE or
+   TRIANGLE back to the main page. The game's panel, its green grid and the title's band are the game's; the words
+   are ours (tools/replace/vspage.py: vspage_atlas.h), placed in the stretched menus' pixels (960 x 544) and drawn
+   by gs_gles.c through the menus' 16:9 or 4:3 (ux_page_pixels). The help line in Pan's bubble is ours too (the
+   game's for the row is empty: vitasettings.py). */
+#include "vspage_atlas.h"
+uint8_t *ux_png_decode(const unsigned char *png, int n, int *w, int *h);
+#define VP_OX 160
+#define VP_OY 100
+#define VP_W 800
+#define VP_H 430
+#define VP_ROWS 4
+static uint32_t s_vp_buf[2][VP_W * VP_H];
+static volatile int s_vp_pub = -1;   /* (the buffer to draw, -1 none) */
+static volatile uint32_t s_vp_ver;
+static int s_vp_row = 1, s_vp_top = 0, s_vp_dirty = 1;
+static uint32_t s_vp_prev;
+static uint8_t *s_vp_atlas;
+static int s_vp_aw, s_vp_ah;
+
+static const VspWord *vp_word(const char *key) {
+    for (const VspWord *w = k_vsp_words; w->key; w++)
+        if (!strcmp(w->key, key)) return w;
+    return NULL;
+}
+/* a word over the buffer, its left x (or its centre, centred) and its middle at y; dim: its colour times dim / 256 */
+static int vp_put(uint32_t *b, const char *key, int x, int y, int centred, int dim) {
+    const VspWord *w = vp_word(key);
+    if (!w || !s_vp_atlas) return 0;
+    int x0 = (centred ? x - w->w / 2 : x) - VP_OX, y0 = y - w->h / 2 - VP_OY;
+    for (int j = 0; j < w->h; j++) {
+        int yy = y0 + j;
+        if (yy < 0 || yy >= VP_H) continue;
+        const uint8_t *src = s_vp_atlas + ((size_t)(w->y + j) * s_vp_aw + w->x) * 4;
+        for (int i = 0; i < w->w; i++, src += 4) {
+            int xx = x0 + i;
+            uint32_t sa = src[3];
+            if (xx < 0 || xx >= VP_W || !sa) continue;
+            uint32_t *d = &b[yy * VP_W + xx], dv = *d;
+            uint32_t da = dv >> 24, oa = sa + da * (255 - sa) / 255;
+            uint32_t out = oa << 24;
+            for (int k = 0; k < 3; k++) {
+                uint32_t sc = (uint32_t)src[k] * (uint32_t)dim / 256u, dc = (dv >> (8 * k)) & 255;
+                uint32_t c = oa ? (sc * sa + dc * da * (255 - sa) / 255) / oa : 0;
+                out |= (c > 255 ? 255 : c) << (8 * k);
+            }
+            *d = out;
+        }
+    }
+    return w->w;
+}
+/* the lime bar under the chosen row, as the game's own pages have it (measured on its Screen page: 34 rows high around
+   the row's middle, solid from x 458 to 652, faded in from 430 and out by 690) */
+static void vp_bar(uint32_t *b, int y) {
+    for (int j = -17; j <= 17; j++) {
+        int yy = y + j - VP_OY;
+        if (yy < 0 || yy >= VP_H) continue;
+        int e = 17 - (j < 0 ? -j : j);   /* (rows from the edge: the edges soft over 3 rows) */
+        float fy = e >= 3 ? 1.0f : (float)(e + 1) / 4.0f;
+        for (int x = 430; x < 690; x++) {
+            float fx = x < 458 ? (float)(x - 430) / 28.0f : x > 652 ? (float)(690 - x) / 38.0f : 1.0f;
+            uint32_t A = (uint32_t)(fx * fy * 255.0f + 0.5f);
+            b[yy * VP_W + (x - VP_OX)] = (A << 24) | (46u << 16) | (172u << 8) | 113u;
+        }
+    }
+}
+static void vp_tri(uint32_t *b, int x, int y, int up) {   /* the scroll marks */
+    for (int j = 0; j < 9; j++)
+        for (int i = -j; i <= j; i++) {
+            int yy = (up ? y + j : y - j) - VP_OY, xx = x + i - VP_OX;
+            if (yy >= 0 && yy < VP_H && xx >= 0 && xx < VP_W) b[yy * VP_W + xx] = 0xff60e0b0u;
+        }
+}
+static const char *vp_section(const char *head) {
+    return !strcmp(head, "DISPLAY") ? "section:Display" : !strcmp(head, "EXTRAS") ? "section:Extras"
+         : strstr(head, "PLAYER 1") ? "section:Player 1 (you)" : "section:Player 2";
+}
+static void vp_value(const OvLine *L, char *v, size_t n) {
+    static const char *const vm[3] = {"Stretched", "4:3, border", "4:3, black bars"};
+    static const char *const vh[3] = {"At its sides", "In the middle", "Stretched"};
+    if (L->kind == L_MENUS) snprintf(v, n, "value:%s", vm[s_menus]);
+    else if (L->kind == L_HUD) snprintf(v, n, "value:%s", vh[s_hud]);
+    else if (L->kind == L_UNLOCK)
+        snprintf(v, n, "value:%s", s_ov_pend >= 0 && s_ov_pend != s_unlock ? (s_ov_pend ? "On? Press X" : "Off? Press X") : s_unlock ? "On" : "Off");
+    else if (L->kind == L_GAMESCREEN) snprintf(v, n, "value:Open");
+    else snprintf(v, n, "value:%s", cheats_label(L->ch, *cheats_var(L->ch)));
+}
+static void vp_help_key(const OvLine *L, int active, char *k, size_t n) {
+    if (!active) { snprintf(k, n, "vita"); return; }
+    if (L->kind == L_MENUS) snprintf(k, n, "menus:%d", s_menus);
+    else if (L->kind == L_HUD) snprintf(k, n, "hud:%d", s_hud);
+    else if (L->kind == L_UNLOCK) snprintf(k, n, "%s", s_ov_pend >= 0 && s_ov_pend != s_unlock ? (s_ov_pend ? "unlock:on" : "unlock:off") : "unlock");
+    else if (L->kind == L_GAMESCREEN) snprintf(k, n, "gamescreen");
+    else {
+        const char *key = cheats_key(L->ch);
+        snprintf(k, n, "%s", key[0] == 'p' && key[2] == '_' ? key + 3 : key);
+    }
+}
+static void vp_compose(int active) {
+    if (!s_vp_atlas) {
+        s_vp_atlas = ux_png_decode(k_vsp_png, (int)sizeof k_vsp_png, &s_vp_aw, &s_vp_ah);
+        if (!s_vp_atlas) return;
+    }
+    int w = s_vp_pub == 0 ? 1 : 0;
+    uint32_t *b = s_vp_buf[w];
+    memset(b, 0, sizeof s_vp_buf[0]);
+    vp_put(b, "title:Vita Settings", 683, 143, 1, 256);
+    char v[96];
+    for (int i = 0; i < VP_ROWS && s_vp_top + i < N_LINES; i++) {
+        const OvLine *L = &k_lines[s_vp_top + i];
+        int y = 234 + 48 * i, sel = active && s_vp_top + i == s_vp_row;
+        if (L->kind == L_HEAD) {
+            vp_put(b, vp_section(L->name), 455, y, 0, 256);
+            continue;
+        }
+        if (sel) vp_bar(b, y);
+        snprintf(v, sizeof v, "row:%s", L->kind == L_CHEAT ? cheats_name(L->ch) : L->name);
+        vp_put(b, v, 470, y, 0, sel || !active ? 256 : 150);
+        vp_value(L, v, sizeof v);
+        int vw = vp_put(b, v, 815, y, 1, sel || !active ? 256 : 170);
+        if (sel && vw) {
+            vp_put(b, "arrow:<", 815 - vw / 2 - 12, y, 1, 256);
+            vp_put(b, "arrow:>", 815 + vw / 2 + 12, y, 1, 256);
+        }
+    }
+    /* (more rows above / below: the marks side by side between the title's band and the first row) */
+    if (s_vp_top > 0) vp_tri(b, 872, 192, 1);
+    if (s_vp_top + VP_ROWS < N_LINES) vp_tri(b, 896, 200, 0);
+    /* the help in Pan's bubble as the game sets its own: lines 33 apart, centred on x 462 and around y 464 */
+    char hk[48], key[64];
+    vp_help_key(&k_lines[s_vp_row], active, hk, sizeof hk);
+    int n = 0;
+    for (; n < 3; n++) {
+        snprintf(key, sizeof key, "help:%s:%d", hk, n);
+        if (!vp_word(key)) break;
+    }
+    for (int i = 0; i < n; i++) {
+        snprintf(key, sizeof key, "help:%s:%d", hk, i);
+        vp_put(b, key, 462, 464 + ((2 * i - (n - 1)) * 33) / 2, 1, 256);
+    }
+    __atomic_store_n(&s_vp_pub, w, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s_vp_ver, 1u, __ATOMIC_RELEASE);
+}
+/* (gs_gles.c, the render thread) the page to draw now: its pixels, size and place in the stretched menus' pixels */
+const uint32_t *ux_page_pixels(int *w, int *h, uint32_t *ver, int *ox, int *oy) {
+    int p = __atomic_load_n(&s_vp_pub, __ATOMIC_ACQUIRE);
+    if (p < 0 || !s_vs_page) return NULL;
+    *w = VP_W; *h = VP_H; *ox = VP_OX; *oy = VP_OY;
+    *ver = __atomic_load_n(&s_vp_ver, __ATOMIC_ACQUIRE);
+    return s_vp_buf[p];
+}
+static void vp_move(int step) {
+    do s_vp_row = (s_vp_row + N_LINES + step) % N_LINES;
+    while (k_lines[s_vp_row].kind == L_HEAD);
+    int first = s_vp_row > 0 && k_lines[s_vp_row - 1].kind == L_HEAD ? s_vp_row - 1 : s_vp_row;
+    if (first < s_vp_top) s_vp_top = first;
+    if (s_vp_row >= s_vp_top + VP_ROWS) s_vp_top = s_vp_row - VP_ROWS + 1;
+    s_ov_pend = -1;
+}
+static int vp_changed(void) {
+    int changed = s_menus != s_saved_menus || s_hud != s_saved_hud || s_unlock != s_saved_unlock;
+    for (int i = 0; i < cheats_count() && i < 32; i++) changed |= *cheats_var(i) != s_saved_cheat[i];
+    return changed;
+}
+static void vp_open(uint32_t b) {
+    s_vp_prev = b;
+    s_saved_menus = s_menus; s_saved_hud = s_hud; s_saved_unlock = s_unlock;
+    for (int i = 0; i < cheats_count() && i < 32; i++) s_saved_cheat[i] = *cheats_var(i);
+    if (k_lines[s_vp_row].kind == L_HEAD) vp_move(1);
+    s_ov_pend = -1;
+    s_vs_page = 2;
+    s_vp_dirty = 1;
+    rt_log("Vita Settings page opened");
+}
+static int s_vs_back;    /* (TRIANGLE given to the game for this many reads: its Screen page closes, the main page again) */
+static int s_vs_game;    /* (the game's own Screen page asked for from the page: shown till the main page again) */
+static int s_vs_wait;    /* (reads left for the game to take the CROSS that opens its Screen page) */
+static void vp_close(void) {
+    if (vp_changed()) ux_settings_save();
+    s_vp_dirty = 1;
+    rt_log("Vita Settings page closed");
+}
+/* the page's buttons while it is open (b: the pad's, pressed = 1); the game gets none */
+static void vp_pad(uint32_t b) {
+    uint32_t press = b & ~s_vp_prev;
+    s_vp_prev = b;
+    int step = (press & 0x1000u) ? -1 : (press & 0x4000u) ? 1 : 0;
+    if (step) { vp_move(step); s_vp_dirty = 1; }
+    const OvLine *R = &k_lines[s_vp_row];
+    int d = (press & 0x2000u) ? 1 : (press & 0x8000u) ? -1 : 0;
+    if (d) {
+        s_vp_dirty = 1;
+        if (R->kind == L_MENUS) s_menus = (s_menus + 3 + d) % 3;
+        else if (R->kind == L_HUD) s_hud = (s_hud + 3 + d) % 3;
+        else if (R->kind == L_UNLOCK) s_ov_pend = (s_ov_pend >= 0 ? s_ov_pend : s_unlock) ^ 1;
+        else if (R->kind == L_CHEAT) {
+            int n = cheats_values(R->ch), *var = cheats_var(R->ch);
+            *var = (*var + n + d) % n;
+        }
+    }
+    if (press & 0x0040u) {
+        if (R->kind == L_UNLOCK && s_ov_pend >= 0 && s_ov_pend != s_unlock) {
+            ux_unlock_toggle(s_ov_pend);
+            s_ov_pend = -1;
+            s_vp_dirty = 1;
+        } else if (R->kind == L_GAMESCREEN) {   /* (the game's Screen page is open under the page: shown now) */
+            vp_close();
+            s_vs_page = 0;
+            s_vs_game = 1;
+            s_ov_swallow |= b & 0x00f0u;
+            rt_log("Vita Settings page: the game's Screen page asked for");
+            return;
+        }
+    }
+    if (press & 0x0030u) {   /* (CIRCLE / TRIANGLE: back, the game's own TRIANGLE closing its page) */
+        s_ov_swallow |= b & 0x00f0u;
+        s_vs_back = 3;
+        vp_close();
+    }
+}
+
 /* (build 239) The game's Options menu (task "Option Main", its state at *(gp - 0x716c)): its main page's rows are
    Save/Load, Controls, Screen, Sound (the cursor at +0x374, 0-3; its input function at +0x340 is Options_MainMenuInput
    0x2d1540 while the page takes buttons). The third row is "Vita Settings" on the Vita (upload_replace.c draws the
    name and its help line): CROSS there opens this settings screen instead of the game's Screen page, which this
    screen's "Game's Screen page" row opens (CROSS given to the game on that row, the screen closed), as the Tenkaichi
    3 Vita port's Vita Settings holds the console's Screen page. */
+static uint32_t s_opt_active;   /* (the Options' state while one of its tasks runs, else 0) */
+/* (build 243) the Options' page taking the buttons while the cursor is on the Vita Settings row (0: elsewhere, or no
+   Options): 0x2d1540 the main page, 0x2d1330 its way into the Screen page, 0x2cee50 the Screen page */
+static uint32_t options_row2_input(void) {
+    uint32_t st = s_opt_active;
+    if (!st || g_r32(st + 0x374u) != 2u) return 0;
+    return g_r32(st + 0x340u);
+}
 static int options_vita_row(void) {
     uint32_t st = g_r32(IW_GP - 0x716cu);
     if (!st || st >= 0x02000000u - 0x400u) return 0;
@@ -712,7 +947,6 @@ static uint32_t options_state(void) {
 }
 volatile uint32_t g_ux_opt_moves;
 static int s_opt_first_down;   /* (ux_pad: a DOWN to give the game once) */
-static uint32_t s_opt_active;   /* (the Options' state while one of its tasks runs, else 0) */
 /* the highlight bar (node state +0x28; its pieces' picture parts at *(node + 0x30) and 0x60 after): the game sets their
    y to 140 + 40 * cursor as it brings the menu's tree up to date each picture (BackgroundDisplay), before drawing it
    (Menu_TextureRenderFunc_ 0x1b87e0, hooked): moved there to the row the cursor's row is shown on */
@@ -734,7 +968,6 @@ static void options_bar_fix(uint32_t st) {
 /* (build 243) the Options' Screen page as the panel shows it under its row (Menu_RenderMainMenuScreen 0x2ca3a0, for
    cursor 2: Brightness / Screen Display Mode / No Flicker Mode and their picture), left out while the Vita Settings
    page of ours is open over the panel */
-static int s_vs_page;   /* (the Vita Settings page open) */
 void F_002ca3a0(CPU *restrict c, uint8_t *restrict m);
 void hle_opt_screen_page(CPU *restrict c, uint8_t *restrict m) {
     static int probe = -1;
@@ -749,9 +982,26 @@ void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
         uint32_t node = c->r[4].w[0];
         if (node == g_r32(st + 0x10u) || node == g_r32(st + 0x28u))
             options_bar_fix(st);
+        if (s_vs_page == 2 && node == g_r32(st + 0x260u))
+            return;   /* (build 243: the game's Screen page's highlight bar, under the Vita Settings page) */
 #ifndef PLATFORM_VITA
         static int probe = -1;
         if (probe < 0) probe = getenv("IW_OPT_HIDE") ? atoi(getenv("IW_OPT_HIDE")) : 0;
+        if (probe == 3) {   /* (the test: the nodes drawn, by the page taking the buttons, once each) */
+            static uint32_t seen[256][2];
+            static int n_seen;
+            uint32_t in = g_r32(st + 0x340u);
+            int k;
+            for (k = 0; k < n_seen && !(seen[k][0] == node && seen[k][1] == in); k++) {}
+            if (k == n_seen && n_seen < 256) {
+                seen[n_seen][0] = node; seen[n_seen][1] = in; n_seen++;
+                int off = -1;
+                for (int o = 0; o < 0x440; o += 4) if (g_r32(st + (uint32_t)o) == node) { off = o; break; }
+                uint32_t def = g_r32(node + 0x30u), yv = def && def < 0x02000000u - 0x40u ? g_r32(def + 0x24u) : 0;
+                float y; memcpy(&y, &yv, 4);
+                rt_log("options node %06x (state +%x) drawn, input %06x, part y %.1f, flags %x", node, off, in, y, g_r32(node + 4u));
+            }
+        }
         if (probe == 1 && g_r32(st + 0x374u) == 2u && node == g_r32(st + 0x2c0u))
             return;   /* (the test: the shown page's preview left out) */
 #endif
@@ -781,10 +1031,42 @@ static void options_rows_step(uint8_t *m) {
         }
     }
     s_opt_active = st;
+#ifndef PLATFORM_VITA
+    {   /* (the test: the page taking the buttons, as it changes) */
+        static uint32_t last_in = ~0u, last_cur = ~0u;
+        uint32_t in = g_r32(st + 0x340u), cur = g_r32(st + 0x374u);
+        if (in != last_in || cur != last_cur) {
+            rt_log("options: input %06x cursor %u (+0x378 %u, +0x37c %u)", in, cur, g_r32(st + 0x378u), g_r32(st + 0x37cu));
+            last_in = in;
+            last_cur = cur;
+        }
+    }
+#endif
     if (!was && g_r32(st + 0x340u) == 0x2d1540u) {   /* (the page taking buttons: it opens on the first row shown) */
         was = 1;
         if (g_r32(st + 0x374u) == 0u) s_opt_first_down = 1;   /* (one DOWN given to the game: Save/Load, the last row shown, to the first) */
     }
+}
+/* (build 243) the help line in Pan's bubble (0x2c6f90, its number in a0, set each picture by the page taking the
+   buttons): under the Vita Settings page, the main page's own for the Vita Settings row (its picture ours, empty),
+   the page drawing its own over it */
+void F_002c6f90(CPU *restrict c, uint8_t *restrict m);
+static uint32_t s_help_vs = ~0u;
+void hle_help_set(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t in = options_row2_input();
+    if (in == 0x2d1540u) s_help_vs = c->r[4].w[0];
+    else if (s_vs_page == 2 && s_help_vs != ~0u) {
+        c->r[4].w[0] = s_help_vs;
+        c->r[4].w[1] = 0;
+    }
+#ifndef PLATFORM_VITA
+    static uint32_t last = ~0u;
+    if (c->r[4].w[0] != last) {
+        last = c->r[4].w[0];
+        rt_log("options: help %u (input %06x, page %d)", last, in, s_vs_page);
+    }
+#endif
+    F_002c6f90(c, m);
 }
 void F_002c7550(CPU *restrict c, uint8_t *restrict m);
 void hle_cursor_step(CPU *restrict c, uint8_t *restrict m) {
@@ -804,6 +1086,35 @@ void hle_cursor_step(CPU *restrict c, uint8_t *restrict m) {
 
 uint32_t ux_pad(uint32_t b) {
     uint64_t now = rt_now_us();
+    static int vsp_off = -1;
+    if (vsp_off < 0) vsp_off = getenv("IW_VSP_OFF") ? atoi(getenv("IW_VSP_OFF")) : 0;
+    uint32_t in = vsp_off || g_ux_ov_on ? 0 : options_row2_input();
+    if (in != 0x2cee50u && in != 0x2d1330u) s_vs_game = 0;
+    if (s_vs_page == 2) {   /* (build 243: the Vita Settings page open over the game's Screen page: the game gets no buttons) */
+        if (in == 0x2cee50u || in == 0x2d1330u) s_vs_wait = 0;
+        if (in == 0x2d1540u && s_vs_wait > 0) {   /* (the game not yet into its Screen page) */
+            s_vs_wait--;
+            s_ov_cross_prev = b;
+            return 0;
+        }
+        if (in != 0x2cee50u && in != 0x2d1330u) {   /* (the main page again, or no Options) */
+            if (s_vs_back <= 0) vp_close();
+            s_vs_back = 0;
+            s_vs_page = 0;
+        } else if (s_vs_back > 0) {
+            s_vs_back--;
+            s_ov_swallow &= b;
+            return 0x0010u;
+        } else {
+            vp_pad(b);
+            if (s_vs_page && s_vp_dirty) {
+                s_vp_dirty = 0;
+                vp_compose(s_vs_page == 2);
+            }
+            s_ov_cross_prev = b;
+            return 0;
+        }
+    }
     if (!g_ux_ov_on && s_opt_first_down) {   /* (the Options' page opening on Vita Settings: one DOWN, the game's own move) */
         s_opt_first_down = 0;
         return (b & ~0x1000u) | 0x4000u;
@@ -816,11 +1127,22 @@ uint32_t ux_pad(uint32_t b) {
         s_ov_swallow &= b;
         b &= ~s_ov_swallow;
     }
-    if (!g_ux_ov_on && (b & 0x0040u) && !(s_ov_cross_prev & 0x0040u) && options_vita_row()) {
+    int vrow = in == 0x2d1540u;   /* (build 243: the page shown under its row) */
+    if (vrow != (s_vs_page == 1)) {
+        s_vs_page = vrow;
+        s_vp_dirty = 1;
+    }
+    if (s_vs_page == 1 && s_vp_dirty) {
+        s_vp_dirty = 0;
+        vp_compose(0);
+    }
+    if (vrow && (b & 0x0040u) && !(s_ov_cross_prev & 0x0040u)) {   /* (CROSS: the game opens its Screen page, the page over it) */
         s_ov_cross_prev = b;
-        s_ov_from_options = 1;
-        ov_open(b);
-        return 0;
+        vp_open(b);
+        s_vs_wait = 8;
+        s_vp_dirty = 0;
+        vp_compose(1);
+        return b & ~0x0100u;
     }
     s_ov_cross_prev = b;
     int sel = (b & 0x0100u) != 0;

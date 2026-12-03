@@ -33,7 +33,7 @@ CTL, HELP = sys.argv[1], sys.argv[2]
 PREV = sys.argv[3] if len(sys.argv) > 3 else None
 S = 8
 WORD = 'Vita Settings'
-HELP_LINES = ['Settings for the PS Vita:', 'the menus, the HUD,', 'extras and cheats.']
+HELP_LINES = []   # (build 243: the row's help line is the Vita Settings page's, ux.c / vspage.py: this one left empty)
 if PREV:
     os.makedirs(PREV, exist_ok=True)
 
@@ -206,7 +206,10 @@ def band_of(name, w, h, k):
     r = runs(a[40 * k:40 * (k + 1)].any(1))
     return 40 * k + max(r[0][0] - 1, 0), 40 * k + min(r[-1][1] + 1, 40)
 
-word('the panel title', 'title', 232, 200, band_of('title', 232, 200, 2), 2.0, 2.0, 'centre')
+# (build 243: the panel title left as the game's, "Screen": the Vita Settings page draws its own title over the panel,
+#  and the game's own Screen page, opened from that page, keeps its name)
+if os.environ.get('VS_TITLE'):
+    word('the panel title', 'title', 232, 200, band_of('title', 232, 200, 2), 2.0, 2.0, 'centre')
 word('the list', 'list', 208, 200, band_of('list', 208, 200, 2), 2.0, 2.0, 'left')
 
 # ---------------------------------------------------------------- the help line, ours in a lettering fitted to the game's

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""The Vita Settings page's words (build 243): every title, row, value and help line the page shows, drawn here once
+in lettering made to look like the Options' own (the Screen page's: rounded bold letters, a cream-green fill under a
+dark outline for the rows, teal for the values, the red lettering of the panel titles), into one picture of ours
+(runtime/vspage_atlas.h: a PNG and where each word lies in it). Nothing of the game's is in it: the fonts are Nunito
+Black and Liberation Sans (SIL Open Font License), the colours measured from the game's page.
+
+    python3 tools/replace/vspage.py [preview.png]
+
+The page (ux.c) is laid out in the stretched menus' pixels (960 x 544): rows 47.5 apart, their letters 20 pixels
+tall; the 4:3 menus draw the same page narrower (the GPU)."""
+import io, os, sys
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from scipy import ndimage
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+NUNITO = os.path.join(HERE, 'fonts', 'nunito-latin-900-normal.woff')
+SANS = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+S = 4
+
+# ------------------------------------------------------------------ the page's words (ux.c asks for them by these)
+TITLE = ['Vita Settings']
+SECTIONS = ['Display', 'Extras', 'Player 1 (you)', 'Player 2']
+ROWS = ['Menus', 'Fight HUD', 'Aura Burst glow', "Game's Screen page", 'Unlock All', 'Destroyed stages',
+        'Hidden characters', 'Mission clock', 'Health', 'Ki', 'Fatigue', 'Ultimate Body', 'Speed', 'Fusion, Aura Burst']
+VALUES = ['Stretched', '4:3, border', '4:3, black bars', 'At its sides', 'In the middle', 'As in the game', 'Off', 'On',
+          'Runs', 'Stopped', 'Normal', 'Infinite', 'One hit KOs', 'Up to 7 bars', 'None', 'Never drains', 'Never tired',
+          'Tired after a hit', 'Fast', 'Very fast', 'Ultra fast', 'Unlimited', 'Open', 'On? Press X', 'Off? Press X']
+HELP = {
+    'menus:0': ['The menus fill the 16:9 screen.', 'Fights and films are always 16:9.'],
+    'menus:1': ['The menus in 4:3, a gold border', 'at the sides (art by z3xox).', 'Your own: ux0:data/iw/bars'],
+    'menus:2': ['The menus in 4:3,', 'black bars at the sides.'],
+    'hud:0': ['The fight HUD unstretched,', 'each part at its side.'],
+    'hud:1': ['The fight HUD unstretched,', 'in the middle, as on 4:3.'],
+    'hud:2': ['The fight HUD stretched', 'across the screen.'],
+    'aura_glow': ['Off: no dark glow over a fighter', 'in Aura Burst, only the aura.'],
+    'gamescreen': ["The game's own Screen page:", 'brightness, display mode,', 'no flicker mode.'],
+    'unlock': ['Every fighter, stage, costume and', 'capsule, and 9,999,999 Zenni.', 'Save in the game to keep it.'],
+    'unlock:on': ['Press X to unlock everything', 'for the save you load.'],
+    'unlock:off': ['Press X: your own unlocks', 'and Zenni come back.'],
+    'destroyed_stages': ['Namek, the Island, the City and', 'the Rocky Desert, destroyed.'],
+    'hidden_characters': ['Seven costumes become the', 'characters the game hides.'],
+    'mission_clock': ["Stopped: Dragon Mission's timed", 'missions never run out of time.'],
+    'health': ['Infinite, one hit KOs, or healing', 'that fills up to 7 bars.'],
+    'ki': ['Infinite, none at all, or ki', 'that never drains by itself.'],
+    'fatigue': ['Never tired, or tired after', 'a single hit.'],
+    'body': ['Normal hits never stagger,', 'as in Aura Burst.'],
+    'speed': ['How fast the fighter moves:', '1.5, 2 or 2.5 times.'],
+    'fusion': ['A fusion lasts the whole fight;', 'Aura Burst until tired.'],
+    'section': ['Up and Down: a setting.', 'Left and Right: change it.', 'O: back.'],
+    'vita': ['Settings for the PS Vita:', 'the menus, the HUD,', 'extras and cheats.'],
+}
+
+def text_mask(text, font_path, px_cap, squeeze=1.0, ref='H'):
+    """the letters' coverage at S x, their capitals px_cap pixels tall"""
+    f = ImageFont.truetype(font_path, 200)
+    bb = f.getbbox(ref)
+    size = int(round(200 * px_cap * S / (bb[3] - bb[1])))
+    f = ImageFont.truetype(font_path, size)
+    bb = f.getbbox(text)
+    asc = f.getbbox(ref)
+    pad = 24 * S
+    w, h = bb[2] - bb[0] + 2 * pad, int((asc[3] - asc[1]) * 1.6) + 2 * pad
+    im = Image.new('L', (w, h), 0)
+    ImageDraw.Draw(im).text((pad - bb[0], pad - asc[1]), text, font=f, fill=255)
+    if squeeze != 1.0:
+        im = im.resize((int(round(w * squeeze)), h), Image.LANCZOS)
+    return np.asarray(im).astype(np.float64) / 255.0, pad - 0 * S, pad   # (the capitals' top at row pad)
+
+def styled(text, font_path, cap, top, bottom, outline, outline_col, halo=0.0, halo_col=None, squeeze=1.0):
+    a, _, captop = text_mask(text, font_path, cap, squeeze)
+    F = a > 0.5
+    d = ndimage.distance_transform_edt(~F) / S
+    h, w = a.shape
+    img = np.zeros((h, w, 4))
+    ys = (np.arange(h) - captop) / max(cap * S, 1)
+    t = np.clip(ys, 0, 1)[:, None]
+    top, bottom = np.asarray(top) / 255.0, np.asarray(bottom) / 255.0
+    outline_col = np.asarray(outline_col) / 255.0
+    fill = top[None, None, :] * (1 - t[..., None]) + bottom[None, None, :] * t[..., None]
+    fill = np.broadcast_to(fill, (h, w, 3))
+    img[..., :3] = np.where(F[..., None], fill, 0)
+    img[..., 3] = F
+    O = (~F) & (d <= outline)
+    img[O, :3] = outline_col
+    img[O, 3] = 1.0
+    if halo:
+        H = (d > outline) & (d <= outline + halo)
+        img[H, :3] = np.asarray(halo_col[:3]) / 255.0
+        img[H, 3] = halo_col[3]
+    # down to the screen's pixels (premultiplied), cropped
+    pm = img.copy()
+    pm[..., :3] *= pm[..., 3:4]
+    hh, ww = h // S * S, w // S * S
+    pm = pm[:hh, :ww].reshape(hh // S, S, ww // S, S, 4).mean((1, 3))
+    al = pm[..., 3:4]
+    rgb = np.where(al > 0, pm[..., :3] / np.maximum(al, 1e-6), 0)
+    out = np.concatenate([rgb, al], -1)
+    # (the rows from a capital's height above the capitals' middle to as far below it: every word the same height,
+    #  its capitals' middle in its middle, so words are placed by their capitals whatever their letters)
+    nz = np.where(out[..., 3] > 0.01)
+    cc = captop / S + cap / 2.0
+    y0, y1, x0, x1 = int(round(cc - cap)), int(round(cc + cap)), nz[1].min(), nz[1].max() + 1
+    assert y0 >= 0 and y0 <= nz[0].min() and y1 >= nz[0].max() + 1, text
+    return (np.clip(out[y0:y1, x0:x1], 0, 1) * 255 + 0.5).astype(np.uint8)
+
+def help_line(text):
+    """a help line as the game's own look in Pan's bubble: black, capitals 18.5 pixels tall, wide letters set close,
+    a little heavier than Liberation Sans' regular"""
+    f = ImageFont.truetype(SANS, 200)
+    bb = f.getbbox('H')
+    size = int(round(200 * 18.5 * S / (bb[3] - bb[1])))
+    f = ImageFont.truetype(SANS, size)
+    bb = f.getbbox('H')
+    w, h = int(f.getlength(text)) + 32 * S, int(size * 1.5) + 8 * S
+    im = Image.new('L', (w, h), 0)
+    d = ImageDraw.Draw(im)
+    x = 8 * S
+    for i, ch in enumerate(text):   # (set 1.2 pixels closer than the font's spacing)
+        d.text((x, 8 * S), ch, font=f, fill=255)
+        x += f.getlength(text[:i + 1]) - f.getlength(text[:i]) - 1.2 * S
+    a = np.asarray(im) > 127
+    a = ndimage.distance_transform_edt(~a) / S <= 0.45   # (heavier by 0.45 pixels)
+    a = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize((int(w * 1.12), h), Image.LANCZOS)) / 255.0
+    h, w = a.shape
+    hh, ww = h // S * S, w // S * S
+    cov = a[:hh, :ww].reshape(hh // S, S, ww // S, S).mean((1, 3))
+    nz = np.where(cov > 0.01)
+    cc = (8 * S + (bb[1] + bb[3]) / 2.0) / S   # (the capitals' middle: the line 32 rows high around it)
+    y0 = int(round(cc - 16))
+    assert y0 >= 0 and y0 <= nz[0].min() and y0 + 32 >= nz[0].max() + 1, text
+    cov = cov[y0:y0 + 32, nz[1].min():nz[1].max() + 1]
+    out = np.zeros(cov.shape + (4,), dtype=np.uint8)
+    out[..., 3] = (np.clip(cov, 0, 1) * 255 + 0.5).astype(np.uint8)   # (black letters: alpha only)
+    return out
+
+entries = []   # (key, rgba)
+for t in TITLE:
+    entries.append(('title:' + t, styled(t, NUNITO, 22, (255, 64, 64), (176, 16, 24), 2.0, (0, 0, 0), 2.0, (250, 250, 250, 0.95))))
+for t in SECTIONS:
+    entries.append(('section:' + t, styled(t, NUNITO, 17, (200, 248, 96), (120, 200, 48), 2.0, (8, 20, 4))))
+for t in ROWS:
+    entries.append(('row:' + t, styled(t, NUNITO, 19, (236, 244, 196), (172, 196, 108), 2.0, (12, 20, 8))))
+for t in VALUES:
+    entries.append(('value:' + t, styled(t, NUNITO, 19, (120, 224, 236), (32, 132, 150), 2.0, (0, 0, 0))))
+for k in ('<', '>'):
+    entries.append(('arrow:' + k, styled(k, NUNITO, 19, (120, 224, 236), (32, 132, 150), 2.0, (0, 0, 0))))
+for key, lines in HELP.items():
+    for i, l in enumerate(lines):
+        entries.append(('help:%s:%d' % (key, i), help_line(l)))
+
+# packed into rows of an atlas 1024 wide
+W = 1024
+x = y = rowh = 0
+places = []
+for key, im in entries:
+    h, w = im.shape[:2]
+    if x + w > W:
+        x, y, rowh = 0, y + rowh + 1, 0
+    places.append((key, x, y, w, h))
+    x += w + 1
+    rowh = max(rowh, h)
+H = y + rowh
+atlas = np.zeros((H, W, 4), dtype=np.uint8)
+for (key, im), (_, px, py, w, h) in zip(entries, places):
+    atlas[py:py + h, px:px + w] = im
+buf = io.BytesIO()
+Image.fromarray(atlas, 'RGBA').save(buf, 'PNG', optimize=True)
+png = buf.getvalue()
+out = ['/* made by tools/replace/vspage.py: do not edit. The Vita Settings page\'s words, ours (Nunito Black, Liberation',
+       '   Sans: SIL Open Font License), in a %d x %d picture: a PNG, and where each word lies in it. */' % (W, H),
+       'static const unsigned char k_vsp_png[%d] = {' % len(png)]
+for i in range(0, len(png), 24):
+    out.append('    ' + ','.join('%d' % b for b in png[i:i + 24]) + ',')
+out.append('};')
+out.append('typedef struct { const char *key; unsigned short x, y, w, h; } VspWord;')
+out.append('static const VspWord k_vsp_words[] = {')
+for key, px, py, w, h in places:
+    out.append('    {"%s", %d, %d, %d, %d},' % (key.replace('\\', '\\\\').replace('"', '\\"'), px, py, w, h))
+out.append('    {0, 0, 0, 0, 0}};')
+open(os.path.join(ROOT, 'runtime', 'vspage_atlas.h'), 'w').write('\n'.join(out) + '\n')
+print('atlas %d x %d, %d words, PNG %d bytes' % (W, H, len(places), len(png)))
+if len(sys.argv) > 1:
+    bg = np.zeros((H, W, 3), dtype=np.uint8)
+    bg[:] = (20, 60, 20)
+    a = atlas[..., 3:4] / 255.0
+    Image.fromarray((atlas[..., :3] * a + bg * (1 - a)).astype(np.uint8)).save(sys.argv[1])
