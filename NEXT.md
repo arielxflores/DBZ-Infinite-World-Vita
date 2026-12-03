@@ -29,7 +29,26 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
-## Build 243 (planned, asked 2026-12-03 13:19): Vita Settings as its own page in the game's Options, its own look
+## Build 243 (2026-12-03): Vita Settings as its own page in the game's Options, its own look
+
+Done (PC shots: scratchpad hf/vsp7, hf/vsp8 4:3): CROSS on the Vita Settings row is given to the game, which opens
+its own Screen page (its sound, the title band lit, input 0x2d1330 then 0x2cee50); while that page is up ours takes
+its place (ux.c s_vs_page 2): the Screen page's contents (hle_opt_screen_page), its highlight bar (node state +0x260,
+hle_tex_render) and its help (0x2c6f90 hooked: hle_help_set gives the main page's number for the Vita Settings row,
+5, whose picture is ours and empty) are left out, and the page is drawn by gs_gles.c page_draw from ux.c's 800 x 430
+picture at (160, 100) of the stretched menus' 960 x 544 (4:3: the same, narrower). The game gets no buttons; Up / Down
+rows (titles passed over), Left / Right values, CROSS confirms Unlock All or shows the game's own Screen page that is
+open underneath (s_vs_game: as the game's till its main page again), CIRCLE / TRIANGLE give the game a TRIANGLE (its
+own back). On the main page with the cursor on the row (s_vs_page 1) the page is shown dimmed under the band, as the
+game previews a page. Measured from the game's Screen page and matched: rows 48 apart from y 234 (4 shown), the lime
+bar (113,172,46) 34 rows high, solid x 458-652, faded in from 430 and out by 690; help lines in Pan's bubble 33 apart
+centred on (462, 464), black Liberation Sans 18.5-pixel capitals widened 1.12, set 1.2 closer, 0.45 heavier.
+tools/replace/vspage.py draws every word (vspage_atlas.h, 1024 x 839 PNG; words framed around their capitals' middle).
+vitasettings.py no longer renames the panel title (VS_TITLE=1 would): the game's page keeps "Screen".
+r242d (core 0 psp2prof): the sampler puts the timer thread at 35% of core 0 (kernel time), but the log's run clocks
+say timer 6%, render 25%, skin 20%, audio 7%: core 0 ~60% busy at 30 pictures a second; the draw thread 72% of core 1.
+
+### The plan as it was
 
 The user: "nest the vita settings menu inside its own screen with the game's own menu text and assets with options
 and toggles that you can scroll sideways through, the way Controls opens into a new screen with its own list".
