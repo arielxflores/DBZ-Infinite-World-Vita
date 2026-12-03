@@ -29,6 +29,15 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 234 (2026-12-03): the settings screen's closing press kept from the game
+
+- r233a (233c, the test card mcu's save loaded with Load Game: "getdir -> 5" now, Unlock All on then off from the
+  settings screen): the save loaded; "every capsule (1372) owned, 9999999 Zenni (... slots 1)"; off: "put back
+  (slots 1)". But SELECT, which closed the screen, reached the game as it was let go (a press, to ux_pad, once the
+  screen was down): character select's Guide opened (the captures; the PC's unl2 the same). Now the buttons held as
+  the screen closes are kept from the game until let go (ux.c s_ov_swallow; CIRCLE too, character select's back).
+  PC (unl3): closed, no Guide.
+
 ## Build 233 (2026-12-03): Load Game on the Vita (the memory card's folder listing)
 
 - r232d (232c, a test card mcu with a save r232c made, Load Game with Unlock All): CROSS on Load Game did nothing,

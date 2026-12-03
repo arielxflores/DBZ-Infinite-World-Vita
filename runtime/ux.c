@@ -483,6 +483,7 @@ static int s_ov_row, s_ov_pend = -1, s_ov_dirty;
 static int s_sel_state;                    /* 0 up, 1 down (not yet a hold), 2 the hold that opened the screen */
 static uint64_t s_sel_t0, s_sel_tap_until;
 static uint32_t s_ov_prev;
+static uint32_t s_ov_swallow;              /* the buttons held as the screen closed: not the game's till let go */
 static int s_saved_menus, s_saved_hud, s_saved_unlock;
 
 static void ov_fill(uint32_t *b, int x0, int y0, int w, int h, uint32_t c) {
@@ -594,8 +595,9 @@ static void ov_open(uint32_t b) {
     rt_log("settings screen opened");
 }
 
-static void ov_close(void) {
+static void ov_close(uint32_t held) {
     g_ux_ov_on = 0;
+    s_ov_swallow = held;   /* (r233a: SELECT's release after closing reached the game, its Guide opened) */
     if (s_menus != s_saved_menus || s_hud != s_saved_hud || s_unlock != s_saved_unlock)
         ux_settings_save();
     rt_log("settings screen closed");
@@ -604,6 +606,10 @@ static void ov_close(void) {
 /* (pad.c's scePadRead) the buttons the game gets (PS2 bits, pressed = 1) */
 uint32_t ux_pad(uint32_t b) {
     uint64_t now = rt_now_us();
+    if (!g_ux_ov_on) {
+        s_ov_swallow &= b;
+        b &= ~s_ov_swallow;
+    }
     int sel = (b & 0x0100u) != 0;
     if (!g_ux_ov_on) {
         if (sel) {
@@ -645,7 +651,8 @@ uint32_t ux_pad(uint32_t b) {
         ch = 1;
     }
     if (press & (0x0100u | 0x0020u)) {
-        ov_close();
+        ov_close(b);
+        s_sel_state = 0;
         return 0;
     }
     if (ch) ov_render();
