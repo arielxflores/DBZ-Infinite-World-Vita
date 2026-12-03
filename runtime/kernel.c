@@ -1076,6 +1076,22 @@ static void perf_report_fn(void) {
            (gGpuTexDecodes - dec0) / s, (gGpuTexHits - hit0) / s, (gGpuTexById - id0) / s, (gGpuTexHashed - ha0) / s,
            (gGsUploadsSkipped + gGsUploadsWritten - us0 - uw0) / s, pics > 0 ? (double)(gGsUploadBytes - ub0) / 1024.0 / s / pics : 0.0,
            (gGsUploadsDeferred - de0) / s, (gGsUploadsMaterialized - ma0) / s);
+    {   /* (build 229) the draw thread's exact time a drawn picture (gs.c draw_thread; its waits for work left out), and
+           with IW_AB_PIC=1 each A/B half's, the halves taking turns picture by picture */
+        extern volatile uint64_t g_draw_pic_sum_us, g_draw_ab_us[2];
+        extern volatile uint32_t g_draw_pic_n, g_draw_ab_n[2], g_ab_pic_bit3;
+        static uint64_t ds0, da0[2];
+        static uint32_t dn0, dan0[2];
+        const uint32_t dn = g_draw_pic_n - dn0, an0 = g_draw_ab_n[0] - dan0[0], an1 = g_draw_ab_n[1] - dan0[1];
+        if (g_ab_pic_bit3)
+            rt_log("draw: %.2f ms a drawn picture, its waits left out (%u pictures) [A/B by pictures: on %.2f ms (%u), off %.2f ms (%u)]",
+                   dn ? (double)(g_draw_pic_sum_us - ds0) / 1000.0 / dn : 0.0, dn,
+                   an0 ? (double)(g_draw_ab_us[0] - da0[0]) / 1000.0 / an0 : 0.0, an0, an1 ? (double)(g_draw_ab_us[1] - da0[1]) / 1000.0 / an1 : 0.0, an1);
+        else
+            rt_log("draw: %.2f ms a drawn picture, its waits left out (%u pictures)", dn ? (double)(g_draw_pic_sum_us - ds0) / 1000.0 / dn : 0.0, dn);
+        ds0 = g_draw_pic_sum_us; dn0 = g_draw_pic_n;
+        da0[0] = g_draw_ab_us[0]; da0[1] = g_draw_ab_us[1]; dan0[0] = g_draw_ab_n[0]; dan0[1] = g_draw_ab_n[1];
+    }
     plat_pmon_report(s);   /* (IW_PMON) */
     plat_pgo_tick();       /* (IW_PGO_GEN) */
     {   /* the decoded textures kept (gs_gles.c's tex_budget) */

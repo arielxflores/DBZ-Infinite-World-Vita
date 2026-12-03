@@ -29,6 +29,23 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 229 (2026-12-02): the draw thread's time a picture measured exactly; the A/B by pictures
+
+- The perf line's "draw thread busy" times one queue entry in 64 and multiplies by 64 (gs.c draw_thread), and the
+  entries' costs are anything from a few us to a mesh's whole chunk: the 1-second periods' draw ms swung 12-32 within
+  a fight (228's rounds), more than any feature's effect. Now kernel.c's "draw:" line each period: the drawn pictures'
+  own draw time (from the last drawn picture's end to this one's, the waits for work left out: what g_draw_pic_us
+  already measured for tasks.c's pace, not reported), a mean over the period's drawn pictures.
+- IW_AB_PIC=1 with a third-mask IW_AB (gs_vu1.c ab_pic, gs.c g_ab_pic_bit3): the feature flipped by the draw thread
+  at each drawn picture instead of each period, each half's draw time kept apart: "[A/B by pictures: on X ms (n), off
+  Y ms (n)]". Neighbouring pictures are nearly alike, so the scene's own swing mostly cancels. For the draw thread's
+  features (the render thread's, hoistp / zbias / ixr, read a list after: their GPU / render figures stay mixed).
+  PC (host, the Rocky Area, IW_AB=srep): the halves split the pictures evenly (42 / 41, 55 / 56).
+- The ARM model of 228 (hbuild/arm-228, -g; armbench ADDRS=1, armlines): 4.31 M instructions, 21.0 ms a picture;
+  25% in glibc's memcpy (no symbols: the harness's copies of the recording among them; the Vita's memcpy < 1%),
+  qcopy_pf (the unpacks' copies into VU memory) 8%, gif_scan 5.3%, vif_body 3.8%, NativeLean 3.8%, vif_idiom
+  3.5%, vif_prefetch 2.9%, tok_fp 2.7%, vif_strip_run_ 2.6%.
+
 ## Build 228 (2026-12-02): the projected texture native; the still pieces' strips across pictures; the arena's every vertex
 
 - The Vita's 228 rounds (r228a-h; r228i not run: the Vita gone): the fight periods (20-35 pictures a second) all at

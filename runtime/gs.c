@@ -1241,6 +1241,10 @@ static inline void dq_peek_prefetch(const QHead *h) {
    waits for work left out, averaged over the last ~8: us */
 volatile uint32_t g_draw_pic_us;
 volatile uint64_t g_draw_pic_start_us;   /* (tasks.c) when the draw thread began the picture it is on */
+/* (build 229, kernel.c's "draw:" line) the drawn pictures' draw times (its waits for work left out; a skipped picture's
+   work counted in the next drawn one's) and count; with IW_AB_PIC=1, each A/B half's (0 on, 1 off) */
+volatile uint64_t g_draw_pic_sum_us, g_draw_ab_us[2];
+volatile uint32_t g_draw_pic_n, g_draw_ab_n[2];
 static void draw_thread(void *arg) {
     (void)arg;
     plat_pmon_thread(0);   /* (IW_PMON) */
@@ -1281,6 +1285,16 @@ static void draw_thread(void *arg) {
             uint32_t e = g_draw_pic_us;
             if (d > 200000u) d = 200000u;
             g_draw_pic_us = e ? (uint32_t)((e * 7u + d) / 8u) : (uint32_t)d;
+            g_draw_pic_sum_us += d;   /* (build 229: the report's exact draw time a drawn picture, not the 1-in-64 sample) */
+            g_draw_pic_n++;
+            extern volatile uint32_t g_ab_pic_bit3, g_ab_mask3;
+            const uint32_t abp = g_ab_pic_bit3;
+            if (abp) {   /* (IW_AB_PIC=1: the third mask's A/B flipped each drawn picture, each half's time kept) */
+                const int off = (g_ab_mask3 & abp) != 0;
+                g_draw_ab_us[off] += d;
+                g_draw_ab_n[off]++;
+                g_ab_mask3 ^= abp;
+            }
             pic_t0 = now;
             pic_idle = 0;
             pic_vc0 = g_perf_vu1_calls;
@@ -2921,6 +2935,7 @@ static void gq_flush(void) {
 static uint32_t s_gq_pf;   /* the queue position (bytes, counting on) the lines are asked for up to */
 volatile uint32_t g_ab_mask;   /* (IW_AB, gs_vu1.c's report: features off this period) */
 volatile uint32_t g_ab_mask3;  /* (build 208: names3, IW_AB=nvdir) */
+volatile uint32_t g_ab_pic_bit3;   /* (build 229, IW_AB_PIC=1: the draw thread flips this bit of g_ab_mask3 each drawn picture) */
 volatile uint32_t g_ab_mask2;  /* (the same, the names past the first 32) */
 static int s_gq_pfon = -1;
 static inline void gq_prefetch(uint32_t at) {   /* at: where the writer is (counting on) */

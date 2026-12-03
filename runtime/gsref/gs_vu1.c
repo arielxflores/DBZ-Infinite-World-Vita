@@ -4828,8 +4828,16 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }
-    extern volatile uint32_t g_ab_mask3;
-    if (ab_bit3)
+    extern volatile uint32_t g_ab_mask3, g_ab_pic_bit3;
+    static int ab_pic = -1;   /* (build 229, IW_AB_PIC=1: a third-mask A/B flipped by the draw thread each drawn picture,
+                                 each half's draw time apart in the "draw:" line: the periods' own swing, 12-32 ms in a
+                                 fight, hid ~1 ms effects) */
+    if (ab_pic < 0) {
+        ab_pic = getenv("IW_AB_PIC") && atoi(getenv("IW_AB_PIC"));
+        if (ab_pic && ab_bit3)
+            g_ab_pic_bit3 = ab_bit3;
+    }
+    if (ab_bit3 && !ab_pic)
         g_ab_mask3 ^= ab_bit3;
     extern volatile uint32_t g_ab_mask2;
     uint32_t ab_was = g_ab_mask, ab_was2 = g_ab_mask2;
