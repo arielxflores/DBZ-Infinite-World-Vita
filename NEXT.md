@@ -29,6 +29,18 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 240 (2026-12-03): the Options' rows in the order Vita Settings, Controls, Sound, Save/Load
+
+- Asked by the user. The game keeps its rows (cursor 0 Save/Load, 1 Controls, 2 Screen = Vita Settings, 3 Sound): what
+  each does, its panel, its help line and its name's brightness stay keyed by them. Moved: each row's label (its drawn
+  copy *node +0x60 / +0x64, node at state +0x18 + 4 * row: y 140 + 40 * the row shown), the highlight bar (node state
+  +0x28, its two pieces' picture parts at *(node + 0x30) and 0x60 after: the game sets their y from the cursor as it
+  brings the menu's tree up to date each picture, so it is moved just before the tree is drawn: Menu_TextureRenderFunc_
+  0x1b87e0 hooked, the menu's root state +0x10 or the bar), and the cursor's steps (Menu_CursorStepWrapRange 0x2c7550
+  hooked: from the row shown up / down, for the Options' page only). The page opens on Vita Settings: a DOWN given to the
+  game once its page takes buttons (from Save/Load, now the last row, to the first: the game's own move, its panel,
+  help line and sound). PC: opt7 (the four rows, the bar, the panel and the help line in step as the cursor moves).
+
 ## Build 239 (2026-12-03): the settings screen in the game's Options menu ("Vita Settings")
 
 - Asked by the user: the port's settings as part of the game's own Options, as the Tenkaichi 3 Vita port has them.

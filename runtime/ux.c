@@ -447,6 +447,7 @@ extern int pad_dm_field(void);
 void ux_batch_stats_log(void);
 #endif
 volatile int g_ux_menu43;   /* (gs_gles.c's present, wide.c's projection) 1 / 2: this step's picture in 4:3 */
+static void options_rows_step(uint8_t *m);
 void ux_step(uint8_t *m, int fight) {
     static uint32_t n_step;
     n_step++;
@@ -455,6 +456,7 @@ void ux_step(uint8_t *m, int fight) {
         g_ux_menu43 = iw_wide() && s_menus && !fight && !pad_dm_field() ? s_menus : 0;
     }
     cheats_step(m, fight);
+    options_rows_step(m);
 #ifndef PLATFORM_VITA
     if (!(n_step % 600u)) {
         extern volatile uint32_t g_ux_proj43, g_ux_proj169, g_ux_borders;
@@ -686,8 +688,109 @@ static int options_vita_row(void) {
     if (!st || st >= 0x02000000u - 0x400u) return 0;
     return g_r32(st + 0x340u) == 0x2d1540u && g_r32(st + 0x374u) == 2u;
 }
+/* (build 240, asked by the user) the Options' main page in the order Vita Settings, Controls, Sound, Save/Load: the game
+   keeps its own rows (cursor 0 Save/Load, 1 Controls, 2 Screen = Vita Settings, 3 Sound); each row's label node (state
+   +0x18 + 4 * row; its drawn copy at *node: x +0x60 = 144.0, y +0x64 = 140 + 40 * row, made from the picture's part
+   at *(node + 0x30), the list's band at its +0x40 / +0x44) is put at the row it is shown on, the cursor's steps go in that order (Menu_CursorStepWrapRange
+   0x2c7550, hooked: config/hle.txt), the highlight bar follows, and the page opens on the first row (a DOWN given to
+   the game from its Save/Load, so its own move sets the panel and the help line). */
+static const int k_opt_show[4] = {3, 1, 0, 2};     /* the game's row -> the row it is shown on */
+static const int k_opt_row[4] = {2, 1, 3, 0};      /* the row shown -> the game's row */
+static int options_task(const uint8_t *m) {   /* one of the Options' tasks running (0x2d2cc0-0x2d3480) */
+    uint32_t n, v;
+    memcpy(&n, m + 0x4acd58u, 4);
+    for (int k = 0; k < 256 && n && (n & 0x1FFFFFFu) != 0x4acd70u; k++) {
+        memcpy(&v, m + ((n + 0x1cu) & 0x1FFFFFFu), 4);
+        if (v >= 0x2d2cc0u && v < 0x2d3480u) return 1;
+        memcpy(&n, m + ((n + 0x28u) & 0x1FFFFFFu), 4);
+    }
+    return 0;
+}
+static uint32_t options_state(void) {
+    uint32_t st = g_r32(IW_GP - 0x716cu);
+    return st && st < 0x02000000u - 0x400u ? st : 0;
+}
+volatile uint32_t g_ux_opt_moves;
+static int s_opt_first_down;   /* (ux_pad: a DOWN to give the game once) */
+static uint32_t s_opt_active;   /* (the Options' state while one of its tasks runs, else 0) */
+/* the highlight bar (node state +0x28; its pieces' picture parts at *(node + 0x30) and 0x60 after): the game sets their
+   y to 140 + 40 * cursor as it brings the menu's tree up to date each picture (BackgroundDisplay), before drawing it
+   (Menu_TextureRenderFunc_ 0x1b87e0, hooked): moved there to the row the cursor's row is shown on */
+static void options_bar_fix(uint32_t st) {
+    uint32_t cur = g_r32(st + 0x374u), bar = g_r32(st + 0x28u);
+    if (cur < 4u && bar && bar < 0x02000000u - 0x80u) {
+        uint32_t def = g_r32(bar + 0x30u);
+        for (int k = 0; k < 2 && def && def < 0x02000000u - 0x100u; k++, def += 0x60u) {
+            float y, game = 140.0f + 40.0f * (float)cur, want = 140.0f + 40.0f * (float)k_opt_show[cur];
+            uint32_t yv = g_r32(def + 0x24u), wv;
+            memcpy(&y, &yv, 4);
+            if (y == game && game != want) {
+                memcpy(&wv, &want, 4);
+                g_w32(def + 0x24u, wv);
+            }
+        }
+    }
+}
+void F_001b87e0(CPU *restrict c, uint8_t *restrict m);
+void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t st = s_opt_active;
+    if (st) {
+        uint32_t node = c->r[4].w[0];
+        if (node == g_r32(st + 0x10u) || node == g_r32(st + 0x28u))
+            options_bar_fix(st);
+    }
+    F_001b87e0(c, m);
+}
+static void options_rows_step(uint8_t *m) {
+    static int was;
+    int on = options_task(m);
+    uint32_t st = on ? options_state() : 0;
+    if (!st) { was = 0; s_opt_active = 0; return; }
+    for (int r = 0; r < 4; r++) {
+        uint32_t node = g_r32(st + 0x18u + 4u * (uint32_t)r), sub;
+        if (!node || node >= 0x02000000u - 0x80u) return;
+        sub = g_r32(node);   /* (its drawn copy: x +0x60, y +0x64, made from the picture's part at *(node + 0x30)) */
+        if (!sub || sub >= 0x02000000u - 0x80u) return;
+        float x, y, want = 140.0f + 40.0f * (float)k_opt_show[r];
+        uint32_t xv = g_r32(sub + 0x60u), yv = g_r32(sub + 0x64u);
+        memcpy(&x, &xv, 4);
+        memcpy(&y, &yv, 4);
+        if (x != 144.0f || !(y == 140.0f || y == 180.0f || y == 220.0f || y == 260.0f)) return;   /* (not the rows) */
+        if (y != want) {
+            uint32_t wv;
+            memcpy(&wv, &want, 4);
+            g_w32(sub + 0x64u, wv);
+            g_ux_opt_moves++;
+        }
+    }
+    s_opt_active = st;
+    if (!was && g_r32(st + 0x340u) == 0x2d1540u) {   /* (the page taking buttons: it opens on the first row shown) */
+        was = 1;
+        if (g_r32(st + 0x374u) == 0u) s_opt_first_down = 1;   /* (one DOWN given to the game: Save/Load, the last row shown, to the first) */
+    }
+}
+void F_002c7550(CPU *restrict c, uint8_t *restrict m);
+void hle_cursor_step(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t st = options_state(), p = c->r[5].w[0], bits = c->r[4].w[0];
+    if (!st || p != st + 0x374u || c->r[6].w[0] != 0u || c->r[7].w[0] != 4u || g_r32(st + 0x340u) != 0x2d1540u) {
+        F_002c7550(c, m);
+        return;
+    }
+    uint32_t old = g_r32(p);
+    F_002c7550(c, m);
+    uint32_t now = g_r32(p);
+    if (now != old && old < 4u) {
+        int dir = (bits & 0x10u) ? -1 : 1;
+        g_w32(p, (uint32_t)k_opt_row[(k_opt_show[old] + dir + 4) % 4]);
+    }
+}
+
 uint32_t ux_pad(uint32_t b) {
     uint64_t now = rt_now_us();
+    if (!g_ux_ov_on && s_opt_first_down) {   /* (the Options' page opening on Vita Settings: one DOWN, the game's own move) */
+        s_opt_first_down = 0;
+        return (b & ~0x1000u) | 0x4000u;
+    }
     if (!g_ux_ov_on && s_inject_cross > 0) {   /* (the game's own Screen page asked for: CROSS for a few reads) */
         s_inject_cross--;
         return (b & ~0x0100u) | 0x0040u;
