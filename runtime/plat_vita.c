@@ -191,8 +191,9 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
         prio = atoi(getenv("IW_VU_PRIO"));
     if (!strcmp(name, "skin") && getenv("IW_SKIN_PRIO"))   /* (tests, build 217: the skinning helper's, beside the render thread's 160) */
         prio = atoi(getenv("IW_SKIN_PRIO"));
-    if (!strcmp(name, "skin2"))   /* (build 246: below the game's thread (160), on its core: the game's idle time; IW_SKIN2_PRIO) */
-        prio = getenv("IW_SKIN2_PRIO") ? atoi(getenv("IW_SKIN2_PRIO")) : 170;
+    if (!strcmp(name, "skin2"))   /* (build 246: IW_SKIN2_PRIO; build 249: 150 as the first helper's, above the game's 160:
+                                     r247e's 44.8 pictures a second against 170's 32.9 (r247b), where it hardly ran) */
+        prio = getenv("IW_SKIN2_PRIO") ? atoi(getenv("IW_SKIN2_PRIO")) : 150;
     /* The GS thread at the lowest priority when it is on the fourth core: the system's shell works there too (the PS
        button, the quick menu, the LiveArea), and in a fight our threads kept the core 72-97% busy (187p's log): the
        quick menu came up once, then not again. Below the shell's threads it gives way to them when they have work;

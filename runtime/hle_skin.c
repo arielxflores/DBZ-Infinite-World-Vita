@@ -523,15 +523,18 @@ static int skin_par_on(void) {
            game's thread (it runs while the game waits), beside the one on core 0) */
         int helpers = 1;
         if (on) {
+            /* (build 249: two by default, both at 150. A fight's pictures a second (r247, same fight sequence): one
+               helper on core 0 33.0; one on core 2 41.8; core 2 at 150 + core 0 at 170 43.4; core 0 + core 2 both
+               at 150 44.8 (the draw thread 93% busy, cores 66/93/95/71). IW_SKIN_HELPERS=1: core 0's alone) */
             const char *h = getenv("IW_SKIN_HELPERS");
-            helpers = h ? atoi(h) : 1;
+            helpers = h ? atoi(h) : 2;
             s_jmx = plat_mutex_create();
             s_jcv = plat_cond_create();
             plat_thread_create("skin", skin_helper, NULL, 64, 0);
             if (helpers >= 2)
                 plat_thread_create("skin2", skin_helper, NULL, 64, 0);
         }
-        rt_log("skinning: the bone groups %s", !on ? "on the game's thread" : helpers >= 2 ? "on three threads (helpers on core 0 and, below the game's thread, on core 2; IW_SKIN_HELPERS=1: core 0's alone)" :
+        rt_log("skinning: the bone groups %s", !on ? "on the game's thread" : helpers >= 2 ? "on three threads (helpers on cores 0 and 2; IW_SKIN_HELPERS=1: core 0's alone)" :
                "on two cores (a helper on core 0; IW_SKIN_PAR=0: not)");
     }
     extern volatile uint32_t g_ab_mask;
