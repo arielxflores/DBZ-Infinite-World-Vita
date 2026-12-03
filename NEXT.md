@@ -31,6 +31,29 @@ Updated 2026-12-02, build 227.
 
 ## Build 228 (2026-12-02): the projected texture native; the still pieces' strips across pictures; the arena's every vertex
 
+- The Vita's 228 rounds (r228a-h; r228i not run: the Vita gone): the fight periods (20-35 pictures a second) all at
+  30 pictures a second; the draw thread a picture (its busy share over the pictures, the periods' median): the
+  Rocky Area 19.3 ms (r228a; r227a 21.7), the island 19.7 (r228c; r227b 22.4), 22.1 (r228d, with the profiler),
+  the Time Chamber 18.1 (r228f), the Plains 18.3 (r228h). The arena's check on the Vita: r228b 77-600 strips a
+  second past the three in the periods with super attacks (227 drew those stale); the screenshots' fighters whole.
+  - The A/B rounds: the log no longer says which half a period is in (gs_vu1.c's ab_was unused): the mask flips at
+    each vu1 report, period k on when k is odd (scratchpad abpar.py; checked against r228b's still-pieces line, 50
+    of 52). The periods' draw ms swing 12-32 within a fight, so ~1 ms is noise: srep (r228b) 18.7 on / 20.1 off
+    (adjacent pairs' mean +1.7 the other way), hoistp (r228e) 18.3 / 21.4 with the GPU 17.1 / 16.2 ms a list,
+    stagef on the Time Chamber (r228f) 18.1 / 18.1. Nothing decided by these; a steadier measure is needed (the
+    draw thread's own ms a drawn picture, timed, not the busy share).
+  - The draw thread's profiles (psp2prof, core 1, 4 s at 120 s): r228a (the Rocky Area) GsRef_Vif1 15.1%, ring_next
+    13.2% (waiting), GsVu1_UnpackCont 6.4%, gs_stage_gif 6.3%, nv_strip_put 3.9%, nvs_check 3.6%, mix_process
+    3.1% (the queue's mixed entries walked: the VIF data, not sound), GsVu1_Program 2.7%, lr_replay_ 2.3%;
+    r228d (the island) the same order: 16.9 / 11.3 / 7.0 / 5.8 / 4.3 / 3.9 / 3.5 / 2.5 / 1.8. The VIF walk and its
+    unpacks and stages are the draw thread's next ~30%.
+  - r228g (the island, the GPU in 12 chunks a list): ~1 ms a chunk of 18-38 draws whatever its draws (the scene
+    switches the chunks make), so the chunks say the scenes' cost, not the draws'; unchunked fight lists 14-17 ms.
+  - The Vita froze twice (16:11 and 18:39), each ~1.5 minutes after a round's game was closed normally, during the
+    next round's checks (ux0:data listed, then ur0:data timed out / "No route to host"); no crash dump either time;
+    the agent then holds an uncertain command until it is restarted and recovered (iwtest.sh's recover does not
+    clear it). Rounds after such a freeze run without their settings: a stop file in the queue keeps them.
+
 - The Vita's 227 rounds so far: r227a (the Rocky Area's fight sequence, the draw thread's core): 30 pictures a second,
   the draw thread 21-23 ms a picture; its profile without the stage program's fast path now (vd_15b82280 0.4%):
   ring_next 16.4% (idle), GsRef_Vif1 15.0%, gs_stage_gif 7.0%, GsVu1_UnpackCont 6.7%, nv_strip_put 3.5%, nvs_check
