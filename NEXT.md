@@ -29,6 +29,25 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Asked for next (the user, 2026-12-03, after the 230 rounds' analysis)
+
+- Menus: a choice of stretched (the default: as now), 4:3 with a border, 4:3 with black bars, as the PC version of
+  Tenkaichi3Decomp's UI tab (Menus in 4:3, Side bars: Border / black). Needs: a "menu or gameplay" signal (the
+  game's task: BattleMain 0x20d100 is a fight; tasks.c's menu pacing knows menus), the projection's widening off
+  while a menu is up in 4:3 (wide.c), present at 725 x 544 in the middle (plat_vita.c 757), the sides black or a
+  border. IW (PS2) has no border art of its own and no game file may ship: a border made at run time (the menu's
+  own picture's edges, blurred and darkened, a thin line) unless the user supplies art.
+- The fight's HUD (health bars, gauges, timer) not stretched in 16:9: its 2D draws (screen pixels, not through the
+  projection) narrowed by 3/4, as the PC version's HUD Style (in the middle as in 4:3; or at the edges, each element
+  kept to its side). Needs the 2D draws told apart (the sprite queue, re/spriteq.c; Sprite_BuildDrawEntry 0x1b25e0,
+  SprAnim_DrawAtTime 0x1b7520) and their X narrowed at the GIF packets or the GL draw.
+- Unlock All, as the BT3 Vita port's (src/menu/menu_x_c.c: Save_UnlockAll and the most Zenni, given to each save
+  loaded while on; the save copied aside first; off gives the save's own unlocks back from the copy). IW:
+  Char_BuildUnlockMasks 0x2db4d0, Capsule_UpdateUnlockFlags 0x2aaf00, MemCard_ReadSlotSaveData 0x2b2800,
+  MemCard_ConfirmSave_BuildData 0x2b4510: the save's unlock flags to be decompiled.
+- The settings in game: IW has only env.txt (IW_WIDE ...); a SELECT overlay drawn by the port (its own font, no
+  game file), the settings kept in ux0:data/iw/settings.txt.
+
 ## Build 231 (2026-12-03): a freeze at a fight's end fixed (the deferred chains' jobs)
 
 - r229g (229c, the island) froze ~190 s in: the pictures the same from 200 s, the log's reports with 0 pictures,
