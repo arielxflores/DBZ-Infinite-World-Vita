@@ -56,6 +56,10 @@ Updated 2026-12-02, build 227.
   The walks and their helpers are the game's unoptimized code (every value through the stack frame): native
   replacements as 220's packets (checked both ways on the PC) are the game thread's decompilation targets, first
   F_001384f0, then the walks F_0013a1f0 / F_00139dc0 / F_00138d30 and F_00137b50 / F_0013ae40.
+  In the model the packets' worst line is hle_mesh.c's copy of the 30 constants into the packet buffer (4.35% of the
+  step): store misses the model counts in full (the A9's stores go through its store buffer to the L2: maybe less on
+  the Vita). r230g (queued): the game thread's core 12 s from 100 s, to map by line with 230's -g twin before
+  choosing.
 - nvs_fp (the still pieces' samples) and tok_fp (the uploads'): the samples asked for ahead (nvs_fp: the first eight
   at once, then eight on; tok_fp, which asked eight on already: its first eight too). IW_FP_PF=0: nvs_fp's not;
   IW_AB=fppf (the third mask's bit 23): neither, by turns.
