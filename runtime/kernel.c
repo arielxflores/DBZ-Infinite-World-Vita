@@ -1202,14 +1202,14 @@ static void perf_report_fn(void) {
             df0 = g_dsend_fast; ds0 = g_dsend_slow; dl0 = g_dsend_later;
         }
         {   /* (build 219: the models' chains walked beside the game) */
-            extern volatile uint32_t g_defer_jobs, g_defer_by_draw, g_defer_by_game, g_defer_busy, g_defer_chk_bad;
+            extern volatile uint32_t g_defer_jobs, g_defer_by_draw, g_defer_by_game, g_defer_busy, g_defer_chk_bad, g_defer_freed_waits;
             extern volatile uint64_t g_defer_draw_wait_us;
             static uint32_t j0, d0, g0, b0;
             static uint64_t w0;
             if (g_defer_jobs != j0)
                 o += snprintf(b + o, sizeof b - o, " | models' chains walked beside the game %.0f/s (%.0f/s by the draw thread, %.1f ms/s, %.0f/s by the mirror; "
-                              "%.0f/s at the kick, no job free; %u differed)", (g_defer_jobs - j0) / s, (g_defer_by_draw - d0) / s,
-                              (g_defer_draw_wait_us - w0) / 1000.0 / s, (g_defer_by_game - g0) / s, (g_defer_busy - b0) / s, g_defer_chk_bad);
+                              "%.0f/s at the kick, no job free; %u differed; the mirror's waits ended on a freed job %u so far)", (g_defer_jobs - j0) / s, (g_defer_by_draw - d0) / s,
+                              (g_defer_draw_wait_us - w0) / 1000.0 / s, (g_defer_by_game - g0) / s, (g_defer_busy - b0) / s, g_defer_chk_bad, g_defer_freed_waits);
             j0 = g_defer_jobs; d0 = g_defer_by_draw; g0 = g_defer_by_game; b0 = g_defer_busy; w0 = g_defer_draw_wait_us;
         }
         {   /* (build 220: a mesh's packets natively, hle_mesh.c) */

@@ -29,6 +29,20 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 231 (2026-12-03): a freeze at a fight's end fixed (the deferred chains' jobs)
+
+- r229g (229c, the island) froze ~190 s in: the pictures the same from 200 s, the log's reports with 0 pictures,
+  "ee thread, sampled: the mirror 100%" (gs_dq_shadow), the game's core 67%, the draw and GS threads waiting, no
+  interrupts taken; WATCH "task 0020d100" (BattleMain), "where 1" (PERF_GS: gs_dq_shadow_body's walk of the entries,
+  not its waits for the draw thread); just before, one period at 49 pictures a second (the fight's end) and 7 disc
+  reads. The cause (gs.c, build 219's deferred chains): a job's states 1 queued, 2 walked, 3 walked through, 0 free
+  (the draw thread's defer_process sets 0 once it has worked it); the game thread's dj_shadow (the mirror) called
+  dj_finish, which, when the job was not 1, spun until it saw 3; a draw thread that had taken the job itself set 3,
+  worked it and set 0 while the game slept between its spins (20 us after 20000), and the game then spun forever on a
+  free slot (only the game reuses slots), the draw thread out of work. Now dj_finish ends on 0 too (-1: dj_shadow has
+  nothing to copy, the draw thread through it); "the mirror's waits ended on a freed job N so far" in the models'
+  chains' report. WATCH also gives g_ee_where (rt.h EEW_: 9 the mirror).
+
 ## Build 230 (2026-12-02): the Vita's samples by line; the samples' loads asked for ahead; the pieces counted
 
 - The Vita's profiles by line: an ELF with -g whose .text is byte for byte the profiled build's (the build folder

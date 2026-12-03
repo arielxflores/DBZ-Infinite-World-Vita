@@ -2439,6 +2439,7 @@ static DeferJob s_dj[DJ_N];
 static uint32_t s_dj_head;   /* (the game's thread: jobs handed out) */
 static int s_defer_on = -1, s_defer_chk;
 volatile uint32_t g_defer_jobs, g_defer_by_draw, g_defer_by_game, g_defer_busy, g_defer_chk_bad;
+volatile uint32_t g_defer_freed_waits;   /* (build 231: the mirror's waits that ended on a job freed meanwhile) */
 volatile uint64_t g_defer_draw_wait_us;
 static uint8_t *dj_room(DeferJob *j, uint8_t **buf, uint32_t *cap, uint32_t have, uint32_t need) {
     if (have + need > *cap) {
@@ -2542,6 +2543,10 @@ static void dj_walk(DeferJob *j, uint8_t **buf, uint32_t *cap, uint32_t *have, i
     }
 }
 /* the job walked, here if no one has begun it (1: walked here) */
+/* 1: walked here; 0: walked by another thread; -1: done and freed by the draw thread while this waited (build 231: the
+   game thread's dj_shadow waited for 3 only, and a draw thread that walked the job itself set 3, worked it and set 0
+   while the game slept between its spins: the game then spun forever on a free slot, the draw thread out of work: the
+   Vita's r229g froze at a fight's end so, "the mirror" 100%, where 1) */
 static int dj_finish(DeferJob *j) {
     uint32_t one = 1;
     if (__atomic_compare_exchange_n(&j->state, &one, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -2549,7 +2554,14 @@ static int dj_finish(DeferJob *j) {
         __atomic_store_n(&j->state, 3u, __ATOMIC_RELEASE);
         return 1;
     }
-    for (int spin = 0; __atomic_load_n(&j->state, __ATOMIC_ACQUIRE) != 3u; spin++) {
+    for (int spin = 0;; spin++) {
+        const uint32_t st = __atomic_load_n(&j->state, __ATOMIC_ACQUIRE);
+        if (st == 3u)
+            break;
+        if (st == 0u) {
+            g_defer_freed_waits++;
+            return -1;
+        }
 #if defined(__arm__)
         __asm__ volatile("yield");
 #endif
@@ -2644,7 +2656,7 @@ static void defer_process(uint32_t k) {
     uint64_t t0 = 0;
     if (__atomic_load_n(&j->state, __ATOMIC_ACQUIRE) != 3u) {
         t0 = rt_now_us();
-        if (dj_finish(j))
+        if (dj_finish(j) > 0)
             g_defer_by_draw++;
         g_defer_draw_wait_us += rt_now_us() - t0;
     }
@@ -2657,7 +2669,10 @@ static void dj_shadow(uint32_t k) {
     DeferJob *j = &s_dj[k % DJ_N];
     if (__atomic_load_n(&j->state, __ATOMIC_ACQUIRE) == 0u)
         return;   /* (the draw thread through it already) */
-    if (dj_finish(j))
+    const int r = dj_finish(j);
+    if (r < 0)
+        return;   /* (the draw thread through it while this waited) */
+    if (r)
         g_defer_by_game++;
     g_sh_bytes += shadow_segs(j->buf, j->buf + j->bytes);
 }

@@ -611,9 +611,9 @@ static void watch_thread(void *arg) {
         CPU *c = kernel_current();
         char b[400];
         int n = snprintf(b, sizeof b, "WATCH: nothing for %u s: picture %u, step %u, task %08x, blank %u; game thread %s "
-                         "fn %08x pc %08x (where %d); draw thread at %u, GS thread at %u, render thread at %u\n",
+                         "fn %08x pc %08x (where %d, in the port's code %d: rt.h EEW_); draw thread at %u, GS thread at %u, render thread at %u\n",
                          still / 2, p, st, (unsigned)g_cur_task, (unsigned)g_frame_count, c ? "in" : "idle",
-                         c ? c->fn : 0, c ? c->pc : 0, g_perf_where, g_draw_where, g_gs_where, g_render_where);
+                         c ? c->fn : 0, c ? c->pc : 0, g_perf_where, (int)g_ee_where, g_draw_where, g_gs_where, g_render_where);
         if (s_logfd >= 0 && n > 0) sceIoWrite(s_logfd, b, (SceSize)(n < (int)sizeof b ? n : (int)sizeof b - 1));
     }
 }
