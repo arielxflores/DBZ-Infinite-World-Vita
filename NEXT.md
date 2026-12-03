@@ -52,6 +52,10 @@ Updated 2026-12-02, build 227.
   from 100 s, 9069 samples): draw 74.5% of the core, GsRef_Vif1 13.6%, ring_next 13.2% (waiting), gs_stage_gif
   6.0%, GsVu1_UnpackCont 5.9%, nv_strip_put 3.6%, nvs_check 3.4%, mix_process 3.0%, GsVu1_Program 2.6%,
   SceLibKernel 2.2%, lr_replay_ 2.1%: as the 4 s captures.
+  The rest (on - off, a drawn picture, the fight periods' mean; median; the mean's spread): r229c lrep -0.80 (-1.14,
+  0.18), r229d stagef -4.90 (-5.44, 0.42), r229e idiom -0.55 (-0.87, 0.32), r229f nvlean -3.17 (-3.42, 0.21). Every
+  feature pays; the native programs the most (the stage's own 4.9 ms): the native renderer's way below. r228k (the
+  demo, 228c): 58.9-59.9 pictures a second. No crash dumps; no freezes with a reboot before each round.
 - The way on (the user, 2026-12-02: decompile as much of the game as needed for full speed): the game's own code is
   not the gate (the game thread ~half its core); the PS2 way of drawing is: the game builds VIF / VU1 / GS chains and
   three threads translate them (draw ~19 ms, GS, render). The renderer decompiled and drawn natively:
