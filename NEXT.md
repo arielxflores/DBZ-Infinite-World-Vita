@@ -45,6 +45,31 @@ Updated 2026-12-02, build 227.
   25% in glibc's memcpy (no symbols: the harness's copies of the recording among them; the Vita's memcpy < 1%),
   qcopy_pf (the unpacks' copies into VU memory) 8%, gif_scan 5.3%, vif_body 3.8%, NativeLean 3.8%, vif_idiom
   3.5%, vif_prefetch 2.9%, tok_fp 2.7%, vif_strip_run_ 2.6%.
+- The way on (the user, 2026-12-02: decompile as much of the game as needed for full speed): the game's own code is
+  not the gate (the game thread ~half its core); the PS2 way of drawing is: the game builds VIF / VU1 / GS chains and
+  three threads translate them (draw ~19 ms, GS, render). The renderer decompiled and drawn natively:
+  1. Done: /root/gusa, a Ghidra project of the USA executable (SLUS_218.42, the EE extension r5900:LE:32:default,
+     headless: 118 s), 6399 of the Rage-lab names put on it (ghidra/ApplyNames.java from
+     /root/iwusa/iw_funcs_usa.csv; the PAL project /root/gproj has the same code addresses below 0x1fc448, other
+     data addresses: pal2usa.map). re/usa/model_render.c: 0x132000-0x13c000 decompiled (115 functions, USA
+     addresses; ghidra/DecompRange.java -readOnly).
+  2. The model renderer: Battle_DrawAllCharacters -> Model_DrawWithFogPasses -> FUN_00138900 per character
+     (FUN_00138d30 / FUN_0013a1f0 walk the node tree from the model's +0x14 with the nodes' matrices at param+8),
+     the stage Stage_DrawHookD -> Task_DrawAnimModelB -> FUN_00138830 (FUN_00139dc0's walk); each mesh's packet by
+     FUN_001327f0 (native since 220, hle_mesh.c): its 30 constant quadwords (0x485700: matrices, lights), one or two
+     20-quadword headers (GIF tags, the lights' colours, the texture's registers), the program's tag, then CALLs of
+     the material's, the textures' and the strips' chains, which lie in the model's data (their layout the model's;
+     the fighters' vertices rewritten by the skinning each step, the stage's not); the walk's chain sent by
+     FUN_0013b760(0,1,1,1,chain,...).
+  3. Next: a mesh's strips chain drawn from a record (the draw thread): at the CALL of a chain seen before (its
+     address, its VIF codes' sample unchanged, its model not loaded again), its native blocks given from the record
+     with this step's constants (native_consts from VU memory after the header's unpacks) and its vertices where
+     they are (the still region, the skinned strips' arena), the VU's registers left as the walk leaves them; no
+     per-batch walk (~3400 batches a fight picture, ~85% the fighters'). The model loader decompiled for when a
+     model's data is loaded / freed (the records dropped).
+  4. Then the fighters' skinning on the GPU (bone matrices in the vertex program) instead of the helper's skinning
+     and the arena's copies.
+  Each step checked on the PC against the walk (pictures and GS streams), as 220's packets were.
 
 ## Build 228 (2026-12-02): the projected texture native; the still pieces' strips across pictures; the arena's every vertex
 
