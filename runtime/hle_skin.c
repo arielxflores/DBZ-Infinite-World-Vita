@@ -145,14 +145,27 @@ static inline void skin_mark(uint32_t a) {
    after the vertex's two stores: the place asked for 4 ahead not there yet. Up to 32 ahead now, the inputs asked for
    twice as far ahead (at least 256 bytes on, as before); IW_AB_STEP=skinpf: IW_SKIN_PF_B (8) every other step, the
    two halves' time a vertex in the decimation's report) */
-static int s_skin_pf = -1, s_skin_pf_b = 8;
+static int s_skin_pf = -1, s_skin_pf_b = 8, s_skin_at_b;
+/* (build 245) a vertex's place (its input's fourth word) read by the core's own load: the compiler took it out of the
+   vector the input was loaded into (vmov r, d[1]), and on the Cortex-A9 a move from NEON to the core waits for the
+   NEON unit's queue, every vertex: IW_SKIN_AT=1 (or the B half of IW_AB_STEP=skinpf with IW_SKIN_AT_B=1) */
+static inline uint32_t ldr_core(const uint8_t *p) {
+#if defined(__arm__)
+    uint32_t v;
+    __asm__("ldr %0, %1" : "=r"(v) : "m"(*(const uint32_t *)p));
+    return v;
+#else
+    return *(const uint32_t *)p;
+#endif
+}
+static int s_skin_at = -1;
 static uint64_t s_pfab_us[2];
 static uint32_t s_pfab_v[2];
 /* (tasks.c's report) the A/B's two halves since the last call */
 void hle_skin_ab_report(void) {
-    rt_log("skinning: A/B by steps (IW_AB_STEP=skinpf): %d ahead %.1f ns a vertex (%u vertices), %d ahead %.1f ns a vertex (%u)",
-           s_skin_pf, s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0], s_skin_pf_b,
-           s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
+    rt_log("skinning: A/B by steps (IW_AB_STEP=skinpf): %d ahead%s %.1f ns a vertex (%u vertices), %d ahead%s %.1f ns a vertex (%u)",
+           s_skin_pf, s_skin_at ? ", place by the core" : "", s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0],
+           s_skin_pf_b, s_skin_at_b ? ", place by the core" : "", s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
     memset(s_pfab_us, 0, sizeof s_pfab_us);
     memset(s_pfab_v, 0, sizeof s_pfab_v);
 }
@@ -186,6 +199,8 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         if (s_skin_pf_b < 1) s_skin_pf_b = 1;
         if (s_skin_pf_b > 32) s_skin_pf_b = 32;
         s_skin_pf = v < 1 ? 1 : v > 32 ? 32 : v;
+        s_skin_at = getenv("IW_SKIN_AT") ? atoi(getenv("IW_SKIN_AT")) != 0 : 0;
+        s_skin_at_b = getenv("IW_SKIN_AT_B") ? atoi(getenv("IW_SKIN_AT_B")) != 0 : 0;
     }
     extern volatile uint32_t g_ab_mask;
     extern volatile int g_ab_step;
@@ -195,6 +210,7 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
     const uint64_t ab_t0 = ab ? rt_now_us() : 0;
     const uint32_t nverts = t1 + t4;
     uint32_t pfd = (g_ab_mask & 1024u) ? 1u : (uint32_t)(half ? s_skin_pf_b : s_skin_pf);
+    const int core_at = half ? s_skin_at_b : s_skin_at;
     /* (the inputs asked for this far on: twice the places' distance, at least 256 bytes as before) */
     const uint32_t in1 = 64u * pfd > 256u ? 64u * pfd : 256u, in4 = 32u * pfd > 256u ? 32u * pfd : 256u;
     /* (prefetching: the inputs a few vertices on, and where the vertices pfd on go, for writing: the vertices are a
@@ -218,9 +234,15 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         VV p, n;
         uint32_t at;
         if (fast1) {
-            p = VLD(m + t2);
-            n = VLD(m + t2 + 16);
-            at = LWr(m, t2 + 12) | UNC;
+            if (core_at) {
+                at = ldr_core(m + t2 + 12) | UNC;
+                p = VLD(m + t2);
+                n = VLD(m + t2 + 16);
+            } else {
+                p = VLD(m + t2);
+                n = VLD(m + t2 + 16);
+                at = LWr(m, t2 + 12) | UNC;
+            }
         } else {
             p = ld(m, t2);
             n = ld(m, t2 + 16);
@@ -258,8 +280,13 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         VV p;
         uint32_t at;
         if (fast4) {
-            p = VLD(m + t5);
-            at = LWr(m, t5 + 12) | UNC;
+            if (core_at) {
+                at = ldr_core(m + t5 + 12) | UNC;
+                p = VLD(m + t5);
+            } else {
+                p = VLD(m + t5);
+                at = LWr(m, t5 + 12) | UNC;
+            }
         } else {
             p = ld(m, t5);
             at = LW(m, t5 + 12) | UNC;
