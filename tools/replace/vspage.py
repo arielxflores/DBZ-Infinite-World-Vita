@@ -136,6 +136,47 @@ def help_line(text):
     out[..., 3] = (np.clip(cov, 0, 1) * 255 + 0.5).astype(np.uint8)   # (black letters: alpha only)
     return out
 
+def help_glyph(ch, phase):
+    """(build 244) one letter of the help lines, as help_line draws them (the same size, weight and widening), its pen
+    phase / 4 of a pixel on: (its pixels, 32 rows around the capitals' middle, alpha only; its left column's offset
+    from the pen in whole pixels). The lines are set at run time from these (ux.c): the VPK ~250 KB smaller than
+    with every line drawn whole (r243a / r243b: the Vita's upload timed out committing 243's larger package)"""
+    f = ImageFont.truetype(SANS, 200)
+    bb = f.getbbox('H')
+    size = int(round(200 * 18.5 * S / (bb[3] - bb[1])))
+    f = ImageFont.truetype(SANS, size)
+    bb = f.getbbox('H')
+    pad = 8 * S
+    pen = (9 + phase / 4.0) * S / 1.12   # (the pen before the widening by 1.12: after it, at 9 + phase / 4 pixels)
+    w, h = int(f.getlength(ch)) + 2 * pad + 4 * S, int(size * 1.5) + 8 * S
+    im = Image.new('L', (w, h), 0)
+    ImageDraw.Draw(im).text((pen, 8 * S), ch, font=f, fill=255)
+    a = np.asarray(im) > 127
+    if not a.any():
+        return None, 0
+    a = ndimage.distance_transform_edt(~a) / S <= 0.45
+    a = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize((int(w * 1.12), h), Image.LANCZOS)) / 255.0
+    h2, w2 = a.shape
+    hh, ww = h2 // S * S, w2 // S * S
+    cov = a[:hh, :ww].reshape(hh // S, S, ww // S, S).mean((1, 3))
+    cc = (8 * S + (bb[1] + bb[3]) / 2.0) / S
+    y0 = int(round(cc - 16))
+    cov = cov[y0:y0 + 32]
+    cols = np.where(cov.max(0) > 0.01)[0]
+    x0 = cols[0]
+    cov = cov[:, x0:cols[-1] + 1]
+    out = np.zeros(cov.shape + (4,), dtype=np.uint8)
+    out[..., 3] = (np.clip(cov, 0, 1) * 255 + 0.5).astype(np.uint8)
+    return out, int(x0) - 9   # (the pen at 9 + phase / 4 after the widening: the letter's columns from column 9)
+
+def help_advance(ch):
+    """the pen's move after a letter, in 64ths of a pixel (set 1.2 pixels closer, then widened 1.12)"""
+    f = ImageFont.truetype(SANS, 200)
+    bb = f.getbbox('H')
+    size = int(round(200 * 18.5 * S / (bb[3] - bb[1])))
+    f = ImageFont.truetype(SANS, size)
+    return int(round((f.getlength(ch) - 1.2 * S) * 1.12 / S * 64))
+
 entries = []   # (key, rgba)
 for t in TITLE:
     entries.append(('title:' + t, styled(t, NUNITO, 22, (255, 64, 64), (176, 16, 24), 2.0, (0, 0, 0), 2.0, (250, 250, 250, 0.95))))
@@ -147,9 +188,13 @@ for t in VALUES:
     entries.append(('value:' + t, styled(t, NUNITO, 19, (120, 224, 236), (32, 132, 150), 2.0, (0, 0, 0))))
 for k in ('<', '>'):
     entries.append(('arrow:' + k, styled(k, NUNITO, 19, (120, 224, 236), (32, 132, 150), 2.0, (0, 0, 0))))
-for key, lines in HELP.items():
-    for i, l in enumerate(lines):
-        entries.append(('help:%s:%d' % (key, i), help_line(l)))
+glyphs = {}
+for c in range(32, 127):
+    for ph in range(4):
+        im, ox = help_glyph(chr(c), ph)
+        glyphs[(c, ph)] = ox
+        if im is not None:
+            entries.append(('glyph:%d:%d' % (c, ph), im))
 
 # packed into rows of an atlas 1024 wide
 W = 1024
@@ -167,7 +212,8 @@ atlas = np.zeros((H, W, 4), dtype=np.uint8)
 for (key, im), (_, px, py, w, h) in zip(entries, places):
     atlas[py:py + h, px:px + w] = im
 buf = io.BytesIO()
-Image.fromarray(atlas, 'RGBA').save(buf, 'PNG', optimize=True)
+# (as 256 colours with their alphas: a quarter of the size, each colour within a few levels of the drawn one)
+Image.fromarray(atlas, 'RGBA').quantize(256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).save(buf, 'PNG', optimize=True)
 png = buf.getvalue()
 out = ['/* made by tools/replace/vspage.py: do not edit. The Vita Settings page\'s words, ours (Nunito Black, Liberation',
        '   Sans: SIL Open Font License), in a %d x %d picture: a PNG, and where each word lies in it. */' % (W, H),
@@ -177,9 +223,36 @@ for i in range(0, len(png), 24):
 out.append('};')
 out.append('typedef struct { const char *key; unsigned short x, y, w, h; } VspWord;')
 out.append('static const VspWord k_vsp_words[] = {')
+pl = {}
 for key, px, py, w, h in places:
+    if key.startswith('glyph:'):
+        pl[key] = (px, py, w, h)
+        continue
     out.append('    {"%s", %d, %d, %d, %d},' % (key.replace('\\', '\\\\').replace('"', '\\"'), px, py, w, h))
 out.append('    {0, 0, 0, 0, 0}};')
+out.append('/* the help lines\' letters (32-126), each at four quarter-pixel phases of the pen: where it lies (w 0: none), its')
+out.append('   left column from the pen; 32 rows, the capitals\' middle at row 16 */')
+out.append('typedef struct { unsigned short x, y; unsigned char w, h; signed char ox, pad; } VspGlyph;')
+out.append('static const VspGlyph k_vsp_glyph[95][4] = {')
+for c in range(32, 127):
+    row = []
+    for ph in range(4):
+        k = 'glyph:%d:%d' % (c, ph)
+        if k in pl:
+            px, py, w, h = pl[k]
+            row.append('{%d, %d, %d, %d, %d, 0}' % (px, py, w, h, glyphs[(c, ph)]))
+        else:
+            row.append('{0, 0, 0, 0, 0, 0}')
+    out.append('    {%s},   /* %r */' % (', '.join(row), chr(c)))
+out.append('};')
+out.append('static const unsigned short k_vsp_adv64[95] = {%s};' % ', '.join(str(help_advance(chr(c))) for c in range(32, 127)))
+out.append('typedef struct { const char *key; const char *line[3]; } VspHelp;')
+out.append('static const VspHelp k_vsp_help[] = {')
+def cstr(t):
+    return '"%s"' % t.replace('\\', '\\\\').replace('"', '\\"')
+for key, lines in HELP.items():
+    out.append('    {%s, {%s}},' % (cstr(key), ', '.join(cstr(l) for l in lines) + ''.join(', 0' for _ in range(3 - len(lines)))))
+out.append('    {0, {0, 0, 0}}};')
 open(os.path.join(ROOT, 'runtime', 'vspage_atlas.h'), 'w').write('\n'.join(out) + '\n')
 print('atlas %d x %d, %d words, PNG %d bytes' % (W, H, len(places), len(png)))
 if len(sys.argv) > 1:

@@ -709,15 +709,14 @@ static const VspWord *vp_word(const char *key) {
     return NULL;
 }
 /* a word over the buffer, its left x (or its centre, centred) and its middle at y; dim: its colour times dim / 256 */
-static int vp_put(uint32_t *b, const char *key, int x, int y, int centred, int dim) {
-    const VspWord *w = vp_word(key);
-    if (!w || !s_vp_atlas) return 0;
-    int x0 = (centred ? x - w->w / 2 : x) - VP_OX, y0 = y - w->h / 2 - VP_OY;
-    for (int j = 0; j < w->h; j++) {
+/* the atlas' w x h at (ax, ay) over the buffer at (dx, dy) of the stretched menus' pixels, blended by its alpha */
+static void vp_blit(uint32_t *b, int ax, int ay, int w, int h, int dx, int dy, int dim) {
+    int x0 = dx - VP_OX, y0 = dy - VP_OY;
+    for (int j = 0; j < h; j++) {
         int yy = y0 + j;
         if (yy < 0 || yy >= VP_H) continue;
-        const uint8_t *src = s_vp_atlas + ((size_t)(w->y + j) * s_vp_aw + w->x) * 4;
-        for (int i = 0; i < w->w; i++, src += 4) {
+        const uint8_t *src = s_vp_atlas + ((size_t)(ay + j) * s_vp_aw + ax) * 4;
+        for (int i = 0; i < w; i++, src += 4) {
             int xx = x0 + i;
             uint32_t sa = src[3];
             if (xx < 0 || xx >= VP_W || !sa) continue;
@@ -732,7 +731,28 @@ static int vp_put(uint32_t *b, const char *key, int x, int y, int centred, int d
             *d = out;
         }
     }
+}
+static int vp_put(uint32_t *b, const char *key, int x, int y, int centred, int dim) {
+    const VspWord *w = vp_word(key);
+    if (!w || !s_vp_atlas) return 0;
+    vp_blit(b, w->x, w->y, w->w, w->h, centred ? x - w->w / 2 : x, y - w->h / 2, dim);
     return w->w;
+}
+/* (build 244) a help line set from its letters (vspage.py: each at four quarter-pixel phases of the pen), centred on
+   x, its capitals' middle at y */
+static void vp_text(uint32_t *b, const char *t, int x, int y) {
+    int32_t w64 = 0;
+    for (const char *p = t; *p; p++)
+        if (*p >= 32 && *p < 127) w64 += k_vsp_adv64[*p - 32];
+    int32_t pen = x * 64 - w64 / 2;
+    for (const char *p = t; *p; p++) {
+        if (*p < 32 || *p >= 127) continue;
+        int ix = pen >> 6, ph = ((pen & 63) + 8) >> 4;
+        if (ph == 4) ix++, ph = 0;
+        const VspGlyph *g = &k_vsp_glyph[*p - 32][ph];
+        if (g->w) vp_blit(b, g->x, g->y, g->w, g->h, ix + g->ox, y - 16, 256);
+        pen += k_vsp_adv64[*p - 32];
+    }
 }
 /* the lime bar under the chosen row, as the game's own pages have it (measured on its Screen page: 34 rows high around
    the row's middle, solid from x 458 to 652, faded in from 430 and out by 690) */
@@ -812,17 +832,14 @@ static void vp_compose(int active) {
     if (s_vp_top > 0) vp_tri(b, 872, 192, 1);
     if (s_vp_top + VP_ROWS < N_LINES) vp_tri(b, 896, 200, 0);
     /* the help in Pan's bubble as the game sets its own: lines 33 apart, centred on x 462 and around y 464 */
-    char hk[48], key[64];
+    char hk[48];
     vp_help_key(&k_lines[s_vp_row], active, hk, sizeof hk);
+    const VspHelp *hp = k_vsp_help;
+    while (hp->key && strcmp(hp->key, hk)) hp++;
     int n = 0;
-    for (; n < 3; n++) {
-        snprintf(key, sizeof key, "help:%s:%d", hk, n);
-        if (!vp_word(key)) break;
-    }
-    for (int i = 0; i < n; i++) {
-        snprintf(key, sizeof key, "help:%s:%d", hk, i);
-        vp_put(b, key, 462, 464 + ((2 * i - (n - 1)) * 33) / 2, 1, 256);
-    }
+    while (hp->key && n < 3 && hp->line[n]) n++;
+    for (int i = 0; i < n; i++)
+        vp_text(b, hp->line[i], 462, 464 + ((2 * i - (n - 1)) * 33) / 2);
     __atomic_store_n(&s_vp_pub, w, __ATOMIC_RELEASE);
     __atomic_add_fetch(&s_vp_ver, 1u, __ATOMIC_RELEASE);
 }
