@@ -29,6 +29,18 @@
 #include "target.h"
 
 /* ------------------------------------------------------------------ the settings */
+/* (cheats.c) the extras and cheats */
+int cheats_count(void);
+const char *cheats_key(int i);
+const char *cheats_name(int i);
+int cheats_values(int i);
+const char *cheats_label(int i, int v);
+const char *cheats_word(int i, int v);
+const char *cheats_help(int i);
+int *cheats_var(int i);
+int cheats_setting(const char *k, const char *v);
+void cheats_describe(char *out, size_t n);
+void cheats_step(uint8_t *m, int fight);
 static int s_loaded;
 static int s_menus;       /* 0 stretched, 1 4:3 with a border, 2 4:3 with black bars */
 static int s_hud;         /* 0 edges, 1 middle, 2 stretched */
@@ -70,6 +82,7 @@ static void settings_load(void) {
             if (!strcmp(k, "menus")) s_menus = word_of(v, k_menus, 3, 0);
             else if (!strcmp(k, "hud")) s_hud = word_of(v, k_hud, 3, 0);
             else if (!strcmp(k, "unlock_all")) s_unlock = atoi(v) != 0;
+            else cheats_setting(k, v);   /* (cheats.c: the extras and cheats) */
         }
         fclose(f);
     }
@@ -77,8 +90,10 @@ static void settings_load(void) {
     if ((e = getenv("IW_MENUS"))) s_menus = word_of(e, k_menus, 3, s_menus);
     if ((e = getenv("IW_HUD"))) s_hud = word_of(e, k_hud, 3, s_hud);
     if ((e = getenv("IW_UNLOCK_ALL"))) s_unlock = atoi(e) != 0;
-    rt_log("settings (%s%s): menus %s, HUD %s, Unlock All %s", p, f ? "" : ", not there: the defaults", k_menus[s_menus],
-           k_hud[s_hud], s_unlock ? "on" : "off");
+    char ch[400];
+    cheats_describe(ch, sizeof ch);
+    rt_log("settings (%s%s): menus %s, HUD %s, Unlock All %s; extras and cheats: %s", p, f ? "" : ", not there: the defaults",
+           k_menus[s_menus], k_hud[s_hud], s_unlock ? "on" : "off", ch);
 }
 
 void ux_settings_save(void) {
@@ -93,10 +108,17 @@ void ux_settings_save(void) {
     fprintf(f, "# Infinite World: the port's settings (changed in the game: hold SELECT)\n");
     fprintf(f, "# menus=stretched|border|black  hud=edges|middle|stretched  unlock_all=0|1\n");
     fprintf(f, "menus=%s\nhud=%s\nunlock_all=%d\n", k_menus[s_menus], k_hud[s_hud], s_unlock);
+    fprintf(f, "# extras and cheats (cheats.c): the first word of each choice is the game as it is\n");
+    for (int i = 0; i < cheats_count(); i++) fprintf(f, "%s=%s\n", cheats_key(i), cheats_word(i, *cheats_var(i)));
     fclose(f);
     remove(p);
     if (rename(t, p) != 0) rt_log("settings: %s could not be renamed to %s", t, p);
-    else rt_log("settings saved: menus %s, HUD %s, Unlock All %s", k_menus[s_menus], k_hud[s_hud], s_unlock ? "on" : "off");
+    else {
+        char ch[400];
+        cheats_describe(ch, sizeof ch);
+        rt_log("settings saved: menus %s, HUD %s, Unlock All %s; extras and cheats: %s", k_menus[s_menus], k_hud[s_hud],
+               s_unlock ? "on" : "off", ch);
+    }
 }
 
 int ux_menus(void) { settings_load(); return s_menus; }
@@ -432,6 +454,7 @@ void ux_step(uint8_t *m, int fight) {
     {   /* (not in a fight, nor in Dragon Mission's fields: pad.c) */
         g_ux_menu43 = iw_wide() && s_menus && !fight && !pad_dm_field() ? s_menus : 0;
     }
+    cheats_step(m, fight);
 #ifndef PLATFORM_VITA
     if (!(n_step % 600u)) {
         extern volatile uint32_t g_ux_proj43, g_ux_proj169, g_ux_borders;
@@ -474,7 +497,7 @@ void ux_unlock_toggle(int on) {
  * something on it changes. */
 #include "ux_font.h"
 #define OV_W 800
-#define OV_H 304
+#define OV_H 440
 #define OV_SCALE 2
 static uint32_t s_ov_buf[2][OV_W * OV_H];
 static volatile int s_ov_pub = -1;         /* the picture the render thread draws (-1 none yet) */
@@ -485,7 +508,28 @@ static int s_sel_state;                    /* 0 up, 1 down (not yet a hold), 2 t
 static uint64_t s_sel_t0, s_sel_tap_until;
 static uint32_t s_ov_prev;
 static uint32_t s_ov_swallow;              /* the buttons held as the screen closed: not the game's till let go */
-static int s_saved_menus, s_saved_hud, s_saved_unlock;
+static int s_saved_menus, s_saved_hud, s_saved_unlock, s_saved_cheat[32];
+static int s_ov_top;                       /* (build 238) the first line shown: the list scrolls */
+
+/* (build 238) the screen's lines: section titles, the port's three settings and the extras and cheats (cheats.c) */
+enum { L_HEAD, L_MENUS, L_HUD, L_UNLOCK, L_CHEAT };
+typedef struct {
+    int kind;
+    const char *name;   /* (a title's text) */
+    int ch;             /* (a cheat's number in cheats.c) */
+} OvLine;
+static const OvLine k_lines[] = {
+    {L_HEAD, "DISPLAY", 0}, {L_MENUS, "Menus", 0}, {L_HUD, "Fight HUD", 0}, {L_CHEAT, 0, 0},
+    {L_HEAD, "EXTRAS", 0}, {L_UNLOCK, "Unlock All", 0}, {L_CHEAT, 0, 1}, {L_CHEAT, 0, 2}, {L_CHEAT, 0, 3},
+    {L_HEAD, "CHEATS: PLAYER 1 (YOU)", 0}, {L_CHEAT, 0, 4}, {L_CHEAT, 0, 5}, {L_CHEAT, 0, 6}, {L_CHEAT, 0, 7},
+    {L_CHEAT, 0, 8}, {L_CHEAT, 0, 9},
+    {L_HEAD, "CHEATS: PLAYER 2 (THE OPPONENT)", 0}, {L_CHEAT, 0, 10}, {L_CHEAT, 0, 11}, {L_CHEAT, 0, 12},
+    {L_CHEAT, 0, 13}, {L_CHEAT, 0, 14}, {L_CHEAT, 0, 15},
+};
+#define N_LINES (int)(sizeof k_lines / sizeof k_lines[0])
+#define OV_VIS 11      /* lines shown at once */
+#define OV_LINE_Y 44
+#define OV_LINE_H 24
 
 static void ov_fill(uint32_t *b, int x0, int y0, int w, int h, uint32_t c) {
     for (int y = y0; y < y0 + h && y < OV_H; y++)
@@ -537,37 +581,50 @@ static void ov_render(void) {
     ov_fill(b, 0, 0, 2, OV_H, C_EDGE);
     ov_fill(b, OV_W - 2, 0, 2, OV_H, C_EDGE);
     ov_text(b, 16, 12, "PORT SETTINGS", C_EDGE);
-    static const char *const names[3] = {"Menus", "Fight HUD", "Unlock All"};
     static const char *const vm[3] = {"Stretched", "4:3, border", "4:3, black bars"};
-    static const char *const vh[3] = {"Unstretched, at its sides", "Unstretched, in the middle", "Stretched"};
+    static const char *const vh[3] = {"At its sides", "In the middle", "Stretched"};
     char v[64];
-    for (int r = 0; r < 3; r++) {
-        int y = 52 + r * 24;
-        uint32_t c = r == s_ov_row ? C_SEL : C_TEXT;
-        if (r == s_ov_row) ov_text(b, 16, y, ">", C_SEL);
-        ov_text(b, 40, y, names[r], c);
-        if (r == 0) snprintf(v, sizeof v, "< %s >", vm[s_menus]);
-        else if (r == 1) snprintf(v, sizeof v, "< %s >", vh[s_hud]);
-        else if (s_ov_pend >= 0 && s_ov_pend != s_unlock) snprintf(v, sizeof v, "%s? CROSS: yes", s_ov_pend ? "On" : "Off");
-        else snprintf(v, sizeof v, "< %s >", s_unlock ? "On" : "Off");
-        ov_text(b, 232, y, v, c);
+    for (int i = 0; i < OV_VIS && s_ov_top + i < N_LINES; i++) {
+        const OvLine *L = &k_lines[s_ov_top + i];
+        int y = OV_LINE_Y + i * OV_LINE_H, sel = s_ov_top + i == s_ov_row;
+        if (L->kind == L_HEAD) {
+            ov_text(b, 16, y, L->name, C_EDGE);
+            continue;
+        }
+        uint32_t c = sel ? C_SEL : C_TEXT;
+        if (sel) ov_text(b, 16, y, ">", C_SEL);
+        if (L->kind == L_MENUS) snprintf(v, sizeof v, "< %s >", vm[s_menus]);
+        else if (L->kind == L_HUD) snprintf(v, sizeof v, "< %s >", vh[s_hud]);
+        else if (L->kind == L_UNLOCK) {
+            if (s_ov_pend >= 0 && s_ov_pend != s_unlock) snprintf(v, sizeof v, "%s? CROSS: yes", s_ov_pend ? "On" : "Off");
+            else snprintf(v, sizeof v, "< %s >", s_unlock ? "On" : "Off");
+        } else
+            snprintf(v, sizeof v, "< %s >", cheats_label(L->ch, *cheats_var(L->ch)));
+        ov_text(b, 40, y, L->kind == L_CHEAT ? cheats_name(L->ch) : L->name, c);
+        ov_text(b, 344, y, v, *v == '<' && L->kind == L_CHEAT && *cheats_var(L->ch) ? C_SEL : c);
     }
-    ov_fill(b, 16, 128, OV_W - 32, 2, C_DIM);
+    if (s_ov_top > 0) ov_text(b, OV_W - 40, OV_LINE_Y, "^", C_DIM);
+    if (s_ov_top + OV_VIS < N_LINES) ov_text(b, OV_W - 40, OV_LINE_Y + (OV_VIS - 1) * OV_LINE_H, "v", C_DIM);
+    int hy = OV_LINE_Y + OV_VIS * OV_LINE_H + 2;
+    ov_fill(b, 16, hy, OV_W - 32, 2, C_DIM);
+    const OvLine *R = &k_lines[s_ov_row];
     const char *help;
-    if (s_ov_row == 0)
+    if (R->kind == L_MENUS)
         help = s_menus == 0 ? "The menus fill the 16:9 screen, as before. Fights and films are always 16:9."
              : s_menus == 1 ? "The menus in 4:3 in the middle, a gold border at the sides (art by z3xox). Your own: trim.png and fill.png in ux0:data/iw/bars. Fights and films stay 16:9."
                             : "The menus in 4:3 in the middle, black bars at the sides. Fights and films stay 16:9.";
-    else if (s_ov_row == 1)
-        help = s_hud == 0 ? "The fight's health bars, gauges, faces and timer in their own shape, each kept at its side of the screen."
-             : s_hud == 1 ? "The fight's HUD in its own shape, in the middle of the screen, as on a 4:3 screen."
+    else if (R->kind == L_HUD)
+        help = s_hud == 0 ? "The fight's health bars, gauges, faces and timer unstretched, each kept at its side of the screen."
+             : s_hud == 1 ? "The fight's HUD unstretched, in the middle of the screen, as on a 4:3 screen."
                           : "The fight's HUD stretched across the 16:9 screen, as before.";
-    else
+    else if (R->kind == L_UNLOCK)
         help = s_ov_pend >= 0 && s_ov_pend != s_unlock
                  ? (s_ov_pend ? "Press CROSS to unlock everything for the save you load (your own unlocks are copied aside first)."
                               : "Press CROSS: your save's own unlocks and Zenni come back from the copy made when it was turned on.")
                  : "Every fighter, stage, costume and capsule, and 9,999,999 Zenni, for the save loaded. Save in the game to keep it.";
-    ov_para(b, 24, 144, 46, help, C_TEXT);
+    else
+        help = cheats_help(R->ch);
+    ov_para(b, 24, hy + 12, 46, help, C_TEXT);
     ov_text(b, 16, OV_H - 30, "Up/Down: row  Left/Right: change  SELECT: done", C_DIM);
     __atomic_store_n(&s_ov_pub, w, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_ux_ov_ver, 1u, __ATOMIC_RELEASE);
@@ -589,6 +646,8 @@ static void ov_open(uint32_t b) {
     s_saved_menus = s_menus;
     s_saved_hud = s_hud;
     s_saved_unlock = s_unlock;
+    for (int i = 0; i < cheats_count() && i < 32; i++) s_saved_cheat[i] = *cheats_var(i);
+    if (k_lines[s_ov_row].kind == L_HEAD) s_ov_row++;
     s_ov_pend = -1;
     s_ov_prev = b;
     g_ux_ov_on = 1;
@@ -599,7 +658,9 @@ static void ov_open(uint32_t b) {
 static void ov_close(uint32_t held) {
     g_ux_ov_on = 0;
     s_ov_swallow = held;   /* (r233a: SELECT's release after closing reached the game, its Guide opened) */
-    if (s_menus != s_saved_menus || s_hud != s_saved_hud || s_unlock != s_saved_unlock)
+    int changed = s_menus != s_saved_menus || s_hud != s_saved_hud || s_unlock != s_saved_unlock;
+    for (int i = 0; i < cheats_count() && i < 32; i++) changed |= *cheats_var(i) != s_saved_cheat[i];
+    if (changed)
         ux_settings_save();
     rt_log("settings screen closed");
 }
@@ -637,16 +698,29 @@ uint32_t ux_pad(uint32_t b) {
         press &= ~0x0100u;
     }
     int ch = 0;
-    if (press & 0x1000u) { s_ov_row = (s_ov_row + 2) % 3; s_ov_pend = -1; ch = 1; }
-    if (press & 0x4000u) { s_ov_row = (s_ov_row + 1) % 3; s_ov_pend = -1; ch = 1; }
+    int step = (press & 0x1000u) ? -1 : (press & 0x4000u) ? 1 : 0;   /* (Up / Down: the titles passed over) */
+    if (step) {
+        do s_ov_row = (s_ov_row + N_LINES + step) % N_LINES;
+        while (k_lines[s_ov_row].kind == L_HEAD);
+        s_ov_pend = -1;
+        ch = 1;
+        int first = s_ov_row > 0 && k_lines[s_ov_row - 1].kind == L_HEAD ? s_ov_row - 1 : s_ov_row;   /* (its title too) */
+        if (first < s_ov_top) s_ov_top = first;
+        if (s_ov_row >= s_ov_top + OV_VIS) s_ov_top = s_ov_row - OV_VIS + 1;
+    }
     int d = (press & 0x2000u) ? 1 : (press & 0x8000u) ? -1 : 0;
+    const OvLine *R = &k_lines[s_ov_row];
     if (d) {
         ch = 1;
-        if (s_ov_row == 0) s_menus = (s_menus + 3 + d) % 3;
-        else if (s_ov_row == 1) s_hud = (s_hud + 3 + d) % 3;
-        else s_ov_pend = (s_ov_pend >= 0 ? s_ov_pend : s_unlock) ^ 1;
+        if (R->kind == L_MENUS) s_menus = (s_menus + 3 + d) % 3;
+        else if (R->kind == L_HUD) s_hud = (s_hud + 3 + d) % 3;
+        else if (R->kind == L_UNLOCK) s_ov_pend = (s_ov_pend >= 0 ? s_ov_pend : s_unlock) ^ 1;
+        else {
+            int n = cheats_values(R->ch), *var = cheats_var(R->ch);
+            *var = (*var + n + d) % n;
+        }
     }
-    if ((press & 0x0040u) && s_ov_row == 2 && s_ov_pend >= 0) {
+    if ((press & 0x0040u) && R->kind == L_UNLOCK && s_ov_pend >= 0) {
         if (s_ov_pend != s_unlock) ux_unlock_toggle(s_ov_pend);
         s_ov_pend = -1;
         ch = 1;

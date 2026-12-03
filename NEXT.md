@@ -29,6 +29,38 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 238 (2026-12-03): extras and cheats in the settings screen (Grognougnou's codes)
+
+- Asked by the user (grognougnou.com's codes for Infinite World and Budokai 3, "everything that could serve as an
+  improvement", each switched in the options as the Tenkaichi 3 Vita port has them). His USA file (E90DC5C9.pnach,
+  SLUS-21842) made into runtime/cheats.c: Aura Burst glow off; destroyed stages (Namek, Island, City, Rocky Desert);
+  hidden characters as seven costumes; the missions' clock stopped (his one instruction code, 0x2f3a6c, is a hook of
+  GroundMinigameTimer 0x2f39d0 instead: config/hle.txt, the time gone by kept); and for each player health
+  (infinite / one hit KOs / up to 7 bars), ki (infinite / none / never drains), fatigue (never / after a hit),
+  Ultimate Body, speed (1.5 / 2 / 2.5) and unlimited fusion / Aura Burst time. Not taken: his widescreen (wide.c's
+  own) and unlock (Unlock All) codes. The Budokai 3 file is kept for that port (scratch tools tarball, cheats/).
+- Words written each step while on (the fighters' only in a fight); settings words put back when switched off; the
+  game's tables kept from the first write and put back. The speed only replaces the game's 1.0 (its 0 while it holds a
+  fighter still is left alone), and is put back to 1.0 only where the port wrote it.
+- His player 2 fatigue code wrote 0x5327cc, the gauge's most (1000.0); the gauge is at +0x18 for both players
+  (IW_CHEAT_PROBE=1 on the PC: the gauge rising with the hits and falling slowly; ch1, ch3).
+- The settings screen is a list now: DISPLAY / EXTRAS / CHEATS: PLAYER 1 / PLAYER 2, 11 lines at a time, scrolling,
+  a choice not at the game's own shown in yellow; 800 x 440. settings.txt keeps them by word (p1_health=infinite...).
+
+## Build 237 (2026-12-03): the 4:3 menus' border as the Tenkaichi 3 ports have it
+
+- Asked by the user: z3xox's gold border from the PC Tenkaichi3Decomp (port/assets/bars: trim.png 34 x 720 along the
+  picture, fill.png 126 x 720 the panel; AGPL-3.0, credited in the new README.md), the player's own trim.png /
+  fill.png in ux0:data/iw/bars (or ux0:data/iw), either alone. runtime/bars.c decodes them (stb_image 2.34, PNG
+  only), lays them over black by their alpha and resamples them on the CPU to the screen's pixels (26 x 544 and
+  91 x 544 on the Vita), once; gs_gles.c draws them texel for texel at whole pixels (the sides: the pixels whose centres
+  the picture's draw leaves out), mirrored on the right. The blurred border (four GPU passes a picture) is gone.
+- PC: bd237 (the gold), bd237b (a made-up trim, a broken fill: the built-in fill instead, logged).
+- r234f (IW_AB=l2pf): on - off -0.14 ms a drawn picture (spread 0.19); r234g (gqpf): +0.30 (spread 0.26): both noise,
+  left as they are. r234h (IW_RES=1): the render thread's time a list in the fights 8.95 ms against 10.5-12.2 at the
+  full size, the draw thread no faster (19.8-20.3 ms): the GPU's fill is not what holds the fights at 30.
+- Queued: r237a (plain), r237b (IW_AB=sparse), r237c (IW_MENUS=border, the border's captures).
+
 ## Build 236 (2026-12-03): the samples sparse once a piece or a picture has been the same 30 times
 
 - The draw thread's two samplers of the game's memory, nvs_check (the still pieces: the stage's streams) and tok_hash
