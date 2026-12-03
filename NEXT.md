@@ -46,6 +46,12 @@ Updated 2026-12-02, build 227.
   later; A/B by steps with IW_SKIN_STM_B): the Vita's own start-up line "NEON copy 136 MB/s" against memcpy's 1495
   (stores to memory not in the cache). PC: IW_SKIN_CHECK differs as often with it as without (36-39% of the calls
   the same: that check is noisy now). Queued r250a (STM_B=1), r250b (STM_B=2).
+- r250a / r250b: the core's block stores (at once / a vertex later) +20 / +21 ns a vertex (924 / 931 NEON): no.
+  Build 251: the places asked for by PLD or an unused load (IW_SKIN_PLD 1 / 2; r251a queued with 2).
+- Build 252: the skinning's page marks (g_skin_pages, set once, never cleared) written only when not set: they were
+  written every vertex while the draw thread reads them on core 1 (gs.c's still references, gs_vu1.c's arena
+  strips), a line taken from its cache and waited for at every vertex; the ~930 ns a vertex in the fight (300 before
+  it) whatever else changed. Queued r252a (A/B by steps, both halves the same: the ns a vertex), r252b (plain).
 - Build 248 (asked by the user): the Vita Settings page shows three rows (y 234, 282, 330), as the game's Screen page:
   the fourth (y 378) put its value over Pan's head.
 
