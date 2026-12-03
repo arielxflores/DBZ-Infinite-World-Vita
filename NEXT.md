@@ -52,6 +52,9 @@ Updated 2026-12-02, build 227.
   written every vertex while the draw thread reads them on core 1 (gs.c's still references, gs_vu1.c's arena
   strips), a line taken from its cache and waited for at every vertex; the ~930 ns a vertex in the fight (300 before
   it) whatever else changed. Queued r252a (A/B by steps, both halves the same: the ns a vertex), r252b (plain).
+- r251a (unused loads for the places): 908 against 897 ns a vertex: no. r252a (the page marks fixed): the fight 46.2
+  pictures a second (r249a 44.6), the draw thread 17.20 ms a picture (17.75), cores 68/93/96/70; the skinning still
+  915 ns a vertex. r253a (the arena's lookup without a DMB) queued.
 - Build 248 (asked by the user): the Vita Settings page shows three rows (y 234, 282, 330), as the game's Screen page:
   the fourth (y 378) put its value over Pan's head.
 
