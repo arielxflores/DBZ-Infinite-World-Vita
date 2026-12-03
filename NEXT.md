@@ -29,6 +29,21 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Builds 247-249 (2026-12-03): the skinning helpers' cores, the timer's wake; the page in three rows
+
+- The fight's pictures a second (r242d's fight sequence; fightsum.py in the scratchpad: the fight's periods' medians):
+  r244d 33.7 (one helper, core 0); r245c 37.3 (poll 1000); r246b 30.0 (one helper on core 2 at 170: skin 4%, the draw
+  thread did the groups); r247a 33.0 (247: the timer woken by the draw thread, poll 2000: timer 3%, no faster than
+  r244d, so r245c's 37.3 was mostly the fight's own spread); r247b 32.9 (+ core 2 helper at 170: it hardly ran); r247c
+  41.8 (one helper on core 2 at 150, as r245b's 42.2); r247d 43.4 (core 2 at 150 + core 0 at 170); r247e 44.8 (cores 0
+  and 2 both at 150: draw thread 93% busy, cores 66/93/95/71, skin 14% + 19%). Build 249: r247e's the default.
+- With the skinning on core 2 above the game, the game's drawn steps grow (r247c: 23.6 ms, its tasks 22.5) and steps
+  go undrawn for the clock as well as for the draw thread: at ~45 the draw thread (~17.7 ms a picture, 93% busy) and
+  core 2 (95%) are both near full. Next for 60: the skinning's own cost (~0.5-0.7 us a vertex run, ~6500 a step, its
+  stores waiting), and the draw thread's flat 17.7 ms.
+- Build 248 (asked by the user): the Vita Settings page shows three rows (y 234, 282, 330), as the game's Screen page:
+  the fourth (y 378) put its value over Pan's head.
+
 ## The Vita's uploads (2026-12-03): the client's 20 s reply limit
 
 - r243a/b, r246a: "Upload failed during commit: Vita response timed out". va-diag.txt (iwtest.sh now lists the
