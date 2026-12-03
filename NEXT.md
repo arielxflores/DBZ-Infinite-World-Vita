@@ -29,6 +29,21 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 244 (2026-12-03): the skinning's prefetch distance, A/B by steps; a smaller package
+
+- r243a / r243b: 243c never reached the Vita: the upload's transfer and verify went through, its commit timed out
+  four times a round (the commit's time grows with the package: 242c's 14.42 MB took 18.7 s; 243c was 14.71 MB, the
+  words' picture 285 KB). The words now a 256-colour PNG and the help lines set from letters at run time (vspage.py:
+  Liberation Sans' 95 letters at four quarter-pixel pen phases; ux.c vp_text): 59 KB, 244c 14.49 MB, uploaded at the
+  second try in r244c. iwtest.sh's va-diag.txt now lists where the client sets its reply time limits.
+- r242d (core 0's samples): the skinning helper's 89.6% inside skin_group_, 60% of its samples on the instruction
+  after each vertex's two stores (the output's place, asked for with PLDW 4 vertices ahead, not in the cache: the
+  loop runs at the memory's latency, ~0.5 us a vertex, 3.3 ms a step for ~6500). IW_SKIN_PF now up to 32 (the inputs
+  twice as far ahead); IW_AB_STEP=skinpf: IW_SKIN_PF_B every other step, each half's ns a vertex in the decimation's
+  report ("skinning: A/B by steps"). Queued r244a (4 vs 12), r244b (4 vs 24).
+- If the prefetch does not cut it: the helper could move to core 2 beside the game (12.9 ms a step of 16.7) and free
+  core 0 for the render thread.
+
 ## Build 243 (2026-12-03): Vita Settings as its own page in the game's Options, its own look
 
 Done (PC shots: scratchpad hf/vsp7, hf/vsp8 4:3): CROSS on the Vita Settings row is given to the game, which opens
