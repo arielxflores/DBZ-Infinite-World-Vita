@@ -1089,6 +1089,15 @@ static void perf_report_fn(void) {
                    an0 ? (double)(g_draw_ab_us[0] - da0[0]) / 1000.0 / an0 : 0.0, an0, an1 ? (double)(g_draw_ab_us[1] - da0[1]) / 1000.0 / an1 : 0.0, an1);
         else
             rt_log("draw: %.2f ms a drawn picture, its waits left out (%u pictures)", dn ? (double)(g_draw_pic_sum_us - ds0) / 1000.0 / dn : 0.0, dn);
+        {   /* (build 230, IW_PIECE_STAT=1, gs.c) the VU1 work in the referenced pieces the picture before had too */
+            extern volatile uint64_t g_pst_calls[3], g_pst_pieces[3];
+            static uint64_t pc0[3], pp0[3];
+            uint64_t pc[3], pp[3], t = 0;
+            for (int k = 0; k < 3; k++) { pc[k] = g_pst_calls[k] - pc0[k]; pp[k] = g_pst_pieces[k] - pp0[k]; t += pc[k]; pc0[k] = g_pst_calls[k]; pp0[k] = g_pst_pieces[k]; }
+            if (t && dn)
+                rt_log("pieces: of a drawn picture's %.0f VU1 calls %.1f%% in referenced pieces the picture before had too (%.0f pieces), %.1f%% in new ones (%.0f), %.1f%% in copied entries (%.0f)",
+                       (double)t / dn, 100.0 * pc[0] / t, (double)pp[0] / dn, 100.0 * pc[1] / t, (double)pp[1] / dn, 100.0 * pc[2] / t, (double)pp[2] / dn);
+        }
         ds0 = g_draw_pic_sum_us; dn0 = g_draw_pic_n;
         da0[0] = g_draw_ab_us[0]; da0[1] = g_draw_ab_us[1]; dan0[0] = g_draw_ab_n[0]; dan0[1] = g_draw_ab_n[1];
     }

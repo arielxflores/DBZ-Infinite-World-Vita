@@ -78,6 +78,22 @@ Updated 2026-12-02, build 227.
      they are (the still region, the skinned strips' arena), the VU's registers left as the walk leaves them; no
      per-batch walk (~3400 batches a fight picture, ~85% the fighters'). The model loader decompiled for when a
      model's data is loaded / freed (the records dropped).
+  3a. Measured (build 230's IW_PIECE_STAT=1, gs.c mix_process: per picture the referenced pieces' (address, size) in
+     two tables by turns, each piece's walk's VU1 calls by whether the picture before had it; kernel.c's "pieces:"
+     line). PC, the Rocky Area's fight (hf/pst1): of a drawn picture's 2100-3800 VU1 calls 87.4-92.5% in ~240-520
+     referenced pieces the picture before had too (~6.6 calls a piece), 7.5-12.6% in ~370-870 new ones (~1.4 calls
+     a piece: the step's own pieces), none in the copied entries (the packet buffer's headers carry no MSCAL). So a
+     record a piece (address, size), across pictures, covers ~90% of the batches.
+     The record's design: (a) the piece's entry state as its key's other half: the VU1 program loaded, the VIF's
+     STCYCL / MODE / MASK / ROW / COL, BASE / OFFSET / TOPS (the double buffer's side), the native kind switches;
+     (b) its walk's outputs as the lean runs' records (s_lr's LrRec: a strip's count, place in the piece, the end of
+     its codes) plus each batch's native head made again from VU memory (the step's constants, unpacked by the header
+     pieces before it), the vertices read where they lie (the still region, the arena with its stamps: the fighters'
+     rewritten in place each step, the same address and size); (c) the state it leaves (the VIF's registers, TOPS,
+     ITOP, the VU memory the walk wrote that the next pieces read: the native kinds write none but the double
+     buffer's side); (d) replay only when the piece's VIF codes' sample (the record's code positions) is unchanged,
+     else walk and record again; a piece with anything not native (an interpreted program's GIF output, an upload)
+     never recorded. Checked on the PC as the still replay was: the dq3 pictures and the GS stream the same.
   4. Then the fighters' skinning on the GPU (bone matrices in the vertex program) instead of the helper's skinning
      and the arena's copies.
   Each step checked on the PC against the walk (pictures and GS streams), as 220's packets were.

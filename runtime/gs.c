@@ -868,9 +868,39 @@ static inline const uint8_t *mix_pf_step(const uint8_t *la, const uint8_t *end, 
     }
     return mix_seg_next(la);
 }
+/* (build 230, IW_PIECE_STAT=1: how much of a picture's VU1 work lies in the referenced pieces (the models' data) the
+   picture before had too, the same address and size: what a mesh's record could give without the walk. Per picture
+   two tables of (address, size) by turns; the VU1 calls each piece's walk made counted by whether the last picture had
+   it; the copied entries' (the game's packet buffer: the headers) apart. The "pieces:" line in kernel.c's report) */
+static int s_pst = -1;
+#define PST_N 8192u
+static uint64_t s_pst_tab[2][PST_N];
+static int s_pst_cur;
+volatile uint64_t g_pst_calls[3], g_pst_pieces[3];   /* (0 seen the picture before, 1 new, 2 copied) */
+static inline uint32_t pst_h(uint64_t k) { k *= 0x9E3779B97F4A7C15ull; return (uint32_t)(k >> 51) & (PST_N - 1); }
+static int pst_seen_put(uint32_t off, uint32_t bytes) {
+    const uint64_t key = ((uint64_t)off << 32 | bytes) | 1;
+    const uint64_t *old = s_pst_tab[s_pst_cur ^ 1];
+    uint64_t *cur = s_pst_tab[s_pst_cur];
+    int seen = 0;
+    for (uint32_t h = pst_h(key), n = 0; n < 16; h = (h + 1) & (PST_N - 1), n++) {
+        if (!old[h]) break;
+        if (old[h] == key) { seen = 1; break; }
+    }
+    for (uint32_t h = pst_h(key), n = 0; n < 16; h = (h + 1) & (PST_N - 1), n++)
+        if (!cur[h] || cur[h] == key) { cur[h] = key; break; }
+    return seen;
+}
+void gs_piece_stat_frame(void) {
+    if (s_pst <= 0) return;
+    s_pst_cur ^= 1;
+    memset(s_pst_tab[s_pst_cur], 0, sizeof s_pst_tab[0]);
+}
 static void mix_process(const uint8_t *p, uint32_t bytes) {
     const uint8_t *q = p, *end = p + bytes;
     const uint8_t *base = ref_base();
+    if (s_pst < 0)
+        s_pst = getenv("IW_PIECE_STAT") && atoi(getenv("IW_PIECE_STAT"));
     if (s_mix_pf < 0) {
         s_mix_pf = getenv("IW_MIX_PF") ? atoi(getenv("IW_MIX_PF")) : 3;
         s_mix_pf_bytes = getenv("IW_MIX_PF_BYTES") ? atoi(getenv("IW_MIX_PF_BYTES")) : 256;
@@ -909,10 +939,12 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
                 q += 16;   /* (a tag without data whose codes are two NOPs, ~4 an object: nothing for the VIF to do) */
                 continue;
             }
+            const uint32_t vc0 = g_perf_vu1_calls;
             if (sg->flags & 2)   /* (a tag's two VIF codes in the first quadword's upper half, its data after) */
                 GsRef_Vif1((const uint32_t *)(q + 8), (sg->bytes - 8) / 4);
             else
                 GsRef_Vif1((const uint32_t *)q, sg->bytes / 4);
+            if (s_pst > 0) { g_pst_calls[2] += g_perf_vu1_calls - vc0; g_pst_pieces[2]++; }
             q += (sg->bytes + 15) & ~15u;
         } else {
             q += sizeof(MixSeg);
@@ -948,8 +980,14 @@ static void mix_process(const uint8_t *p, uint32_t bytes) {
                 g_nvs_off = sg->off;
                 g_nvs_len = sg->bytes;
                 g_nvs_state = 0;
+                const uint32_t vc0 = g_perf_vu1_calls;
                 GsRef_Vif1((const uint32_t *)d, sg->bytes / 4);
                 g_nvs_len = 0;
+                if (s_pst > 0) {
+                    const int k = pst_seen_put(sg->off, sg->bytes) ? 0 : 1;
+                    g_pst_calls[k] += g_perf_vu1_calls - vc0;
+                    g_pst_pieces[k]++;
+                }
             }
         }
     }
@@ -1287,6 +1325,7 @@ static void draw_thread(void *arg) {
             g_draw_pic_us = e ? (uint32_t)((e * 7u + d) / 8u) : (uint32_t)d;
             g_draw_pic_sum_us += d;   /* (build 229: the report's exact draw time a drawn picture, not the 1-in-64 sample) */
             g_draw_pic_n++;
+            gs_piece_stat_frame();
             extern volatile uint32_t g_ab_pic_bit3, g_ab_mask3;
             const uint32_t abp = g_ab_pic_bit3;
             if (abp) {   /* (IW_AB_PIC=1: the third mask's A/B flipped each drawn picture, each half's time kept) */
