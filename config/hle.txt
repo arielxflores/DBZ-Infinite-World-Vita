@@ -143,3 +143,4 @@ site 00132ab8 hle_mpk_lookup2
 002f39d0 hle_mission_clock asguest
 002c7550 hle_cursor_step asguest
 001b87e0 hle_tex_render asguest
+00262970 hle_skel_chain asguest

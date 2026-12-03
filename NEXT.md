@@ -29,6 +29,23 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 241 (in progress, 2026-12-03): the game thread's decompilation, from its profile
+
+- r238d (the draw thread by line, 238g twin: its .text the same as 238c's, 03d6581b803a): ring_spin 17.1% (waiting
+  for the game thread's next entry), then flat: vif_body 4.4, nv_strip_dir 3.6, ska_strip 2.7, qcopy_pf 2.4,
+  mix_pf_step 1.8, lr_replay_ 1.8, UnpackCont 1.7, vif_strip_run_ 1.7, gs_stage_gif 1.6, GsVu1_Program 1.5.
+- r238e (the game thread): Effect_UpdateBeamParticles 0x273320 6.5%, Skel_ApplyParentChainMatrices 0x262970 6.3%,
+  F_001384f0 3.3, F_0013a1f0 3.2, Effect_UpdateLineParticles 0x274a60 2.5, CharacterWheelPoses2 0x136a60 2.0,
+  F_00137b50 1.9, Model_SolveBoneChainIK 0x22b3d0 1.9, Stage_GetGroundHeight 0x1e7070 1.8, dma_kick 1.7,
+  Model_CollectNodeFlagsRecursive 0x200900 1.5, hle_qcopy64 1.4, Effect_DrawBeamParticles 0x272d90 1.4.
+- r238f (238c plain): 17.43 ms a drawn picture in the fights (r235a 18.00). r238b (IW_AB=sparse): on - off -0.48 ms
+  (median -0.93, spread 0.35): the sparse samples kept. r240a: the Options' Vita Settings on the Vita (opened, the
+  game's Screen page reached).
+- runtime/hle_skel.c: Skel_ApplyParentChainMatrices native (with FUN_00262b00, FUN_00136060, FUN_0013cbb0 /
+  FUN_0013cbd0): the chain walked once, done from the root in a loop, the matrix in NEON registers, every operation
+  the recompiled code's own macros in its order. PC: IW_SKEL_CHECK=30000 (sk1, the fight): 30000 calls both ways,
+  0 differed (the matrix, vf1 - vf7, the accumulator, f0 - f19, r2, r12 - r14). IW_NATIVE_SKEL=0: the recompiled code.
+
 ## Build 240 (2026-12-03): the Options' rows in the order Vita Settings, Controls, Sound, Save/Load
 
 - Asked by the user. The game keeps its rows (cursor 0 Save/Load, 1 Controls, 2 Screen = Vita Settings, 3 Sound): what
