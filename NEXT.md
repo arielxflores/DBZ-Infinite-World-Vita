@@ -29,6 +29,18 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 233 (2026-12-03): Load Game on the Vita (the memory card's folder listing)
+
+- r232d (232c, a test card mcu with a save r232c made, Load Game with Unlock All): CROSS on Load Game did nothing,
+  again and again; the log: "mc: getdir /BASLUS-21842DBZIW/* -> 3" each press, where the PC lists 5. A PS2 card's
+  folder lists "." and ".." first (the PC's readdir has them); the Vita's (sceIoDread) has neither, and the game
+  found its folder short of two entries and did not load. mc.c's hle_sceMcGetDir now gives "." and ".." first below
+  the card's root itself, readdir's own left out (the PC: the same 5). Every save on the Vita's own cards was
+  affected (Load Game; the boot's check of the card too), not only the tests'.
+- r232b (IW_MENUS=border, the settings screen in the fight): character select 4:3 with the border on the Vita; the
+  screen opened twice in the fight, the HUD to the middle (captured) and back; the fight's pictures 20.3-21.3 ms.
+  r232c: a save made on the test card mcu.
+
 ## Build 232 (2026-12-03): the port's settings: the menus in 4:3 (a border or black bars), the fight's HUD unstretched, Unlock All, a settings screen
 
 - runtime/ux.c (new): ux0:data/iw/settings.txt (menus=stretched|border|black, hud=edges|middle|stretched,
@@ -60,6 +72,10 @@ Updated 2026-12-02, build 227.
   (a slot's save the same as the progress's), twice a second outside fights every capsule is owned and the Zenni
   9,999,999; first the save's own capsules and Zenni go to unlock-backup.bin; off puts them back from it.
 - Smaller: model_slide_wide (character select's slide) only with a 16:9 picture; config/hle.txt five entries.
+- Vita3K (v232-1, IW_MENUS=border): the title, the menus and character select 4:3 with the border (its blur passes
+  in vitaGL's FBOs), no error. The Vita, r232a (232c, the Rocky Area, the defaults: settings.txt not there): the
+  draw thread 19.3-21.5 ms a drawn picture in the fight (as 230's 20.3-20.7); the captures: the panels at the
+  edges in their shape, the timer round, the counters and the moves' names narrowed at their sides.
 
 ## Asked for next (the user, 2026-12-03, after the 230 rounds' analysis)
 

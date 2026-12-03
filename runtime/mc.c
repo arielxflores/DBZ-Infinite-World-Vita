@@ -239,8 +239,28 @@ HLE(hle_sceMcGetDir) {
     DIR *d = opendir(path);
     int n = 0;
     if (d) {
+        /* (build 232) a PS2 card's folder lists "." and ".." first, as the PC's readdir has them; the Vita's
+           (sceIoDread) has neither, and the game's Load Game found 3 entries for its folder where it expects 5: it
+           did nothing (r232d). Below a folder they are given here first, readdir's own left out. */
+        int sub = dir[0] && strcmp(dir, "/") != 0;
+        for (int k = 0; sub && k < 2 && n < maxent; k++) {
+            const char *dn = k ? ".." : ".";
+            if (!match(pat, dn))
+                continue;
+            uint8_t ent[64];
+            memset(ent, 0, sizeof ent);
+            uint16_t attr = 0x8427;
+            memcpy(ent + 20, &attr, 2);
+            strncpy((char *)ent + 32, dn, 31);
+            uint8_t *tp = gptr(table + (uint32_t)n * 64);
+            if (tp)
+                memcpy(tp, ent, 64);
+            n++;
+        }
         struct dirent *e;
         while ((e = readdir(d)) && n < maxent) {
+            if (sub && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")))
+                continue;
             if (!match(pat, e->d_name))
                 continue;
             char full[768];
