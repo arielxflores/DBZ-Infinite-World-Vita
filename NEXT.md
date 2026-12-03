@@ -29,6 +29,15 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## The Vita's uploads (2026-12-03): the client's 20 s reply limit
+
+- r243a/b, r246a: "Upload failed during commit: Vita response timed out". va-diag.txt (iwtest.sh now lists the
+  client's time limits): client/server.py makes its ServerClient with timeout=20, a reply's limit; committing a
+  ~14.5 MB package takes ~19 s on the Vita (242c's 18.7 s) and goes on after the client gives up: the data list of
+  later rounds had iw-243c.vpk whole (14706651 bytes). iwtest.sh's upload_vpk now, after a commit's time-out: 25 s
+  later the pending command recovered, then the file looked for at its full size in ux0:data; there whole, the round
+  goes on (r246b: "the commit finished on the Vita after the client's wait").
+
 ## Build 244 (2026-12-03): the skinning's prefetch distance, A/B by steps; a smaller package
 
 - r243a / r243b: 243c never reached the Vita: the upload's transfer and verify went through, its commit timed out
