@@ -41,6 +41,11 @@ Updated 2026-12-02, build 227.
   go undrawn for the clock as well as for the draw thread: at ~45 the draw thread (~17.7 ms a picture, 93% busy) and
   core 2 (95%) are both near full. Next for 60: the skinning's own cost (~0.5-0.7 us a vertex run, ~6500 a step, its
   stores waiting), and the draw thread's flat 17.7 ms.
+- r249a (249c, the defaults): 44.6 pictures a second, the draw thread 17.75 ms, cores 66/93/95/69 (as r247e).
+- Build 250: the skinned vertices by the core's LDM/STM through a stack slot (IW_SKIN_STM 1 at once, 2 a vertex
+  later; A/B by steps with IW_SKIN_STM_B): the Vita's own start-up line "NEON copy 136 MB/s" against memcpy's 1495
+  (stores to memory not in the cache). PC: IW_SKIN_CHECK differs as often with it as without (36-39% of the calls
+  the same: that check is noisy now). Queued r250a (STM_B=1), r250b (STM_B=2).
 - Build 248 (asked by the user): the Vita Settings page shows three rows (y 234, 282, 330), as the game's Screen page:
   the fourth (y 378) put its value over Pan's head.
 
