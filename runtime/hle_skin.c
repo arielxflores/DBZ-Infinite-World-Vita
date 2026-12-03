@@ -218,7 +218,10 @@ void hle_skin_ab_report(void) {
 extern uint32_t *volatile g_ska_tab[];
 extern uint32_t *volatile g_ska_vst[4];
 static inline void ska_put(uint8_t *ska, uint32_t p, uint32_t u, VV a, const VV *b) {
-    uint32_t *t = __atomic_load_n(&g_ska_tab[u >> 12], __ATOMIC_ACQUIRE);
+    /* (build 253: relaxed, the group's one acquire fence before its vertices (skin_group_): an acquire load is a DMB on
+       the A9, which waits for the stores before it, the vertex's two just made, at every vertex of an arena's group;
+       the table's own words then read through the pointer, an address dependency the core keeps in order) */
+    uint32_t *t = __atomic_load_n(&g_ska_tab[u >> 12], __ATOMIC_RELAXED);
     if (!t)
         return;
     uint32_t vi = __atomic_load_n(&t[(u & 4095u) >> 4], __ATOMIC_RELAXED);
@@ -276,6 +279,8 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
        read again each vertex, the compiler not knowing the stores leave it alone; the same operations in the same
        order: the same results) */
     const VV c0 = M->c[0], c1 = M->c[1], c2 = M->c[2];
+    if (ska)
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* (the arena's page tables made before this group: ska_put's loads relaxed) */
     int fast1 = !(t2 & 15u) && t2 < IW_RAM_SIZE && t1 <= (IW_RAM_SIZE - t2) / 32u;
     for (; t1; t1--, t2 += 32) {
         if (t1 > pfd) {
