@@ -45,6 +45,13 @@ Updated 2026-12-02, build 227.
   25% in glibc's memcpy (no symbols: the harness's copies of the recording among them; the Vita's memcpy < 1%),
   qcopy_pf (the unpacks' copies into VU memory) 8%, gif_scan 5.3%, vif_body 3.8%, NativeLean 3.8%, vif_idiom
   3.5%, vif_prefetch 2.9%, tok_fp 2.7%, vif_strip_run_ 2.6%.
+- The Vita's 229 rounds (each with IW_REBOOT=1; scratchpad abpic.py: the fight periods' "draw:" halves, the period's
+  pictures/s 20-35, both halves >= 5 pictures): the Rocky Area's fight ~21 ms a drawn picture exactly (r229a 21.06,
+  r229b 22.91 with the still region off half the time). r229a srep: on - off -0.44 ms (median -0.64, the mean's
+  spread 0.24; 41 periods); r229b nvstill: -3.50 ms (median -3.63, 0.26). r228j (228c, the draw thread's core 12 s
+  from 100 s, 9069 samples): draw 74.5% of the core, GsRef_Vif1 13.6%, ring_next 13.2% (waiting), gs_stage_gif
+  6.0%, GsVu1_UnpackCont 5.9%, nv_strip_put 3.6%, nvs_check 3.4%, mix_process 3.0%, GsVu1_Program 2.6%,
+  SceLibKernel 2.2%, lr_replay_ 2.1%: as the 4 s captures.
 - The way on (the user, 2026-12-02: decompile as much of the game as needed for full speed): the game's own code is
   not the gate (the game thread ~half its core); the PS2 way of drawing is: the game builds VIF / VU1 / GS chains and
   three threads translate them (draw ~19 ms, GS, render). The renderer decompiled and drawn natively:
