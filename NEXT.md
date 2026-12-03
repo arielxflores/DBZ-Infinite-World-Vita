@@ -97,6 +97,21 @@ Updated 2026-12-02, build 227.
   at once, then eight on; tok_fp, which asked eight on already: its first eight too). IW_FP_PF=0: nvs_fp's not;
   IW_AB=fppf (the third mask's bit 23): neither, by turns.
 - mix_pf_step: the entry's buffer asked for 256 and 512 bytes on (IW_AB=mixseq, bit 22: not, by turns).
+- The Vita's 230 rounds (each with IW_REBOOT=1, the Rocky Area unless said; abpic.py): fppf (r230c) on - off -0.44 ms
+  a drawn picture (median -0.45, the mean's spread 0.24, 33 periods): the samples' prefetches pay, kept; mixseq
+  (r230b) +0.05 (0.30): nothing either way, kept (harmless); pfhalf (r230a) the half distance 0.35 faster (0.32):
+  within the noise, the distance left at 1 KB. The exact draw time a drawn picture in the fights: the Rocky Area
+  20.3-20.7 (r230a-c; r230e with the profiler 20.6, r230f with IW_PIECE_STAT 21.5), the Time Chamber 19.0 (r229h),
+  the Plains 18.3 (r229i). r230f's "pieces:" on the Vita: 89.6-91.1% of a fight picture's ~3550 VU1 calls in ~455
+  referenced pieces the picture before had too, ~750 new pieces (as the PC's).
+- r230e (the draw thread by line, 230's -g twin): ring_spin 9.9% + rt_now_us 7.2% (its clock reads: the same 17% of
+  waiting as r228j's ring_spin alone), vif_body 4.8, vif_prefetch 3.9, tok_fp 3.4, ska_strip 2.9, nv_strip_dir 2.7,
+  nvs_fp 2.3 (r228j's line 4.2), gs_stage_gif 2.1, qcopy_pf 1.9, UnpackCont 1.8, mix_pf_step 1.7 (its head's read
+  1.9 -> 0.5), vif_strip_run_ 1.7, gif_scan 1.7, vif_idiom 1.6, lr_replay_ 1.5.
+- r230g (the game thread by line): 48% of its core; by its own code the renderer's ~30%: F_0013a1f0 5.3%, hle_mesh_pk
+  3.7, dma_kick 3.3, F_00137b50 2.8, hle_qcopy64 2.4, F_001384f0 2.1, F_001324a0 2.1, chain 1.7, F_001413b0 1.5,
+  gs_vif1_mix_tag 1.4, F_0013ae40 1.4; then the fight's own (F_00274a60 2.3, live_scan_body 2.1, F_00273320 1.6,
+  collision, animation): flat, the native replacements pay in pieces.
 - The ARM model of 230 (hbuild/arm-230, armbench ADDRS=1, dq3): 4.33 M instructions, 20.9 ms a picture (228: 4.31 M,
   21.0): the model counts a prefetched line's miss at the prefetch, so it cannot show the misses overlapping; the
   Vita's A/B by pictures (r230a-c) decides.
