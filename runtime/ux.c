@@ -4,7 +4,8 @@
  *
  *   menus=stretched | border | black   the menus (all but a fight, a Dragon Mission field and the films) across
  *                                       the 16:9 screen as before (the default), or 4:3 in the middle with a
- *                                       border or black bars at the sides
+ *                                       border or black bars at the sides (the border: bars.c, z3xox's gold from
+ *                                       the PC Tenkaichi3Decomp, or the player's own bars/trim.png and fill.png)
  *   hud=edges | middle | stretched     a fight's HUD in 16:9: each piece its 4:3 shape, kept at its own side (the
  *                                       default); in the middle as in 4:3; or stretched as before
  *   unlock_all=0 | 1                   every fighter, stage and capsule and the most Zenni for each save loaded
@@ -555,7 +556,7 @@ static void ov_render(void) {
     const char *help;
     if (s_ov_row == 0)
         help = s_menus == 0 ? "The menus fill the 16:9 screen, as before. Fights and films are always 16:9."
-             : s_menus == 1 ? "The menus in 4:3 in the middle, the sides a blurred, dimmed copy of the picture. Fights and films stay 16:9."
+             : s_menus == 1 ? "The menus in 4:3 in the middle, a gold border at the sides (art by z3xox). Your own: trim.png and fill.png in ux0:data/iw/bars. Fights and films stay 16:9."
                             : "The menus in 4:3 in the middle, black bars at the sides. Fights and films stay 16:9.";
     else if (s_ov_row == 1)
         help = s_hud == 0 ? "The fight's health bars, gauges, faces and timer in their own shape, each kept at its side of the screen."
