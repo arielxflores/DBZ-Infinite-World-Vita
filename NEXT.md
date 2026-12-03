@@ -94,6 +94,21 @@ Updated 2026-12-02, build 227.
      buffer's side); (d) replay only when the piece's VIF codes' sample (the record's code positions) is unchanged,
      else walk and record again; a piece with anything not native (an interpreted program's GIF output, an upload)
      never recorded. Checked on the PC as the still replay was: the dq3 pictures and the GS stream the same.
+  3b. What a piece's record would save, from the interpreter (gs_core.c): a strips piece is NOPs, an UNPACK V4-32 and
+     MSCNT through GsVu1_UnpackCont, then vif_strip_run_'s loop of GsVu1_NativeLean (one a batch); the walk a record
+     would skip is that loop's decode and checks (the ARM model of 228: vif_strip_run_ 2.6%, part of vif_body's 3.8%:
+     ~0.6 ms), not worth a build alone. The model's bigger shares: the step's own header pieces 22% (vif_idiom 3.5,
+     qcopy_pf 8: the constants' and headers' unpacks into VU memory, gif_scan 5.3: their DIRECT GIF, tok_fp 2.7 +
+     hash_blocks 1.6 + blk_upload 1.0: the materials' texture uploads' fingerprints); the native per-strip work on
+     the Vita (r228j): nv_strip_put 3.6, nvs_check 3.4, lr_replay_ 2.1, nvs_find 0.9, rec_match 0.8, lr_after 0.6,
+     lean_from_hint 0.5: ~13% of the core (~4 ms a picture). A fight's picture: ~3300 batches in ~430 native blocks
+     (~7.6 a block; r229a's "native:" 98 K batches / 13 K blocks a second): the GPU's draws are already a run each.
+  3c. So the next: a native block's record across pictures. A block whose strips are those of the last picture's
+     same block (the same piece, its code words the same, the same places in GPU memory: the still region's slots;
+     the arena's places but for the copy's base) is sent as "record R's strips, these constants" (no strips put, no
+     nvs_check / nvs_find a strip); the GS thread keeps R's index list in GPU memory (a pool of its own beside the
+     index ring) and draws it again (no ix_seq). The stage first (the still region: fixed places); then the
+     fighters (the arena's four copies: the indices against the copy's base, the attributes' offsets per draw).
   4. Then the fighters' skinning on the GPU (bone matrices in the vertex program) instead of the helper's skinning
      and the arena's copies.
   Each step checked on the PC against the walk (pictures and GS streams), as 220's packets were.
