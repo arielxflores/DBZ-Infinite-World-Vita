@@ -283,6 +283,7 @@ static void shadow_pass(CPU *c, uint8_t *m) {
 /* (kernel.c's timer thread) the step under way is undrawn and the draw thread is done with the last picture: the
    next step may begin at once to be drawn (its blank given up to a step early: no idle draw thread till the next
    due blank) */
+int ux_fight_even(void);   /* (ux.c) */
 uint32_t tasks_dec_mark(void) { return s_dec_mark; }   /* (build 247: kernel.c's timer, woken by the draw thread there) */
 int dec_draw_ready(void) {
     return g_dec_active && s_dec_async_now && !s_step_draw && gs_dq_reached(s_dec_mark);   /* (not s_dec_mark0: the
@@ -749,7 +750,8 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                    only after 240 steps of the lower gap's fitting (longer after each miss the averages did not foresee). */
                 static int even_on = -1;
                 static uint32_t esteps, efit, ehold = 240, ecalm;
-                if (even_on < 0) even_on = getenv("IW_DEC_EVEN") ? atoi(getenv("IW_DEC_EVEN")) > 0 : 0;
+                (void)even_on;
+                even_on = ux_fight_even();   /* (build 254: the Vita Settings' "Fight frame rate", Even; IW_DEC_EVEN for tests) */
                 extern volatile uint32_t g_ab_mask3, g_draw_pic_us;
                 int e_on = even_on ^ ((g_ab_mask3 & 2u) != 0);
                 if (e_on && active && async) {
