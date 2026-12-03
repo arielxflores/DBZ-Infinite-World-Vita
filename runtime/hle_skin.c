@@ -140,8 +140,22 @@ static inline void skin_mark(uint32_t a) {
 #define skin_mark(a) skin_page_mark(a)
 #endif
 /* (where a vertex goes is read from its input this many vertices ahead and asked for, for writing: one vertex ahead
-   was ~100 ns before the store, a third of the time main memory takes; IW_SKIN_PF, 4; IW_AB=skinpf: 1 ahead) */
-static int s_skin_pf = -1;
+   was ~100 ns before the store, a third of the time main memory takes; IW_SKIN_PF, 4; IW_AB=skinpf: 1 ahead)
+   (build 244: r242d, the helper on core 0 ~3.3 ms a step for ~6500 vertices, 60% of its samples on the instruction
+   after the vertex's two stores: the place asked for 4 ahead not there yet. Up to 32 ahead now, the inputs asked for
+   twice as far ahead (at least 256 bytes on, as before); IW_AB_STEP=skinpf: IW_SKIN_PF_B (8) every other step, the
+   two halves' time a vertex in the decimation's report) */
+static int s_skin_pf = -1, s_skin_pf_b = 8;
+static uint64_t s_pfab_us[2];
+static uint32_t s_pfab_v[2];
+/* (tasks.c's report) the A/B's two halves since the last call */
+void hle_skin_ab_report(void) {
+    rt_log("skinning: A/B by steps (IW_AB_STEP=skinpf): %d ahead %.1f ns a vertex (%u vertices), %d ahead %.1f ns a vertex (%u)",
+           s_skin_pf, s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0], s_skin_pf_b,
+           s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
+    memset(s_pfab_us, 0, sizeof s_pfab_us);
+    memset(s_pfab_v, 0, sizeof s_pfab_v);
+}
 /* (build 218, gs_vu1.c's skinned strips' arena) per 4 KB page of main memory, per quadword: the vertex's place in the arena
    whose position goes there (~0: none), or NULL; the step whose skinning last wrote a page into the arena */
 extern uint32_t *volatile g_ska_tab[];
@@ -167,12 +181,22 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
     VV base = VMULB(M->c[3], VF0, 3);   /* mulaw acc, vf31, vf00 */
     if (__builtin_expect(s_skin_pf < 0, 0)) {
         const char *e = getenv("IW_SKIN_PF");
-        s_skin_pf = e ? atoi(e) : 4;
-        if (s_skin_pf < 1) s_skin_pf = 1;
-        if (s_skin_pf > 7) s_skin_pf = 7;
+        int v = e ? atoi(e) : 4;
+        s_skin_pf_b = getenv("IW_SKIN_PF_B") ? atoi(getenv("IW_SKIN_PF_B")) : 8;
+        if (s_skin_pf_b < 1) s_skin_pf_b = 1;
+        if (s_skin_pf_b > 32) s_skin_pf_b = 32;
+        s_skin_pf = v < 1 ? 1 : v > 32 ? 32 : v;
     }
     extern volatile uint32_t g_ab_mask;
-    uint32_t pfd = (g_ab_mask & 1024u) ? 1u : (uint32_t)s_skin_pf;
+    extern volatile int g_ab_step;
+    extern int g_ab_step_on;
+    const int ab = g_ab_step_on == 2;
+    const int half = ab && g_ab_step;
+    const uint64_t ab_t0 = ab ? rt_now_us() : 0;
+    const uint32_t nverts = t1 + t4;
+    uint32_t pfd = (g_ab_mask & 1024u) ? 1u : (uint32_t)(half ? s_skin_pf_b : s_skin_pf);
+    /* (the inputs asked for this far on: twice the places' distance, at least 256 bytes as before) */
+    const uint32_t in1 = 64u * pfd > 256u ? 64u * pfd : 256u, in4 = 32u * pfd > 256u ? 32u * pfd : 256u;
     /* (prefetching: the inputs a few vertices on, and where the vertices pfd on go, for writing: the vertices are a
        fifth of the game thread's fight, which starts each picture alone, the draw thread waiting for its packets) */
     if (pfd > 1)   /* (the first ones' places, before the loop asks for those pfd on) */
@@ -188,9 +212,9 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         if (t1 > pfd) {
             uint32_t na = (LW(m, t2 + 32 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
             __builtin_prefetch(m + na, 1);
-            __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
+            __builtin_prefetch(m + ((t2 + in1) & (IW_RAM_SIZE - 1u)));
         } else if (t1 > 1)
-            __builtin_prefetch(m + ((t2 + 256) & (IW_RAM_SIZE - 1u)));
+            __builtin_prefetch(m + ((t2 + in1) & (IW_RAM_SIZE - 1u)));
         VV p, n;
         uint32_t at;
         if (fast1) {
@@ -228,9 +252,9 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         if (t4 > pfd) {
             uint32_t na = (LW(m, t5 + 16 * pfd + 12) | UNC) & (IW_RAM_SIZE - 1u);
             __builtin_prefetch(m + na, 1);
-            __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
+            __builtin_prefetch(m + ((t5 + in4) & (IW_RAM_SIZE - 1u)));
         } else if (t4 > 1)
-            __builtin_prefetch(m + ((t5 + 256) & (IW_RAM_SIZE - 1u)));
+            __builtin_prefetch(m + ((t5 + in4) & (IW_RAM_SIZE - 1u)));
         VV p;
         uint32_t at;
         if (fast4) {
@@ -251,6 +275,10 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         } else
             st(m, at, r);
         skin_mark(at);
+    }
+    if (ab) {
+        __atomic_fetch_add(&s_pfab_us[half], rt_now_us() - ab_t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_pfab_v[half], nverts, __ATOMIC_RELAXED);
     }
 }
 

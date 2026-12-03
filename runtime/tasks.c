@@ -58,7 +58,7 @@ extern volatile uint64_t g_ee_idle_total_us, g_ee_other_us;   /* (kernel.c) the 
 static uint32_t s_st_n[2];
 /* (build 242) the game thread's A/B by steps: IW_AB_STEP=<name> runs a native replacement's two ways step by step in
    turn (g_ab_step: 1 the recompiled code), the steps' tasks' time kept apart for each half (drawn and undrawn), in
-   the decimation's report. Names: skel (hle_skel.c). */
+   the decimation's report. Names: skel (hle_skel.c), skinpf (build 244, hle_skin.c: the vertices' prefetch distance). */
 volatile int g_ab_step;
 int g_ab_step_on = -1;   /* (the feature's number: 1 skel; 0 none) */
 static uint64_t s_ab_w[2][2];
@@ -581,8 +581,9 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
             }
             if (IW_UNLIKELY(g_ab_step_on < 0)) {
                 const char *e = getenv("IW_AB_STEP");
-                g_ab_step_on = e && !strcmp(e, "skel") ? 1 : 0;
-                if (g_ab_step_on) rt_log("A/B by steps: %s, the recompiled code every other step", e);
+                g_ab_step_on = !e ? 0 : !strcmp(e, "skel") ? 1 : !strcmp(e, "skinpf") ? 2 : 0;
+                if (g_ab_step_on == 1) rt_log("A/B by steps: %s, the recompiled code every other step", e);
+                if (g_ab_step_on == 2) rt_log("A/B by steps: %s, the skinning's prefetch distance IW_SKIN_PF_B every other step", e);
             }
             if (g_ab_step_on > 0) g_ab_step ^= 1;
             s_st_t0 = now;
@@ -1084,6 +1085,10 @@ void tasks_report(double secs) {
                    s_ab_n[0][0] ? s_ab_w[0][0] / 1000.0 / s_ab_n[0][0] : 0.0, s_ab_n[0][0], s_ab_n[1][0] ? s_ab_w[1][0] / 1000.0 / s_ab_n[1][0] : 0.0, s_ab_n[1][0]);
             memset(s_ab_w, 0, sizeof s_ab_w);
             memset(s_ab_n, 0, sizeof s_ab_n);
+            if (g_ab_step_on == 2) {
+                extern void hle_skin_ab_report(void);
+                hle_skin_ab_report();
+            }
         }
         gls0 = g_gpu_lat_sum;
         gln0 = g_gpu_lat_n;
