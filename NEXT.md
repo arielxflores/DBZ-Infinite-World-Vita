@@ -29,6 +29,20 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 236 (2026-12-03): the samples sparse once a piece or a picture has been the same 30 times
+
+- The draw thread's two samplers of the game's memory, nvs_check (the still pieces: the stage's streams) and tok_hash
+  (the upload tokens: the materials' pictures), took a 32-byte block every 256 bytes each picture; their loads'
+  misses were 2.3% and 3.4% of the draw thread's samples (r230e). Once a piece or a picture came out the same 30
+  times in a row, it is sampled sparsely (a block every 2 KB and the last 32 bytes) fifteen times in sixteen, in
+  full the sixteenth; a sparse sample that differs falls back to the full one at once. What the game writes there (a
+  stage or a character read in) changes far more than one block in 64; a change that sparse is seen at the next full
+  sample (half a second at most). Uploads under 4 KB in full always. IW_AB=sparse (the third mask's bit 25): in full
+  by turns. The report: "samples: still pieces' ... in full, ... sparse ...; uploads' ... in full, ... sparse".
+- PC: dq3 replayed, the 58 pictures the same as 234's; a picture's uploads 21 sampled in full, 18 sparse (averaged
+  over the replay; past its 30th picture nearly every upload of 4 KB or more).
+- 234's prefetch rounds: dqpf (r234e, the draw queue's read-ahead) +0.14 ms (0.21): nothing either way, kept.
+
 ## Build 235 (2026-12-03): the VIF read-aheads off (1.1 ms a drawn picture); the still pieces sampled once a picture
 
 - The prefetches' A/B by pictures on 234c (IW_AB_PIC=1, the Rocky Area's fight, abpic.py; "on - off" a drawn

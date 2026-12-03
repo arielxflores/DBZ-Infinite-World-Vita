@@ -2360,8 +2360,11 @@ extern uint32_t gpu_still_used(void);
 extern int gpu_raw_done(uint32_t mark);
 extern void gpu_still_empty(void);
 #define DST_N 2048u
-static struct { uint32_t off, len, fp, n, gen; } s_dst[DST_N];   /* (the pieces' samples, picture to picture; gen, build 235:
-                                                                    the picture it was last sampled in) */
+static struct { uint32_t off, len, fp, n, gen, fp32, sc; } s_dst[DST_N];   /* (the pieces' samples, picture to picture; gen, build
+    235: the picture it was last sampled in; fp32 / sc, build 236: its sparse sample, the sparse checks' count) */
+#define SPARSE_AFTER 30u   /* (build 236: a piece or a picture the same this many samples in a row: then sampled sparsely,
+                              a 32-byte block every 2 KB, and in full one time in sixteen) */
+volatile uint32_t g_nvs_sparse;
 uint32_t nv_pic_gen(void);
 volatile uint32_t g_nvs_memo, g_nvs_sampled;   /* (the report: still pieces' samples taken again in a picture, not) */
 static int s_fp_pf = -1;   /* (build 230: IW_FP_PF=0, the samples not asked for ahead) */
@@ -2390,6 +2393,24 @@ static uint32_t nvs_fp(const uint8_t *p, uint32_t n) {   /* (gs.c still_fp's) */
     for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
     return a;
 }
+/* (build 236) the sparse sample: a 32-byte block every 2 KB and the last 32 bytes. A piece the same for SPARSE_AFTER
+   samples in a row (the stage's streams, a fight long) is sampled so three times in four of its pictures, in full
+   the fourth... one in sixteen: what the game writes into a still piece (a stage read in in its place, new vertices)
+   changes far more than one block in 64, and a change so sparse is seen at the next full sample, half a second on
+   at most. r230e: nvs_fp 2.3% of the draw thread's samples, its loads' misses. IW_AB=sparse: in full, by turns */
+static uint32_t nvs_fp_sparse(const uint8_t *p, uint32_t n) {
+    uint32_t a = 0x811C9DC5u ^ (n * 31u);
+    for (uint32_t k = 0; k + 32 <= n; k += 2048) {
+        uint32_t w[8];
+        memcpy(w, p + k, 32);
+        a = (a ^ w[0] ^ (w[2] << 1) ^ w[4] ^ (w[6] << 3)) * 16777619u;
+        a = (a ^ w[1] ^ (w[3] << 2) ^ w[5] ^ (w[7] << 5)) * 16777619u;
+    }
+    uint32_t w[8];
+    memcpy(w, p + n - 32, 32);
+    for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
+    return a;
+}
 static __attribute__((noinline)) int nvs_check(void) {   /* (the piece being walked: still?) */
     extern uint8_t g_skin_pages[];
     uint32_t off = g_nvs_off, len = g_nvs_len;
@@ -2408,12 +2429,23 @@ static __attribute__((noinline)) int nvs_check(void) {   /* (the piece being wal
         g_nvs_memo++;
         return 1;
     }
+    if (s_dst[k].off == off && s_dst[k].len == len && s_dst[k].n >= SPARSE_AFTER && (++s_dst[k].sc & 15u) &&
+        !(g_ab_mask3 & (1u << 25))) {
+        if (nvs_fp_sparse(g_nvs_base + off, len) == s_dst[k].fp32) {
+            s_nvs_fp = s_dst[k].fp;
+            s_dst[k].gen = s_nv_gen;
+            g_nvs_sparse++;
+            return 1;
+        }
+        /* (changed: sampled in full below) */
+    }
     g_nvs_sampled++;
     uint32_t fp = nvs_fp(g_nvs_base + off, len);
     s_nvs_fp = fp;
     s_dst[k].gen = s_nv_gen;
     if (s_dst[k].off == off && s_dst[k].len == len && s_dst[k].fp == fp) {
         if (s_dst[k].n < 255) s_dst[k].n++;
+        if (s_dst[k].n == SPARSE_AFTER) s_dst[k].fp32 = nvs_fp_sparse(g_nvs_base + off, len);
         return s_dst[k].n >= 2 ? 1 : 2;
     }
     s_dst[k].off = off; s_dst[k].len = len; s_dst[k].fp = fp; s_dst[k].n = 0;
@@ -4854,7 +4886,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
         static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
-                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep", "pfhalf", "mixseq", "fppf", "picmemo"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228, pfhalf / mixseq / fppf 230, picmemo 235) */
+                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep", "pfhalf", "mixseq", "fppf", "picmemo", "sparse"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228, pfhalf / mixseq / fppf 230, picmemo 235, sparse 236) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }

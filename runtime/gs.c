@@ -3290,7 +3290,27 @@ volatile uint64_t g_tok_bytes;
    of another's, a line of text drawn again) change most blocks. IW_TOK_FP=0: every byte hashed; IW_TOK_FP_CHECK=1
    (PC): hashed anyway, and a sample that missed a change logged) */
 #define TFP_N 2048
-static struct { uint32_t off, len, fp, pad; uint64_t h; } s_tfp[TFP_N];
+static struct { uint32_t off, len, fp, same, fp32, sc; uint64_t h; } s_tfp[TFP_N];   /* (same / fp32 / sc, build 236: its
+    samples the same in a row; its sparse sample; the sparse checks' count) */
+volatile uint32_t g_tfp_sparse;
+/* (build 236) a picture the same for 30 samples in a row (a fight's every texture, the whole fight) sampled sparsely,
+   a 32-byte block every 2 KB and its last 32 bytes, in full one time in sixteen: the game's new pictures (another
+   character's, a stage read in) change far more than one block in 64, and a change so sparse is seen at the next
+   full sample, half a second on at most. r230e: tok_fp 3.4% of the draw thread's samples, its loads' misses.
+   IW_AB=sparse: in full, by turns. Only pictures of 4 KB or more (under that the sparse sample is most of it) */
+static uint32_t tok_fp_sparse(const uint8_t *p, uint32_t n) {
+    uint32_t a = 0x811C9DC5u ^ (n * 31u);
+    for (uint32_t k = 0; k + 32 <= n; k += 2048) {
+        uint32_t w[8];
+        memcpy(w, p + k, 32);
+        a = (a ^ w[0] ^ w[2] ^ w[4] ^ w[6]) * 16777619u;
+        a = (a ^ w[1] ^ (w[3] << 2) ^ w[5] ^ (w[7] << 5)) * 16777619u;
+    }
+    uint32_t w[8];
+    memcpy(w, p + n - 32, 32);
+    for (int j = 0; j < 8; j++) a = (a ^ w[j]) * 16777619u;
+    return a;
+}
 static int s_tfp_on = -1, s_tfp_chk;
 volatile uint32_t g_tfp_hits, g_tfp_miss;
 static uint32_t tok_fp(const uint8_t *p, uint32_t n) {
@@ -3330,11 +3350,27 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
         return Gs_TokenHash(img, bytes);
     uint32_t off = (uint32_t)(img - base);
     uint32_t k = ((off >> 4) * 2654435761u ^ bytes) & (TFP_N - 1);
+    {
+        extern volatile uint32_t g_ab_mask3;
+        if (bytes >= 4096u && s_tfp[k].off == off && s_tfp[k].len == bytes && s_tfp[k].h && s_tfp[k].same >= 30u &&
+            (++s_tfp[k].sc & 15u) && !(g_ab_mask3 & (1u << 25))
+#ifdef IW_PC_DEBUG
+            && !s_tfp_chk
+#endif
+        ) {
+            if (tok_fp_sparse(img, bytes) == s_tfp[k].fp32) {
+                g_tfp_sparse++;
+                return s_tfp[k].h;
+            }
+            /* (changed: sampled in full below) */
+        }
+    }
     /* (build 235, the replay dq3: a fight picture's ~39 sampled uploads are all from different places: none the same
        picture again in a picture, so no memo of a picture's samples here as there is for the still pieces) */
     uint32_t fp = tok_fp(img, bytes);
     if (s_tfp[k].off == off && s_tfp[k].len == bytes && s_tfp[k].fp == fp && s_tfp[k].h) {
         g_tfp_hits++;
+        if (s_tfp[k].same < 255u && ++s_tfp[k].same == 30u) s_tfp[k].fp32 = tok_fp_sparse(img, bytes);
 #ifdef IW_PC_DEBUG
         if (s_tfp_chk) {
             uint64_t h = Gs_TokenHash(img, bytes);
@@ -3350,6 +3386,7 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
     }
     g_tfp_miss++;
     uint64_t h = Gs_TokenHash(img, bytes);
+    s_tfp[k].same = 0;
     s_tfp[k].off = off;
     s_tfp[k].len = bytes;
     s_tfp[k].fp = fp;
@@ -4540,9 +4577,9 @@ int gs_dqplay(void) {
                     stg_kind_log();
                 }
                 {   /* (build 235) */
-                    extern volatile uint32_t g_tfp_hits, g_tfp_miss, g_nvs_memo, g_nvs_sampled;
-                    rt_log("dqplay: a picture's samples: uploads' %.0f; still pieces' %.0f taken, %.0f known from their first walk this picture",
-                           (g_tfp_hits + g_tfp_miss) / np, g_nvs_sampled / np, g_nvs_memo / np);
+                    extern volatile uint32_t g_tfp_hits, g_tfp_miss, g_nvs_memo, g_nvs_sampled, g_nvs_sparse;
+                    rt_log("dqplay: a picture's samples: uploads' %.0f in full, %.0f sparse; still pieces' %.0f in full, %.0f sparse, %.0f known from their first walk this picture",
+                           (g_tfp_hits + g_tfp_miss) / np, g_tfp_sparse / np, g_nvs_sampled / np, g_nvs_sparse / np, g_nvs_memo / np);
                 }
             }
 #endif

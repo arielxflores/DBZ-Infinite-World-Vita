@@ -1320,18 +1320,20 @@ static void perf_report_fn(void) {
             extern volatile uint64_t g_tok_bytes;
             extern unsigned gGsTokHits, gGsTokMiss, gGsTokRegs;
             extern volatile uint32_t g_tfp_hits, g_tfp_miss;
-            extern volatile uint32_t g_nvs_memo, g_nvs_sampled;
-            static uint32_t tn0, tf0, fh0, fm0, nm0, ns0;
+            extern volatile uint32_t g_nvs_memo, g_nvs_sampled, g_nvs_sparse, g_tfp_sparse;
+            static uint32_t tn0, tf0, fh0, fm0, nm0, ns0, nsp0, tsp0;
             static uint64_t tb0;
             static unsigned th0, tm0, tr0;
             if (g_tok_n != tn0 || g_tok_full != tf0)
                 rt_log("upload tokens: %.0f/s (%.0f KB/s not sent), %.0f/s sent whole; at the GS: %.0f/s from the pool, %.0f/s read again, %.0f/s remembered; hashes known by a sample %.0f/s, worked out %.0f/s",
                        (g_tok_n - tn0) / s, (double)(g_tok_bytes - tb0) / 1024.0 / s, (g_tok_full - tf0) / s, (gGsTokHits - th0) / s,
                        (gGsTokMiss - tm0) / s, (gGsTokRegs - tr0) / s, (g_tfp_hits - fh0) / s, (g_tfp_miss - fm0) / s);
-            if (g_nvs_memo != nm0 || g_nvs_sampled != ns0)   /* (build 235) */
-                rt_log("still pieces' samples: %.0f/s taken, %.0f/s known from the piece's first walk in the picture",
-                       (g_nvs_sampled - ns0) / s, (g_nvs_memo - nm0) / s);
-            fh0 = g_tfp_hits; fm0 = g_tfp_miss; nm0 = g_nvs_memo; ns0 = g_nvs_sampled;
+            if (g_nvs_memo != nm0 || g_nvs_sampled != ns0 || g_tfp_sparse != tsp0)   /* (build 235, 236) */
+                rt_log("samples: still pieces' %.0f/s in full, %.0f/s sparse, %.0f/s known from the piece's first walk in the picture; "
+                       "uploads' %.0f/s in full, %.0f/s sparse",
+                       (g_nvs_sampled - ns0) / s, (g_nvs_sparse - nsp0) / s, (g_nvs_memo - nm0) / s,
+                       (g_tfp_hits + g_tfp_miss - fh0 - fm0) / s, (g_tfp_sparse - tsp0) / s);
+            fh0 = g_tfp_hits; fm0 = g_tfp_miss; nm0 = g_nvs_memo; ns0 = g_nvs_sampled; nsp0 = g_nvs_sparse; tsp0 = g_tfp_sparse;
             tn0 = g_tok_n; tf0 = g_tok_full; tb0 = g_tok_bytes; th0 = gGsTokHits; tm0 = gGsTokMiss; tr0 = gGsTokRegs;
         }
         sh0 = gGsUploadsShared;
