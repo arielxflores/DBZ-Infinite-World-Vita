@@ -237,7 +237,9 @@ void hle_skel_chain(CPU *restrict c, uint8_t *restrict m) {
         rt_log("bone chains (Skel_ApplyParentChainMatrices 0x262970) %s", s_on ? "native (IW_NATIVE_SKEL=0: the recompiled code)" : "the recompiled code (IW_NATIVE_SKEL=0)");
     }
     g_skel_calls++;
-    if (!s_on) {
+    extern volatile int g_ab_step;
+    extern int g_ab_step_on;
+    if (!s_on || (g_ab_step_on == 1 && g_ab_step)) {   /* (IW_AB_STEP=skel: every other step the recompiled code) */
         F_00262970(c, m);
         return;
     }

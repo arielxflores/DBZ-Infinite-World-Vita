@@ -56,6 +56,13 @@ static int s_even_gap = -1;     /* (IW_DEC_EVEN: the undrawn steps between drawn
 static uint32_t s_even_miss, s_even_changes, s_even_hist[4];
 extern volatile uint64_t g_ee_idle_total_us, g_ee_other_us;   /* (kernel.c) the EE idle, the game's other threads */
 static uint32_t s_st_n[2];
+/* (build 242) the game thread's A/B by steps: IW_AB_STEP=<name> runs a native replacement's two ways step by step in
+   turn (g_ab_step: 1 the recompiled code), the steps' tasks' time kept apart for each half (drawn and undrawn), in
+   the decimation's report. Names: skel (hle_skel.c). */
+volatile int g_ab_step;
+int g_ab_step_on = -1;   /* (the feature's number: 1 skel; 0 none) */
+static uint64_t s_ab_w[2][2];
+static uint32_t s_ab_n[2][2];
 static volatile int s_dec_async_now;
 static int s_dec_prev_draw;
 extern volatile uint32_t g_ab_mask;
@@ -564,10 +571,20 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 s_st_dqw[k] += s_st_dqw_cur;
                 s_st_n[k]++;
                 uint64_t w = s_st_tend - s_st_t0;
+                if (g_ab_step_on > 0) {
+                    s_ab_w[g_ab_step][k] += w;
+                    s_ab_n[g_ab_step][k]++;
+                }
                 uint32_t c = (uint32_t)(w > s_st_dqw_cur ? w - s_st_dqw_cur : 0);
                 if (c > 200000u) c = 200000u;
                 s_st_cost[k] = s_st_cost[k] ? (s_st_cost[k] * 15u + c) / 16u : c;
             }
+            if (IW_UNLIKELY(g_ab_step_on < 0)) {
+                const char *e = getenv("IW_AB_STEP");
+                g_ab_step_on = e && !strcmp(e, "skel") ? 1 : 0;
+                if (g_ab_step_on) rt_log("A/B by steps: %s, the recompiled code every other step", e);
+            }
+            if (g_ab_step_on > 0) g_ab_step ^= 1;
             s_st_t0 = now;
             s_st_tend = now;
             s_st_idle0 = idle;
@@ -1061,6 +1078,13 @@ void tasks_report(double secs) {
                PER(s_st_len, 1), PER(s_st_work, 1), PER(s_st_dqw, 1), PER(s_st_idle, 1), PER(s_st_other, 1),
                PER(s_st_len, 0), PER(s_st_work, 0), PER(s_st_idle, 0), PER(s_st_other, 0),
                g_gpu_lat_n - gln0 ? (g_gpu_lat_sum - gls0) / 1000.0 / (g_gpu_lat_n - gln0) : 0.0, g_gpu_lat_max / 1000.0);
+        if (g_ab_step_on > 0) {
+            rt_log("decimation: A/B by steps (IW_AB_STEP): drawn steps' tasks native %.2f ms (%u), recompiled %.2f ms (%u); undrawn native %.2f (%u), recompiled %.2f (%u)",
+                   s_ab_n[0][1] ? s_ab_w[0][1] / 1000.0 / s_ab_n[0][1] : 0.0, s_ab_n[0][1], s_ab_n[1][1] ? s_ab_w[1][1] / 1000.0 / s_ab_n[1][1] : 0.0, s_ab_n[1][1],
+                   s_ab_n[0][0] ? s_ab_w[0][0] / 1000.0 / s_ab_n[0][0] : 0.0, s_ab_n[0][0], s_ab_n[1][0] ? s_ab_w[1][0] / 1000.0 / s_ab_n[1][0] : 0.0, s_ab_n[1][0]);
+            memset(s_ab_w, 0, sizeof s_ab_w);
+            memset(s_ab_n, 0, sizeof s_ab_n);
+        }
         gls0 = g_gpu_lat_sum;
         gln0 = g_gpu_lat_n;
         g_gpu_lat_max = 0;

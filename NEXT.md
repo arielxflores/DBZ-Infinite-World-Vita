@@ -29,7 +29,14 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
-## Build 241 (in progress, 2026-12-03): the game thread's decompilation, from its profile
+## Build 242 (2026-12-03): a game-thread A/B by steps
+
+- r241a (native bone chains) / r241b (IW_NATIVE_SKEL=0), separate rounds: drawn steps' tasks 12.86 / 12.54 ms in the
+  fights' periods (33 / 23 periods: different moments of the fight, the noise bigger than the gain). So tasks.c's
+  IW_AB_STEP=<name> (skel): the native code and the recompiled one step by step in turn in the same round, each
+  half's tasks' time kept (drawn and undrawn steps), in the decimation's report ("A/B by steps"). Queued r242a.
+
+## Build 241 (2026-12-03): the game thread's decompilation, from its profile
 
 - r238d (the draw thread by line, 238g twin: its .text the same as 238c's, 03d6581b803a): ring_spin 17.1% (waiting
   for the game thread's next entry), then flat: vif_body 4.4, nv_strip_dir 3.6, ska_strip 2.7, qcopy_pf 2.4,
