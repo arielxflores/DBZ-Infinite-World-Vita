@@ -46,6 +46,16 @@ Updated 2026-12-02, build 227.
   one 16.6 (tasks 3.6, idle 12.0): the drawing's tasks ~10.7 ms of a drawn step on the game's core. At 60 every step
   drawn: ~16.5 ms, at the edge: the game thread's drawing work (the node walks, the matrices, the packets, the DMA
   kicks) needs cutting too, beside the draw thread's 21 ms.
+- The game thread's drawn step in the ARM model of 228 (hbuild/arm-228 -g; scratchpad armg228.sh: armgame.sh ADDRS=1
+  1200:16 1 IW_SKIN_PAR=1 IW_SKIN_ASYNC=1, 5 drawn steps): 1.85 M instructions, 7.8 ms modelled. The renderer's share
+  ~2.9 ms: hle_mesh.c's native (the mesh packets) 0.99 (1.86 K L2 misses a step), F_0013a1f0 (the characters' node
+  walk) 0.33, F_001384f0 0.23 (25 instructions, called per node), the skinning's chain 0.22, F_001324a0 0.22,
+  F_00139dc0 (the stage's walk) 0.18, hle_qcopy64 0.16, dma_kick 0.14, F_00137b50 0.13, F_001413b0 (the texture
+  lookup) 0.125, __wrap_F_0013b760 0.11, F_0013ae40 0.09; then the poses and bones (CharacterWheelPoses2 0.17,
+  Skel_ApplyParentChainMatrices 0.15), collision (Coll_RayTriangleIntersect 0.11, Coll_SegmentVsStageCollect 0.11).
+  The walks and their helpers are the game's unoptimized code (every value through the stack frame): native
+  replacements as 220's packets (checked both ways on the PC) are the game thread's decompilation targets, first
+  F_001384f0, then the walks F_0013a1f0 / F_00139dc0 / F_00138d30 and F_00137b50 / F_0013ae40.
 - nvs_fp (the still pieces' samples) and tok_fp (the uploads'): the samples asked for ahead (nvs_fp: the first eight
   at once, then eight on; tok_fp, which asked eight on already: its first eight too). IW_FP_PF=0: nvs_fp's not;
   IW_AB=fppf (the third mask's bit 23): neither, by turns.
