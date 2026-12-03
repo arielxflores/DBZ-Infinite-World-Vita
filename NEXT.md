@@ -64,6 +64,11 @@ Updated 2026-12-02, build 227.
   at once, then eight on; tok_fp, which asked eight on already: its first eight too). IW_FP_PF=0: nvs_fp's not;
   IW_AB=fppf (the third mask's bit 23): neither, by turns.
 - mix_pf_step: the entry's buffer asked for 256 and 512 bytes on (IW_AB=mixseq, bit 22: not, by turns).
+- The ARM model of 230 (hbuild/arm-230, armbench ADDRS=1, dq3): 4.33 M instructions, 20.9 ms a picture (228: 4.31 M,
+  21.0): the model counts a prefetched line's miss at the prefetch, so it cannot show the misses overlapping; the
+  Vita's A/B by pictures (r230a-c) decides.
+- re/ (the earlier decompiles: sound, AFS, the HUD, the sprite queue, the shadow, the mesh packets) and
+  pgo/iw-mix225w / iw-mix226w.profdata (226-230's builds' profile) were never tracked: now in the repository.
 - IW_AB=pfhalf (bit 21): vif_prefetch half as far (512 bytes), by turns.
 - IW_AB_PIC=1 now flips a first-mask A/B by pictures too (e.g. IW_AB=mixpf), not only the third mask's.
 - IW_PIECE_STAT=1 (above, the renderer's plan 3a): the "pieces:" line.
