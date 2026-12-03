@@ -85,6 +85,10 @@ static int role_mask(const char *name) {
     /* (IW_GS_CORE0=1, for profiles: psp2prof samples cores 0-2 only, so the GS thread moved to the render thread's) */
     if (!strcmp(name, "gs") && getenv("IW_GS_CORE0"))
         return SCE_KERNEL_CPU_MASK_USER_0;
+    if (!strcmp(name, "skin2")) {   /* (build 246: the second skinning helper, core 2 by default, IW_SKIN2_CORE=n) */
+        int c = getenv("IW_SKIN2_CORE") ? atoi(getenv("IW_SKIN2_CORE")) : 2;
+        return c == 0 ? SCE_KERNEL_CPU_MASK_USER_0 : c == 1 ? SCE_KERNEL_CPU_MASK_USER_1 : c == 3 && core3_ok() ? CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_2;
+    }
     if (!strcmp(name, "skin") && getenv("IW_SKIN_CORE")) {   /* (build 245, tests: the skinning helper's core, 0-3: core 0 beside
                                                                 the render thread by default; 2 beside the game) */
         int c = atoi(getenv("IW_SKIN_CORE"));
@@ -187,6 +191,8 @@ PlatThread *plat_thread_create(const char *name, void (*fn)(void *), void *arg, 
         prio = atoi(getenv("IW_VU_PRIO"));
     if (!strcmp(name, "skin") && getenv("IW_SKIN_PRIO"))   /* (tests, build 217: the skinning helper's, beside the render thread's 160) */
         prio = atoi(getenv("IW_SKIN_PRIO"));
+    if (!strcmp(name, "skin2"))   /* (build 246: below the game's thread (160), on its core: the game's idle time; IW_SKIN2_PRIO) */
+        prio = getenv("IW_SKIN2_PRIO") ? atoi(getenv("IW_SKIN2_PRIO")) : 170;
     /* The GS thread at the lowest priority when it is on the fourth core: the system's shell works there too (the PS
        button, the quick menu, the LiveArea), and in a fight our threads kept the core 72-97% busy (187p's log): the
        quick menu came up once, then not again. Below the shell's threads it gives way to them when they have work;

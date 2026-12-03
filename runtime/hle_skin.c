@@ -455,7 +455,7 @@ void hle_skin_sync(void) {
 static void ring_publish(void) {
     __atomic_store_n(&s_rpub, s_rprod, __ATOMIC_RELEASE);
     plat_mutex_lock(s_jmx);
-    plat_cond_signal(s_jcv);
+    plat_cond_broadcast(s_jcv);   /* (build 246: both helpers) */
     plat_mutex_unlock(s_jmx);
 }
 /* (chain, async) a group noted in the ring; the ring full: what is noted handed on, and room waited for */
@@ -504,7 +504,7 @@ static int skin_par_on(void);
 int skin_helper_on(void) { return skin_par_on(); }
 void skin_helper_kick(void) {
     plat_mutex_lock(s_jmx);
-    plat_cond_signal(s_jcv);
+    plat_cond_broadcast(s_jcv);   /* (build 246: both helpers) */
     plat_mutex_unlock(s_jmx);
 }
 static int skin_par_on(void) {
@@ -516,12 +516,23 @@ static int skin_par_on(void) {
 #else
         on = e ? atoi(e) != 0 : 0;
 #endif
+        /* (build 246: r245b, the helper on core 2 (IW_SKIN_CORE=2): a fight's pictures 42.2 a second against 33.7 with it
+           on core 0, where it ran half the time it had work (~1000 ns a vertex by the clock, ~500 run), the draw thread
+           at its fence doing 6-44% of the groups itself; but on core 2, above the game's thread, it made the game's
+           drawn steps 21 ms (13 before) and core 2 96% busy. IW_SKIN_HELPERS=2: a second helper on core 2 below the
+           game's thread (it runs while the game waits), beside the one on core 0) */
+        int helpers = 1;
         if (on) {
+            const char *h = getenv("IW_SKIN_HELPERS");
+            helpers = h ? atoi(h) : 1;
             s_jmx = plat_mutex_create();
             s_jcv = plat_cond_create();
             plat_thread_create("skin", skin_helper, NULL, 64, 0);
+            if (helpers >= 2)
+                plat_thread_create("skin2", skin_helper, NULL, 64, 0);
         }
-        rt_log("skinning: the bone groups %s", on ? "on two cores (a helper on core 0; IW_SKIN_PAR=0: not)" : "on the game's thread");
+        rt_log("skinning: the bone groups %s", !on ? "on the game's thread" : helpers >= 2 ? "on three threads (helpers on core 0 and, below the game's thread, on core 2; IW_SKIN_HELPERS=1: core 0's alone)" :
+               "on two cores (a helper on core 0; IW_SKIN_PAR=0: not)");
     }
     extern volatile uint32_t g_ab_mask;
     return on && !(g_ab_mask & (1u << 28));
@@ -561,7 +572,7 @@ static void skin_run_jobs(uint8_t *m) {
     __atomic_store_n(&s_jnext, tag, __ATOMIC_RELEASE);
     plat_mutex_lock(s_jmx);
     __atomic_store_n(&s_jgen, gen, __ATOMIC_RELEASE);
-    plat_cond_signal(s_jcv);
+    plat_cond_broadcast(s_jcv);   /* (build 246: both helpers) */
     plat_mutex_unlock(s_jmx);
     uint32_t mine = 0;
     skin_take(gen, &mine);
