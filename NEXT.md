@@ -37,6 +37,8 @@ Updated 2026-12-02, build 227.
   screen was down): character select's Guide opened (the captures; the PC's unl2 the same). Now the buttons held as
   the screen closes are kept from the game until let go (ux.c s_ov_swallow; CIRCLE too, character select's back).
   PC (unl3): closed, no Guide.
+- r234a (234c, as r233a): the save loaded, Unlock All on (1372 capsules, the roster full in the captures) and off
+  from the screen; closed with SELECT: no Guide. r233b (233c, the Rocky Area fight): 18.6-21.4 ms a drawn picture.
 
 ## Build 233 (2026-12-03): Load Game on the Vita (the memory card's folder listing)
 
