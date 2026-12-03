@@ -159,13 +159,36 @@ static inline uint32_t ldr_core(const uint8_t *p) {
 #endif
 }
 static int s_skin_at = -1;
+/* (build 250) the vertices written by the core's own block stores (LDM / STM through a slot on the stack), not by NEON:
+   the Vita's own start-up figures (plat_vita.c) put a NEON copy between memory not in the cache at 136 MB/s against
+   memcpy's 1495; the vertices' places are such memory. Each vertex's results go into a stack slot with NEON (in the
+   first-level cache), and the vertex before's slot is copied out by the core a vertex later (the NEON stores drained
+   meanwhile): IW_SKIN_STM=2 (1: each vertex copied out at once, the stores in the same order as NEON's), or the B
+   half of IW_AB_STEP=skinpf with IW_SKIN_STM_B=1 / 2 */
+static int s_skin_stm = -1, s_skin_stm_b;
+static inline void copy16_core(uint8_t *d, const void *s) {
+#if defined(__arm__)
+    __asm__ volatile("ldm %1, {r0, r1, r2, r3}\n\tstm %0, {r0, r1, r2, r3}" : : "r"(d), "r"(s) : "r0", "r1", "r2", "r3", "memory");
+#else
+    memcpy(d, s, 16);
+#endif
+}
+static inline void copy32_core(uint8_t *d, const void *s) {
+#if defined(__arm__)
+    __asm__ volatile("ldm %1, {r0, r1, r2, r3}\n\tstm %0, {r0, r1, r2, r3}\n\t"
+                     "ldrd r0, r1, [%1, #16]\n\tldrd r2, r3, [%1, #24]\n\tstrd r0, r1, [%0, #16]\n\tstrd r2, r3, [%0, #24]"
+                     : : "r"(d), "r"(s) : "r0", "r1", "r2", "r3", "memory");
+#else
+    memcpy(d, s, 32);
+#endif
+}
 static uint64_t s_pfab_us[2];
 static uint32_t s_pfab_v[2];
 /* (tasks.c's report) the A/B's two halves since the last call */
 void hle_skin_ab_report(void) {
-    rt_log("skinning: A/B by steps (IW_AB_STEP=skinpf): %d ahead%s %.1f ns a vertex (%u vertices), %d ahead%s %.1f ns a vertex (%u)",
-           s_skin_pf, s_skin_at ? ", place by the core" : "", s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0],
-           s_skin_pf_b, s_skin_at_b ? ", place by the core" : "", s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
+    rt_log("skinning: A/B by steps (IW_AB_STEP=skinpf): %d ahead%s%s %.1f ns a vertex (%u vertices), %d ahead%s%s %.1f ns a vertex (%u)",
+           s_skin_pf, s_skin_at ? ", place by the core" : "", s_skin_stm == 1 ? ", core stores" : s_skin_stm ? ", core stores a vertex on" : "", s_pfab_v[0] ? s_pfab_us[0] * 1000.0 / s_pfab_v[0] : 0.0, s_pfab_v[0],
+           s_skin_pf_b, s_skin_at_b ? ", place by the core" : "", s_skin_stm_b == 1 ? ", core stores" : s_skin_stm_b ? ", core stores a vertex on" : "", s_pfab_v[1] ? s_pfab_us[1] * 1000.0 / s_pfab_v[1] : 0.0, s_pfab_v[1]);
     memset(s_pfab_us, 0, sizeof s_pfab_us);
     memset(s_pfab_v, 0, sizeof s_pfab_v);
 }
@@ -200,6 +223,8 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         if (s_skin_pf_b > 32) s_skin_pf_b = 32;
         s_skin_pf = v < 1 ? 1 : v > 32 ? 32 : v;
         s_skin_at = getenv("IW_SKIN_AT") ? atoi(getenv("IW_SKIN_AT")) != 0 : 0;
+        s_skin_stm = getenv("IW_SKIN_STM") ? atoi(getenv("IW_SKIN_STM")) : 0;
+        s_skin_stm_b = getenv("IW_SKIN_STM_B") ? atoi(getenv("IW_SKIN_STM_B")) : 0;
         s_skin_at_b = getenv("IW_SKIN_AT_B") ? atoi(getenv("IW_SKIN_AT_B")) != 0 : 0;
     }
     extern volatile uint32_t g_ab_mask;
@@ -211,6 +236,10 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
     const uint32_t nverts = t1 + t4;
     uint32_t pfd = (g_ab_mask & 1024u) ? 1u : (uint32_t)(half ? s_skin_pf_b : s_skin_pf);
     const int core_at = half ? s_skin_at_b : s_skin_at;
+    const int stm = half ? s_skin_stm_b : s_skin_stm;
+    VV slot[2][2] __attribute__((aligned(32)));   /* (stm: two vertices' results, the one written last copied out a vertex on) */
+    uint32_t pend_u = ~0u;
+    int ps = 0;
     /* (the inputs asked for this far on: twice the places' distance, at least 256 bytes as before) */
     const uint32_t in1 = 64u * pfd > 256u ? 64u * pfd : 256u, in4 = 32u * pfd > 256u ? 32u * pfd : 256u;
     /* (prefetching: the inputs a few vertices on, and where the vertices pfd on go, for writing: the vertices are a
@@ -255,7 +284,22 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         a = VMADDB(a, c1, n, 1);
         VV on = VMADDB(a, c2, n, 2);
         uint32_t u = IW_UCAB(at & ~15u);
-        if (u <= IW_RAM_SIZE - 32u) {
+        if (u <= IW_RAM_SIZE - 32u && stm == 1) {
+            VST((uint8_t *)slot[0], op);
+            VST((uint8_t *)slot[0] + 16, on);
+            copy32_core(m + u, slot[0]);
+            if (ska)
+                ska_put(ska, skp, u, op, &on);
+        } else if (u <= IW_RAM_SIZE - 32u && stm) {
+            VST((uint8_t *)slot[ps ^ 1], op);
+            VST((uint8_t *)slot[ps ^ 1] + 16, on);
+            if (pend_u != ~0u)
+                copy32_core(m + pend_u, slot[ps]);
+            ps ^= 1;
+            pend_u = u;
+            if (ska)
+                ska_put(ska, skp, u, op, &on);
+        } else if (u <= IW_RAM_SIZE - 32u) {
             VST(m + u, op);
             VST(m + u + 16, on);
             if (ska)
@@ -265,6 +309,10 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
             st(m, at + 16, on);
         }
         skin_mark(at);
+    }
+    if (pend_u != ~0u) {
+        copy32_core(m + pend_u, slot[ps]);
+        pend_u = ~0u;
     }
     if (pfd > 1)
         for (uint32_t k = 1; k < pfd && k < t4; k++)
@@ -295,7 +343,20 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
         a = VMADDB(a, c1, p, 1);
         VV r = VMADDB(a, c2, p, 2);
         uint32_t u = IW_UCAB(at & ~15u);
-        if (u <= IW_RAM_SIZE - 16u) {
+        if (u <= IW_RAM_SIZE - 16u && stm == 1) {
+            VST((uint8_t *)slot[0], r);
+            copy16_core(m + u, slot[0]);
+            if (ska)
+                ska_put(ska, skp, u, r, NULL);
+        } else if (u <= IW_RAM_SIZE - 16u && stm) {
+            VST((uint8_t *)slot[ps ^ 1], r);
+            if (pend_u != ~0u)
+                copy16_core(m + pend_u, slot[ps]);
+            ps ^= 1;
+            pend_u = u;
+            if (ska)
+                ska_put(ska, skp, u, r, NULL);
+        } else if (u <= IW_RAM_SIZE - 16u) {
             VST(m + u, r);
             if (ska)
                 ska_put(ska, skp, u, r, NULL);
@@ -303,6 +364,8 @@ static void skin_group_(uint8_t *m, const Mat *M, uint32_t a3, uint8_t *ska, uin
             st(m, at, r);
         skin_mark(at);
     }
+    if (pend_u != ~0u)
+        copy16_core(m + pend_u, slot[ps]);
     if (ab) {
         __atomic_fetch_add(&s_pfab_us[half], rt_now_us() - ab_t0, __ATOMIC_RELAXED);
         __atomic_fetch_add(&s_pfab_v[half], nverts, __ATOMIC_RELAXED);
