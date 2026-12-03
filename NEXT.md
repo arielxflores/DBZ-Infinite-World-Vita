@@ -58,6 +58,16 @@ Updated 2026-12-02, build 227.
   60 needs ~16, with every core near 80-100% at 60 (core 0 render 2 x 25% + skin 20% + audio 7% + timer 6%; core 2
   the game 77% + 4%; core 3 the GS thread 82-100%).
 - r245a (the place by the core's load, A/B by steps): no difference (both ~1000 ns a vertex in the fight).
+- r245b (IW_SKIN_CORE=2, the helper on core 2 above the game): the fight's pictures 42.2 a second against 33.7 (r244d,
+  same build line): the draw thread 90% busy (73), its picture 17.5 ms; but core 2 96% and the game's drawn steps 21 ms
+  (13): steps undrawn now because the game is behind the clock. On core 0 the helper ran only half the time it had
+  work and the draw thread did 6-44% of the groups itself at its fence.
+- r245c (IW_DEC_POLL_US=1000): 37.3 pictures a second against r245a's 32.4, the draw thread's picture 17.06 ms (18.11),
+  the timer 3% (6%); whole periods drew every step (49 pictures a second).
+- Build 246: IW_SKIN_HELPERS=2, a second helper on core 2 at priority 170 (below the game's 160). Build 247: the draw
+  thread wakes the timer as it passes the step's mark (the one condition the timer polled for without a wake); the
+  poll 2000 us. Queued r246a (two helpers), r246b (one, core 2, priority 170), r246c (core 2 at 150 + core 0 at 170),
+  r246d (two helpers + poll 1000), r246e (poll 2000, no wake), r246f (core 2 + poll 1000).
 - Build 245: IW_SKIN_AT (the vertex's place by an ARM load, not out of the NEON vector: vmov r, d[1] waits for the NEON
   queue on the A9), IW_SKIN_CORE (the helper's core). Queued: r244d (the draw thread's profile, core 1), r245a
   (IW_SKIN_AT_B=1 A/B), r245b (IW_SKIN_CORE=2), r245c (as r245a with IW_DEC_POLL_US=1000).
