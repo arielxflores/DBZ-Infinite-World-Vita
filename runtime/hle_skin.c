@@ -119,7 +119,15 @@ static void matrix_node(uint8_t *m, Mat *M, uint32_t a1, VV vf8, int trans, int 
 
 /* (gs.c's mirror) the 4 KB pages of main memory the skinning writes: never taken for still references */
 uint8_t g_skin_pages[IW_RAM_SIZE >> 12];
-static inline void skin_page_mark(uint32_t a) { g_skin_pages[(IW_UCAB(a) & (IW_RAM_SIZE - 1u)) >> 12] = 1; }
+/* (build 252: written only when not set yet. The marks are set once and never cleared, but were written for every
+   vertex (~6500 a step), while the draw thread reads them (gs.c, gs_vu1.c: the still references, the arena's strips)
+   on core 1: each write took the line away from the draw thread's cache and waited for it, the same value or not.
+   r244a-r251: ~930 ns a vertex in the fight whatever the prefetch or the stores, ~300 before it) */
+static inline void skin_page_mark(uint32_t a) {
+    uint8_t *p = &g_skin_pages[(IW_UCAB(a) & (IW_RAM_SIZE - 1u)) >> 12];
+    if (__builtin_expect(!*p, 0))
+        *p = 1;
+}
 /* the vertices of one bone group (0x139334): t1 position + normal pairs at t2, t4 positions at t5 */
 volatile uint32_t g_skin_verts, g_skin_groups;   /* (counted for the perf report) */
 #ifndef PLATFORM_VITA
