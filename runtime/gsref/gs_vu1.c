@@ -2360,7 +2360,10 @@ extern uint32_t gpu_still_used(void);
 extern int gpu_raw_done(uint32_t mark);
 extern void gpu_still_empty(void);
 #define DST_N 2048u
-static struct { uint32_t off, len, fp, n; } s_dst[DST_N];   /* (the pieces' samples, picture to picture) */
+static struct { uint32_t off, len, fp, n, gen; } s_dst[DST_N];   /* (the pieces' samples, picture to picture; gen, build 235:
+                                                                    the picture it was last sampled in) */
+uint32_t nv_pic_gen(void);
+volatile uint32_t g_nvs_memo, g_nvs_sampled;   /* (the report: still pieces' samples taken again in a picture, not) */
 static int s_fp_pf = -1;   /* (build 230: IW_FP_PF=0, the samples not asked for ahead) */
 static uint32_t nvs_fp(const uint8_t *p, uint32_t n) {   /* (gs.c still_fp's) */
     uint32_t a = 2166136261u ^ n;
@@ -2394,8 +2397,21 @@ static __attribute__((noinline)) int nvs_check(void) {   /* (the piece being wal
         return 2;
     for (uint32_t pg = off >> 12; pg <= (off + len - 1) >> 12; pg++)
         if (g_skin_pages[pg]) return 2;
-    uint32_t fp = nvs_fp(g_nvs_base + off, len), k = ((off >> 5) * 2654435761u ^ len) & (DST_N - 1);
+    uint32_t k = ((off >> 5) * 2654435761u ^ len) & (DST_N - 1);
+    /* (build 235) a still piece walked again in the same picture (the fighters' passes, the stage's): its sample is
+       the one taken at its first walk this picture (r230e: nvs_fp 2.3% of the draw thread's samples, its loads
+       misses). Only for a piece already still: a buffer the game writes again between two kicks of one picture is
+       sampled each time. IW_AB=picmemo: not, by turns */
+    extern volatile uint32_t g_ab_mask3;
+    if (s_dst[k].off == off && s_dst[k].len == len && s_dst[k].gen == s_nv_gen && s_dst[k].n >= 2 && !(g_ab_mask3 & (1u << 24))) {
+        s_nvs_fp = s_dst[k].fp;
+        g_nvs_memo++;
+        return 1;
+    }
+    g_nvs_sampled++;
+    uint32_t fp = nvs_fp(g_nvs_base + off, len);
     s_nvs_fp = fp;
+    s_dst[k].gen = s_nv_gen;
     if (s_dst[k].off == off && s_dst[k].len == len && s_dst[k].fp == fp) {
         if (s_dst[k].n < 255) s_dst[k].n++;
         return s_dst[k].n >= 2 ? 1 : 2;
@@ -2466,6 +2482,7 @@ static void nv_still_frame(void) {
     }
 }
 static void ska_frame(void);
+uint32_t nv_pic_gen(void) { return s_nv_gen; }   /* (gs.c's upload tokens: the picture being walked) */
 void nv_frame_reset(void) {   /* (gs.c: each picture's end, before its G_FRAME) */
     ska_frame();
     s_nv_gen++;
@@ -4837,7 +4854,7 @@ int GsVu1_Report(char *buf, int n, double secs) {
         for (int k = 0; e && k < (int)(sizeof names2 / sizeof names2[0]); k++)
             if (!strcmp(e, names2[k])) ab_bit2 = 1u << k;
         static const char *const names3[] = {"nvdir", "deven", "nvlean", "flip", "pkdual", "nvstill", "gscan", "refpf", "lrep", "lhint", "zbias", "skasync", "ska", "defer", "meshpk",
-                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep", "pfhalf", "mixseq", "fppf"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228, pfhalf / mixseq / fppf 230) */
+                                             "placedpf", "idiom", "ixr", "stagef", "hoistp", "srep", "pfhalf", "mixseq", "fppf", "picmemo"};   /* (g_ab_mask3, build 208; flip 209, pkdual / nvstill 210, gscan / refpf / lrep 211, lhint 212, zbias 214, skasync 217, ska 218, defer 219, meshpk 220, placedpf / idiom 222, ixr 225, stagef / hoistp 227, srep 228, pfhalf / mixseq / fppf 230, picmemo 235) */
         for (int k = 0; e && k < (int)(sizeof names3 / sizeof names3[0]); k++)
             if (!strcmp(e, names3[k])) ab_bit3 = 1u << k;
     }

@@ -2866,9 +2866,14 @@ static void vif_body(const uint32_t *w, uint32_t count) {
     uint32_t i = 0;
     if (s_vif_pf < 0)
     {   /* (on: r146g, the Vita with the L2 prefetcher thread off since build 117, drew 24.8 a second with it against 22.8
-           without, the unpacks ~25% faster; it had been off while that thread read the data ahead, r75d) */
+           without, the unpacks ~25% faster; it had been off while that thread read the data ahead, r75d.
+           Build 235: off. r234b (234c, IW_AB=vifpf IW_AB_PIC=1, the Rocky Area's fight, 38 periods): a drawn picture
+           20.39 ms with these read-aheads, 19.28 without (1.11 ms, the mean's spread 0.21): since the native strips
+           (207-228) most of a fight's vertices are not read by this thread (the still region's, the arena's), and the
+           A9's few line fills taken by these PLDs held up the loads it does make (r230e: the prefetch loops' own lines
+           2.9% of its samples). IW_VIF_PREFETCH=1: on) */
         const char *e = getenv("IW_VIF_PREFETCH");
-        s_vif_pf = e ? atoi(e) != 0 : 1;
+        s_vif_pf = e ? atoi(e) != 0 : 0;
         e = getenv("IW_VIF_PF_BYTES");
         uint32_t b = e ? (uint32_t)atoi(e) : 1024u;
         s_vif_pf_ahead = b >= 64 && b <= 16384 ? b : 1024u;

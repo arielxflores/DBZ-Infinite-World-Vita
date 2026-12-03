@@ -3328,8 +3328,11 @@ static uint64_t tok_hash(const uint8_t *img, uint32_t bytes) {
     else if (s_shadow && img >= s_shadow && img + bytes <= s_shadow + IW_RAM_SIZE) base = s_shadow;
     if (!s_tfp_on || !base || bytes < 64)
         return Gs_TokenHash(img, bytes);
-    uint32_t off = (uint32_t)(img - base), fp = tok_fp(img, bytes);
+    uint32_t off = (uint32_t)(img - base);
     uint32_t k = ((off >> 4) * 2654435761u ^ bytes) & (TFP_N - 1);
+    /* (build 235, the replay dq3: a fight picture's ~39 sampled uploads are all from different places: none the same
+       picture again in a picture, so no memo of a picture's samples here as there is for the still pieces) */
+    uint32_t fp = tok_fp(img, bytes);
     if (s_tfp[k].off == off && s_tfp[k].len == bytes && s_tfp[k].fp == fp && s_tfp[k].h) {
         g_tfp_hits++;
 #ifdef IW_PC_DEBUG
@@ -4535,6 +4538,11 @@ int gs_dqplay(void) {
                 memset(g_stg_n, 0, sizeof g_stg_n);
                 {
                     stg_kind_log();
+                }
+                {   /* (build 235) */
+                    extern volatile uint32_t g_tfp_hits, g_tfp_miss, g_nvs_memo, g_nvs_sampled;
+                    rt_log("dqplay: a picture's samples: uploads' %.0f; still pieces' %.0f taken, %.0f known from their first walk this picture",
+                           (g_tfp_hits + g_tfp_miss) / np, g_nvs_sampled / np, g_nvs_memo / np);
                 }
             }
 #endif

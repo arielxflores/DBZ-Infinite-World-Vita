@@ -29,6 +29,19 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 235 (2026-12-03): the VIF read-aheads off (1.1 ms a drawn picture); the still pieces sampled once a picture
+
+- The prefetches' A/B by pictures on 234c (IW_AB_PIC=1, the Rocky Area's fight, abpic.py; "on - off" a drawn
+  picture, the mean's spread): vifpf (r234b, every VIF data read-ahead in gs_core.c) +1.11 ms (0.21, 38 periods):
+  they cost more than they gave: since the native strips most of a fight's vertices are not read by the draw thread
+  (the still region's, the arena's), and the A9's few line fills taken by the PLDs held up the loads it does make.
+  Off by default now (IW_VIF_PREFETCH=1: on). mixpf (r234c, the mixed entries' pieces' heads) -0.26 (0.18): kept.
+- nvs_check: a still piece walked again in the same picture takes the sample of its first walk (s_dst's gen); only
+  a piece already still (a buffer written again between two kicks of one picture is sampled each time);
+  IW_AB=picmemo by turns; the report's "still pieces' samples" line. The same memo for the upload tokens was tried
+  and dropped: dq3's ~39 sampled uploads a picture are all from different places.
+- PC: dq3 replayed, the 58 pictures the same as 234's.
+
 ## Build 234 (2026-12-03): the settings screen's closing press kept from the game
 
 - r233a (233c, the test card mcu's save loaded with Load Game: "getdir -> 5" now, Unlock All on then off from the
