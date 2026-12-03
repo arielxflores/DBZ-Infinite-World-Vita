@@ -6394,6 +6394,136 @@ static void pace_before_swap(uint64_t nominal) {
     s_pace_prev_swap = swap_at;
     g_pace_n++;
 }
+/* ---- (build 232, ux.c) the menus in 4:3 (menus=border / black: everything but a fight, a Dragon Mission field and the
+   full-screen films): the picture in the middle at its 4:3 width (the projection 4:3 too: wide.c), the sides black,
+   or a border: the picture itself blurred across the screen and darkened, with a thin line along the picture's
+   edges. The blur: a 4 x 4 box into 160 x 112, a 2 x 2 one into 80 x 56, then a 9-tap Gaussian across and down there
+   (five filtered taps each way), drawn back with the GL's filter. No game file and nothing of the PS2's. ---- */
+extern volatile int g_ux_menu43;   /* (ux.c, the game thread, each step) 0 the whole width, 1 a border, 2 black bars */
+static GLuint s_box_prog, s_gauss_prog, s_tint_prog, s_bd_tex[3], s_bd_fbo[3];
+static int s_bd_state;            /* 0 not tried, 1 ready, -1 not available (black bars instead) */
+static const int k_bd_w[3] = {160, 80, 80}, k_bd_h[3] = {112, 56, 56};
+static const char *k_box_fs =   /* (four filtered taps a texel off each way: the 4 x 4 texels' mean) */
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec2 u_d;\n"
+    "void main() {\n"
+    "  vec3 c = texture2D(u_tex, v_uv - u_d).rgb + texture2D(u_tex, v_uv + u_d).rgb +\n"
+    "           texture2D(u_tex, v_uv + vec2(u_d.x, -u_d.y)).rgb + texture2D(u_tex, v_uv + vec2(-u_d.x, u_d.y)).rgb;\n"
+    "  gl_FragColor = vec4(0.25 * c, 1.0);\n"
+    "}\n";
+static const char *k_gauss_fs =   /* (a 9-tap Gaussian along u_d in five filtered taps) */
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec2 u_d;\n"
+    "void main() {\n"
+    "  vec3 c = 0.2270270 * texture2D(u_tex, v_uv).rgb +\n"
+    "           0.3162162 * (texture2D(u_tex, v_uv + 1.3846154 * u_d).rgb + texture2D(u_tex, v_uv - 1.3846154 * u_d).rgb) +\n"
+    "           0.0702703 * (texture2D(u_tex, v_uv + 3.2307692 * u_d).rgb + texture2D(u_tex, v_uv - 3.2307692 * u_d).rgb);\n"
+    "  gl_FragColor = vec4(c, 1.0);\n"
+    "}\n";
+static const char *k_tint_fs =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_col;\n"
+    "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * u_col.rgb, 1.0); }\n";
+static GLuint program(const char *vs, const char *fs, int blit);
+static int border_ready(void) {
+    if (s_bd_state) return s_bd_state > 0;
+    s_bd_state = -1;
+    s_box_prog = program(k_blit_vs, k_box_fs, 1);
+    s_gauss_prog = program(k_blit_vs, k_gauss_fs, 1);
+    s_tint_prog = program(k_blit_vs, k_tint_fs, 1);
+    if (!s_box_prog || !s_gauss_prog || !s_tint_prog) {
+        rt_log("menus in 4:3: the border's programs did not build (black bars instead)");
+        return 0;
+    }
+    GLuint pr[3] = {s_box_prog, s_gauss_prog, s_tint_prog};
+    for (int k = 0; k < 3; k++) {
+        glUseProgram(pr[k]);
+        glUniform1i(glGetUniformLocation(pr[k], "u_tex"), 0);
+    }
+    for (int k = 0; k < 3; k++) {
+        glGenTextures(1, &s_bd_tex[k]);
+        glBindTexture(GL_TEXTURE_2D, s_bd_tex[k]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, k_bd_w[k], k_bd_h[k], 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &s_bd_fbo[k]);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_bd_fbo[k]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_bd_tex[k], 0);
+    }
+    s_bd_state = 1;
+    rt_log("menus in 4:3: the border ready (the picture blurred and darkened at the sides)");
+    return 1;
+}
+volatile uint32_t g_ux_borders;
+static void bd_pass(int k, GLuint prog, GLuint src, float dx, float dy, float u0, float u1, float v0, float v1) {
+    glBindFramebuffer(GL_FRAMEBUFFER, s_bd_fbo[k]);
+    glViewport(0, 0, k_bd_w[k], k_bd_h[k]);
+    glUseProgram(prog);
+    if (prog != s_blit_prog)
+        glUniform2f(glGetUniformLocation(prog, "u_d"), dx, dy);
+    blit_with(prog, src, -1, 1, -1, 1, u0, u1, v0, v1);
+}
+/* the picture (texture tex, tw x th texels; its part u0..u1 x v0..v1, its first row at v0, the top) blurred into the
+   sides of the screen outside the 4:3 picture (half-width dw in the screen's -1..1), the screen bound after */
+static void border_draw(GLuint tex, int tw, int th, float u0, float u1, float v0, float v1, float dw) {
+    if (!border_ready()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, s_screen_w, s_screen_h);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
+    bd_pass(0, s_box_prog, tex, 1.0f / (float)tw, 1.0f / (float)th, u0, u1, v0, v1);   /* 4 x 4 */
+    bd_pass(1, s_blit_prog, s_bd_tex[0], 0, 0, 0, 1, 0, 1);                             /* 2 x 2 */
+    bd_pass(2, s_gauss_prog, s_bd_tex[1], 1.0f / 80.0f, 0.0f, 0, 1, 0, 1);              /* across */
+    bd_pass(1, s_gauss_prog, s_bd_tex[2], 0.0f, 1.0f / 56.0f, 0, 1, 0, 1);              /* down */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, s_screen_w, s_screen_h);
+    glUseProgram(s_tint_prog);
+    glUniform4f(glGetUniformLocation(s_tint_prog, "u_col"), 0.42f, 0.42f, 0.42f, 1.0f);
+    float ul = 0.5f * (1.0f - dw), ur = 0.5f * (1.0f + dw);
+    blit_with(s_tint_prog, s_bd_tex[1], -1, -dw, 1, -1, 0.0f, ul, 0.0f, 1.0f);
+    blit_with(s_tint_prog, s_bd_tex[1], dw, 1, 1, -1, ur, 1.0f, 0.0f, 1.0f);
+    float px = 2.0f / (float)s_screen_w;
+    glUniform4f(glGetUniformLocation(s_tint_prog, "u_col"), 0.62f, 0.62f, 0.66f, 1.0f);
+    blit_with(s_tint_prog, s_white, -dw - 2.0f * px, -dw, 1, -1, 0, 1, 0, 1);
+    blit_with(s_tint_prog, s_white, dw, dw + 2.0f * px, 1, -1, 0, 1, 0, 1);
+    g_ux_borders++;
+}
+/* (build 232, ux.c) the port's settings screen over the picture: its picture (made by the game thread when something on
+   it changes) put into a texture when new, drawn in the middle of the screen pixel for pixel, blended by its alpha */
+static GLuint s_ov_tex;
+static uint32_t s_ov_tver;
+extern const uint32_t *ux_overlay_pixels(int *w, int *h, uint32_t *ver);
+static void overlay_draw(void) {
+    int w, h;
+    uint32_t ver;
+    const uint32_t *px = ux_overlay_pixels(&w, &h, &ver);
+    if (!px || !s_copy_prog)
+        return;
+    if (!s_ov_tex) {
+        glGenTextures(1, &s_ov_tex);
+        s_ov_tver = ver - 1u;
+    }
+    glBindTexture(GL_TEXTURE_2D, s_ov_tex);
+    if (ver != s_ov_tver) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        s_ov_tver = ver;
+    }
+    float x1 = (float)w / (float)s_screen_w, y1 = (float)h / (float)s_screen_h;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    blit_with(s_copy_prog, s_ov_tex, -x1, x1, y1, -y1, 0, 1, 0, 1);
+    glDisable(GL_BLEND);
+}
 static uint64_t s_present_nominal;
 static void present(List *L) {
     g_present_frame = L->frame;
@@ -6438,9 +6568,20 @@ static void present(List *L) {
             lv1 = (float)(L->disp_dby + L->disp_h) / (float)t->h;
         } else if (last_fbp != ~0u && !black)
             t = rtarget(last_fbp, 0, 0);
+        int menu43 = g_ux_menu43 && !movie_gl_fullscreen() ? g_ux_menu43 : 0;
+        int full = iw_wide() && !(movie_gl_fullscreen() && movie_43()) && !menu43;
+        RTgt *tf = t && L->present && L->has_display && L->flip_left ? rtarget(L->flip_src, 0, 0) : NULL;
+        if (t && menu43 == 1) {   /* (the menus in 4:3 with a border: the sides from the picture itself) */
+            float bdw = (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;
+            if (tf)
+                border_draw(tf->tex, tf->w, tf->h, 0.0f, (float)L->disp_w / (float)tf->w, 0.0f, (float)L->disp_h / (float)tf->h, bdw);
+            else
+                border_draw(t->tex, t->w, t->h, lu0, lu1, lv0, lv1, bdw);
+            if (tf) tf->param = 0;
+            t->param = 0;
+        } else {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, s_screen_w, s_screen_h);
-        int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
         /* (build 207: not cleared when the picture covers it all, a full-screen pass of the GPU's less a picture;
            IW_SCREEN_CLEAR=1: always) */
         static int sclr = -1;
@@ -6449,7 +6590,7 @@ static void present(List *L) {
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
         }
-        RTgt *tf = t && L->present && L->has_display && L->flip_left ? rtarget(L->flip_src, 0, 0) : NULL;
+        }
         if (tf) {   /* (build 209: the game's flip left out: its source shown, the deflicker here) */
             float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;
             GLuint pg = s_grade_prog ? s_grade_prog : s_blit_prog;   /* (the deflicker left out, as its pass is by default) */
@@ -6473,6 +6614,7 @@ static void present(List *L) {
         } else {
             boot_draw();
         }
+        overlay_draw();
         pace_before_swap(s_present_nominal);
         plat_gl_present(s_screen_w, s_screen_h);
         return;
@@ -6499,13 +6641,16 @@ static void present(List *L) {
     glClear(GL_COLOR_BUFFER_BIT);
     if (s_shown_ok && !black) {
         /* 16:9 (wide.c): the whole width (the full-screen movies too: movie_keep), or 4:3 in the middle */
-        int full = iw_wide() && !(movie_gl_fullscreen() && movie_43());
+        int full = iw_wide() && !(movie_gl_fullscreen() && movie_43()) && !(g_ux_menu43 && !movie_gl_fullscreen());
         float dw = full ? 1.0f : (float)s_screen_h * 4.0f / 3.0f / (float)s_screen_w;   /* half-width in NDC */
+        if (g_ux_menu43 == 1 && !full && !movie_gl_fullscreen())
+            border_draw(s_shown_tex, s_shown_tw, s_shown_th, 0, s_shown_u, 0, s_shown_v, dw);
         blit_with(s_grade_prog ? s_grade_prog : s_blit_prog, s_shown_tex, -dw, dw, 1, -1, 0, s_shown_u, 0, s_shown_v);
         boot_gone();
     } else {
         boot_draw();
     }
+    overlay_draw();
     pace_before_swap(s_present_nominal);
     plat_gl_present(s_screen_w, s_screen_h);
 }

@@ -1,0 +1,653 @@
+/*
+ * The port's own settings (build 232): what the player chooses, kept in ux0:data/iw/settings.txt (the PC build:
+ * IW_DATA's settings.txt), changed in the game with the settings screen (hold SELECT: below).
+ *
+ *   menus=stretched | border | black   the menus (all but a fight, a Dragon Mission field and the films) across
+ *                                       the 16:9 screen as before (the default), or 4:3 in the middle with a
+ *                                       border or black bars at the sides
+ *   hud=edges | middle | stretched     a fight's HUD in 16:9: each piece its 4:3 shape, kept at its own side (the
+ *                                       default); in the middle as in 4:3; or stretched as before
+ *   unlock_all=0 | 1                   every fighter, stage and capsule and the most Zenni for each save loaded
+ *                                       (below)
+ *
+ * The tests' environment overrides them (IW_MENUS, IW_HUD, IW_UNLOCK_ALL: the same words, or 0 / 1 / 2).
+ *
+ * The HUD. In 16:9 (wide.c) the game's 3D is projected for the wider screen but its 2D is still laid out in the
+ * 640-pixel frame that the screen stretches by a third: the health bars, the gauges, the faces and the timer came
+ * out a third too wide. The 2D goes through the game's immediate-mode packets (0x131350 / 0x130d80 begin a batch:
+ * a DMA tag, a GIF tag and A+D register writes; 0x1319f0 and its kin add vertices; 0x132310 ends it, patching the
+ * counts in, and sends it unless batches are being gathered). While the fight's HUD is drawn (Battle_HudDrawAll
+ * 0x2562a0 and Battle_TimerDrawSprites 0x2428b0, both from "FIX DRAW" 0x243030), each batch's vertices are narrowed
+ * as it ends, by the 4:3 width over the screen's (725.3 / 960), about the screen's left edge for a piece in its left
+ * half and the right edge for one in its right half (hud=edges), or about its middle (the timer, and everything with
+ * hud=middle). A piece three quarters of the screen wide or more is left as it is (a band, a fill).
+ */
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+#include "target.h"
+
+/* ------------------------------------------------------------------ the settings */
+static int s_loaded;
+static int s_menus;       /* 0 stretched, 1 4:3 with a border, 2 4:3 with black bars */
+static int s_hud;         /* 0 edges, 1 middle, 2 stretched */
+static int s_unlock;      /* 0 / 1 */
+static const char *const k_menus[3] = {"stretched", "border", "black"};
+static const char *const k_hud[3] = {"edges", "middle", "stretched"};
+
+static int word_of(const char *v, const char *const *w, int n, int def) {
+    while (*v == ' ' || *v == '\t') v++;
+    for (int i = 0; i < n; i++) {
+        size_t l = strlen(w[i]);
+        if (!strncmp(v, w[i], l)) return i;
+    }
+    if (*v >= '0' && *v <= '9') {
+        int k = atoi(v);
+        return k >= 0 && k < n ? k : def;
+    }
+    return def;
+}
+
+/* (a test's IW_MENUS / IW_HUD / IW_UNLOCK_ALL: its changes to settings-test.txt, the player's file left alone) */
+static int settings_tested(void) { return getenv("IW_MENUS") || getenv("IW_HUD") || getenv("IW_UNLOCK_ALL"); }
+static void settings_path(char *out, size_t n) {
+    snprintf(out, n, "%s/settings%s.txt", plat_data_dir(), settings_tested() ? "-test" : "");
+}
+
+static void settings_load(void) {
+    if (s_loaded) return;
+    s_loaded = 1;
+    char p[256], line[160];
+    settings_path(p, sizeof p);
+    FILE *f = fopen(p, "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            char *eq = strchr(line, '=');
+            if (line[0] == '#' || !eq) continue;
+            *eq = 0;
+            const char *k = line, *v = eq + 1;
+            if (!strcmp(k, "menus")) s_menus = word_of(v, k_menus, 3, 0);
+            else if (!strcmp(k, "hud")) s_hud = word_of(v, k_hud, 3, 0);
+            else if (!strcmp(k, "unlock_all")) s_unlock = atoi(v) != 0;
+        }
+        fclose(f);
+    }
+    const char *e;
+    if ((e = getenv("IW_MENUS"))) s_menus = word_of(e, k_menus, 3, s_menus);
+    if ((e = getenv("IW_HUD"))) s_hud = word_of(e, k_hud, 3, s_hud);
+    if ((e = getenv("IW_UNLOCK_ALL"))) s_unlock = atoi(e) != 0;
+    rt_log("settings (%s%s): menus %s, HUD %s, Unlock All %s", p, f ? "" : ", not there: the defaults", k_menus[s_menus],
+           k_hud[s_hud], s_unlock ? "on" : "off");
+}
+
+void ux_settings_save(void) {
+    char p[256], t[260];
+    settings_path(p, sizeof p);
+    snprintf(t, sizeof t, "%s.tmp", p);
+    FILE *f = fopen(t, "w");
+    if (!f) {
+        rt_log("settings: %s could not be written", t);
+        return;
+    }
+    fprintf(f, "# Infinite World: the port's settings (changed in the game: hold SELECT)\n");
+    fprintf(f, "# menus=stretched|border|black  hud=edges|middle|stretched  unlock_all=0|1\n");
+    fprintf(f, "menus=%s\nhud=%s\nunlock_all=%d\n", k_menus[s_menus], k_hud[s_hud], s_unlock);
+    fclose(f);
+    remove(p);
+    if (rename(t, p) != 0) rt_log("settings: %s could not be renamed to %s", t, p);
+    else rt_log("settings saved: menus %s, HUD %s, Unlock All %s", k_menus[s_menus], k_hud[s_hud], s_unlock ? "on" : "off");
+}
+
+int ux_menus(void) { settings_load(); return s_menus; }
+int ux_hud(void) { settings_load(); return s_hud; }
+int ux_unlock_all(void) { settings_load(); return s_unlock; }
+void ux_set_menus(int v) { settings_load(); s_menus = v < 0 || v > 2 ? 0 : v; }
+void ux_set_hud(int v) { settings_load(); s_hud = v < 0 || v > 2 ? 0 : v; }
+const char *ux_menus_word(int v) { return k_menus[v < 0 || v > 2 ? 0 : v]; }
+const char *ux_hud_word(int v) { return k_hud[v < 0 || v > 2 ? 0 : v]; }
+
+/* ------------------------------------------------------------------ the fight's HUD */
+void F_00132310(CPU *restrict c, uint8_t *restrict m);
+void F_002562a0(CPU *restrict c, uint8_t *restrict m);
+void F_002428b0(CPU *restrict c, uint8_t *restrict m);
+
+#define GPA(o) ((IW_GP - (o)) & (IW_RAM_SIZE - 1u))
+#define PRIM_OPEN GPA(0x777cu)   /* gp-0x777c: the open batch's kind (-1: none; odd: a VU1 batch, not A+D) */
+#define PRIM_HEAD GPA(0x7770u)   /* gp-0x7770: its DMA tag (the GIF tag 16 bytes on, its A+D writes after that) */
+#define PRIM_PUT GPA(0x77c8u)    /* gp-0x77c8: the packet buffer's write pointer */
+#define SCREEN_W GPA(0x75bcu)    /* gp-0x75bc: the screen's width (0x133a30's full-screen fill) */
+
+static int s_hud_ctx;            /* 0 not the HUD, 1 the players' panels, 2 the timer */
+static uint32_t s_foreign;       /* a batch open before the HUD's draw began (not the HUD's) */
+volatile uint32_t g_ux_hud_batches, g_ux_hud_wide;   /* (the log) batches narrowed; left as they were (wide) */
+
+static inline uint32_t rw(const uint8_t *m, uint32_t a) {
+    uint32_t v;
+    memcpy(&v, m + (a & (IW_RAM_SIZE - 1u)), 4);
+    return v;
+}
+
+/* the 4:3 width over the screen's: 544 * 4 / 3 over 960 */
+#define HUD_K 0.7555556f
+
+static void hud_narrow(uint8_t *m) {
+    uint32_t kind = rw(m, PRIM_OPEN);
+    if (kind == ~0u || (kind & 1u)) return;
+    uint32_t head = rw(m, PRIM_HEAD) & (IW_RAM_SIZE - 1u), put = rw(m, PRIM_PUT) & (IW_RAM_SIZE - 1u);
+    if (head == s_foreign || put <= head + 0x20u || put - head > 0x10000u || (head & 15u)) return;
+    uint32_t x0 = 0xffffu, x1 = 0, n = 0;
+    for (uint32_t a = head + 0x20u; a + 16u <= put; a += 16u) {
+        uint32_t r0 = rw(m, a + 8u), r1 = rw(m, a + 12u);
+        if (r1 || (r0 != 4u && r0 != 5u && r0 != 0xcu && r0 != 0xdu)) continue;
+        uint32_t x = rw(m, a) & 0xffffu;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        n++;
+    }
+    if (!n) return;
+    uint32_t w = rw(m, SCREEN_W);
+    if (w < 256u || w > 1024u) w = 640u;
+    const float mid = 32768.0f, half = (float)(w * 8u);   /* (12.4 fixed point, the screen centred on 2048) */
+    if ((float)(x1 - x0) >= 1.5f * half) {
+        g_ux_hud_wide++;
+        return;
+    }
+    float pivot = mid;
+    if (s_hud_ctx == 1 && s_hud == 0)
+        pivot = 0.5f * (float)(x0 + x1) < mid ? mid - half : mid + half;
+    for (uint32_t a = head + 0x20u; a + 16u <= put; a += 16u) {
+        uint32_t r0 = rw(m, a + 8u), r1 = rw(m, a + 12u);
+        if (r1 || (r0 != 4u && r0 != 5u && r0 != 0xcu && r0 != 0xdu)) continue;
+        uint8_t *p = m + a;
+        uint16_t x;
+        memcpy(&x, p, 2);
+        float nx = pivot + ((float)x - pivot) * HUD_K;
+        x = (uint16_t)(nx < 0.0f ? 0 : nx > 65535.0f ? 65535 : (int)(nx + 0.5f));
+        memcpy(p, &x, 2);
+    }
+    g_ux_hud_batches++;
+}
+
+static void hud_begin(uint8_t *m, int ctx) {
+    uint32_t kind = rw(m, PRIM_OPEN);
+    s_foreign = kind == ~0u ? ~0u : rw(m, PRIM_HEAD) & (IW_RAM_SIZE - 1u);
+    s_hud_ctx = ctx;
+}
+
+static void hud_end(uint8_t *m) {
+    hud_narrow(m);   /* (a batch the HUD left open: its vertices are in) */
+    uint32_t kind = rw(m, PRIM_OPEN);
+    s_foreign = kind == ~0u ? ~0u : rw(m, PRIM_HEAD) & (IW_RAM_SIZE - 1u);
+    s_hud_ctx = 0;
+}
+
+static int hud_on(void) {
+    settings_load();
+    return iw_wide() && s_hud != 2;
+}
+
+#ifndef PLATFORM_VITA
+/* (the PC: IW_UX_STATS=1) a fight's other 2D batches by task: how many, where */
+typedef struct { uint32_t task, n, x0, x1, wmin, wmax; } BStat;
+static BStat s_bst[48];
+static void batch_stat(uint8_t *m) {
+    static int on = -1;
+    if (on < 0) on = getenv("IW_UX_STATS") != NULL;
+    extern int g_in_fight;
+    extern volatile uint32_t g_task_cur;
+    if (!on || !g_in_fight) return;
+    uint32_t kind = rw(m, PRIM_OPEN);
+    if (kind == ~0u || (kind & 1u)) return;
+    uint32_t head = rw(m, PRIM_HEAD) & (IW_RAM_SIZE - 1u), put = rw(m, PRIM_PUT) & (IW_RAM_SIZE - 1u);
+    if (put <= head + 0x20u || put - head > 0x10000u) return;
+    uint32_t x0 = 0xffffu, x1 = 0;
+    for (uint32_t a = head + 0x20u; a + 16u <= put; a += 16u) {
+        uint32_t r0 = rw(m, a + 8u), r1 = rw(m, a + 12u);
+        if (r1 || (r0 != 4u && r0 != 5u && r0 != 0xcu && r0 != 0xdu)) continue;
+        uint32_t x = rw(m, a) & 0xffffu;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+    }
+    if (x1 < x0) return;
+    for (int i = 0; i < 48; i++) {
+        BStat *b = &s_bst[i];
+        if (b->n && b->task != g_task_cur) continue;
+        if (!b->n) { b->task = g_task_cur; b->x0 = 0xffffu; b->wmin = 0xffffu; }
+        b->n++;
+        if (x0 < b->x0) b->x0 = x0;
+        if (x1 > b->x1) b->x1 = x1;
+        if (x1 - x0 < b->wmin) b->wmin = x1 - x0;
+        if (x1 - x0 > b->wmax) b->wmax = x1 - x0;
+        return;
+    }
+}
+void ux_batch_stats_log(void) {
+    for (int i = 0; i < 48 && s_bst[i].n; i++) {
+        BStat *b = &s_bst[i];
+        rt_log("ux: fight 2D batches of task %06x (%s): %u, x %.0f..%.0f, widths %.0f..%.0f", b->task, guest_fn_name(b->task),
+               b->n, b->x0 / 16.0 - 1728.0, b->x1 / 16.0 - 1728.0, b->wmin / 16.0, b->wmax / 16.0);
+    }
+    memset(s_bst, 0, sizeof s_bst);
+}
+#endif
+
+/* The fight's popups, drawn by their own tasks (tasks.c's task_call tells each task's start): the hit and damage
+   counters, the moves' names, the icons (0x244e80 .. 0x246de0: Menu_UpdateIconPopupA_Task, ..B_Task,
+   Menu_UpdateBackgroundPopup_Task, Menu_SkipPopupOnButton, Menu_UpdatePopupTask, Menu_PopupFlushOnButton,
+   Battle_HitCounterFlushOnButton_A / B / C, Battle_DamageCounterFlushOnButton_A / B): each batch narrowed as the
+   players' panels are, at the side of the screen it is on. Only in a fight. */
+static int s_task_ctx;
+void ux_task_start(uint8_t *m, uint32_t target) {
+    switch (target) {
+    case 0x244e80u: case 0x245220u: case 0x2454a0u: case 0x2455c0u: case 0x245790u: case 0x246410u:
+    case 0x246500u: case 0x2465f0u: case 0x246c20u: case 0x246d00u: case 0x246de0u:
+        break;
+    default:
+        if (s_task_ctx) {   /* (the popups' tasks over: tasks do not nest, and the HUD's own draws come in a task) */
+            s_task_ctx = 0;
+            hud_end(m);
+        }
+        return;
+    }
+    extern int g_in_fight;
+    if (!g_in_fight || !hud_on() || s_hud_ctx) return;
+    if (!s_task_ctx) hud_begin(m, 1);
+    s_task_ctx = 1;
+}
+
+/* (config/hle.txt) every call of 0x132310, the 2D batch's end */
+void hle_prim2d_end(CPU *restrict c, uint8_t *restrict m) {
+    if (s_hud_ctx) hud_narrow(m);
+#ifndef PLATFORM_VITA
+    else batch_stat(m);
+#endif
+    F_00132310(c, m);
+}
+
+/* Battle_HudDrawAll 0x2562a0: the players' panels (faces, health, Ki, the gauges' segments, the fusion icons) */
+void hle_hud_draw(CPU *restrict c, uint8_t *restrict m) {
+    if (!hud_on()) {
+        F_002562a0(c, m);
+        return;
+    }
+    hud_begin(m, 1);
+    F_002562a0(c, m);
+    hud_end(m);
+}
+
+/* Battle_TimerDrawSprites 0x2428b0: the timer, in the middle */
+void hle_timer_draw(CPU *restrict c, uint8_t *restrict m) {
+    if (!hud_on()) {
+        F_002428b0(c, m);
+        return;
+    }
+    hud_begin(m, 2);
+    F_002428b0(c, m);
+    hud_end(m);
+}
+
+/* ------------------------------------------------------------------ Unlock All
+ * IW keeps everything the player unlocks as capsules: a byte per capsule of the game's table (gp-0x7bc0: [0] loaded,
+ * [2] its header, +4 the count; Capsule_LoadAndInitData 0x2ab3f0), 0x80 on sale at Babidi's shop, 0xe0 owned
+ * (Babidy_sShopAcceptX's purchase ORs 0xe0 in, then Capsule_UpdateUnlockFlags 0x2aaf00 puts on sale what that
+ * opens). The fighters (CapsuleCharactersModeration 0x2aae20 via Char_BuildUnlockMasks 0x2db4d0), the stages
+ * (CapsuleStagesModeration 0x2aad80) and the costumes (ExtraCostumes_CapsulesModeration 0x2aab80) are capsules too.
+ * Two copies: the game's progress at 0x5c0c90 (0x4080 bytes: the capsules at +0xc4, 0x580 of them; the Zenni at +0xbc;
+ * Char_LoadRecordFromSave 0x2acff0 fills it from a save) and the saves read from the memory cards' two slots at
+ * 0x5cb090 + 0x4320 * slot (the file's own layout: the capsules at +0x671, the Zenni at +0xbf4; gp-0x7200 + 4 * slot
+ * & 0x7fff is 4 when one is there; the character select's and the shop's checks read these).
+ * While on, once a save is loaded (a slot's save the same as the progress's: its 0x24 bytes at +0x30 / +0x80), every
+ * capsule is owned and the Zenni at 9,999,999, in both, outside fights, twice a second. The first time, the save's
+ * own capsules and Zenni are copied aside (unlock-backup.bin in the data folder); turned off, they are put back from
+ * that copy (then the game's own save keeps them, as it kept the unlocks). */
+#define ST_BASE 0x5c0c90u
+#define ST_CAPS 0xc4u
+#define ST_MONEY 0xbcu
+#define ST_ID 0x80u
+#define SL_BASE 0x5cb090u
+#define SL_SIZE 0x4320u
+#define SL_CAPS 0x671u
+#define SL_MONEY 0xbf4u
+#define SL_ID 0x30u
+#define SL_STATE GPA(0x7200u)
+#define CAP_TAB GPA(0x7bc0u)
+#define N_CAPS 0x580u
+#define ZENNI_MAX 9999999u
+
+typedef struct {
+    char magic[4];       /* "IWU1" */
+    uint32_t count;      /* the capsules' count */
+    uint32_t money;
+    uint8_t id[0x24];
+    uint8_t caps[N_CAPS];
+} UnlockBackup;
+
+static int s_unlock_undo;            /* turned off: the copy to be put back (the game thread, at its next step) */
+static int s_backed;                 /* the copy is there (or was found) */
+volatile uint32_t g_ux_unlock_applied;
+
+static void backup_path(char *out, size_t n) {   /* (the tests': a copy of their own) */
+    snprintf(out, n, "%s/unlock-backup%s.bin", plat_data_dir(), settings_tested() ? "-test" : "");
+}
+
+int ux_unlock_backup_there(void) {
+    char p[256];
+    backup_path(p, sizeof p);
+    FILE *f = fopen(p, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+static uint32_t caps_count(const uint8_t *m) {
+    uint32_t t = rw(m, CAP_TAB) & (IW_RAM_SIZE - 1u);
+    if (!t || !rw(m, t)) return 0;
+    uint32_t h = rw(m, t + 8u) & (IW_RAM_SIZE - 1u);
+    if (!h) return 0;
+    uint32_t n = rw(m, h + 4u);
+    return n > N_CAPS ? N_CAPS : n;
+}
+
+/* the slots whose save is the one the progress came from (bit per slot) */
+static int own_slots(const uint8_t *m) {
+    int k = 0;
+    for (int s = 0; s < 2; s++)
+        if ((rw(m, SL_STATE + 4u * s) & 0x7fffu) == 4u &&
+            !memcmp(m + SL_BASE + SL_SIZE * s + SL_ID, m + ST_BASE + ST_ID, 0x24))
+            k |= 1 << s;
+    return k;
+}
+
+static void unlock_apply(uint8_t *m, uint32_t base, uint32_t caps, uint32_t money, uint32_t n) {
+    uint8_t *c = m + base + caps;
+    for (uint32_t i = 1; i < n; i++)
+        if ((c[i] & 0xe0u) != 0xe0u) c[i] = (uint8_t)((c[i] & 0x1fu) | 0xe0u);
+    if (rw(m, base + money) != ZENNI_MAX) {
+        uint32_t z = ZENNI_MAX;
+        memcpy(m + base + money, &z, 4);
+    }
+}
+
+static void unlock_undo(uint8_t *m) {
+    char p[256];
+    backup_path(p, sizeof p);
+    static UnlockBackup b;
+    FILE *f = fopen(p, "rb");
+    int ok = f && fread(&b, sizeof b, 1, f) == 1 && !memcmp(b.magic, "IWU1", 4) && b.count <= N_CAPS;
+    if (f) fclose(f);
+    if (!ok) {
+        rt_log("Unlock All off: no copy of the save from before (%s): what is unlocked stays", p);
+        return;
+    }
+    int sl = own_slots(m);
+    memcpy(m + ST_BASE + ST_CAPS, b.caps, N_CAPS);
+    memcpy(m + ST_BASE + ST_MONEY, &b.money, 4);
+    for (int s = 0; s < 2; s++)
+        if (sl & (1 << s)) {
+            memcpy(m + SL_BASE + SL_SIZE * s + SL_CAPS, b.caps, N_CAPS);
+            memcpy(m + SL_BASE + SL_SIZE * s + SL_MONEY, &b.money, 4);
+        }
+    remove(p);
+    s_backed = 0;
+    rt_log("Unlock All off: the save's own capsules and Zenni (%u) put back (slots %d)", b.money, sl);
+}
+
+static void unlock_backup(const uint8_t *m, uint32_t n) {
+    static int fails;
+    if (s_backed || fails >= 3) return;
+    if (ux_unlock_backup_there()) {
+        s_backed = 1;
+        return;
+    }
+    static UnlockBackup b;
+    memcpy(b.magic, "IWU1", 4);
+    b.count = n;
+    memcpy(&b.money, m + ST_BASE + ST_MONEY, 4);
+    memcpy(b.id, m + ST_BASE + ST_ID, 0x24);
+    memcpy(b.caps, m + ST_BASE + ST_CAPS, N_CAPS);
+    char p[256], t[260];
+    backup_path(p, sizeof p);
+    snprintf(t, sizeof t, "%s.tmp", p);
+    FILE *f = fopen(t, "wb");
+    int ok = f && fwrite(&b, sizeof b, 1, f) == 1;
+    if (f) fclose(f);
+    if (ok && rename(t, p) == 0) {
+        s_backed = 1;
+        rt_log("Unlock All: the save's own capsules and Zenni (%u) copied to %s", b.money, p);
+    } else {
+        rt_log("Unlock All: the copy of the save could not be written (%s)%s", t, ++fails >= 3 ? ": not unlocked" : "");
+    }
+}
+
+/* (tasks.c) each step of the game's */
+extern int pad_dm_field(void);
+#ifndef PLATFORM_VITA
+void ux_batch_stats_log(void);
+#endif
+volatile int g_ux_menu43;   /* (gs_gles.c's present, wide.c's projection) 1 / 2: this step's picture in 4:3 */
+void ux_step(uint8_t *m, int fight) {
+    static uint32_t n_step;
+    n_step++;
+    settings_load();
+    {   /* (not in a fight, nor in Dragon Mission's fields: pad.c) */
+        g_ux_menu43 = iw_wide() && s_menus && !fight && !pad_dm_field() ? s_menus : 0;
+    }
+#ifndef PLATFORM_VITA
+    if (!(n_step % 600u)) {
+        extern volatile uint32_t g_ux_proj43, g_ux_proj169, g_ux_borders;
+        rt_log("ux: step %u, fight %d, menus 4:3 %d; projections built 4:3 %u, 16:9 %u; borders %u; HUD batches %u (wide %u)",
+               n_step, fight, g_ux_menu43, g_ux_proj43, g_ux_proj169, g_ux_borders, g_ux_hud_batches, g_ux_hud_wide);
+        ux_batch_stats_log();
+    }
+#endif
+    if (s_unlock_undo) {
+        s_unlock_undo = 0;
+        unlock_undo(m);
+    }
+    if (!s_unlock || fight || (n_step & 31u)) return;
+    uint32_t n = caps_count(m);
+    int sl = n ? own_slots(m) : 0;
+    if (!sl) return;
+    unlock_backup(m, n);
+    if (!s_backed) return;   /* (no copy, no unlock: it could not be undone) */
+    unlock_apply(m, ST_BASE, ST_CAPS, ST_MONEY, n);
+    for (int s = 0; s < 2; s++)
+        if (sl & (1 << s)) unlock_apply(m, SL_BASE + SL_SIZE * s, SL_CAPS, SL_MONEY, n);
+    if (!g_ux_unlock_applied++)
+        rt_log("Unlock All: every capsule (%u) owned, %u Zenni (the progress and memory card slots %d)", n, ZENNI_MAX, sl);
+}
+
+/* the settings screen's switch: off puts the copy back at the game's next step */
+void ux_unlock_toggle(int on) {
+    settings_load();
+    if (s_unlock && !on) s_unlock_undo = 1;
+    s_unlock = on != 0;
+    g_ux_unlock_applied = 0;
+}
+
+/* ------------------------------------------------------------------ the settings screen
+ * Held SELECT (0.7 s) opens it over the game, anywhere (in a fight, pause first: the game goes on meanwhile); a
+ * shorter press goes to the game as it was (on its release, a tenth of a second). While it is up the game gets no
+ * buttons and the sticks at rest. Up / Down choose a row, Left / Right change it (the menus and the HUD at once, to
+ * be seen behind; Unlock All waits for CROSS), SELECT or CIRCLE close it, and the settings are written then. It is
+ * drawn by the port (gs_gles.c's present: ux_overlay_*), in its own 8 x 8 font doubled, on a picture made here when
+ * something on it changes. */
+#include "ux_font.h"
+#define OV_W 800
+#define OV_H 304
+#define OV_SCALE 2
+static uint32_t s_ov_buf[2][OV_W * OV_H];
+static volatile int s_ov_pub = -1;         /* the picture the render thread draws (-1 none yet) */
+volatile uint32_t g_ux_ov_ver;             /* bumped with each new picture */
+volatile int g_ux_ov_on;                   /* the screen is up */
+static int s_ov_row, s_ov_pend = -1, s_ov_dirty;
+static int s_sel_state;                    /* 0 up, 1 down (not yet a hold), 2 the hold that opened the screen */
+static uint64_t s_sel_t0, s_sel_tap_until;
+static uint32_t s_ov_prev;
+static int s_saved_menus, s_saved_hud, s_saved_unlock;
+
+static void ov_fill(uint32_t *b, int x0, int y0, int w, int h, uint32_t c) {
+    for (int y = y0; y < y0 + h && y < OV_H; y++)
+        for (int x = x0; x < x0 + w && x < OV_W; x++)
+            if (x >= 0 && y >= 0) b[y * OV_W + x] = c;
+}
+/* text at (x, y) in the picture's pixels; returns the x after it */
+static int ov_text(uint32_t *b, int x, int y, const char *t, uint32_t col) {
+    for (; *t; t++, x += 8 * OV_SCALE) {
+        const unsigned char *g = k_ux_font[(unsigned char)*t];
+        for (int r = 0; r < 8; r++)
+            for (int k = 0; k < 8; k++)
+                if (g[r] & (0x80 >> k))
+                    ov_fill(b, x + k * OV_SCALE, y + r * OV_SCALE, OV_SCALE, OV_SCALE, col);
+    }
+    return x;
+}
+/* a paragraph broken at spaces into lines of at most n letters */
+static int ov_para(uint32_t *b, int x, int y, int n, const char *t, uint32_t col) {
+    char line[64];
+    while (*t) {
+        int len = (int)strlen(t), cut = len <= n ? len : n;
+        if (len > n) {
+            while (cut > 0 && t[cut] != ' ') cut--;
+            if (cut == 0) cut = n;
+        }
+        memcpy(line, t, (size_t)cut);
+        line[cut] = 0;
+        ov_text(b, x, y, line, col);
+        y += 10 * OV_SCALE;
+        t += cut;
+        while (*t == ' ') t++;
+    }
+    return y;
+}
+
+#define C_BG 0xe0140f0au     /* (RGBA in memory: R the lowest byte) */
+#define C_EDGE 0xff9ad0f0u
+#define C_TEXT 0xffe8e8e8u
+#define C_DIM 0xffa0a0a0u
+#define C_SEL 0xff3cd0ffu
+
+static void ov_render(void) {
+    int w = s_ov_pub == 0 ? 1 : 0;
+    uint32_t *b = s_ov_buf[w];
+    ov_fill(b, 0, 0, OV_W, OV_H, C_BG);
+    ov_fill(b, 0, 0, OV_W, 2, C_EDGE);
+    ov_fill(b, 0, OV_H - 2, OV_W, 2, C_EDGE);
+    ov_fill(b, 0, 0, 2, OV_H, C_EDGE);
+    ov_fill(b, OV_W - 2, 0, 2, OV_H, C_EDGE);
+    ov_text(b, 16, 12, "PORT SETTINGS", C_EDGE);
+    static const char *const names[3] = {"Menus", "Fight HUD", "Unlock All"};
+    static const char *const vm[3] = {"Stretched", "4:3, border", "4:3, black bars"};
+    static const char *const vh[3] = {"Unstretched, at its sides", "Unstretched, in the middle", "Stretched"};
+    char v[64];
+    for (int r = 0; r < 3; r++) {
+        int y = 52 + r * 24;
+        uint32_t c = r == s_ov_row ? C_SEL : C_TEXT;
+        if (r == s_ov_row) ov_text(b, 16, y, ">", C_SEL);
+        ov_text(b, 40, y, names[r], c);
+        if (r == 0) snprintf(v, sizeof v, "< %s >", vm[s_menus]);
+        else if (r == 1) snprintf(v, sizeof v, "< %s >", vh[s_hud]);
+        else if (s_ov_pend >= 0 && s_ov_pend != s_unlock) snprintf(v, sizeof v, "%s? CROSS: yes", s_ov_pend ? "On" : "Off");
+        else snprintf(v, sizeof v, "< %s >", s_unlock ? "On" : "Off");
+        ov_text(b, 232, y, v, c);
+    }
+    ov_fill(b, 16, 128, OV_W - 32, 2, C_DIM);
+    const char *help;
+    if (s_ov_row == 0)
+        help = s_menus == 0 ? "The menus fill the 16:9 screen, as before. Fights and films are always 16:9."
+             : s_menus == 1 ? "The menus in 4:3 in the middle, the sides a blurred, dimmed copy of the picture. Fights and films stay 16:9."
+                            : "The menus in 4:3 in the middle, black bars at the sides. Fights and films stay 16:9.";
+    else if (s_ov_row == 1)
+        help = s_hud == 0 ? "The fight's health bars, gauges, faces and timer in their own shape, each kept at its side of the screen."
+             : s_hud == 1 ? "The fight's HUD in its own shape, in the middle of the screen, as on a 4:3 screen."
+                          : "The fight's HUD stretched across the 16:9 screen, as before.";
+    else
+        help = s_ov_pend >= 0 && s_ov_pend != s_unlock
+                 ? (s_ov_pend ? "Press CROSS to unlock everything for the save you load (your own unlocks are copied aside first)."
+                              : "Press CROSS: your save's own unlocks and Zenni come back from the copy made when it was turned on.")
+                 : "Every fighter, stage, costume and capsule, and 9,999,999 Zenni, for the save loaded. Save in the game to keep it.";
+    ov_para(b, 24, 144, 46, help, C_TEXT);
+    ov_text(b, 16, OV_H - 30, "Up/Down: row  Left/Right: change  SELECT: done", C_DIM);
+    __atomic_store_n(&s_ov_pub, w, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_ux_ov_ver, 1u, __ATOMIC_RELEASE);
+}
+
+/* (gs_gles.c, the render thread) the picture to draw now, or NULL */
+const uint32_t *ux_overlay_pixels(int *w, int *h, uint32_t *ver) {
+    int p = __atomic_load_n(&s_ov_pub, __ATOMIC_ACQUIRE);
+    if (!g_ux_ov_on || p < 0) return NULL;
+    *w = OV_W;
+    *h = OV_H;
+    *ver = __atomic_load_n(&g_ux_ov_ver, __ATOMIC_ACQUIRE);
+    return s_ov_buf[p];
+}
+int ux_overlay_open(void) { return g_ux_ov_on; }
+
+static void ov_open(uint32_t b) {
+    settings_load();
+    s_saved_menus = s_menus;
+    s_saved_hud = s_hud;
+    s_saved_unlock = s_unlock;
+    s_ov_pend = -1;
+    s_ov_prev = b;
+    g_ux_ov_on = 1;
+    ov_render();
+    rt_log("settings screen opened");
+}
+
+static void ov_close(void) {
+    g_ux_ov_on = 0;
+    if (s_menus != s_saved_menus || s_hud != s_saved_hud || s_unlock != s_saved_unlock)
+        ux_settings_save();
+    rt_log("settings screen closed");
+}
+
+/* (pad.c's scePadRead) the buttons the game gets (PS2 bits, pressed = 1) */
+uint32_t ux_pad(uint32_t b) {
+    uint64_t now = rt_now_us();
+    int sel = (b & 0x0100u) != 0;
+    if (!g_ux_ov_on) {
+        if (sel) {
+            if (s_sel_state == 0) {
+                s_sel_state = 1;
+                s_sel_t0 = now;
+            } else if (s_sel_state == 1 && now - s_sel_t0 >= 700000u) {
+                s_sel_state = 2;
+                ov_open(b);
+                return 0;
+            }
+            b &= ~0x0100u;   /* (held back: a press, or the screen's hold) */
+        } else {
+            if (s_sel_state == 1) s_sel_tap_until = now + 100000u;   /* (a press: to the game now) */
+            s_sel_state = 0;
+        }
+        if (now < s_sel_tap_until) b |= 0x0100u;
+        return b;
+    }
+    uint32_t press = b & ~s_ov_prev;
+    s_ov_prev = b;
+    if (s_sel_state == 2) {   /* (the hold that opened it: its release is not a press) */
+        if (!sel) s_sel_state = 0;
+        press &= ~0x0100u;
+    }
+    int ch = 0;
+    if (press & 0x1000u) { s_ov_row = (s_ov_row + 2) % 3; s_ov_pend = -1; ch = 1; }
+    if (press & 0x4000u) { s_ov_row = (s_ov_row + 1) % 3; s_ov_pend = -1; ch = 1; }
+    int d = (press & 0x2000u) ? 1 : (press & 0x8000u) ? -1 : 0;
+    if (d) {
+        ch = 1;
+        if (s_ov_row == 0) s_menus = (s_menus + 3 + d) % 3;
+        else if (s_ov_row == 1) s_hud = (s_hud + 3 + d) % 3;
+        else s_ov_pend = (s_ov_pend >= 0 ? s_ov_pend : s_unlock) ^ 1;
+    }
+    if ((press & 0x0040u) && s_ov_row == 2 && s_ov_pend >= 0) {
+        if (s_ov_pend != s_unlock) ux_unlock_toggle(s_ov_pend);
+        s_ov_pend = -1;
+        ch = 1;
+    }
+    if (press & (0x0100u | 0x0020u)) {
+        ov_close();
+        return 0;
+    }
+    if (ch) ov_render();
+    return 0;
+}

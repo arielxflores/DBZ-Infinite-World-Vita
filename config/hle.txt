@@ -131,3 +131,12 @@ site 00132a34 hle_mpk_lookup
 site 00132a80 hle_mpk_lookup
 site 00132ae8 hle_mpk_lookup
 site 00132ab8 hle_mpk_lookup2
+# (build 232) the fight's HUD narrowed in 16:9 (runtime/ux.c): the 2D batches' end, the players' panels' and the
+# timer's draws (from "FIX DRAW" 0x243030)
+00132310 hle_prim2d_end asguest
+002562a0 hle_hud_draw asguest
+002428b0 hle_timer_draw asguest
+# (build 232) the cameras' screen set-ups (their projection's parameters, 0x12a820's, kept by each camera): the
+# horizontal factor made the current one, 16:9 or the menus' 4:3 (runtime/wide.c)
+0012ac30 hle_cam_set asguest
+0012b360 hle_cam_set2 asguest

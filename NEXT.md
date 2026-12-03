@@ -29,6 +29,38 @@ Updated 2026-12-02, build 227.
 - r226h / r226i (psp2prof of core 0, the render thread; with the GS thread there) missed the demo's fight (it came
   later in those runs): profiles of the render and GS threads need the fight sequence (a fight from ~60 s on).
 
+## Build 232 (2026-12-03): the port's settings: the menus in 4:3 (a border or black bars), the fight's HUD unstretched, Unlock All, a settings screen
+
+- runtime/ux.c (new): ux0:data/iw/settings.txt (menus=stretched|border|black, hud=edges|middle|stretched,
+  unlock_all=0|1; read by every build, the play builds too; IW_MENUS / IW_HUD / IW_UNLOCK_ALL override for tests).
+- The settings screen: SELECT held 0.7 s, anywhere (a shorter press goes to the game on its release: IW's menus use
+  SELECT for their Guide); drawn by the port over the picture (gs_gles.c overlay_draw: an 800 x 304 picture made on
+  the game thread when it changes, the PSPSDK 8 x 8 font doubled, runtime/ux_font.h); while up the game gets no
+  buttons and the sticks at rest; Up/Down a row, Left/Right a change (the menus and the HUD at once), Unlock All waits
+  for CROSS; SELECT or CIRCLE closes it and writes the file. PC (ux3): opened in a fight, HUD to middle and back.
+- The fight's HUD: the game's 2D goes through its immediate-mode batches (0x131350 / 0x130d80 begin: DMA tag, GIF tag,
+  A+D writes; 0x132310 ends: config/hle.txt hle_prim2d_end on all 168 calls). In Battle_HudDrawAll 0x2562a0 and
+  Battle_TimerDrawSprites 0x2428b0 (hle_hud_draw / hle_timer_draw) and in the fight's popup tasks (the hit and damage
+  counters, the moves' names, the icons: 0x244e80 .. 0x246de0, tasks.c's task_call -> ux_task_start) each batch's XYZ
+  X is narrowed by 725.3 / 960 as it ends, about the screen's left or right edge by the half it is in (hud=edges) or
+  its middle (the timer; hud=middle); batches 3/4 of the screen wide or more left alone. The screen is 512 wide in
+  the fights (gp-0x75bc; the fills span 1792..2304 in GS units). PC: the timer's circle round again, the panels at the
+  edges; the other 2D in a fight (the stage's flares Stage_DrawHookC, the fades, the end banners) untouched
+  (IW_UX_STATS=1: the fight's other batches by task in the log).
+- The menus in 4:3 (menus=border / black): outside a fight and a Dragon Mission field (pad_dm_field) the picture is
+  shown 725 wide in the middle; the projection 4:3 (wide.c: hle_screen_matrix, and the cameras' set-ups 0x12ac30 /
+  0x12b360 hle_cam_set: a camera keeps its own copy of the projection's parameters, built when it was made, so its
+  factor and width scale (+0x10, +0) are set to the current mode each step; character select's models keep their
+  shape); the films stay full width. The border: the picture blurred (4 x 4 box to 160 x 112, 2 x 2 to 80 x 56, a
+  9-tap Gaussian each way) and darkened at the sides, a thin grey line along the picture's edges. PC (ux2, ux3): the
+  title, the menus and character select 4:3 with the border; the fight 16:9 from its first projection.
+- Unlock All: IW's unlocks are capsules (a byte each: 0xe0 owned; the fighters, stages and costumes too), in the
+  progress 0x5c0c90 (+0xc4, 0x580 bytes; Zenni +0xbc) and the memory card slots' saves 0x5cb090 + 0x4320 * slot
+  (+0x671, Zenni +0xbf4; the character select's and the shop's checks read these). While on and a save is loaded
+  (a slot's save the same as the progress's), twice a second outside fights every capsule is owned and the Zenni
+  9,999,999; first the save's own capsules and Zenni go to unlock-backup.bin; off puts them back from it.
+- Smaller: model_slide_wide (character select's slide) only with a 16:9 picture; config/hle.txt five entries.
+
 ## Asked for next (the user, 2026-12-03, after the 230 rounds' analysis)
 
 - Menus: a choice of stretched (the default: as now), 4:3 with a border, 4:3 with black bars, as the PC version of

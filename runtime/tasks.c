@@ -471,9 +471,9 @@ static void start_fast_step(uint32_t target) {
    has it out of sight, but the 16:9 one shows more at its sides (wide.c) and the left one's back foot stayed there,
    at the screen's edge, until stage select. In 16:9 the slide goes on to 32 at the same speed, and one coming back
    starts from 32. ---- */
-extern int iw_wide(void);
+extern int iw_wide_now(void);
 static void model_slide_wide(uint8_t *m, uint32_t node) {
-    if (!iw_wide())
+    if (!iw_wide_now())   /* (build 232: not with the menus in 4:3, ux.c) */
         return;
     uint32_t w = gw(m, node + 0x30u) & (IW_RAM_SIZE - 1u);
     if (!w)
@@ -500,8 +500,13 @@ void gs_fight_end_sync(void);
 void gs_frame_stamp(uint64_t us);
 uint64_t kernel_dec_nominal_us(void);
 extern void ctrl_lines_patch(uint8_t *m);
+volatile uint32_t g_task_cur;   /* (ux.c) the task being run */
+void ux_step(uint8_t *m, int fight);              /* (ux.c) */
+void ux_task_start(uint8_t *m, uint32_t target);
 void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     if (IW_UNLIKELY(s_on < 0)) tasks_init();
+    g_task_cur = target;
+    ux_task_start(m, target);   /* (ux.c: the fight's popups) */
     uint32_t node = c->r[4].w[0];
     if (node == gw(m, TASK_HEAD)) {   /* a new step */
         if (s_hash) step_hash(m, c->r[28].w[0]);
@@ -573,6 +578,7 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
         s_timing = s_on && !(g_task_steps & 7);
         {   /* the decimation's choice for this step */
             g_in_fight = in_fight(m, c->r[28].w[0]);
+            ux_step(m, g_in_fight);   /* (ux.c: the menus' 4:3, Unlock All) */
             int active = s_dec_on && g_in_fight;
             int async = active && s_dec_async && !(g_ab_mask & 8192u);   /* (IW_AB=dasync: sync every other period) */
             if (active || g_dec_active)

@@ -60,6 +60,8 @@ HLE(hle_scePadSetReqState) { (void)m; set_ret(c, 0); }
 
 /* int scePadRead(int port, int slot, unsigned char *rdata) */
 extern uint32_t intro_pad(uint32_t b);
+extern uint32_t ux_pad(uint32_t b);   /* (ux.c) */
+extern int ux_overlay_open(void);
 HLE(hle_scePadRead) {
     (void)m;
     uint8_t *p = gptr(A2);
@@ -71,6 +73,7 @@ HLE(hle_scePadRead) {
     }
     uint32_t b = plat_pad_buttons();   /* active high, PS2 bit order */
     b = intro_pad(b);   /* (tasks.c: Cross or START at the start skips to the title) */
+    b = ux_pad(b);      /* (ux.c: held SELECT opens the port's settings screen; while it is up the game gets nothing) */
 #ifndef PLATFORM_VITA
     if (getenv("IW_PAD_LOG"))
         pad_dm_field();   /* (logs the Dragon Mission field coming and going) */
@@ -84,6 +87,8 @@ HLE(hle_scePadRead) {
     d[3] = (uint8_t)lowact;
     uint8_t sticks[4];
     plat_pad_sticks(sticks);
+    if (ux_overlay_open())
+        sticks[0] = sticks[1] = sticks[2] = sticks[3] = 0x80;
     d[4] = sticks[0];   /* right x */
     d[5] = sticks[1];   /* right y */
     d[6] = sticks[2];   /* left x */
