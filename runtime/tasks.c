@@ -62,6 +62,7 @@ static uint32_t s_st_n[2];
 volatile int g_ab_step;
 int g_ab_step_on = -1;   /* (the feature's number: 1 skel; 0 none) */
 static uint64_t s_ab_w[2][2];
+void hle_skin_ab_report(void);   /* (hle_skin.c, IW_AB_STEP=skinpf) */
 static uint32_t s_ab_n[2][2];
 static volatile int s_dec_async_now;
 static int s_dec_prev_draw;
@@ -1085,10 +1086,8 @@ void tasks_report(double secs) {
                    s_ab_n[0][0] ? s_ab_w[0][0] / 1000.0 / s_ab_n[0][0] : 0.0, s_ab_n[0][0], s_ab_n[1][0] ? s_ab_w[1][0] / 1000.0 / s_ab_n[1][0] : 0.0, s_ab_n[1][0]);
             memset(s_ab_w, 0, sizeof s_ab_w);
             memset(s_ab_n, 0, sizeof s_ab_n);
-            if (g_ab_step_on == 2) {
-                extern void hle_skin_ab_report(void);
+            if (g_ab_step_on == 2)
                 hle_skin_ab_report();
-            }
         }
         gls0 = g_gpu_lat_sum;
         gln0 = g_gpu_lat_n;
