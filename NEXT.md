@@ -81,6 +81,16 @@ Updated 2026-12-02, build 227.
   (+0x368 0x2cc7a0, Menu_RenderScreenHandleInput) setting its help each picture: the help flickered 5 / 0.
 - Build 256 (asked by the user): the Menus value "4:3 borders" (was "4:3 border"), its help "gold borders". The
   release folder (iw-results/release) moves to 256; 255's rounds r255a-d set aside as .hold, r256a-d the same on 256c.
+- Saving and loading checked on the PC (255's host build, an empty card IW_MC): New Game, "create a save file?"
+  Yes (the default is No): the folder and its three files written (icon.sys 964, icon0.ico 45062, the save 17184);
+  the title's Load Game read it and went to the main menu; Options > Save/Load > Save Game Data, "Overwrite?" Yes:
+  "Checking data", the save written again (its md5 changed); Load Game Data, "Current settings will be lost ... OK?"
+  Yes: read back. Queued r256e (the same on the Vita, a test card of its own: IW_MC=mcsl256, the player's mc0 not
+  touched).
+- Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
+  (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
+  re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);
+  LICENSE (AGPL-3.0), THIRD_PARTY.md, CHANGELOG.md, the README in the Tenkaichi 3 Vita port's layout.
 
 ## The Vita's uploads (2026-12-03): the client's 20 s reply limit
 
