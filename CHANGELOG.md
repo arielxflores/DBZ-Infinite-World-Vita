@@ -1,0 +1,19 @@
+# Changes (PS Vita port)
+
+## 1.0
+
+The first release (build 256).
+
+- The whole game from its logos through the menus, Dragon Mission and Dragon Duel, saving and loading included.
+  The modes are the PS2 game's own code, recompiled for the Vita.
+- 16:9 without black bars: fights, Dragon Mission's fields and the films fill the screen; the menus are stretched,
+  or 4:3 with gold borders or black bars (Vita Settings → Menus).
+- The fight HUD unstretched at the sides of the screen (or in the middle, or stretched).
+- **Vita Settings** inside the game's Options menu, in the game's own style: Menus, Fight HUD, Fight frame rate,
+  Aura Burst glow, the game's Screen page, Unlock All, Destroyed stages, Hidden characters, Mission clock and
+  cheats for each player.
+- The start: Cross or START fades out the logo on the screen, or skips the opening film; the title's intro always
+  plays.
+- L2 and R2 on the rear touch pad's halves; in Dragon Mission's fields L / R and the rear pad trade places.
+- 60 pictures a second in the menus, Dragon Mission's fields and the films; about 45 on average in fights (a steady
+  60 is planned). Vita Settings → Fight frame rate → Even gives a steady 30 where the Vita cannot keep 60.

@@ -1,32 +1,54 @@
 # Dragon Ball Z: Infinite World for the PS Vita
 
-A native PS Vita port of Dragon Ball Z: Infinite World (PlayStation 2, USA release, SLUS-21842): the game's
-executable recompiled to C and run on the Vita with the PS2's hardware replaced (see `handoff/README.md` for how it
-works). No emulator. It does not include the game: you need your own legally obtained copy.
+A native PS Vita port of **Dragon Ball Z: Infinite World** (PlayStation 2, USA release, SLUS-21842). The game's
+executable is recompiled to C and runs on the Vita with the PS2's hardware replaced: a renderer for the Vita's GPU
+(vitaGL), sound, films through the Vita's video decoder, and controls written for the handheld. It is not an
+emulator.
 
-## What you get
+This repository contains **no game data**. The game is read from your own disc image of the USA release, see
+[Game files](#game-files).
 
-- The whole game in 16:9 on the Vita's screen, no black bars: fights, Dragon Mission's fields and the films fill the
-  screen; the menus are stretched by default, or 4:3 with gold borders or black bars.
-- The fight HUD kept in its own proportions at the sides of the screen.
-- 60 pictures a second in the menus. Fights run at about 45 (see *Performance* below).
-- **Vita Settings** in the game's own Options menu, drawn in the game's style, with extras and cheats.
-- The start skips one piece at a time: Cross or START fades out the logo on screen, or skips the opening movie; the
-  title's intro always plays.
+This is an unofficial port, not affiliated with the game's rights holders.
 
-## What you need
+## What works
 
-- A PS Vita or PS TV that runs homebrew (HENkaku / Ensō).
-- Your own disc image of the USA release (SLUS-21842) as an `.iso`.
-- Recommended: `ur0:data/libshacccg.suprx`, the system's shader compiler most vitaGL ports ask for. The package
-  carries the shaders it uses; the compiler is only a fallback.
+- The whole game, from the logos through the menus, Dragon Mission and Dragon Duel; saving and loading included.
+  The modes are the PS2 game's own code.
+- 16:9 without black bars: fights, Dragon Mission's fields and the films fill the screen. The menus are stretched
+  by default, or shown 4:3 with gold borders or black bars.
+- The fight HUD unstretched, at the sides of the screen.
+- **Vita Settings** inside the game's Options menu, in the game's own style, with extras and cheats (see below).
+- Music, voices, sound effects and the films.
+- The start skips one piece at a time: Cross or START fades out the logo on the screen, or skips the opening film;
+  the title's intro always plays.
 
-## Installing
+The menus, Dragon Mission's fields and the films run at 60 fps. Fights run at about 45 fps on average; a steady 60
+is planned for an update (see [Notes](#notes)).
 
-1. Install the `.vpk` with VitaShell.
-2. Copy your disc image to `ux0:data/iw/disc.iso`. (An `.iso` under another name in `ux0:data/iw`, `ux0:data`,
-   `ux0:` or `ux0:iso` is found too.)
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
+## Installation
+
+Requirements:
+
+- A PS Vita or PS TV running HENkaku / Ensō
+- Recommended: `libshacccg.suprx` extracted to `ur0:data/` (see
+  [this guide](https://samilops2.gitbook.io/vita-troubleshooting-guide/shader-compiler/extract-libshacccg.suprx)).
+  The package carries the shaders the game uses; the compiler is only a fallback.
+- About 3 GB free on `ux0:` for the disc image (more for the films, below)
+
+Steps:
+
+1. Install `DBZ_Infinite_World_Vita.vpk` from the
+   [releases page](https://github.com/arielxflores/DBZ-Infinite-World-Vita/releases) with VitaShell.
+2. Copy your disc image to the memory card as described below.
 3. Start **DBZ Infinite World** from the LiveArea.
+
+## Game files
+
+You need a disc image (`.iso`) of your own copy of the USA release, SLUS-21842. Copy it to
+`ux0:data/iw/disc.iso`. (An `.iso` under another name in `ux0:data/iw`, `ux0:data`, `ux0:` or `ux0:iso` is found
+too.)
 
 Saves are kept in `ux0:data/iw/mc0`, the settings in `ux0:data/iw/settings.txt` and a log in `ux0:data/iw/log.txt`.
 
@@ -43,10 +65,19 @@ ISO="/path/to/your Infinite World.iso" OUT="$PWD/movies" bash tools/movies/conv_
 
 Then copy the `.mp4` files from `movies` to `ux0:data/iw/movies/` on the Vita.
 
+## Controls
+
+The PS2 controller's buttons are where they are on the Vita, with these differences:
+
+- **L2 / R2**: the left and right halves of the rear touch pad.
+- In Dragon Mission's fields, L / R and the rear pad trade places: the field's L2 / R2 are on the shoulder buttons,
+  its L1 / R1 on the rear pad's halves.
+- **SELECT held**: the port's settings screen, anywhere in the game (a short press goes to the game).
+
 ## Vita Settings
 
-In the game: **Options > Vita Settings** (Cross opens it; Up / Down a row, Left / Right change it, Triangle goes back).
-The same settings are also on a screen you get by holding SELECT anywhere in the game.
+In the game: **Options > Vita Settings** (Cross opens it; Up / Down a row, Left / Right change it, Triangle goes
+back). The same settings are also on the screen you get by holding SELECT.
 
 Display:
 
@@ -78,8 +109,8 @@ turn it off.
 
 ### Your own border
 
-The border of *4:3 borders* is z3xox's gold border (see *Credits*). To use your own, put a `trim.png` and / or a
-`fill.png` in `ux0:data/iw/bars/`:
+The border of *4:3 borders* is z3xox's gold border (see [Credits](#credits)). To use your own, put a `trim.png`
+and / or a `fill.png` in `ux0:data/iw/bars/`:
 
 - `trim.png` is the strip along the picture's edge. It is drawn as high as the screen at its own width-to-height
   proportion (the gold one is 34 x 720).
@@ -89,32 +120,50 @@ Both are drawn as they are on the left and mirrored on the right. Either file al
 size works, and transparent parts show black. They are read when the border is first drawn, so restart the game
 after changing them (the log names the files it used).
 
-## Performance
+## Notes
 
-Menus, Dragon Mission's fields and the films run at 60 pictures a second. Fights run at about 45 on average: the
-Vita's drawing is the limit there, and a steady 60 in fights is planned for a later update. If the uneven pace
-bothers you, set **Fight frame rate** to *Even*. The port runs the Vita at 444 MHz (CPU) / 222 MHz (GPU and bus).
+- **Fights' frame rate**: about 45 fps on average; the Vita's drawing is the limit there, and a steady 60 is
+  planned for an update. If the uneven pace bothers you, set **Fight frame rate** to *Even*.
+- The port runs the Vita at 444 MHz (CPU) / 222 MHz (GPU and bus).
+- Only the USA release (SLUS-21842) is supported.
 
 ## Building
 
-See `handoff/README.md` and `NEXT.md` (the development notes). The build needs VitaSDK, the LLVM toolchain the
-Makefile names, and the game's executable from your own disc as the recompiler's input.
+The build needs [VitaSDK](https://vitasdk.org/), Python 3 and the game's executable (`SLUS_218.42`) from your own
+disc, which the recompiler turns into C:
+
+```
+cp /path/to/SLUS_218.42 .
+bash tools/regen.sh          # the game's code recompiled to C, into gen-usa (not kept in the repository)
+bash tools/vitagl/build.sh   # vitaGL with this port's patch
+make vita                    # build/vita/iw.vpk
+```
+
+`gen-usa` also takes the VU1 programs' code made by the scripts in `tools/vu`. The release builds use clang with
+LTO and a profile (`VITA_TC=clang VITA_LTO=1 VITA_PGO=pgo/...`, see the Makefile). How the port works:
+[handoff/README.md](handoff/README.md); the development notes: [NEXT.md](NEXT.md).
 
 ## Credits
 
-- **z3xox**: the gold border art (`assets/bars`, from the PC port
-  [Tenkaichi3Decomp](https://github.com/z3xox/Tenkaichi3Decomp), AGPL-3.0), and Tenkaichi3Decomp itself, whose
-  ideas and code the Tenkaichi 3 Vita port, and this port after it, build on.
-- **Grognougnou**: the PCSX2 codes the extras and cheats come from
-  ([grognougnou.com](https://www.grognougnou.com/dragonballz-infinite-world-cheats.html)).
-- **Rage-lab**: the Ghidra project of the game's executable,
-  [Dragonball-Z-Infinite-World-Decomp](https://github.com/Rage-lab/Dragonball-Z-Infinite-World-Decomp).
-- **Rinnegatamante**: [vitaGL](https://github.com/Rinnegatamante/vitaGL).
-- **Sean Barrett**: [stb_image](https://github.com/nothings/stb) (public domain), which reads the border's PNGs.
-- The [Nunito](https://fonts.google.com/specimen/Nunito) typeface (SIL Open Font License), used for the Vita
-  Settings page's words.
-- The PSPSDK's 8 x 8 font (BSD licence), used by the SELECT settings screen.
-- The [VitaSDK](https://vitasdk.org) team.
+- [z3xox](https://github.com/z3xox) for the gold border art (`assets/bars`) and
+  [Tenkaichi3Decomp](https://github.com/z3xox/Tenkaichi3Decomp), whose ideas and code the Tenkaichi 3 Vita port,
+  and this port after it, build on
+- [Rage-lab](https://github.com/Rage-lab) for the Ghidra project of the game's executable,
+  [Dragonball-Z-Infinite-World-Decomp](https://github.com/Rage-lab/Dragonball-Z-Infinite-World-Decomp)
+- Grognougnou for the PCSX2 codes the extras and cheats come from
+  ([grognougnou.com](https://www.grognougnou.com/dragonballz-infinite-world-cheats.html))
+- Dimps, the developer of Dragon Ball Z: Infinite World
+- [Rinnegatamante](https://github.com/Rinnegatamante) for vitaGL and vitaShaRK, and
+  [bythos14](https://github.com/bythos14) for SceShaccCgExt
+- The [VitaSDK](https://vitasdk.org/) team
+- The third-party code and data used by the port are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-Dragon Ball, Dragon Ball Z and Infinite World belong to their owners. This project is not affiliated with or
-endorsed by them.
+## License
+
+The port's code is under the [GNU Affero General Public License, version 3](LICENSE), as Tenkaichi3Decomp's port
+code and the Tenkaichi 3 Vita port are. `tools/vitagl/vitagl-iw.patch` modifies vitaGL and is under vitaGL's
+license (LGPL-3.0). The third-party pieces keep their own licenses, see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Dragon Ball, Dragon Ball Z and Infinite World belong to their rights holders. This project is not affiliated with
+or endorsed by them, and distributes none of the game's data. You need your own legally obtained copy of the game
+to use it.
