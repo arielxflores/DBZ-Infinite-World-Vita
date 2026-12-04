@@ -10,6 +10,13 @@ This repository contains **no game data**. The game is read from your own disc i
 
 This is an unofficial port, not affiliated with the game's rights holders.
 
+<p align="center">
+  <img src="docs/screenshots/title.jpg" width="49%">
+  <img src="docs/screenshots/fight1.jpg" width="49%">
+  <img src="docs/screenshots/fight2.jpg" width="49%">
+  <img src="docs/screenshots/controls.jpg" width="49%">
+</p>
+
 ## What works
 
 - The whole game, from the logos through the menus, Dragon Mission and Dragon Duel; saving and loading included.
