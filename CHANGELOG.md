@@ -2,8 +2,9 @@
 
 ## 1.1
 
-- **L2 / R2** in Vita Settings: *Rear touch* (as before) or *Front touch*, the screen's left and right halves
-  (players' feedback: the rear pad pressed by accident).
+- **L2 / R2** on the game's own Controls page (Options > Controls, under Square Mash): *Rear* (the rear touch pad's
+  halves, as before) or *Front* (the screen's left and right halves) (players' feedback: the rear pad pressed by
+  accident).
 - **Resolution** in Vita Settings: 100% (as before), 90%, 80% or 70%, for a softer picture closer to the PS2's
   (takes effect at the next start).
 - The Options menu opens with Vita Settings highlighted from its first picture, and moving between its rows no

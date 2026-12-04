@@ -125,6 +125,30 @@ void qte_test_hook(CPU *restrict c, uint8_t *restrict m) {
     rt_log("test: the stick prompt shown (kind %d) at step %u, returned %08x", kind, g_task_steps, c->r[2].w[0]);
     *c = save;
 }
+/* IW_TEST_PLANET=step,kind (PC, build 259): at that step of a fight, the planet seen from space started as the
+   ultimates' scripts start it (s_Planet 0x1dea10, the script command at 0x4578f8: its task "Planet", the planet's
+   model and texture, files 0x7c / 0x7d, and its effect, file 0x6e + kind), to see what it draws: players saw the
+   screen go black and the Vita crash there (Frieza's Death Ball, the planets destroyed). Again every 600 steps. */
+void F_001dea10(CPU *restrict c, uint8_t *restrict m);
+void planet_test_hook(CPU *restrict c, uint8_t *restrict m) {
+    static int step = -2, kind, n;
+    static uint32_t last;
+    if (step == -2) {
+        step = -1;
+        const char *e = getenv("IW_TEST_PLANET");
+        if (e) sscanf(e, "%d,%d", &step, &kind);
+    }
+    if (step < 0 || g_task_steps < (uint32_t)step || (last && g_task_steps - last < 600u) || n >= 4)
+        return;
+    last = g_task_steps;
+    n++;
+    CPU save = *c;
+    c->r[29].w[0] = (c->r[29].w[0] - 0x200u) & ~15u;
+    c->r[4].w[0] = (uint32_t)kind; c->r[4].w[1] = 0;
+    F_001dea10(c, m);
+    rt_log("test: the planet seen from space started (kind %d) at step %u", kind, g_task_steps);
+    *c = save;
+}
 #endif
 
 /* (tex_patch.c) the stick prompt drawn as a Square button: the first player's setting */

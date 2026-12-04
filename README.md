@@ -90,8 +90,8 @@ Copy the files from `movies/hd` to `ux0:data/iw/movies/hd/`; the game plays thos
 
 The PS2 controller's buttons are where they are on the Vita, with these differences:
 
-- **L2 / R2**: the left and right halves of the rear touch pad, or of the screen (Vita Settings → L2 / R2 →
-  *Front touch*).
+- **L2 / R2**: the left and right halves of the rear touch pad, or of the screen: Options > Controls > L2 / R2
+  (*Rear* or *Front*, under Square Mash).
 - In Dragon Mission's fields, L / R and the rear pad trade places: the field's L2 / R2 are on the shoulder buttons,
   its L1 / R1 on the rear pad's halves.
 - **SELECT held**: the port's settings screen, anywhere in the game (a short press goes to the game).
@@ -113,11 +113,6 @@ Display:
   pixels and scaled up, softer, closer to the PS2's look. Takes effect at the next start.
 - **Aura Burst glow**: *On* (as in the game) or *Off* (only the aura, without the dark glow over the fighter).
 - **Screen**: Cross opens the game's own Screen page (Brightness, Screen Display Mode, No Flicker Mode).
-
-Controls:
-
-- **L2 / R2**: *Rear touch* (the rear touch pad's left and right halves; the default) or *Front touch* (the screen's
-  left and right halves).
 
 Extras:
 

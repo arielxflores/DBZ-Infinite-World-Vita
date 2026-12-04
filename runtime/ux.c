@@ -554,7 +554,6 @@ static const OvLine k_lines[] = {
     {L_HEAD, "DISPLAY", 0}, {L_MENUS, "Menus", 0}, {L_HUD, "Fight HUD", 0}, {L_PACE, "Fight frame rate", 0}, {L_RES, "Resolution", 0},
     {L_CHEAT, 0, 0},
     {L_GAMESCREEN, "Screen", 0},
-    {L_HEAD, "CONTROLS", 0}, {L_TOUCH, "L2 / R2", 0},
     {L_HEAD, "EXTRAS", 0}, {L_UNLOCK, "Unlock All", 0}, {L_CHEAT, 0, 1}, {L_CHEAT, 0, 2}, {L_CHEAT, 0, 3},
     {L_HEAD, "CHEATS: PLAYER 1 (YOU)", 0}, {L_CHEAT, 0, 4}, {L_CHEAT, 0, 5}, {L_CHEAT, 0, 6}, {L_CHEAT, 0, 7},
     {L_CHEAT, 0, 8}, {L_CHEAT, 0, 9},
@@ -760,18 +759,20 @@ static const VspWord *vp_word(const char *key) {
 /* (build 255, asked by the user) the page as a preview under its row (not opened): its words darker and duller, as the
    game draws its own pages' previews (Controls' title and picture, host), so opened and only highlighted differ */
 static int s_vp_dull;
+static int s_pg_ox = VP_OX, s_pg_oy = VP_OY, s_pg_w = VP_W, s_pg_h = VP_H;   /* (build 259) the buffer being drawn: its place */
+static int s_pg_geom[2][4];   /* (each buffer's place as published: ox, oy, w, h) */
 static void vp_blit(uint32_t *b, int ax, int ay, int w, int h, int dx, int dy, int dim) {
-    int x0 = dx - VP_OX, y0 = dy - VP_OY;
+    int x0 = dx - s_pg_ox, y0 = dy - s_pg_oy;
     if (s_vp_dull) dim = dim * 150 / 256;
     for (int j = 0; j < h; j++) {
         int yy = y0 + j;
-        if (yy < 0 || yy >= VP_H) continue;
+        if (yy < 0 || yy >= s_pg_h) continue;
         const uint8_t *src = s_vp_atlas + ((size_t)(ay + j) * s_vp_aw + ax) * 4;
         for (int i = 0; i < w; i++, src += 4) {
             int xx = x0 + i;
             uint32_t sa = src[3];
-            if (xx < 0 || xx >= VP_W || !sa) continue;
-            uint32_t *d = &b[yy * VP_W + xx], dv = *d;
+            if (xx < 0 || xx >= s_pg_w || !sa) continue;
+            uint32_t *d = &b[yy * s_pg_w + xx], dv = *d;
             uint32_t da = dv >> 24, oa = sa + da * (255 - sa) / 255;
             uint32_t out = oa << 24, s3[3] = {src[0], src[1], src[2]};
             if (s_vp_dull) {   /* (half way to its grey) */
@@ -871,6 +872,8 @@ static void vp_compose(int active) {
     int w = s_vp_pub == 0 ? 1 : 0;
     uint32_t *b = s_vp_buf[w];
     memset(b, 0, sizeof s_vp_buf[0]);
+    s_pg_ox = VP_OX; s_pg_oy = VP_OY; s_pg_w = VP_W; s_pg_h = VP_H;
+    s_pg_geom[w][0] = VP_OX; s_pg_geom[w][1] = VP_OY; s_pg_geom[w][2] = VP_W; s_pg_geom[w][3] = VP_H;
     s_vp_dull = !active;   /* (build 255: the preview darker and duller than the opened page) */
     vp_put(b, "title:Vita Settings", 683, 143, 1, 256);
     char v[96];
@@ -916,10 +919,11 @@ static void vp_compose(int active) {
     __atomic_add_fetch(&s_vp_ver, 1u, __ATOMIC_RELEASE);
 }
 /* (gs_gles.c, the render thread) the page to draw now: its pixels, size and place in the stretched menus' pixels */
+static volatile int s_ctl_show;
 const uint32_t *ux_page_pixels(int *w, int *h, uint32_t *ver, int *ox, int *oy) {
     int p = __atomic_load_n(&s_vp_pub, __ATOMIC_ACQUIRE);
-    if (p < 0 || !s_vs_page) return NULL;
-    *w = VP_W; *h = VP_H; *ox = VP_OX; *oy = VP_OY;
+    if (p < 0 || !(s_vs_page || s_ctl_show)) return NULL;
+    *ox = s_pg_geom[p][0]; *oy = s_pg_geom[p][1]; *w = s_pg_geom[p][2]; *h = s_pg_geom[p][3];
     *ver = __atomic_load_n(&s_vp_ver, __ATOMIC_ACQUIRE);
     return s_vp_buf[p];
 }
@@ -1098,7 +1102,9 @@ void hle_opt_screen_page(CPU *restrict c, uint8_t *restrict m) {
     F_002ca3a0(c, m);
 }
 void F_001b87e0(CPU *restrict c, uint8_t *restrict m);
+static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m);
 void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
+    if (ctl_tex_render(c, m)) return;
     uint32_t st = s_opt_active;
     if (st) {
         uint32_t node = c->r[4].w[0];
@@ -1137,10 +1143,12 @@ void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
     }
     F_001b87e0(c, m);
 }
+static void ctl_step(uint32_t st);
 static void options_rows_step(uint8_t *m) {
     static int was;
     int on = options_task(m);
     uint32_t st = on ? options_state() : 0;
+    ctl_step(st);   /* (build 259: the Controls page's L2 / R2 row) */
     if (!st) { was = 0; s_opt_preset = 0; s_opt_pending = 0; s_opt_down_at = 0; s_opt_downs = 0; s_opt_active = 0; s_main_since = 0; return; }
     if (!was && !s_opt_preset) {
         /* (build 255, asked by the user: Vita Settings highlighted from the Options' first picture, their opening
@@ -1232,6 +1240,240 @@ static void options_rows_step(uint8_t *m) {
             s_opt_first_down = 1;   /* (one DOWN given to the game: Save/Load, the last row shown, to the first) */
     }
 }
+
+/* ------------------------------------------------------------------ (build 259) L2 / R2 on the game's Controls page
+   Asked by the user: the L2 / R2 choice (players' feedback: the rear touch pad or the screen's halves) on the game's
+   own Controls page (Options > Controls), under Square Mash, instead of in Vita Settings. The page's left panel (the
+   Options' state: its input +0x340 0x2d0830 as the page comes in, 0x2d0350 on the 1P / 2P tabs, 0x2cf2d0 on the rows,
+   0x2cf960 the Custom buttons; +0x378 the row: 1 Config., 2 Square Mash) has room for two rows above Pan, so they are
+   brought closer (each node's drawn copy, *node +0x60 / +0x64, moved as it is drawn, hle_tex_render: the labels
+   +0xec / +0xf0, Config.'s values +0xf4 .. +0xfc, Square Mash's +0x100 / +0x104, the rows' light boxes +0x22c /
+   +0x230, the arrows +0x244 / +0x248, which Menu_RenderControllerTabs places for the row) and a third, ours, goes
+   under them: its label and value in the page's lettering (vspage.py, drawn over the picture like the Vita Settings
+   page, left of Pan: nothing of ours over Pan), the game's box and arrows moved to it. The game's cursor stays on
+   Square Mash while ours is chosen (its label and value dull then, as the game's other row): DOWN there chooses ours,
+   UP goes back, LEFT / RIGHT change it, START sets it back to Rear touch, with the game's own cursor sound; the help
+   in Pan's bubble is ours (the game's set to its empty one, 5). Host: IW_CTL_LOG=1 logs the nodes' places. */
+void F_002c7550(CPU *restrict c, uint8_t *restrict m);
+#define CTL_IN_OPEN 0x2d0830u
+#define CTL_IN_TABS 0x2d0350u
+#define CTL_IN_ROWS 0x2cf2d0u
+#define CTL_IN_CUSTOM 0x2cf960u
+#define CTL_KY (448.0f / 544.0f)   /* the stretched menus' pixels (960 x 544) to the game's (640 x 448) */
+#define CTL_KX (640.0f / 960.0f)
+#define CTL_LX 185                 /* our row: the label's centre (as the game's labels), its y; the value's centre, y */
+#define CTL_LY 414
+#define CTL_VX 174
+#define CTL_VY 460
+static volatile uint32_t s_ctl_st;   /* the Options' state while the Controls page's panel is up, else 0 */
+static int s_ctl_row3;               /* our row chosen (the game's cursor held on Square Mash) */
+static int s_ctl_sound;              /* the game's cursor sound to play (ctl_cursor_step) */
+static uint32_t s_ctl_prev, s_ctl_swallow;
+static int s_ctl_saved = -1;         /* s_touch as the page came up: saved on leaving it if changed */
+static int s_ctl_dirty = 1;
+static int s_ctl_vw = 100;           /* our value's width (the arrows beside it) */
+/* the nodes moved: state offset, the game's row (0: the arrows, by the cursor), kind (0 a row's word, 1 Square Mash's
+   box, 2 / 3 the left / right arrow), the game's x and y for it (640 x 448), its move in screen pixels */
+static const struct { uint16_t off; int8_t row, kind; int16_t dy; } k_ctl_nodes[] = {
+    {0xec, 1, 0, -5}, {0xf0, 2, 0, -21},                      /* the labels: 243 -> 238, 347 -> 326 */
+    {0xf4, 1, 0, -13}, {0xf8, 1, 0, -13}, {0xfc, 1, 0, -13},  /* Config.'s values: 297 -> 284 */
+    {0x100, 2, 0, -29}, {0x104, 2, 0, -29},                   /* Square Mash's: 401 -> 372 */
+    {0x22c, 1, 0, -9}, {0x230, 2, 1, -25},                    /* the boxes (ours: 369 -> 437) */
+    {0x244, 0, 2, 0}, {0x248, 0, 3, 0}};                      /* the arrows, left and right */
+static const float k_ctl_y0[] = {201.0f, 286.0f, 245.0f, 245.0f, 245.0f, 330.0f, 330.0f, 219.0f, 306.0f, 0.0f, 0.0f};
+/* Menu_TextureRenderFunc_ (hooked) puts a node's picture part (*(node + 0x30): x +0x20, y +0x24, colour +0x50) on the
+   draw list, drawn at the list's flush; the game works the part out again each picture (BackgroundDisplay), so it is
+   moved here, and only from the place the game gives it (moved once a picture whatever calls there are) */
+static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t st = s_ctl_st;
+    if (!st) return 0;
+    uint32_t node = c->r[4].w[0];
+    int k, n = (int)(sizeof k_ctl_nodes / sizeof k_ctl_nodes[0]);
+    for (k = 0; k < n && g_r32(st + k_ctl_nodes[k].off) != node; k++) {}
+    if (k == n) return 0;
+    uint32_t def = g_r32(node + 0x30u);
+    if (!def || def >= 0x02000000u - 0x60u) return 0;
+    uint32_t cur = g_r32(st + 0x378u), in = g_r32(st + 0x340u);
+    int ours = s_ctl_row3 && in == CTL_IN_ROWS, kind = k_ctl_nodes[k].kind;
+    float x, y, x0 = 0.0f, y0 = k_ctl_y0[k], sdx = 0.0f, sdy = (float)k_ctl_nodes[k].dy, a = -1.0f;
+    uint32_t xv = g_r32(def + 0x20u), yv = g_r32(def + 0x24u), v;
+    memcpy(&x, &xv, 4);
+    memcpy(&y, &yv, 4);
+    if (kind == 1 && ours) sdy = 68.0f;   /* (the box under ours) */
+    if (kind >= 2) {   /* (the arrows: Menu_RenderControllerTabs puts them at the cursor's row, x 80 / 193) */
+        if (in != CTL_IN_ROWS || cur < 1u || cur > 2u) return 0;
+        y0 = cur == 1u ? 245.0f : 330.0f;
+        x0 = kind == 2 ? 80.0f : 193.0f;
+        (void)x0;
+        if (!ours) sdy = cur == 1u ? -13.0f : -29.0f;
+        else {   /* (beside our value; the one toward the other choice shown) */
+            sdy = (float)(CTL_VY - 401);
+            sdx = kind == 2 ? (float)(CTL_VX - s_ctl_vw / 2 - 12 - 121) : (float)(CTL_VX + s_ctl_vw / 2 + 12 - 311);
+            a = (kind == 2) == (s_touch == 1) ? 1.0f : 0.0f;
+        }
+    }
+    if (y != y0) return 0;   /* (not where the game puts it: moved already, or another of its states) */
+#ifndef PLATFORM_VITA
+    static int lg = -1, logged;
+    if (lg < 0) lg = getenv("IW_CTL_LOG") ? 1 : 0;
+    if (lg && logged < 400 && (k_ctl_nodes[k].off == 0xf0 || kind >= 2) && !(g_task_steps % 3u)) {
+        logged++;
+        float col[4];
+        for (int i = 0; i < 4; i++) { v = g_r32(def + 0x50u + 4u * (uint32_t)i); memcpy(&col[i], &v, 4); }
+        rt_log("ctl: +%x part %06x at %.1f,%.1f moved %.1f,%.1f; colour %.2f %.2f %.2f %.2f; input %06x row %u ours %d",
+               k_ctl_nodes[k].off, def, x, y, sdx * CTL_KX, sdy * CTL_KY, col[0], col[1], col[2], col[3], in, cur, ours);
+    }
+#endif
+    float f = x + sdx * CTL_KX;
+    memcpy(&v, &f, 4);
+    g_w32(def + 0x20u, v);
+    f = y + sdy * CTL_KY;
+    memcpy(&v, &f, 4);
+    g_w32(def + 0x24u, v);
+    if (a >= 0.0f) {   /* (the arrows' colour the game set just before: its alpha) */
+        memcpy(&v, &a, 4);
+        g_w32(def + 0x5cu, v);
+    }
+    if (ours && k_ctl_nodes[k].row == 2 && kind == 0) {   /* (Square Mash dull while ours is chosen, as the game's other row) */
+        float h = 0.5f;
+        memcpy(&v, &h, 4);
+        for (int i = 0; i < 3; i++) g_w32(def + 0x50u + 4u * (uint32_t)i, v);
+    }
+    F_001b87e0(c, m);
+    return 1;
+}
+/* the game's own cursor sound (Menu_CursorStepWrapRange's, the rows' input calls it each picture): its call made once
+   more from row 0 to 1 of the page's cursor, then the cursor as it was and the game's own call */
+static int ctl_cursor_step(CPU *restrict c, uint8_t *restrict m) {
+    uint32_t st = s_ctl_st, p = st + 0x378u;
+    if (!st || !s_ctl_sound || c->r[5].w[0] != p) return 0;
+    s_ctl_sound = 0;
+    uint32_t keep = g_r32(p);
+    CPU save = *c;
+    g_w32(p, 0u);
+    c->r[4].w[0] = 0x40u; c->r[4].w[1] = 0;
+    c->r[6].w[0] = 0; c->r[6].w[1] = 0;
+    c->r[7].w[0] = 3u; c->r[7].w[1] = 0;
+    c->r[8].w[0] = 0; c->r[8].w[1] = 0;
+    F_002c7550(c, m);
+#ifndef PLATFORM_VITA
+    rt_log("Controls page: the cursor's sound for our row (the test cursor %u, step %u)", g_r32(p), g_task_steps);
+#endif
+    g_w32(p, keep);
+    *c = save;
+    F_002c7550(c, m);
+    return 1;
+}
+/* (ux_pad) the page's buttons for our row; the game gets the rest */
+static uint32_t ctl_pad(uint32_t b) {
+    uint32_t st = s_ctl_st;
+    uint32_t press = b & ~s_ctl_prev;
+    s_ctl_prev = b;
+    s_ctl_swallow &= b;
+    b &= ~s_ctl_swallow;
+    if (!st || g_ux_ov_on || g_r32(st + 0x340u) != CTL_IN_ROWS) {
+        if (s_ctl_row3) { s_ctl_row3 = 0; s_ctl_dirty = 1; }
+        return b;
+    }
+    if (!s_ctl_row3) {
+        if ((press & 0x4000u) && g_r32(st + 0x378u) == 2u) {   /* (DOWN on Square Mash, the game's last row: ours) */
+            s_ctl_row3 = 1;
+            s_ctl_sound = 1;
+            s_ctl_dirty = 1;
+            s_ctl_swallow |= 0x4000u;
+            b &= ~0x4000u;
+        }
+        return b;
+    }
+    const uint32_t ours = 0x1000u | 0x4000u | 0x2000u | 0x8000u | 0x0800u;
+    int was = s_touch;
+    if (press & 0x1000u) {   /* (UP: back to Square Mash, where the game's cursor stayed) */
+        s_ctl_row3 = 0;
+        s_ctl_sound = 1;
+    } else if (press & 0x2000u) s_touch = 1;
+    else if (press & 0x8000u) s_touch = 0;
+    else if (press & 0x0800u) s_touch = 0;   /* (START: the default, as the game's START sets its rows') */
+    if (s_touch != was) s_ctl_sound = 1;
+    if ((press & 0x1000u) || s_touch != was) s_ctl_dirty = 1;
+    s_ctl_swallow |= b & ours;
+    return b & ~ours;
+}
+static void ctl_compose(void);
+/* (options_rows_step, each step) the page's panel up or not; our row drawn anew when it changed */
+static void ctl_step(uint32_t st) {
+    uint32_t in = st ? g_r32(st + 0x340u) : 0;
+    int up = in == CTL_IN_OPEN || in == CTL_IN_TABS || in == CTL_IN_ROWS || in == CTL_IN_CUSTOM;
+    if (!up) {
+        if (s_ctl_st) {
+            s_ctl_st = 0;
+            s_ctl_show = 0;
+            s_ctl_row3 = 0;
+            if (s_ctl_saved >= 0 && s_touch != s_ctl_saved) ux_settings_save();
+            s_ctl_saved = -1;
+            rt_log("Controls page: left (L2 / R2 %s)", s_touch ? "front touch" : "rear touch");
+        }
+        return;
+    }
+    if (!s_ctl_st) {
+        s_ctl_saved = s_touch;
+        s_ctl_dirty = 1;
+        rt_log("Controls page: up");
+    }
+    s_ctl_st = st;
+    /* (as the page comes in: once the game's rows have faded in, its Config. label's picture part's alpha) */
+    float a = 0.0f;
+    uint32_t lab = g_r32(st + 0xecu), def = lab && lab < 0x02000000u - 0x40u ? g_r32(lab + 0x30u) : 0;
+    if (def && def < 0x02000000u - 0x60u) {
+        uint32_t av = g_r32(def + 0x5cu);
+        memcpy(&a, &av, 4);
+    }
+    int show = in == CTL_IN_TABS || in == CTL_IN_ROWS || (in == CTL_IN_OPEN && a >= 0.5f);
+    if (show != s_ctl_show) {
+        s_ctl_show = show;
+        s_ctl_dirty = 1;
+    }
+    if (s_ctl_dirty) {
+        s_ctl_dirty = 0;
+        ctl_compose();
+    }
+}
+/* our row's picture: its label and value (lit when chosen, else dull as the game's other rows: half their colour), and
+   while it is chosen its help line in Pan's bubble (the Controls page's: lines 33 apart around (683, 472)) */
+#define CTL_OX 60
+#define CTL_OY 380
+#define CTL_W 860
+#define CTL_H 160
+static void ctl_compose(void) {
+    if (!s_vp_atlas) {
+        s_vp_atlas = ux_png_decode(k_vsp_png, (int)sizeof k_vsp_png, &s_vp_aw, &s_vp_ah);
+        if (!s_vp_atlas) return;
+    }
+    if (s_vs_page) return;   /* (the Vita Settings page has the buffers) */
+    int w = s_vp_pub == 0 ? 1 : 0;
+    uint32_t *b = s_vp_buf[w];
+    memset(b, 0, (size_t)CTL_W * CTL_H * 4);
+    s_pg_ox = CTL_OX; s_pg_oy = CTL_OY; s_pg_w = CTL_W; s_pg_h = CTL_H;
+    s_pg_geom[w][0] = CTL_OX; s_pg_geom[w][1] = CTL_OY; s_pg_geom[w][2] = CTL_W; s_pg_geom[w][3] = CTL_H;
+    s_vp_dull = 0;
+    if (s_ctl_show) {
+        int dim = s_ctl_row3 ? 256 : 128;
+        vp_put(b, "ctl:L2 / R2", CTL_LX, CTL_LY, 1, dim);
+        int vw = vp_put(b, s_touch ? "ctl:FRONT" : "ctl:REAR", CTL_VX, CTL_VY, 1, dim);
+        if (vw) s_ctl_vw = vw;
+        if (s_ctl_row3) {
+            const VspHelp *hp = k_vsp_help;
+            const char *hk = s_touch ? "touch:1" : "touch:0";
+            while (hp->key && strcmp(hp->key, hk)) hp++;
+            int n = 0;
+            while (hp->key && n < 3 && hp->line[n]) n++;
+            for (int i = 0; i < n; i++)
+                vp_text(b, hp->line[i], 683, 472 + ((2 * i - (n - 1)) * 33) / 2);
+        }
+    }
+    s_pg_ox = VP_OX; s_pg_oy = VP_OY; s_pg_w = VP_W; s_pg_h = VP_H;
+    __atomic_store_n(&s_vp_pub, w, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s_vp_ver, 1u, __ATOMIC_RELEASE);
+}
 /* (build 243) the help line in Pan's bubble (0x2c6f90, its number in a0, set each picture by the page taking the
    buttons): under the Vita Settings page, the main page's own for the Vita Settings row (its picture ours, empty),
    the page drawing its own over it */
@@ -1239,7 +1481,10 @@ void F_002c6f90(CPU *restrict c, uint8_t *restrict m);
 static uint32_t s_help_vs = ~0u;
 void hle_help_set(CPU *restrict c, uint8_t *restrict m) {
     uint32_t in = options_row2_input();
-    if (s_opt_pending) {   /* (build 255: before the game's move, the Vita Settings row's help: 5, the page's text over it;
+    if (s_ctl_row3) {   /* (build 259: our L2 / R2 row on the Controls page: the game's empty help picture, ours over it) */
+        c->r[4].w[0] = 5u;
+        c->r[4].w[1] = 0;
+    } else if (s_opt_pending) {   /* (build 255: before the game's move, the Vita Settings row's help: 5, the page's text over it;
                               257: first, the cursor being held on Vita Settings while Save/Load's panel still sets its own) */
         c->r[4].w[0] = 5u;
         c->r[4].w[1] = 0;
@@ -1261,6 +1506,7 @@ void hle_help_set(CPU *restrict c, uint8_t *restrict m) {
 }
 void F_002c7550(CPU *restrict c, uint8_t *restrict m);
 void hle_cursor_step(CPU *restrict c, uint8_t *restrict m) {
+    if (ctl_cursor_step(c, m)) return;
     uint32_t st = options_state(), p = c->r[5].w[0], bits = c->r[4].w[0];
     if (!st || p != st + 0x374u || c->r[6].w[0] != 0u || c->r[7].w[0] != 4u || g_r32(st + 0x340u) != 0x2d1540u) {
         F_002c7550(c, m);
@@ -1277,6 +1523,7 @@ void hle_cursor_step(CPU *restrict c, uint8_t *restrict m) {
 
 uint32_t ux_pad(uint32_t b) {
     uint64_t now = rt_now_us();
+    b = ctl_pad(b);   /* (build 259: the Controls page's L2 / R2 row) */
     static int vsp_off = -1;
     if (vsp_off < 0) vsp_off = getenv("IW_VSP_OFF") ? atoi(getenv("IW_VSP_OFF")) : 0;
     uint32_t in = vsp_off || g_ux_ov_on ? 0 : options_row2_input();

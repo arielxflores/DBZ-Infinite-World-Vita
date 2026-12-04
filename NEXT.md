@@ -104,6 +104,25 @@ Updated 2026-12-02, build 227.
   build now writes any such program's image to ux0:data/iw/vu1dump (once each, at most 16) for the next build to
   compile. Measured profile (r253a): the draw thread 92% busy, the render thread 39%: fights are bound by the CPU's
   drawing, so the resolution may give little speed (r258a/b measure it).
+- r258c / r258d (the same fight at 100% / 70%, targets 1.875 x 1.214 / 1.312 x 0.850): the fights' pictures a second
+  the same (both ~44-46): the Resolution setting only softens the picture. test-258c (the user's try at the planet
+  scene, both players' ki infinite, two fights): no crash, no core dump; in fights the GPU's video memory had 12-23 MB
+  free, main 37 MB.
+- Build 259 (asked by the user): L2 / R2 moved from Vita Settings to the game's own Controls page, a third row under
+  Square Mash (ux.c ctl_*: the page's two rows brought closer, each node's drawn copy *node +0x60 / +0x64 moved as it
+  is drawn: labels 243 -> 238 and 347 -> 326, values 297 -> 284 and 401 -> 372 (screen y); ours at 414 / 460, its
+  label and value ours (vspage.py ctl:..., fitted to the PC's picture of the page: Nunito Black widened 1.22 for the
+  label, Inter Black widened 1.42 for the values "REAR" / "FRONT"), drawn as the page picture (ux_page_pixels, its
+  place per buffer now), left of Pan; the game's box and arrows moved to it, the arrows beside our value. The game's
+  cursor stays on Square Mash while ours is chosen (ctl_pad: DOWN there, UP back, LEFT / RIGHT, START the default;
+  the game's own sound by calling Menu_CursorStepWrapRange once more, ctl_cursor_step; help 5, the empty picture,
+  ours over it). Host nodes (IW_CTL_LOG=1): labels +0xec (116,201) +0xf0 (116,286), values +0xf4.. (136,245),
+  +0x100/4 (136,330), boxes +0x22c (115,219) +0x230 (115,306): single nodes, colour 0.5 dull / 1.0 lit at their
+  picture part's +0x50.
+- Build 259 diagnostics for the planet scene: tasks.c logs the planet task's runs (0x1d9b50, s_Planet's "Planet")
+  with the GPU's memory; gs_gles.c logs a texture or render target the GPU could not make (GL errors) with it.
+  qte.c IW_TEST_PLANET=step,kind (PC) starts the planet task in a fight (s_Planet 0x1dea10, the script command group
+  4's 7th, table 0x4578e0): nothing seen (the fight's camera), no VU1 program left to the interpreter.
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);

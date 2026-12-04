@@ -509,6 +509,7 @@ extern void ctrl_lines_patch(uint8_t *m);
 volatile uint32_t g_task_cur;   /* (ux.c) the task being run */
 void ux_step(uint8_t *m, int fight);              /* (ux.c) */
 void ux_task_start(uint8_t *m, uint32_t target);
+void GsGpu_MemInfo(char *buf, int n);   /* (gs_gles.c: the GPU's memory left, for the planet scene's log line) */
 void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
     if (IW_UNLIKELY(s_on < 0)) tasks_init();
     g_task_cur = target;
@@ -923,6 +924,18 @@ void task_call(CPU *c, uint8_t *m, uint32_t target, GuestFn f) {
                 gs_dq_wait(s_dec_mark);
             s_st_dqw_cur += rt_now_us() - w0;
         }
+    }
+    if (IW_UNLIKELY(target == 0x1d9b50u)) {   /* (build 259: the planet seen from space, s_Planet's task "Planet" (the
+                                                 ultimates' scripts start it: Frieza's Death Ball, the planets
+                                                 destroyed). Players saw the screen go black there and the Vita crash:
+                                                 logged with the GPU's memory, for the next reproduction) */
+        static uint32_t seen;
+        if (!seen || g_task_steps - seen > 300u) {
+            char mi[160];
+            GsGpu_MemInfo(mi, (int)sizeof mi);
+            rt_log("planet seen from space: its task runs (step %u)%s", g_task_steps, mi);
+        }
+        seen = g_task_steps;
     }
     if (IW_UNLIKELY(target == 0x2d2e80u)) {   /* (the Options' Controller page: its label lines to the Vita's buttons,
                                                  after its task each step) */

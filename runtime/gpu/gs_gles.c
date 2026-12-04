@@ -3703,6 +3703,7 @@ static void target_region(RTgt *t, int sy1) {
 }
 static uint32_t s_rframe;
 
+void GsGpu_MemInfo(char *buf, int n);
 static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     int w = target_width(fbw);
     for (int i = 0; i < TARGETS; i++)
@@ -3741,6 +3742,7 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     t->pw = rsx(t->w);
     t->ph = rsy(t->h);
     t->last = s_rframe;
+    glGetError();
     glGenTextures(1, &t->tex);
     glBindTexture(GL_TEXTURE_2D, t->tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->pw, t->ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -3772,9 +3774,12 @@ static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t->depth);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE)
-        rt_log("GPU: render target %03x (%dx%d) incomplete: %x", fbp, t->pw, t->ph, st);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER), ge = glGetError();
+    if (st != GL_FRAMEBUFFER_COMPLETE || ge != GL_NO_ERROR) {   /* (build 259: with the GPU's memory left) */
+        char mi[160];
+        GsGpu_MemInfo(mi, (int)sizeof mi);
+        rt_log("GPU: render target %03x (%dx%d) incomplete: %x, GL error %x%s", fbp, t->pw, t->ph, st, ge, mi);
+    }
     glViewport(0, 0, t->pw, t->ph);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -5729,7 +5734,18 @@ static void draw_list(List *L) {
                 s_slot_param[o->slot] = 0;
             }
             gc_tex((GLuint)s_slot_tex[o->slot]);
+            glGetError();
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)o->w, (GLsizei)o->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->pixels);
+            {   /* (build 259: a texture the GPU's memory had no room for, logged: the planet scene's black screen and
+                   crash, players' reports) */
+                GLenum ge = glGetError();
+                static unsigned n_err;
+                if (ge != GL_NO_ERROR && n_err++ < 20) {
+                    char mi[160];
+                    GsGpu_MemInfo(mi, (int)sizeof mi);
+                    rt_log("GPU: texture %ux%u (slot %d) not made: GL error %x%s", o->w, o->h, o->slot, ge, mi);
+                }
+            }
             s_slot_wh[o->slot][0] = (uint16_t)o->w;
             s_slot_wh[o->slot][1] = (uint16_t)o->h;
             s_slot_mip[o->slot] = 0;

@@ -8,7 +8,13 @@ Black and Liberation Sans (SIL Open Font License), the colours measured from the
     python3 tools/replace/vspage.py [preview.png]
 
 The page (ux.c) is laid out in the stretched menus' pixels (960 x 544): rows 47.5 apart, their letters 20 pixels
-tall; the 4:3 menus draw the same page narrower (the GPU)."""
+tall; the 4:3 menus draw the same page narrower (the GPU).
+
+(build 259) Also the L2 / R2 row ux.c adds to the game's Controls page (ctl:...): its label as the page's labels look
+(the lit row's: a green fill lighter at the top, a dark outline, a cream ring and a soft halo; Nunito Black widened as
+the page shows the game's 640 pixels across 960) and its values as the page's values ("ON", "A": wide heavy capitals,
+teal lighter at the top, a black outline, a cream ring; Inter Black, SIL Open Font License, widened), fitted to the PC
+build's picture of the page. The dull look of the row when not chosen is ux.c's (half the colour, as the game's)."""
 import io, os, sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -17,16 +23,17 @@ from scipy import ndimage
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 NUNITO = os.path.join(HERE, 'fonts', 'nunito-latin-900-normal.woff')
+INTER = '/usr/share/fonts/opentype/inter/Inter-Black.otf'   # (build 259: the Controls page's values)
 SANS = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
 S = 4
 
 # ------------------------------------------------------------------ the page's words (ux.c asks for them by these)
 TITLE = ['Vita Settings']
-SECTIONS = ['Display', 'Controls', 'Extras', 'Player 1 (you)', 'Player 2']
-ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Resolution', 'Aura Burst glow', 'Screen', 'L2 / R2', 'Unlock All', 'Destroyed stages',
+SECTIONS = ['Display', 'Extras', 'Player 1 (you)', 'Player 2']
+ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Resolution', 'Aura Burst glow', 'Screen', 'Unlock All', 'Destroyed stages',
         'Hidden characters', 'Mission clock', 'Health', 'Ki', 'Fatigue', 'Ultimate Body', 'Speed', 'Fusion, Aura Burst']
 VALUES = ['Stretched', '4:3 borders', '4:3 black bars', 'At the sides', 'In the middle', 'Off', 'On',
-          'Rear touch', 'Front touch', '100%', '90%', '80%', '70%',
+          '100%', '90%', '80%', '70%',
           'Normal', 'Infinite', 'One hit KOs', 'Up to 7 bars', 'None', 'Never drains', 'Never tired',
           'Tired after a hit', 'Fast', 'Very fast', 'Ultra fast', 'Unlimited', 'On? Press X', 'Off? Press X',
           'Up to 60', 'Even']
@@ -116,6 +123,37 @@ def styled(text, font_path, cap, top, bottom, outline, outline_col, halo=0.0, ha
     assert y0 >= 0 and y0 <= nz[0].min() and y1 >= nz[0].max() + 1, text
     return (np.clip(out[y0:y1, x0:x1], 0, 1) * 255 + 0.5).astype(np.uint8)
 
+def styled_ring(text, font_path, cap, wide, top, bottom, outline, outline_col, ring, ring_col, halo, halo_col):
+    """(build 259) the Controls page's lettering: the fill's gradient over the capitals, an outline, a ring round it
+    and a soft halo (halo_col with its alpha), widened across by wide"""
+    a, _, captop = text_mask(text, font_path, cap, wide)
+    F = a > 0.5
+    d = ndimage.distance_transform_edt(~F) / S
+    h, w = a.shape
+    img = np.zeros((h, w, 4))
+    t = np.clip((np.arange(h) - captop) / max(cap * S, 1), 0, 1)[:, None]
+    top, bottom = np.asarray(top) / 255.0, np.asarray(bottom) / 255.0
+    fill = top[None, None, :] * (1 - t[..., None]) + bottom[None, None, :] * t[..., None]
+    img[..., :3] = np.where(F[..., None], np.broadcast_to(fill, (h, w, 3)), 0)
+    img[..., 3] = F
+    for lo, hi, col, al in ((0, outline, outline_col, 1.0), (outline, outline + ring, ring_col, 1.0),
+                            (outline + ring, outline + ring + halo, halo_col[:3], halo_col[3])):
+        M = (~F) & (d > lo) & (d <= hi)
+        img[M, :3] = np.asarray(col) / 255.0
+        img[M, 3] = al
+    pm = img.copy()
+    pm[..., :3] *= pm[..., 3:4]
+    hh, ww = h // S * S, w // S * S
+    pm = pm[:hh, :ww].reshape(hh // S, S, ww // S, S, 4).mean((1, 3))
+    al = pm[..., 3:4]
+    rgb = np.where(al > 0, pm[..., :3] / np.maximum(al, 1e-6), 0)
+    out = np.concatenate([rgb, al], -1)
+    nz = np.where(out[..., 3] > 0.01)
+    cc = captop / S + cap / 2.0
+    y0, y1, x0, x1 = int(round(cc - cap)), int(round(cc + cap)), nz[1].min(), nz[1].max() + 1
+    assert y0 >= 0 and y0 <= nz[0].min() and y1 >= nz[0].max() + 1, text
+    return (np.clip(out[y0:y1, x0:x1], 0, 1) * 255 + 0.5).astype(np.uint8)
+
 def help_line(text):
     """a help line as the game's own look in Pan's bubble: black, capitals 18.5 pixels tall, wide letters set close,
     a little heavier than Liberation Sans' regular"""
@@ -198,6 +236,12 @@ for t in VALUES:
     entries.append(('value:' + t, styled(t, NUNITO, 19, (120, 224, 236), (32, 132, 150), 2.0, (0, 0, 0))))
 for k in ('<', '>'):
     entries.append(('arrow:' + k, styled(k, NUNITO, 19, (120, 224, 236), (32, 132, 150), 2.0, (0, 0, 0))))
+# (build 259) the Controls page's L2 / R2 row
+entries.append(('ctl:L2 / R2', styled_ring('L2 / R2', NUNITO, 18, 1.22, (176, 222, 108), (104, 156, 60), 1.8, (30, 38, 24),
+                                           1.2, (214, 226, 172), 1.0, (190, 205, 150, 0.5))))
+for t in ('REAR', 'FRONT'):
+    entries.append(('ctl:' + t, styled_ring(t, INTER, 16, 1.42, (40, 206, 226), (0, 128, 146), 2.2, (0, 0, 0),
+                                            1.7, (236, 234, 205), 0.8, (200, 205, 170, 0.5))))
 glyphs = {}
 for c in range(32, 127):
     for ph in range(4):
