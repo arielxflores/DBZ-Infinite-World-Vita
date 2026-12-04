@@ -15,3 +15,8 @@ analyzer.toml
 SLUS_218.42
 gen-usa/
 __pycache__/
+
+# local only: the decompiler output used as reference, the PC builds, the recompiled code
+re/
+hbuild/
+gen-*
