@@ -163,6 +163,7 @@ LTO and a profile (`VITA_TC=clang VITA_LTO=1 VITA_PGO=pgo/...`, see the Makefile
 
 ## Credits
 
+- [arielxflores](https://github.com/arielxflores), the port, made with Claude (Anthropic's AI) writing the code
 - [z3xox](https://github.com/z3xox) for the gold border art (`assets/bars`) and
   [Tenkaichi3Decomp](https://github.com/z3xox/Tenkaichi3Decomp), whose ideas and code the Tenkaichi 3 Vita port,
   and this port after it, build on
