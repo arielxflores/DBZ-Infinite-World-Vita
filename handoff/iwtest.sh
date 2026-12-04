@@ -10,7 +10,7 @@
 # IW_PROF_USB=1: the USB way instead (psp2-tooling's link, as bt3prof.sh: usbipd attach and sudo).
 # The VPK is expected as iw-results/iw-vita-<N>.vpk. Needs `python3 client/vita_agent.py serve` running in
 # another tab, and the disc image on the Vita (iwdisc.sh puts it there, once).
-# Uploads and installs the build, starts it, takes captures while it runs, closes it, fetches the log (only
+# Uploads and installs the build, starts it, takes captures while it runs (every 20 s; IW_CAP_EVERY=1: every 10 s), closes it, fetches the log (only
 # this run's part) and zips everything for the chat.
 set -u
 N="${1:-}"
@@ -333,7 +333,7 @@ for t in $(seq 10 10 "$SECS"); do
       [ -s "$OUT/prof-$PNAME.p2pf" ] && $VA fs trash --yes "ux0:data/psp2prof/$PNAME.p2pf" > /dev/null 2>&1
     fi
   fi
-  [ $((n % 2)) -eq 0 ] && $VA screen capture --output "$OUT/cap$n.jpg" >/dev/null 2>&1 && echo "capture at ${t}s"
+  [ $((n % ${IW_CAP_EVERY:-2})) -eq 0 ] && $VA screen capture --output "$OUT/cap$n.jpg" >/dev/null 2>&1 && echo "capture at ${t}s"
 done
 
 [ -n "$PJOB" ] && wait "$PJOB"

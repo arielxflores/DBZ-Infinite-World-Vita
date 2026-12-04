@@ -1006,6 +1006,8 @@ volatile uint32_t g_ux_opt_moves;
 static int s_opt_first_down;   /* (ux_pad: a DOWN to give the game once) */
 static int s_opt_preset;       /* (build 255: the Options' opening seen) */
 extern volatile uint32_t g_task_steps;   /* (tasks.c) */
+static uint32_t s_opt_down_at; /* (build 257: the step the opening's DOWN was given, the cursor put back to 0 for it) */
+static int s_opt_downs;        /* (build 257: how many given: one more if the game took none, at most 3) */
 static int s_opt_pending;      /* (build 255: the Options open on Save/Load until the DOWN below moves the game's cursor:
                                   meanwhile the bar on Vita Settings, Save/Load's panel left out, the page's preview and its
                                   help shown, so the menu looks open on Vita Settings from its first picture) */
@@ -1027,6 +1029,28 @@ static void options_bar_fix(uint32_t st) {
         }
     }
 }
+/* (build 240) a row's label (the game's row r) at the row it is shown on: its drawn copy's y (*node +0x64), when the
+   game has it at one of the four rows' places (x 144). Returns 0 when the node is not a row's label as expected.
+   (build 257: also as the label is drawn, hle_tex_render, so a picture never shows a row the game put back between
+   two steps' fixes) */
+static int options_label_fix(uint32_t st, int r) {
+    uint32_t node = g_r32(st + 0x18u + 4u * (uint32_t)r), sub;
+    if (!node || node >= 0x02000000u - 0x80u) return 0;
+    sub = g_r32(node);
+    if (!sub || sub >= 0x02000000u - 0x80u) return 0;
+    float x, y, want = 140.0f + 40.0f * (float)k_opt_show[r];
+    uint32_t xv = g_r32(sub + 0x60u), yv = g_r32(sub + 0x64u);
+    memcpy(&x, &xv, 4);
+    memcpy(&y, &yv, 4);
+    if (x != 144.0f || !(y == 140.0f || y == 180.0f || y == 220.0f || y == 260.0f)) return 0;
+    if (y != want) {
+        uint32_t wv;
+        memcpy(&wv, &want, 4);
+        g_w32(sub + 0x64u, wv);
+        g_ux_opt_moves++;
+    }
+    return 1;
+}
 /* (build 243) the Options' Screen page as the panel shows it under its row (Menu_RenderMainMenuScreen 0x2ca3a0, for
    cursor 2: Brightness / Screen Display Mode / No Flicker Mode and their picture), left out while the Vita Settings
    page of ours is open over the panel */
@@ -1044,6 +1068,8 @@ void hle_tex_render(CPU *restrict c, uint8_t *restrict m) {
         uint32_t node = c->r[4].w[0];
         if (node == g_r32(st + 0x10u) || node == g_r32(st + 0x28u))
             options_bar_fix(st);
+        for (int r = 0; r < 4; r++)   /* (build 257: a row's label put at its row as it is drawn) */
+            if (node == g_r32(st + 0x18u + 4u * (uint32_t)r)) options_label_fix(st, r);
         if (s_vs_page == 2 && node == g_r32(st + 0x260u))
             return;   /* (build 243: the game's Screen page's highlight bar, under the Vita Settings page) */
         if (s_opt_pending && (node == g_r32(st + 0x94u) || node == g_r32(st + 0x98u) || node == g_r32(st + 0x9cu))) {
@@ -1079,7 +1105,7 @@ static void options_rows_step(uint8_t *m) {
     static int was;
     int on = options_task(m);
     uint32_t st = on ? options_state() : 0;
-    if (!st) { was = 0; s_opt_preset = 0; s_opt_pending = 0; s_opt_active = 0; s_main_since = 0; return; }
+    if (!st) { was = 0; s_opt_preset = 0; s_opt_pending = 0; s_opt_down_at = 0; s_opt_downs = 0; s_opt_active = 0; s_main_since = 0; return; }
     if (!was && !s_opt_preset) {
         /* (build 255, asked by the user: Vita Settings highlighted from the Options' first picture, their opening
            (input 0x2d1960) included. The game's own move (the DOWN below, once the page takes buttons) switches its
@@ -1088,25 +1114,53 @@ static void options_rows_step(uint8_t *m) {
         s_opt_preset = 1;
         s_opt_pending = g_r32(st + 0x374u) == 0u && !getenv("IW_OPT_NOPRESET");
     }
-    if (s_opt_pending && g_r32(st + 0x374u) != 0u) s_opt_pending = 0;
-    for (int r = 0; r < 4; r++) {
-        uint32_t node = g_r32(st + 0x18u + 4u * (uint32_t)r), sub;
-        if (!node || node >= 0x02000000u - 0x80u) return;
-        sub = g_r32(node);   /* (its drawn copy: x +0x60, y +0x64, made from the picture's part at *(node + 0x30)) */
-        if (!sub || sub >= 0x02000000u - 0x80u) return;
-        float x, y, want = 140.0f + 40.0f * (float)k_opt_show[r];
-        uint32_t xv = g_r32(sub + 0x60u), yv = g_r32(sub + 0x64u);
-        memcpy(&x, &xv, 4);
-        memcpy(&y, &yv, 4);
-        if (x != 144.0f || !(y == 140.0f || y == 180.0f || y == 220.0f || y == 260.0f)) return;   /* (not the rows) */
-        if (y != want) {
-            uint32_t wv;
-            memcpy(&wv, &want, 4);
-            g_w32(sub + 0x64u, wv);
-            g_ux_opt_moves++;
+    /* (build 257, asked by the user: the game also lights the cursor's row's label, Save/Load's while the cursor is 0:
+       until the game's own move the cursor is held on Vita Settings (2), and put back to 0 only as the DOWN is given
+       (ux_pad), so that the move, 0 to 2, is the game's own and switches its panel) */
+    if (s_opt_pending) {
+        uint32_t cur = g_r32(st + 0x374u);
+        if (!s_opt_down_at) {
+            if (cur == 0u) g_w32(st + 0x374u, 2u);
+        } else if (cur != 0u) {
+            s_opt_pending = 0;   /* (the game's move done) */
+            s_opt_down_at = 0;
+        } else if (g_task_steps - s_opt_down_at > 10u && s_opt_downs < 3) {
+            s_opt_first_down = 1;   /* (no move taken: another DOWN) */
+            s_opt_down_at = 0;
+            g_w32(st + 0x374u, 2u);
         }
     }
+    for (int r = 0; r < 4; r++)
+        if (!options_label_fix(st, r)) return;   /* (not the rows) */
     s_opt_active = st;
+#ifndef PLATFORM_VITA
+    if (getenv("IW_OPT_TRACE")) {   /* (the test: each step, the rows' labels and the bar where the game left them) */
+        char ln[400];
+        int o = snprintf(ln, sizeof ln, "opt trace: step %u in %06x cur %u pend %d |", g_task_steps, g_r32(st + 0x340u),
+                         g_r32(st + 0x374u), s_opt_pending);
+        for (int r = 0; r < 4; r++) {
+            uint32_t node = g_r32(st + 0x18u + 4u * (uint32_t)r), sub = node ? g_r32(node) : 0;
+            float x = 0, y = 0;
+            if (sub && sub < 0x02000000u - 0x80u) {
+                uint32_t xv = g_r32(sub + 0x60u), yv = g_r32(sub + 0x64u);
+                memcpy(&x, &xv, 4);
+                memcpy(&y, &yv, 4);
+            }
+            o += snprintf(ln + o, sizeof ln - o, " r%d %.1f,%.1f f%x", r, x, y, node ? g_r32(node + 4u) : 0);
+        }
+        uint32_t bar = g_r32(st + 0x28u);
+        if (bar && bar < 0x02000000u - 0x80u) {
+            uint32_t def = g_r32(bar + 0x30u);
+            for (int k = 0; k < 2 && def && def < 0x02000000u - 0x100u; k++, def += 0x60u) {
+                float y;
+                uint32_t yv = g_r32(def + 0x24u);
+                memcpy(&y, &yv, 4);
+                o += snprintf(ln + o, sizeof ln - o, " | bar%d %.1f", k, y);
+            }
+        }
+        rt_log("%s", ln);
+    }
+#endif
     {   /* (build 255: when the main page began taking buttons: its help bubble fades in over the next ~14 steps) */
         static uint32_t last_in;
         uint32_t in_now = g_r32(st + 0x340u);
@@ -1138,7 +1192,8 @@ static void options_rows_step(uint8_t *m) {
 #endif
     if (!was && g_r32(st + 0x340u) == 0x2d1540u) {   /* (the page taking buttons: it opens on the first row shown) */
         was = 1;
-        if (g_r32(st + 0x374u) == 0u) s_opt_first_down = 1;   /* (one DOWN given to the game: Save/Load, the last row shown, to the first) */
+        if (s_opt_pending || g_r32(st + 0x374u) == 0u)
+            s_opt_first_down = 1;   /* (one DOWN given to the game: Save/Load, the last row shown, to the first) */
     }
 }
 /* (build 243) the help line in Pan's bubble (0x2c6f90, its number in a0, set each picture by the page taking the
@@ -1148,11 +1203,12 @@ void F_002c6f90(CPU *restrict c, uint8_t *restrict m);
 static uint32_t s_help_vs = ~0u;
 void hle_help_set(CPU *restrict c, uint8_t *restrict m) {
     uint32_t in = options_row2_input();
-    if (in == 0x2d1540u) s_help_vs = c->r[4].w[0];
-    else if (s_opt_pending) {   /* (build 255: before the game's move, the Vita Settings row's help: 5, the page's text over it) */
-        c->r[4].w[0] = s_help_vs != ~0u ? s_help_vs : 5u;
+    if (s_opt_pending) {   /* (build 255: before the game's move, the Vita Settings row's help: 5, the page's text over it;
+                              257: first, the cursor being held on Vita Settings while Save/Load's panel still sets its own) */
+        c->r[4].w[0] = 5u;
         c->r[4].w[1] = 0;
-    } else if (s_vs_page == 2 && s_help_vs != ~0u) {
+    } else if (in == 0x2d1540u) s_help_vs = c->r[4].w[0];
+    else if (s_vs_page == 2 && s_help_vs != ~0u) {
         c->r[4].w[0] = s_help_vs;
         c->r[4].w[1] = 0;
     }
@@ -1216,6 +1272,11 @@ uint32_t ux_pad(uint32_t b) {
     }
     if (!g_ux_ov_on && s_opt_first_down) {   /* (the Options' page opening on Vita Settings: one DOWN, the game's own move) */
         s_opt_first_down = 0;
+        if (s_opt_pending && s_opt_active) {   /* (build 257: the cursor, held on Vita Settings, back to 0 for the game's move) */
+            g_w32(s_opt_active + 0x374u, 0u);
+            s_opt_down_at = g_task_steps ? g_task_steps : 1u;
+            s_opt_downs++;
+        }
         return (b & ~0x1000u) | 0x4000u;
     }
     if (!g_ux_ov_on && s_inject_cross > 0) {   /* (the game's own Screen page asked for: CROSS for a few reads) */

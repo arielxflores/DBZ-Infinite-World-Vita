@@ -87,6 +87,14 @@ Updated 2026-12-02, build 227.
   "Checking data", the save written again (its md5 changed); Load Game Data, "Current settings will be lost ... OK?"
   Yes: read back. Queued r256e (the same on the Vita, a test card of its own: IW_MC=mcsl256, the player's mc0 not
   touched).
+- Build 257 (asked by the user: Save/Load still highlighted as the Options open, the highlighting glitchy on the
+  Vita): the game lights the cursor's row's label too, Save/Load's while its cursor was 0 before the move (host, frame
+  by frame: ~40 steps lit). Now the cursor is held at 2 (Vita Settings) from the Options' first step and put back to
+  0 only in the pad read that gives the DOWN, so the game's own move (0 to 2) still switches its panel; a DOWN not
+  taken in 10 steps is given again (3 at most); the help is 5 while it waits. The rows' labels are also put at their
+  rows as they are drawn (hle_tex_render, options_label_fix), not only once a step, so no picture shows a row the
+  game put back between two steps' fixes. Host (IW_OPT_TRACE=1, IW_SHOW=1): Vita Settings lit from the first visible
+  picture, no Save/Load frame, help 5 only, moves and the pages as before.
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);
