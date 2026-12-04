@@ -2349,8 +2349,18 @@ static QHead *mix_open_body(uint32_t need) {
     }
     return h;
 }
+#ifdef IW_PC_DEBUG
+extern void hw_chain_put(uint32_t step, uint32_t tadr, uint64_t tag, const uint8_t *tp, const uint8_t *dp, uint32_t chcr, int ch, int drop, int mix);   /* (hw.c, build 260: the tags' ring) */
+#endif
 void gs_vif1_mix_tag(const uint32_t *tte, const uint8_t *p, uint32_t bytes) {
     s_ref_drawn = 1;
+#ifdef IW_PC_DEBUG
+    {   /* (build 260, PC: every piece in the tags' ring too, tag address fffffff0, its place in t1) */
+        extern volatile uint32_t g_task_steps;
+        hw_chain_put(g_task_steps, 0xfffffff0u, ((uint64_t)(uint32_t)(p ? p - g_ram : 0) << 32) | (bytes / 16u), tte ? (const uint8_t *)tte - 8 : NULL,
+                     bytes ? p : NULL, 0, 1, 0, 1);
+    }
+#endif
     if (!bytes) {   /* (a tag without data: its VIF codes alone) */
         if (tte) {
             QHead *h = mix_open(MIXSEG_DATA_HDR + 16);

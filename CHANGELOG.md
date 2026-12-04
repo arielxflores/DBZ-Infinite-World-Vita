@@ -2,6 +2,10 @@
 
 ## 1.1
 
+- **Fixed: the black screen and crash (C2-12828-1) at Frieza's Death Ball, the planets blown up and some
+  ultimates.** The screen-wave effects there reused a picture-copy packet left over from a frame the Vita skipped
+  drawing, so the graphics got garbage and the Vita ran out of video memory. The packet is now made afresh, and
+  any absurdly wide render target is refused.
 - **L2 / R2** on the game's own Controls page (Options > Controls, under Square Mash): *Rear* (the rear touch pad's
   halves, as before) or *Front* (the screen's left and right halves) (players' feedback: the rear pad pressed by
   accident).

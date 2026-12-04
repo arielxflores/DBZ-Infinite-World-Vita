@@ -103,6 +103,14 @@ static void settings_load(void) {
     if ((e = getenv("IW_UNLOCK_ALL"))) s_unlock = atoi(e) != 0;
     if ((e = getenv("IW_L2R2"))) s_touch = word_of(e, k_touch, 2, s_touch);
     if ((e = getenv("IW_RESOLUTION"))) s_res = word_of(e, k_res, 4, s_res);   /* (tests: 100, 90, 80, 70) */
+    if ((e = getenv("IW_CHEATS"))) {   /* (build 260, tests: "p1_health=infinite;p1_ki=infinite", over the file's) */
+        char buf[256], *save = NULL;
+        snprintf(buf, sizeof buf, "%s", e);
+        for (char *t = strtok_r(buf, ";", &save); t; t = strtok_r(NULL, ";", &save)) {
+            char *q = strchr(t, '=');
+            if (q) { *q = 0; cheats_setting(t, q + 1); }
+        }
+    }
     char ch[400];
     cheats_describe(ch, sizeof ch);
     rt_log("settings (%s%s): menus %s, HUD %s, fights' pace %s, L2 / R2 %s touch, Unlock All %s; extras and cheats: %s", p,
@@ -467,6 +475,47 @@ static void unlock_backup(const uint8_t *m, uint32_t n) {
     }
 }
 
+/* (build 260, tests) IW_DM_FORCE=n: Dragon Mission's next battle point started as the mission record n of the game's
+   table (0x476cd0, 0x60 bytes each: its stage at halfword 4, player 1's fighter and form at 11 / 12, player 2's at 29 /
+   30; records 0-95 the story's battles, e.g. 36 Goku against Frieza on Namek, 37 Super Saiyan Goku against him on
+   Namek destroyed), for reaching a story battle without the story before it (the players' planet scenes). The story
+   map's state (gp - 0x7064) gives a started battle point's record by its +0x10 (and +0x14 non-zero for a battle):
+   written while its mission menu (task 0x2fbb30) is up. Test builds only (env.txt). */
+static int task_running(const uint8_t *m, uint32_t fn) {
+    uint32_t n, v;
+    memcpy(&n, m + 0x4acd58u, 4);
+    for (int k = 0; k < 256 && n && (n & 0x1FFFFFFu) != 0x4acd70u; k++) {
+        memcpy(&v, m + ((n + 0x1cu) & 0x1FFFFFFu), 4);
+        if (v == fn) return 1;
+        memcpy(&n, m + ((n + 0x28u) & 0x1FFFFFFu), 4);
+    }
+    return 0;
+}
+static void dm_force_step(uint8_t *m) {
+    static int want = -2;
+    if (want == -2) {
+        const char *e = getenv("IW_DM_FORCE");
+        want = e ? atoi(e) : -1;
+    }
+    if (want < 0) return;
+    uint32_t st = rw(m, GPA(0x7064u));
+    if (!st || st >= IW_RAM_SIZE - 0x400u) return;
+    static uint32_t last[3] = {~0u, ~0u, ~0u};
+    uint32_t now[3] = {rw(m, st + 0x10u), rw(m, st + 0x14u), rw(m, st + 0x18u)};
+    if (memcmp(now, last, sizeof now)) {
+        memcpy(last, now, sizeof now);
+        rt_log("dm force: story map state %06x: +0x10 %u +0x14 %u +0x18 %x (menu %d)", st, now[0], now[1], now[2],
+               task_running(m, 0x2fbb30u));
+    }
+    if (!task_running(m, 0x2fbb30u)) return;
+    if (now[0] != (uint32_t)want || now[1] == 0) {
+        uint32_t one = 1, w = (uint32_t)want;
+        memcpy(m + st + 0x10u, &w, 4);
+        if (!now[1]) memcpy(m + st + 0x14u, &one, 4);
+        rt_log("dm force: the mission menu's battle made record %d (+0x14 %u)", want, rw(m, st + 0x14u));
+    }
+}
+
 /* (tasks.c) each step of the game's */
 extern int pad_dm_field(void);
 #ifndef PLATFORM_VITA
@@ -483,6 +532,7 @@ void ux_step(uint8_t *m, int fight) {
     }
     cheats_step(m, fight);
     options_rows_step(m);
+    dm_force_step(m);
 #ifndef PLATFORM_VITA
     if (!(n_step % 600u)) {
         extern volatile uint32_t g_ux_proj43, g_ux_proj169, g_ux_borders;

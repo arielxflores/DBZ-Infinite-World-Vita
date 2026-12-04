@@ -979,6 +979,13 @@ int GsGpu_TargetAt(uint32_t dbp) {
 }
 
 static int target_width(uint32_t fbw) { return (int)(fbw ? fbw : 10) * 64; }
+/* (build 260) A FRAME wider than 1024 pixels is none of the game's (its widest is 512: FBW 8): the planet seen from
+   space sent the GS vertex floats as register writes (a VIF1 stream read out of step), FRAMEs among them with FBW up
+   to 63 at random places: each made a target of up to 7560 x 622 (36 MB with its depth), the Vita's video memory
+   gone in a few, the screen black and the game stopped (players' C2-12828-1). Such draws go to one small target of
+   their own (place 7fff, never shown: state_for), and no target of the game's is noted or made again wider for them. */
+#define TGT_FBW_MAX 16u
+#define TGT_JUNK 0x7FFFu
 
 /* ------------------------------------------------------------------------------------------------ recording (game thread) */
 
@@ -994,6 +1001,12 @@ static void state_for(int ctx, DState *d) {
     memset(d, 0, sizeof *d);
     d->fbp = (uint32_t)(frame & 0x1FF);
     d->fbw = (uint32_t)((frame >> 16) & 0x3F);
+    if (__builtin_expect(d->fbw > TGT_FBW_MAX, 0)) {
+        static unsigned n;
+        if (n++ < 4) rt_log("GPU: a FRAME %u pixels wide (place %03x) is not the game's: its draws go nowhere", d->fbw * 64u, d->fbp);
+        d->fbp = TGT_JUNK;
+        d->fbw = 1;
+    }
     d->tex = -1;
     d->tsu = d->tsv = 1.0f;
     if ((prim >> 4) & 1) {   /* TME */
@@ -3705,6 +3718,10 @@ static uint32_t s_rframe;
 
 void GsGpu_MemInfo(char *buf, int n);
 static RTgt *rtarget(uint32_t fbp, uint32_t fbw, int create) {
+    if (create && fbw > TGT_FBW_MAX) {   /* (state_for has these already) */
+        fbp = TGT_JUNK;
+        fbw = 1;
+    }
     int w = target_width(fbw);
     for (int i = 0; i < TARGETS; i++)
         if (s_rt[i].used && s_rt[i].fbp == fbp) {

@@ -130,6 +130,44 @@ static uint8_t *dma_ptr(uint32_t addr, uint32_t qwc) {
     return g_ram + addr;
 }
 
+#ifdef IW_PC_DEBUG
+typedef struct { uint32_t step, tadr, t0, t1, x0, x1, d0, d1, d2, d3, chcr; uint8_t drop, mix; } ChRing;
+#define CHR_N (1u << 20)
+static ChRing *s_chr;
+static volatile unsigned s_chn;
+void hw_chain_put(uint32_t step, uint32_t tadr, uint64_t tag, const uint8_t *tp, const uint8_t *dp, uint32_t chcr, int ch, int drop, int mix) {
+    (void)ch;
+    if (!s_chr) s_chr = calloc(CHR_N, sizeof *s_chr);
+    if (!s_chr) return;
+    ChRing *r = &s_chr[s_chn % CHR_N];
+    r->step = step; r->tadr = tadr; r->t0 = (uint32_t)tag; r->t1 = (uint32_t)(tag >> 32);
+    r->x0 = r->x1 = 0;
+    if (tp) { memcpy(&r->x0, tp + 8, 4); memcpy(&r->x1, tp + 12, 4); }
+    r->d0 = r->d1 = r->d2 = r->d3 = 0;
+    if (dp) { memcpy(&r->d0, dp, 4); memcpy(&r->d1, dp + 4, 4); memcpy(&r->d2, dp + 8, 4); memcpy(&r->d3, dp + 12, 4); }
+    r->chcr = chcr; r->drop = (uint8_t)drop; r->mix = (uint8_t)mix;
+    s_chn++;
+}
+/* (the draw thread, a piece read out of step: the tags whose data began with d0 d1, each with the 24 before it) */
+void hw_chain_find(uint32_t d0, uint32_t d1) {
+    if (!s_chr) return;
+    unsigned n = s_chn, found = 0;
+    for (unsigned k = n; k-- > (n > CHR_N ? n - CHR_N : 0) && found < 2;) {
+        const ChRing *r = &s_chr[k % CHR_N];
+        if (r->d0 != d0 || r->d1 != d1) continue;
+        found++;
+        rt_log("chain: the piece's data from the tag at %08x (step %u, %u tags ago); the tags before and after:", r->tadr, r->step, n - k);
+        for (unsigned j = k > 24 ? k - 24 : 0; j <= k + 6 && j < n; j++) {
+            const ChRing *q = &s_chr[j % CHR_N];
+            static const char *nm[8] = {"refe", "cnt", "next", "ref", "refs", "call", "ret", "end"};
+            rt_log("  %c %u tag %08x: %08x %08x (%s qwc %u addr %08x) tte %08x %08x, data %08x %08x %08x %08x, chcr %08x%s%s", j == k ? '>' : ' ',
+                   q->step, q->tadr, q->t0, q->t1, nm[(q->t0 >> 28) & 7], q->t0 & 0xFFFF, q->t1, q->x0, q->x1, q->d0, q->d1, q->d2, q->d3, q->chcr,
+                   q->drop ? " dropped" : "", q->mix ? " mixed" : "");
+        }
+    }
+    if (!found) rt_log("chain: no tag's data began with %08x %08x", d0, d1);
+}
+#endif
 extern volatile uint64_t g_dma_bytes[10];
 static void dma_to(int ch, const uint8_t *p, uint32_t qwc) {
     if (ch >= 0 && ch < 10) g_dma_bytes[ch] += qwc * 16u;
@@ -629,6 +667,15 @@ static void dma_kick_body(int ch) {
         uint32_t qwc = REG(base + D_QWC) & 0xFFFF;
         uint32_t madr = REG(base + D_MADR);
         const uint8_t *p = dma_ptr(madr, qwc);
+#ifdef IW_PC_DEBUG
+        if (ch == 1) {   /* (build 260, PC: a normal transfer to VIF1, in the tags' ring as fffffff2, the caller's ra as its chcr) */
+            extern volatile uint32_t g_task_steps;
+            extern uint32_t g_cur_task;
+            CPU *k = kernel_current();
+            hw_chain_put(g_task_steps, 0xfffffff2u, ((uint64_t)madr << 32) | qwc, NULL, p, k ? k->r[31].w[0] : 0, ch, drop, mix);
+            hw_chain_put(g_task_steps, 0xfffffff3u, ((uint64_t)chcr << 32) | g_cur_task, NULL, NULL, k ? k->pc : 0, ch, drop, mix);
+        }
+#endif
         if (ch == 3 || ch == 5) {
             rt_log_once("dmafrom", "DMA from channel %d (normal) not handled", ch);
         } else if (p && mix) {
@@ -661,6 +708,22 @@ static void dma_kick_body(int ch) {
         /* a QWC left from before the chain started (refe ...): send it first */
         if (drop)
             s_dvif.left = 0;
+#ifdef IW_PC_DEBUG
+        if (qwc && ch == 1) {   /* (build 260, PC: such a start, logged; in the tags' ring with tag address ffffffff) */
+            extern volatile uint32_t g_task_steps;
+            extern uint32_t g_cur_task;
+            const uint8_t *dp = dma_ptr(madr, 1);
+            hw_chain_put(g_task_steps, 0xffffffffu, ((uint64_t)madr << 32) | qwc, NULL, dp, chcr, ch, drop, mix);
+            static unsigned nq;
+            if (nq++ < 40) {
+                uint32_t d[4] = {0, 0, 0, 0};
+                if (dp) memcpy(d, dp, 16);
+                CPU *k = kernel_current();
+                rt_log("dma: channel 1's chain started with QWC %x at MADR %08x (%08x %08x %08x %08x), TADR %08x, CHCR %08x, step %u, task %x, pc %08x ra %08x%s",
+                       qwc, madr, d[0], d[1], d[2], d[3], tadr, chcr, g_task_steps, g_cur_task, k ? k->pc : 0, k ? k->r[31].w[0] : 0, drop ? " (dropped)" : "");
+            }
+        }
+#endif
         if (qwc && drop)
             drop_scan(ch, dma_ptr(madr, qwc), qwc);
         if (qwc && !drop) {
@@ -738,6 +801,13 @@ static void dma_kick_body(int ch) {
             case 7: data_addr = tadr + 16; end = 1; break;                  /* end */
             }
 #ifdef IW_PC_DEBUG
+#ifdef IW_PC_DEBUG
+            {   /* (build 260, PC: the last VIF1 tags walked, for gs_core.c's vr_dump: hw_chain_find) */
+                extern volatile uint32_t g_task_steps;
+                if (ch == 1)
+                    hw_chain_put(g_task_steps, tadr, tag, tte ? tp : NULL, tqwc ? dma_ptr(data_addr, 1) : NULL, chcr, ch, drop, mix);
+            }
+#endif
             {   /* IW_CHAIN_LOG=step (PC, build 206): that logic step's VIF1 chains, tag by tag (stderr, "CL" lines) */
                 static int cl_step = -2, cl_end;
                 if (cl_step == -2) { cl_step = -1; if (getenv("IW_CHAIN_LOG")) { cl_end = cl_step = atoi(getenv("IW_CHAIN_LOG")); const char *e = strchr(getenv("IW_CHAIN_LOG"), '-'); if (e) cl_end = atoi(e + 1); } }

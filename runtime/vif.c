@@ -5,6 +5,7 @@
  */
 #include <string.h>
 #include "rt.h"
+#include "pc_debug.h"
 
 typedef struct Vif {
     int unit;
@@ -161,7 +162,16 @@ static void vif_words(Vif *v, const uint32_t *w, uint32_t n) {
 }
 
 int gs_ref_vif1(const uint32_t *w, uint32_t n);
+#ifdef IW_PC_DEBUG
+extern void hw_chain_put(uint32_t step, uint32_t tadr, uint64_t tag, const uint8_t *tp, const uint8_t *dp, uint32_t chcr, int ch, int drop, int mix);   /* (hw.c, build 260: the tags' ring) */
+#endif
 uint32_t vif1_transfer(const uint32_t *data, uint32_t qwc) {
+#ifdef IW_PC_DEBUG
+    {   /* (build 260, PC: in the tags' ring too, tag address fffffff1) */
+        extern volatile uint32_t g_task_steps;
+        hw_chain_put(g_task_steps, 0xfffffff1u, qwc, NULL, (const uint8_t *)data, 0, 1, 0, 0);
+    }
+#endif
     if (gs_ref_vif1(data, qwc ? qwc * 4 : 2))
         return 0;
     vif_words(&s_vif[1], data, qwc ? qwc * 4 : 2);

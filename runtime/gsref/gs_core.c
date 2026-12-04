@@ -2859,11 +2859,49 @@ static uint32_t vif_strip_run_(const uint32_t *w, uint32_t i, uint32_t count, ui
 static uint32_t s_vif_direct;   /* (vif_body) quadwords of GIF data still to come */
 static uint32_t s_vif_need;     /* (vif_body) words of data the command waiting for them needs */
 static uint8_t s_vif_wlgt;      /* (vif_body) the last STCYCL's WL above its CL: an unpack's words through GsVu1_UnpackWords */
+#ifdef IW_PC_DEBUG
+/* (build 260, PC: the last VIF1 codes and pieces, logged when an impossible program upload shows the stream read out of
+   step: the planet seen from space, an MPG to instruction 46852 made of vertex floats) */
+typedef struct { const uint32_t *w; uint32_t i, count, code, a, b; char kind; } VifRing;
+static VifRing s_vr[96];
+static unsigned s_vrn;
+static void vr_put(const uint32_t *w, uint32_t i, uint32_t count, uint32_t code, uint32_t a, uint32_t b, char kind) {
+    VifRing *r = &s_vr[s_vrn++ % 96];
+    r->w = w; r->i = i; r->count = count; r->code = code; r->a = a; r->b = b; r->kind = kind;
+}
+int gs_ram_offset(const void *p, uint32_t n, uint32_t *off);
+void hw_chain_find(uint32_t d0, uint32_t d1);
+static void vr_dump(const uint32_t *w, uint32_t i, uint32_t count) {
+    extern volatile uint32_t g_task_steps;
+    rt_log("vif ring at step %u (b: a piece, its words and the need / direct left; c: a code; s / S: a run of strips from / to):", g_task_steps);
+    for (unsigned k = s_vrn > 96 ? s_vrn - 96 : 0; k < s_vrn; k++) {
+        const VifRing *r = &s_vr[k % 96];
+        uint32_t off = 0;
+        int inr = gs_ram_offset(r->w, 4, &off);
+        rt_log("  %c piece %p (%s %08x) words %u at %u: %08x  [%u %u]", r->kind, (const void *)r->w, inr ? "ram" : "copy", inr ? off : 0, r->count, r->i,
+               r->code, r->a, r->b);
+    }
+    {
+        if (count >= 2) hw_chain_find(w[0], w[1]);
+        if (i >= 1 && i + 1 < count) hw_chain_find(w[i - 1], w[i]);
+    }
+    uint32_t a = i > 128 ? i - 128 : 0, b = i + 16 < count ? i + 16 : count;
+    for (uint32_t k = a & ~3u; k < b; k += 4) {
+        char line[160];
+        int o = snprintf(line, sizeof line, "  %5u:", k);
+        for (uint32_t j = k; j < k + 4 && j < b; j++) o += snprintf(line + o, sizeof line - o, " %08x", w[j]);
+        rt_log("%s%s", line, (i - 1 >= k && i - 1 < k + 4) ? "   <-" : "");
+    }
+}
+#endif
 static void vif_body(const uint32_t *w, uint32_t count) {
     static uint32_t pend, have, buf[2048];     /* a command waiting for `s_vif_need` words of data (s_vif_need) */
     static int part;                           /* its data unpacked piece by piece (GsVu1_UnpackPart), not collected */
     static uint32_t carry[4], carry_n;         /* (the words of a vector a piece ended in the middle of) */
     uint32_t i = 0;
+#ifdef IW_PC_DEBUG
+    vr_put(w, 0, count, count ? w[0] : 0, s_vif_need - have, s_vif_direct, 'b');
+#endif
     if (s_vif_pf < 0)
     {   /* (on: r146g, the Vita with the L2 prefetcher thread off since build 117, drew 24.8 a second with it against 22.8
            without, the unpacks ~25% faster; it had been off while that thread read the data ahead, r75d.
@@ -2956,8 +2994,15 @@ static void vif_body(const uint32_t *w, uint32_t count) {
                                 const char *e = getenv("IW_STRIP_RUN");
                                 s_strip_on = !(e && atoi(e) == 0);
                             }
-                            if (s_strip_on && !(g_ab_mask2 & (1u << 28)) && !s_vif_wlgt)   /* (IW_AB=strip: by turns) */
+                            if (s_strip_on && !(g_ab_mask2 & (1u << 28)) && !s_vif_wlgt) {   /* (IW_AB=strip: by turns) */
+#ifdef IW_PC_DEBUG
+                                uint32_t i0_ = i;
+#endif
                                 i = vif_strip_run(w, i, count, pend & 0xFFFF);
+#ifdef IW_PC_DEBUG
+                                vr_put(w, i0_, count, 0, i0_, i, 's');
+#endif
+                            }
                         }
                         continue;
                     }
@@ -3036,6 +3081,13 @@ static void vif_body(const uint32_t *w, uint32_t count) {
         imm = code & 0xFFFF;
         sStat[1]++;
         pend = code;
+#ifdef IW_PC_DEBUG
+        vr_put(w, i - 1, count, code, 0, 0, 'c');
+        if (cmd == 0x4A && imm * 8u + (num ? num : 256u) * 8u > 0x4000u) {
+            static int nd;
+            if (nd++ < 3) vr_dump(w, i, count);
+        }
+#endif
         if (DUMPING && cmd != 0 && cmd != 0x50) {
             fprintf(stderr, "  vif %02x num %3u imm %04x\n", cmd, num, imm);
         }

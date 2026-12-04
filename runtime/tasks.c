@@ -291,7 +291,19 @@ int dec_draw_ready(void) {
                                              mirror's copy is cheaper the further the draw thread is) */
 }
 
-/* a draw-band task that an undrawn step leaves out (not one named MAIN) */
+/* a draw-band task that an undrawn step leaves out (not one named MAIN).
+   (build 260) Nor "WAVE AFTERDRAW" (0x1d1210): the screen's distortion waves and ring shockwaves (Frieza's Death
+   Ball, the planets destroyed, some ultimates) share one packet that copies the screen into a texture, made once a
+   step by the first wave drawn (Effect_CaptureScreenIfNeeded 0x1efbb0 / Effect_RenderDistortionWave 0x1edeb0, through
+   0x129840) in the step's packet buffer, its place kept at *(gp-0x7f28)+0x70 and sent again by each wave
+   (Effect_RenderRingShockwaveExpanding 0x1ef100: a normal transfer of its 6 quadwords to VIF1); WAVE AFTERDRAW puts
+   the place back to 0 at the step's end. "WAVE MAIN" (0x1d1250) draws waves too and runs in every step: an undrawn
+   step made the packet and left the place set, the next step's packets were built over it, and the next drawn
+   step's waves sent what lay there (a matrix's floats) to VIF1 as its commands: an MPG of vertex floats, programs
+   called that were never uploaded, the GS given floats as its registers, frames 4032 pixels wide: the screen black
+   and the Vita out of video memory (players' crash C2-12828-1). Reproduced on the PC: Dragon Mission's Goku vs Frieza
+   (IW_DM_FORCE=36, IW_CHEATS=p2_health=onehit). */
+#define WAVE_AFTERDRAW 0x1d1210u
 static int task_skippable(const uint8_t *m, uint32_t fn, uint32_t node) {
     TaskStat *t = ts_get(fn);
     if (IW_UNLIKELY(!t)) {   /* (no room in the table: worked out each time, never taken for one that is not) */
@@ -300,14 +312,14 @@ static int task_skippable(const uint8_t *m, uint32_t fn, uint32_t node) {
         nm[15] = 0;
         uint32_t prio = gw(m, node + 0x18u);
         g_task_untracked++;
-        return prio >= 0x3000u && prio < 0x4000u && !strstr(nm, "MAIN");
+        return prio >= 0x3000u && prio < 0x4000u && !strstr(nm, "MAIN") && fn != WAVE_AFTERDRAW;
     }
     if (!t->skippable) {
         char nm[16];
         memcpy(nm, m + (node & (IW_RAM_SIZE - 1)), 15);
         nm[15] = 0;
         uint32_t prio = gw(m, node + 0x18u);
-        t->skippable = prio >= 0x3000u && prio < 0x4000u && !strstr(nm, "MAIN") ? 1 : -1;
+        t->skippable = prio >= 0x3000u && prio < 0x4000u && !strstr(nm, "MAIN") && fn != WAVE_AFTERDRAW ? 1 : -1;
     }
     return t->skippable > 0;
 }

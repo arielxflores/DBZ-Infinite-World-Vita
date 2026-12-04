@@ -505,6 +505,9 @@ matched_list:
 
 /* runs the call in a recompiled program if the one in micro memory is one; 0: not (the interpreter runs it) */
 uint64_t rt_now_us(void);
+#ifdef IW_PC_DEBUG
+static void vu_up_ring_log(void);
+#endif
 static int rec_call(uint32_t pc) {
     if (sRecOn < 0) {
         sRecOn = !(getenv("IW_VU_REC") && atoi(getenv("IW_VU_REC")) == 0);
@@ -669,6 +672,32 @@ static int rec_call(uint32_t pc) {
         snprintf(key, sizeof key, "vumiss_%016llx", (unsigned long long)h);
         rt_log_once(key, "VU1: program not compiled: instructions %u..%u, hash %016llx (called at %u)", sUpStart / 8, sUpEnd / 8,
                     (unsigned long long)h, pc);
+#ifdef IW_PC_DEBUG
+        {   /* (build 260, PC: the first few misses: the uploads before, micro memory whole and its hash over 0..end) */
+            static int nm;
+            if (nm < 4) {
+                nm++;
+                extern volatile uint32_t g_task_steps;
+                uint64_t hw = 1469598103934665603ull;
+                for (uint32_t pos = 0; pos < sUpEnd; pos += 4) {
+                    uint32_t w;
+                    memcpy(&w, &vu.micro[pos], 4);
+                    hw = (hw ^ w) * 1099511628211ull;
+                }
+                rt_log("VU1 miss %d at step %u: pc %u, micro memory 0..%u hash %016llx, %d compiled programs matched:", nm, g_task_steps, pc,
+                       sUpEnd / 8, (unsigned long long)hw, sRecNValid);
+                for (int k = 0; k < sRecNValid; k++) rt_log("  matched %s", gVu1Rec[sRecValid[k]].name);
+                vu_up_ring_log();
+                const char *dd = getenv("IW_VU_DUMP");
+                if (dd) {
+                    char path[512];
+                    snprintf(path, sizeof path, "%s/micro_miss%d_%u.bin", dd, nm, g_task_steps);
+                    FILE *f = fopen(path, "wb");
+                    if (f) { fwrite(vu.micro, 1, sizeof vu.micro, f); fclose(f); rt_log("VU1: micro memory written to %s", path); }
+                }
+            }
+        }
+#endif
         /* (build 258: on the Vita too, by default into ux0:data/iw/vu1dump, so that a scene the tests never reached (the
            players' planet seen from space) leaves its programs for the next build to compile) */
         static int dumped[16], nd;
@@ -695,6 +724,19 @@ static int rec_call(uint32_t pc) {
 }
 
 static unsigned sUploads, sUploadsSame, sUploadsMemo, sUploadsCopy, sUploadsHeld;
+#ifdef IW_PC_DEBUG
+#define UPRING_N 32
+typedef struct { uint32_t step, addr, count, off, w0, w1; char how; } UpRing;
+static UpRing sUpRing[UPRING_N];
+static unsigned sUpRingN;
+static void vu_up_ring_log(void) {   /* (oldest first: m memo, h held, s the same words, n new) */
+    for (unsigned k = sUpRingN > UPRING_N ? sUpRingN - UPRING_N : 0; k < sUpRingN; k++) {
+        const UpRing *u = &sUpRing[k & (UPRING_N - 1)];
+        rt_log("VU1 upload %u: step %u, instructions %u..%u (%u words) from %08x, %c, words %08x %08x", k, u->step, u->addr,
+               u->addr + u->count / 2, u->count, u->off, u->how, u->w0, u->w1);
+    }
+}
+#endif
 /* the uploads whose words come from the game's own image (its programs where the ELF put them, which nothing writes:
    below the heap, 0x5d9700) and are in micro memory as they were sent: the same place, the same length, sent again
    needs neither the compare nor the copy (a fight sends some 300 a picture, 1.5 KB each, from memory the caches do
@@ -830,6 +872,15 @@ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
     if (sUpEnd > sizeof(vu.micro)) {
         sUpEnd = sizeof(vu.micro);
     }
+#ifdef IW_PC_DEBUG
+    {   /* (build 260, PC: the last uploads, logged with a program that was not compiled: vu_up_ring_log) */
+        extern volatile uint32_t g_task_steps;
+        UpRing *u = &sUpRing[sUpRingN++ & (UPRING_N - 1)];
+        u->step = g_task_steps; u->addr = addr; u->count = count; u->off = in_ram ? off : 0xffffffffu;
+        u->how = known ? 'm' : holds ? 'h' : sRecDirty ? 'n' : 's';
+        u->w0 = count ? words[0] : 0; u->w1 = count > 1 ? words[1] : 0;
+    }
+#endif
     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
 #ifdef IW_PC_DEBUG

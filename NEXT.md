@@ -129,6 +129,26 @@ Updated 2026-12-02, build 227.
   with the GPU's memory; gs_gles.c logs a texture or render target the GPU could not make (GL errors) with it.
   qte.c IW_TEST_PLANET=step,kind (PC) starts the planet task in a fight (s_Planet 0x1dea10, the script command group
   4's 7th, table 0x4578e0): nothing seen (the fight's camera), no VU1 program left to the interpreter.
+- Build 260: the planet scene's crash found and fixed (PC). Reproduced without a save: ux.c IW_DM_FORCE=n makes the
+  mission menu's battle Dragon Mission record n (36: Goku vs Frieza on Namek), IW_CHEATS="a=b;c=d" sets cheats over
+  settings.txt; Frieza's ultimate comes soonest with IW_CHEATS=p2_ki=infinite (or p2_health=onehit). The host's
+  pad script (scratchpad hf/dmf36/seq.txt, = r260a's): title, an empty card, Dragon Mission, the map's left part,
+  the mission menu, the film skipped, a button loop. At the first Death Ball: "VU1: program not compiled 512..589
+  (called at 0)", unimplemented upper instructions, then the GS given floats as registers (DTHE, FBA, PABE, FRAME
+  with FBW up to 63): targets of up to 7560 x 622, the screen black. PC debug (IW_PC_DEBUG only): gs_vu1.c the
+  last 32 program uploads with a miss and IW_VU_DUMP micro memory; gs_core.c a ring of the last 96 VIF1 codes /
+  pieces, dumped at an MPG beyond micro memory (one of vertex floats: cafbxxxx = MPG 251 at 0xf6xx); hw.c a ring of
+  the last 1M VIF1 tags / pieces / normal transfers (hw_chain_find: where a piece came from, with the kicking task,
+  CHCR and pc). The piece: a normal transfer of 6 quadwords from WAVE DRAW's Effect_RenderRingShockwaveExpanding
+  (0x1ef1b0: *(gp-0x7f28)+0x70, the screen-copy packet that Effect_CaptureScreenToTexture_ makes once a step with
+  0x129840 in the step's packet buffer, 0x128150). WAVE AFTERDRAW (0x1d1210) puts that place back to 0 and is in the
+  draw band (prio 3xxx): an undrawn step left it out, while WAVE MAIN (0x1d1250, named MAIN, also draws waves:
+  0x1f3c80(0x80)) ran and set it: the next drawn step sent the place's new contents (a matrix). Fix: tasks.c
+  task_skippable never leaves WAVE AFTERDRAW out. Guard: gs_gles.c state_for sends draws to a FRAME wider than 1024
+  pixels (FBW > 16; the game's widest is 8) to one small target (7fff), no target of the game's noted or widened.
+  Host dmf36n (p2_ki=infinite): four Death Balls, the planet from space, the destroyed Namek after, no miss, no
+  garbage, no new target. Not the cause (tested): the second packet buffer (IW_PK_DUAL=0 the same), the program
+  upload caches (IW_UPMEMO_CHECK / IW_VU_SIG_CHECK / IW_VU_UPCACHE_CHECK clean), references changed (IW_DMA_CHECK).
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);
