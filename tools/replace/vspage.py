@@ -22,10 +22,11 @@ S = 4
 
 # ------------------------------------------------------------------ the page's words (ux.c asks for them by these)
 TITLE = ['Vita Settings']
-SECTIONS = ['Display', 'Extras', 'Player 1 (you)', 'Player 2']
-ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Aura Burst glow', 'Screen', 'Unlock All', 'Destroyed stages',
+SECTIONS = ['Display', 'Controls', 'Extras', 'Player 1 (you)', 'Player 2']
+ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Resolution', 'Aura Burst glow', 'Screen', 'L2 / R2', 'Unlock All', 'Destroyed stages',
         'Hidden characters', 'Mission clock', 'Health', 'Ki', 'Fatigue', 'Ultimate Body', 'Speed', 'Fusion, Aura Burst']
 VALUES = ['Stretched', '4:3 borders', '4:3 black bars', 'At the sides', 'In the middle', 'Off', 'On',
+          'Rear touch', 'Front touch', '100%', '90%', '80%', '70%',
           'Normal', 'Infinite', 'One hit KOs', 'Up to 7 bars', 'None', 'Never drains', 'Never tired',
           'Tired after a hit', 'Fast', 'Very fast', 'Ultra fast', 'Unlimited', 'On? Press X', 'Off? Press X',
           'Up to 60', 'Even']
@@ -36,6 +37,10 @@ HELP = {
     'hud:0': ['The fight HUD unstretched,', 'each part at its side.'],
     'hud:1': ['The fight HUD unstretched,', 'in the middle, as on 4:3.'],
     'hud:2': ['The fight HUD stretched', 'across the screen.'],
+    'res:0': ['Drawn at the screen\'s full', 'resolution, 960 x 544. A change', 'takes effect at the next start.'],
+    'res:1': ['Drawn at fewer pixels, then', 'scaled up: softer, as the PS2.', 'Takes effect at the next start.'],
+    'touch:0': ['L2 and R2 on the rear touch pad:', 'its left half is L2, its right', 'half R2.'],
+    'touch:1': ['L2 and R2 on the screen: touch', 'its left half for L2, its right', 'half for R2.'],
     'pace:0': ['Fights as fast as the Vita can', 'draw them, up to 60: the most', 'pictures, the pace a little uneven.'],
     'pace:1': ['An even pace in fights: 60 where', 'the Vita keeps up, else a steady', '30. Some find it smoother.'],
     'aura_glow:0': ['On: the dark glow over a fighter', 'in Aura Burst, as in the game.'],

@@ -3657,6 +3657,7 @@ static RTgt s_rt[TARGETS];
    resolution). Positions are in GS pixels mapped to -1..1 by the target's GS size, texture coordinates are
    normalised: only the GL sizes, viewports, scissors and the CPU's writes into targets see the scale.
    IW_RES=1: the PS2's resolution (as before); IW_RES=x: x times; default: the screen's (1.875 x 1.214). */
+int ux_res_pct(void);   /* (ux.c: Vita Settings > Resolution, build 258) */
 static void res_init(void) {
     if (s_rsx > 0.0f)
         return;
@@ -3664,9 +3665,11 @@ static void res_init(void) {
     float f = e ? (float)atof(e) : 0.0f;
     if (f > 0.25f && f <= 4.0f) {
         s_rsx = s_rsy = f;
-    } else {
-        s_rsx = 960.0f / 512.0f;
-        s_rsy = 544.0f / 448.0f;
+    } else {   /* (build 258: Vita Settings > Resolution, 100 / 90 / 80 / 70% of the screen's, read here once) */
+        float p = (float)ux_res_pct() / 100.0f;
+        if (!(p >= 0.5f && p <= 1.0f)) p = 1.0f;
+        s_rsx = 960.0f / 512.0f * p;
+        s_rsy = 544.0f / 448.0f * p;
     }
     rt_log("GPU: targets drawn at %.3f x %.3f the PS2's resolution%s", s_rsx, s_rsy, e ? " (IW_RES)" : " (the screen's)");
 }

@@ -95,6 +95,15 @@ Updated 2026-12-02, build 227.
   rows as they are drawn (hle_tex_render, options_label_fix), not only once a step, so no picture shows a row the
   game put back between two steps' fixes. Host (IW_OPT_TRACE=1, IW_SHOW=1): Vita Settings lit from the first visible
   picture, no Save/Load frame, help 5 only, moves and the pages as before.
+- Build 258 (players' feedback on Reddit, 2026-12-04): Vita Settings > Controls > L2 / R2: Rear touch (as before) or
+  Front touch (the screen's halves; settings.txt l2r2=rear|front, IW_L2R2); Display > Resolution: 100 / 90 / 80 / 70%
+  (settings.txt resolution=, IW_RESOLUTION; gs_gles.c res_init reads it once: the targets' scale 1.875 x 1.214 times
+  it; from the next start; host: 80% drew at 1.500 x 0.971). A player measured the planet seen from space (Frieza's
+  Death Ball; "the planet destroyed" against Nappa and Recoome): the screen black, 16 fps, and a crash
+  (C2-12828-1). Not reproduced yet: none of our 725 Vita logs ran a VU1 program that was not compiled; the Vita
+  build now writes any such program's image to ux0:data/iw/vu1dump (once each, at most 16) for the next build to
+  compile. Measured profile (r253a): the draw thread 92% busy, the render thread 39%: fights are bound by the CPU's
+  drawing, so the resolution may give little speed (r258a/b measure it).
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);

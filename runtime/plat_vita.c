@@ -1339,6 +1339,7 @@ void plat_init(void) {
     boot_load();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);   /* (L2 / R2: plat_pad_buttons) */
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);  /* (build 258: or the screen's halves) */
     rt_log("Vita: ARM clock %d MHz, bus %d MHz, GPU %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency());
     /* ux0:data/iw/env.txt: NAME=VALUE lines, the PC build's environment variables (IW_FRAMESKIP=0 ...). A play
@@ -1541,6 +1542,7 @@ void plat_init(void) {
 /* ------------------------------------------------------------------ buttons (SCE_PAD constants, pressed = 1) */
 
 extern int pad_dm_field(void);
+extern int ux_touch_front(void);   /* (ux.c: Vita Settings > L2 / R2) */
 uint32_t pad_script_buttons(void);
 uint32_t plat_pad_buttons(void) {
     SceCtrlData d;
@@ -1559,12 +1561,14 @@ uint32_t plat_pad_buttons(void) {
     if (v & SCE_CTRL_CIRCLE) b |= 0x0020;
     if (v & SCE_CTRL_CROSS) b |= 0x0040;
     if (v & SCE_CTRL_SQUARE) b |= 0x0080;
-    {   /* the Vita has no L2 / R2: the rear touch pad's left half is L2, its right half R2 (as the BT3 port) */
+    {   /* the Vita has no L2 / R2: the rear touch pad's left half is L2, its right half R2 (as the BT3 port); build 258
+           (players: the rear pad pressed by accident): Vita Settings > L2 / R2 > Front touch, the screen's halves instead
+           (both pads: x 0..1919) */
         SceTouchData t;
         memset(&t, 0, sizeof t);
-        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1) > 0)
+        if (sceTouchPeek(ux_touch_front() ? SCE_TOUCH_PORT_FRONT : SCE_TOUCH_PORT_BACK, &t, 1) > 0)
             for (unsigned i = 0; i < t.reportNum && i < 6; i++)
-                b |= t.report[i].x < 960 ? 0x0001u : 0x0002u;   /* (the rear pad: x 0..1919) */
+                b |= t.report[i].x < 960 ? 0x0001u : 0x0002u;
     }
     {   /* Dragon Mission's third-person fields (pad.c pad_dm_field): L / R and the rear pad trade places, the field's
            L2 / R2 on the shoulder buttons, its L1 / R1 on the rear pad's halves. IW_DM_SHOULDERS=0 (env.txt): not */

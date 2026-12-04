@@ -1,8 +1,17 @@
 # Changes (PS Vita port)
 
+## 1.1
+
+- **L2 / R2** in Vita Settings: *Rear touch* (as before) or *Front touch*, the screen's left and right halves
+  (players' feedback: the rear pad pressed by accident).
+- **Resolution** in Vita Settings: 100% (as before), 90%, 80% or 70%, for a softer picture closer to the PS2's
+  (takes effect at the next start).
+- The Options menu opens with Vita Settings highlighted from its first picture, and moving between its rows no
+  longer flickers.
+
 ## 1.0
 
-The first release (build 256).
+The first release (build 257).
 
 - The whole game from its logos through the menus, Dragon Mission and Dragon Duel, saving and loading included.
   The modes are the PS2 game's own code, recompiled for the Vita.

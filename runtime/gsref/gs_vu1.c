@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <sys/stat.h>
 uint64_t rt_now_us(void);
 #include "gs_internal.h"
 #include "pc_debug.h"
@@ -668,9 +669,16 @@ static int rec_call(uint32_t pc) {
         snprintf(key, sizeof key, "vumiss_%016llx", (unsigned long long)h);
         rt_log_once(key, "VU1: program not compiled: instructions %u..%u, hash %016llx (called at %u)", sUpStart / 8, sUpEnd / 8,
                     (unsigned long long)h, pc);
-#ifdef IW_PC_DEBUG
+        /* (build 258: on the Vita too, by default into ux0:data/iw/vu1dump, so that a scene the tests never reached (the
+           players' planet seen from space) leaves its programs for the next build to compile) */
         static int dumped[16], nd;
         const char *dir = getenv("IW_VU_DUMP");
+#ifdef PLATFORM_VITA
+        if (!dir) {
+            dir = "ux0:data/iw/vu1dump";
+            mkdir(dir, 0777);
+        }
+#endif
         if (dir && nd < 16) {
             int seen = 0;
             for (int k = 0; k < nd; k++) seen |= dumped[k] == (int)(h & 0x7FFFFFFF);
@@ -679,10 +687,9 @@ static int rec_call(uint32_t pc) {
                 dumped[nd++] = (int)(h & 0x7FFFFFFF);
                 snprintf(path, sizeof path, "%s/vu1_%04x_%016llx.bin", dir, sUpStart / 8, (unsigned long long)h);
                 FILE *f = fopen(path, "wb");
-                if (f) { fwrite(&vu.micro[sUpStart], 1, sUpEnd - sUpStart, f); fclose(f); }
+                if (f) { fwrite(&vu.micro[sUpStart], 1, sUpEnd - sUpStart, f); fclose(f); rt_log("VU1: its image written to %s", path); }
             }
         }
-#endif
     }
     return 0;
 }
