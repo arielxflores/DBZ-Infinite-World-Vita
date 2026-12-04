@@ -119,6 +119,12 @@ Updated 2026-12-02, build 227.
   ours over it). Host nodes (IW_CTL_LOG=1): labels +0xec (116,201) +0xf0 (116,286), values +0xf4.. (136,245),
   +0x100/4 (136,330), boxes +0x22c (115,219) +0x230 (115,306): single nodes, colour 0.5 dull / 1.0 lit at their
   picture part's +0x50.
+- r259a (Vita, the Controls page: down to our row, right, left, right, up, down, START, back): the row, REAR / FRONT,
+  its help in Pan's bubble, the game's arrows beside it, Square Mash dull while ours is chosen, out to the main page;
+  no change saved (REAR at the end, as at the start). r259b (a CPU fight, Rocky Desert): 40-59 pictures a second, no
+  crash. PC: Dragon Duel's ultimates (Kamehameha, Spirit Bomb, Super Spirit Bomb, Dragon Fist, Double Sunday, CPU vs
+  CPU with infinite ki, Plains and Rocky Desert) never started the planet task; the user's Frieza vs Frieza (CPU,
+  infinite ki) showed no Death Ball either: the planet scenes are Dragon Mission's story scenes, it seems.
 - Build 259 diagnostics for the planet scene: tasks.c logs the planet task's runs (0x1d9b50, s_Planet's "Planet")
   with the GPU's memory; gs_gles.c logs a texture or render target the GPU could not make (GL errors) with it.
   qte.c IW_TEST_PLANET=step,kind (PC) starts the planet task in a fight (s_Planet 0x1dea10, the script command group
