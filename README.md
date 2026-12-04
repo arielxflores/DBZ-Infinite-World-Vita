@@ -7,7 +7,7 @@ works). No emulator. It does not include the game: you need your own legally obt
 ## What you get
 
 - The whole game in 16:9 on the Vita's screen, no black bars: fights, Dragon Mission's fields and the films fill the
-  screen; the menus are stretched by default, or 4:3 with a gold border or black bars.
+  screen; the menus are stretched by default, or 4:3 with gold borders or black bars.
 - The fight HUD kept in its own proportions at the sides of the screen.
 - 60 pictures a second in the menus. Fights run at about 45 (see *Performance* below).
 - **Vita Settings** in the game's own Options menu, drawn in the game's style, with extras and cheats.
