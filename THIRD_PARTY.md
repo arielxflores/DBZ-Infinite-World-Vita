@@ -16,6 +16,12 @@
 
 `libshacccg.suprx`, the system's shader compiler, is not included: each user extracts it from their own Vita.
 
+## Not included, used when present on the Vita
+
+| Component | Use | License |
+|---|---|---|
+| [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) by GrapheneCt | Lets the port's sound, film and graphics-feed threads use the fourth CPU core | MIT |
+
 ## Used at build time only
 
 | Component | Use | License |

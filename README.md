@@ -42,6 +42,9 @@ Requirements:
 - Recommended: `libshacccg.suprx` extracted to `ur0:data/` (see
   [this guide](https://samilops2.gitbook.io/vita-troubleshooting-guide/shader-compiler/extract-libshacccg.suprx)).
   The package carries the shaders the game uses; the compiler is only a fallback.
+- Recommended: the [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) kernel plugin, which lets the game use
+  the Vita's fourth CPU core for its sound, films and graphics feed. Without it the game runs, but those share a
+  core with the renderer: fights are slower and their music can stutter.
 - About 3 GB free on `ux0:` for the disc image (more for the films, below)
 
 Steps:
