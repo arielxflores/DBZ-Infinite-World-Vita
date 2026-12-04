@@ -65,6 +65,17 @@ ISO="/path/to/your Infinite World.iso" OUT="$PWD/movies" bash tools/movies/conv_
 
 Then copy the `.mp4` files from `movies` to `ux0:data/iw/movies/` on the Vita.
 
+If you have a higher-resolution recording of all the cutscenes (the game's 24 films one after another, with their
+sound), `tools/movies/conv_hd.py` can make sharper 960 x 544 versions from it: it finds each film in the recording by
+its sound and keeps each film's own timing and both languages' sound from your own MP4 films made above; the game
+adds the subtitles as usual. It needs Python 3 with NumPy and runs for a long time (run it again to go on):
+
+```
+python3 tools/movies/conv_hd.py /path/to/recording.mp4 "$PWD/movies" "$PWD/movies/hd" "$PWD/hd-work"
+```
+
+Copy the files from `movies/hd` to `ux0:data/iw/movies/hd/`; the game plays those first.
+
 ## Controls
 
 The PS2 controller's buttons are where they are on the Vita, with these differences:
