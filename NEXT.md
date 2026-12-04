@@ -69,6 +69,16 @@ Updated 2026-12-02, build 227.
   game (its own skip: the movie fades out, ~2 s, then the title); the title's intro always plays (host: 6 s, step
   1739 to 2104). No fast black steps after the logos any more (g_start_fast 2 unused). Also: the Menus values
   "4:3 border" / "4:3 black bars" (no comma), and the border's help without "(art by z3xox)" (the README credits him).
+  More asked by the user for 255: the row "Screen" (was "Game's Screen page") without a value, its help "Press X to
+  open the Screen page: ..." (the game's page has all three of its options: Brightness, Screen Display Mode, No
+  Flicker Mode, host); "At the sides" (was "At its sides"); Aura Burst glow and Mission clock On / Off with a help for
+  each value (vspage.py keys "key:value", the row's own when none); the page's preview (row highlighted, page not
+  open) darker and duller (vp_blit's s_vp_dull: half way to grey, 150/256) as the game's own previews (Controls);
+  the Options open on Vita Settings from their first picture: until the game's own move (the DOWN at the first read
+  of 0x2d1540) the bar is put on the first row, Save/Load's panel (state +0x94 / +0x98 / +0x9c) left out, the help
+  id 5; the preview only once the main page takes buttons (it was drawn over the opening's fade from black), its help
+  text 14 steps after (Pan's bubble fading in). Writing the cursor alone (+0x374 = 2) left Save/Load's panel handler
+  (+0x368 0x2cc7a0, Menu_RenderScreenHandleInput) setting its help each picture: the help flickered 5 / 0.
 
 ## The Vita's uploads (2026-12-03): the client's 20 s reply limit
 

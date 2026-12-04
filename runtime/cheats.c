@@ -31,9 +31,9 @@ enum {
 };
 enum { PF_HEALTH, PF_KI, PF_FATIGUE, PF_BODY, PF_SPEED, PF_FUSION, PF_N };
 
-static const char *const w_game_off[] = {"game", "off"}, *const l_game_off[] = {"As in the game", "Off"};
+static const char *const w_game_off[] = {"game", "off"}, *const l_game_off[] = {"On", "Off"};   /* (build 255: "On" for "As in the game", asked by the user) */
 static const char *const w_off_on[] = {"off", "on"}, *const l_off_on[] = {"Off", "On"};
-static const char *const w_clock[] = {"runs", "stopped"}, *const l_clock[] = {"Runs", "Stopped"};
+static const char *const w_clock[] = {"runs", "stopped"}, *const l_clock[] = {"On", "Off"};   /* (build 255: for "Runs" / "Stopped", asked by the user) */
 static const char *const w_health[] = {"normal", "infinite", "onehit", "sevenbars"},
                          *const l_health[] = {"Normal", "Infinite", "One hit KOs", "Up to 7 bars"};
 static const char *const w_ki[] = {"normal", "infinite", "none", "nodrain"},
@@ -70,14 +70,14 @@ typedef struct {
 
 static const CheatDef k_defs[CH_N] = {
     {"aura_glow", "Aura Burst glow", 2, w_game_off, l_game_off,
-     "Off: no dark glow over a fighter in Aura Burst, only the aura (both fighters). The game's own look otherwise."},
+     "On: the dark glow over a fighter in Aura Burst, as in the game. Off: no glow, only the aura (both fighters)."},
     {"destroyed_stages", "Destroyed stages", 2, w_off_on, l_off_on,
      "Namek, the Island, the City and the Rocky Desert are fought in their destroyed versions, as Budokai 3 had them."},
     {"hidden_characters", "Hidden characters", 2, w_off_on, l_off_on,
      "Seven costumes become characters the game hides: Bubbles, Giru, Babidi, Goku with a scouter, ghost Gotenks (two) "
      "and Buuhan's ghost."},
     {"mission_clock", "Mission clock", 2, w_clock, l_clock,
-     "Stopped: Dragon Mission's timed missions never run out of time."},
+     "On: Dragon Mission's timed missions run on their clock, as in the game. Off: they never run out of time."},
     PLAYER_DEFS(1) PLAYER_DEFS(2)
 };
 int g_cheat[CH_N];

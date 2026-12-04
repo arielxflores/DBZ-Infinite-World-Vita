@@ -23,11 +23,11 @@ S = 4
 # ------------------------------------------------------------------ the page's words (ux.c asks for them by these)
 TITLE = ['Vita Settings']
 SECTIONS = ['Display', 'Extras', 'Player 1 (you)', 'Player 2']
-ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Aura Burst glow', "Game's Screen page", 'Unlock All', 'Destroyed stages',
+ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Aura Burst glow', 'Screen', 'Unlock All', 'Destroyed stages',
         'Hidden characters', 'Mission clock', 'Health', 'Ki', 'Fatigue', 'Ultimate Body', 'Speed', 'Fusion, Aura Burst']
-VALUES = ['Stretched', '4:3 border', '4:3 black bars', 'At its sides', 'In the middle', 'As in the game', 'Off', 'On',
-          'Runs', 'Stopped', 'Normal', 'Infinite', 'One hit KOs', 'Up to 7 bars', 'None', 'Never drains', 'Never tired',
-          'Tired after a hit', 'Fast', 'Very fast', 'Ultra fast', 'Unlimited', 'Open', 'On? Press X', 'Off? Press X',
+VALUES = ['Stretched', '4:3 border', '4:3 black bars', 'At the sides', 'In the middle', 'Off', 'On',
+          'Normal', 'Infinite', 'One hit KOs', 'Up to 7 bars', 'None', 'Never drains', 'Never tired',
+          'Tired after a hit', 'Fast', 'Very fast', 'Ultra fast', 'Unlimited', 'On? Press X', 'Off? Press X',
           'Up to 60', 'Even']
 HELP = {
     'menus:0': ['The menus fill the 16:9 screen.', 'Fights and films are always 16:9.'],
@@ -38,14 +38,16 @@ HELP = {
     'hud:2': ['The fight HUD stretched', 'across the screen.'],
     'pace:0': ['Fights as fast as the Vita can', 'draw them, up to 60: the most', 'pictures, the pace a little uneven.'],
     'pace:1': ['An even pace in fights: 60 where', 'the Vita keeps up, else a steady', '30. Some find it smoother.'],
-    'aura_glow': ['Off: no dark glow over a fighter', 'in Aura Burst, only the aura.'],
-    'gamescreen': ["The game's own Screen page:", 'brightness, display mode,', 'no flicker mode.'],
+    'aura_glow:0': ['On: the dark glow over a fighter', 'in Aura Burst, as in the game.'],
+    'aura_glow:1': ['Off: no dark glow over a fighter', 'in Aura Burst, only the aura.'],
+    'gamescreen': ['Press X to open the Screen page:', 'Brightness, Screen Display Mode', 'and No Flicker Mode.'],
     'unlock': ['Every fighter, stage, costume and', 'capsule, and 9,999,999 Zenni.', 'Save in the game to keep it.'],
     'unlock:on': ['Press X to unlock everything', 'for the save you load.'],
     'unlock:off': ['Press X: your own unlocks', 'and Zenni come back.'],
     'destroyed_stages': ['Namek, the Island, the City and', 'the Rocky Desert, destroyed.'],
     'hidden_characters': ['Seven costumes become the', 'characters the game hides.'],
-    'mission_clock': ["Stopped: Dragon Mission's timed", 'missions never run out of time.'],
+    'mission_clock:0': ["On: Dragon Mission's timed", 'missions run on their clock,', 'as in the game.'],
+    'mission_clock:1': ["Off: Dragon Mission's timed", 'missions never run out of time.'],
     'health': ['Infinite, one hit KOs, or healing', 'that fills up to 7 bars.'],
     'ki': ['Infinite, none at all, or ki', 'that never drains by itself.'],
     'fatigue': ['Never tired, or tired after', 'a single hit.'],
