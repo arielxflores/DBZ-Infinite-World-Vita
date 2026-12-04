@@ -57,6 +57,18 @@ Updated 2026-12-02, build 227.
   915 ns a vertex. r253a (the arena's lookup without a DMB) queued.
 - Build 248 (asked by the user): the Vita Settings page shows three rows (y 234, 282, 330), as the game's Screen page:
   the fourth (y 378) put its value over Pan's head.
+- r253a (no DMB a vertex): skinning 702 ns a vertex (915), the fight 46.0 pictures a second: the draw thread (~17.2 ms
+  a picture, 93% busy) is the cap now. The user chose (2026-12-03) to release at ~45 in fights with a setting, true 60
+  in a later update.
+- Build 254: "Fight frame rate" in Vita Settings (Up to 60, as before / Even: tasks.c's even pace, 60 or a steady 30;
+  settings.txt fight_pace=fast|even; IW_DEC_EVEN=0/1 still overrides it). Queued r254a (the page: the row to Even and
+  back), r254b (the fight, IW_DEC_EVEN=1), r254c (the fight, IW_DEC_EVEN=0).
+- Build 255 (asked by the user): the start skipped a piece at a time, as the Tenkaichi 3 port: Cross or START fades the
+  logo on the screen out at twice its fade's speed (the logo's alpha step +0x50 doubled, state 3; host trace
+  IW_LOGO_TRACE=1: alpha 0-1 at 1/60 or 1/50 a step), the next logo comes as usual; in the opening movie START to the
+  game (its own skip: the movie fades out, ~2 s, then the title); the title's intro always plays (host: 6 s, step
+  1739 to 2104). No fast black steps after the logos any more (g_start_fast 2 unused). Also: the Menus values
+  "4:3 border" / "4:3 black bars" (no comma), and the border's help without "(art by z3xox)" (the README credits him).
 
 ## The Vita's uploads (2026-12-03): the client's 20 s reply limit
 

@@ -6,6 +6,7 @@
    IW_TASK_SKIP_EVERY=n: n-1 steps in n left out). */
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "rt.h"
 #include "trace.h"
 #include "pc_debug.h"
@@ -338,87 +339,81 @@ void __wrap_F_0027b450(CPU *restrict c, uint8_t *restrict m) {
      vertical blank that ends a step comes as soon as the game waits for it (kernel.c's timer thread) and those
      steps' pictures are not drawn (gs.c's picture skip; nothing but black in them): the logos come as soon as the
      game is ready for them. IW_START_FAST=0: at the video rate. At most 8 s.
-   - Cross or START from the start until the title's "Press Start" screen first comes up (pad.c: intro_pad) skips
-     the logos and notices, the opening movie and the title's own intro:
-     the logos ("# LOGO #", Splash_Update 0x2c50f0, its work at node+0x30: state +0x44, 1 fading in, 2 shown,
-     3 fading out, 4 done; the logo +0x48, its alpha +0x4c and alpha step +0x50; their count at *(node+0x30)+0x10;
-     the table at 0x47cb50, whose first word lets START end a logo: none has it in this version): the one shown
-     now becomes the last, faded out at once: the task ends at the next step, as after the last logo;
-     the opening movie ("# OPENING #" 0x2df060) and the title's intro (the fighters coming in, "# TITLE #"
-     0x2da630): START given to the game (their own skip) every other read while they run. The title's "Press
-     Start" screen (0x2da2e0) ends it, nothing pressed for it there.
-     From the logos' end (or the movie, when pressed there) to the title's intro the steps run fast as the dark
-     start's, the screen black (g_start_fast 2: gs.c draws one picture, gs_gles.c's present shows black): host, the
-     press to "Press Start" 0.3-0.6 s (2.5 s with the movie's own fade and the title's start at the video rate).
+   - (build 255) Cross or START skips one piece of the start at a time, as the Tenkaichi 3 port does (pad.c:
+     intro_pad); the title's own intro (the fighters coming in) always plays:
+     a logo or notice ("# LOGO #", Splash_Update 0x2c50f0, its work at node+0x30: state +0x44, 1 fading in, 2 shown,
+     3 fading out, 4 done; the logo +0x48, its alpha +0x4c (0 to 1) and alpha step +0x50 (host: 1/60 or 1/50 a
+     step, set from the logo's table entry when it starts; fading out the same, negative); their count at
+     *(node+0x30)+0x10; the table at 0x47cb50, whose first word lets START end a logo: none has it in this version)
+     fades out from where it is at twice its own fade's speed, then the next one comes as usual;
+     the opening movie ("# OPENING #" 0x2df060): START given to the game (its own skip) every other read while it
+     runs, as the game's own START does; the title comes next as after the movie, its intro played.
+     (build 194-254: one press skipped the logos, the movie and the title's intro together, the steps between them
+     fast and black.)
    - The opening movie later (the title left alone plays it again): Cross skips it as START does.
    - "start:" lines in the log: the milestones in ms after the launch (the Vita's process clock).
    IW_INTRO_SKIP=0: none of the skipping. ---- */
 volatile int g_start_fast;          /* (kernel.c, gs.c) the dark start's steps fast */
-static int s_intro_skip;            /* Cross or START pressed before the title */
 static int s_title_seen;            /* the title's "Press Start" screen came up once */
-static uint32_t s_open_step, s_tintro_step;   /* the last steps the opening movie / the title's intro ran */
+static uint32_t s_open_step;        /* the last step the opening movie ran */
+static uint32_t s_logo_step;        /* the last step the logos' task ran */
+static int s_logo_press;            /* Cross or START pressed while a logo shows (intro_pad, for intro_task) */
 static int s_skip_on = -1;
 uint64_t g_launch_us;               /* (plat_*.c) when the process began, plat_time_us's clock */
 void rt_start_mark(const char *what) {
     rt_log("start: %s at %u ms after the launch (step %u)", what, (unsigned)((plat_time_us() - g_launch_us) / 1000u), g_task_steps);
 }
-static void intro_logo_skip(uint8_t *m, uint32_t node) {
-    uint32_t st = gw(m, node + 0x44u), tab = gw(m, node + 0x30u) & (IW_RAM_SIZE - 1u);
-    int32_t n = tab ? (int32_t)gw(m, tab + 0x10u) : 0;
-    if (st < 1 || st > 3 || n < 1 || n > 64)
+/* the logo on the screen fades out now, at twice its fade's speed (once a logo) */
+static void intro_logo_fade(uint8_t *m, uint32_t node) {
+    static uint32_t sped = ~0u;   /* (the logo already sped up) */
+    uint32_t st = gw(m, node + 0x44u), logo = gw(m, node + 0x48u);
+    if (st < 1 || st > 3 || (st == 3 && logo == sped))
         return;
-    uint32_t last = (uint32_t)(n - 1), three = 3;
-    float zero = 0.0f, down = -1.0f;
-    memcpy(m + ((node + 0x48u) & (IW_RAM_SIZE - 1u)), &last, 4);
+    float d;
+    memcpy(&d, m + ((node + 0x50u) & (IW_RAM_SIZE - 1u)), 4);
+    d = d != d || fabsf(d) < 0.004f || fabsf(d) > 0.5f ? -1.0f / 30.0f : -2.0f * fabsf(d);   /* (none sensible: half a second) */
+    uint32_t three = 3;
+    memcpy(m + ((node + 0x50u) & (IW_RAM_SIZE - 1u)), &d, 4);
     memcpy(m + ((node + 0x44u) & (IW_RAM_SIZE - 1u)), &three, 4);
-    memcpy(m + ((node + 0x4cu) & (IW_RAM_SIZE - 1u)), &zero, 4);
-    memcpy(m + ((node + 0x50u) & (IW_RAM_SIZE - 1u)), &down, 4);
-    static int logged;
-    if (!logged++)
-        rt_start_mark("the logos skipped (Cross or START)");
+    sped = logo;
+    char what[64];
+    snprintf(what, sizeof what, "logo %u fading out (Cross or START)", logo);
+    rt_start_mark(what);
 }
-static uint32_t s_fast_from;   /* (the step the skip's fast steps began) */
-static uint64_t s_fast_t0;     /* (and when: at most 8 s of them, the opening movie's player slow to stop, Vita3K 5.8 s) */
 static void intro_task(uint8_t *m, uint32_t target, uint32_t node) {
-    if (g_start_fast && s_logos_seen && (g_task_steps - s_fast_from > 20000u || rt_now_us() - s_fast_t0 > 8000000u)) {
-        g_start_fast = 0;
-        rt_start_mark("no title after 8 s: the fast steps end");
-    }
     switch (target) {
     case 0x2c50f0u:   /* (the logos) */
-        if (s_intro_skip)
-            intro_logo_skip(m, node);
-        break;
-    case 0x2df290u:   /* (the opening movie's start) */
-    case 0x2df060u:   /* (the opening movie) */
-        if (s_intro_skip && !g_start_fast && !s_fast_from && !s_title_seen) {
-            /* (skipping, from the logos' end (the screen black) or the movie's picture when it was pressed to the
-               title's intro: the opening movie stopped by START and its fade, the title's start, fast as the dark
-               start, their pictures not drawn) */
-            static int fast = -1;
-            if (fast < 0) fast = !(getenv("IW_START_FAST") && atoi(getenv("IW_START_FAST")) == 0);
-            g_start_fast = fast ? 2 : 0;   /* (2: its first picture drawn, the screen shown black: gs.c, gs_gles.c) */
-            s_fast_from = g_task_steps;
-            s_fast_t0 = rt_now_us();
+#ifndef PLATFORM_VITA
+        if (getenv("IW_LOGO_TRACE")) {
+            float a, d;
+            memcpy(&a, m + ((node + 0x4cu) & (IW_RAM_SIZE - 1u)), 4);
+            memcpy(&d, m + ((node + 0x50u) & (IW_RAM_SIZE - 1u)), 4);
+            rt_log("logo trace: step %u state %u logo %u alpha %.4f d %.4f", g_task_steps, gw(m, node + 0x44u),
+                   gw(m, node + 0x48u), a, d);
         }
-        if (target == 0x2df290u)
-            break;
+#endif
+        if (s_logo_press) {
+            s_logo_press = 0;
+            intro_logo_fade(m, node);
+        }
+        s_logo_step = g_task_steps;
+        break;
+    case 0x2df060u:   /* (the opening movie) */
         if (!s_open_step || g_task_steps - s_open_step > 60u)
             rt_start_mark("the opening movie");
         s_open_step = g_task_steps;
         break;
     case 0x2da630u:   /* (the title's intro) */
-        s_tintro_step = g_task_steps;
-        if (g_start_fast) {
-            g_start_fast = 0;
-            rt_start_mark("the title: the skip's fast steps end");
+        {
+            static uint32_t last;
+            if (!last || g_task_steps - last > 60u)
+                rt_start_mark("the title's intro");
+            last = g_task_steps;
         }
         break;
     case 0x2da2e0u:   /* (the title's "Press Start") */
-        g_start_fast = 0;
         if (!s_title_seen) {
             s_title_seen = 1;
-            s_intro_skip = 0;
             rt_start_mark("the title's Press Start");
         }
         break;
@@ -429,30 +424,31 @@ uint32_t intro_pad(uint32_t b) {
     if (s_skip_on < 0)
         s_skip_on = !(getenv("IW_INTRO_SKIP") && atoi(getenv("IW_INTRO_SKIP")) == 0);
     static uint32_t last;
-    static int give, cross_open;
+    static int give, open_skip;
     uint32_t pressed = b & ~last;
     last = b;
     if (!s_skip_on)
         return b;
-    /* (the step just run: a press given after the title's intro ended was taken by its "Press Start", host) */
+    /* (the logos ran in this step or the last; the movie in this one) */
+    int logo = s_logo_step && g_task_steps - s_logo_step <= 1u;
     int opening = s_open_step && s_open_step == g_task_steps;
-    int tintro = !s_title_seen && s_tintro_step && s_tintro_step == g_task_steps;
     if (pressed & 0x0840u) {
-        if (!s_title_seen) {
-            if (!s_intro_skip)
-                rt_start_mark("Cross or START: the start skipped to the title");
-            s_intro_skip = 1;
-        } else if (opening && (pressed & 0x0040u))
-            cross_open = 1;
+        if (logo)
+            s_logo_press = 1;
+        else if (opening && !open_skip) {
+            open_skip = 1;
+            rt_start_mark("the opening movie skipped (Cross or START)");
+        }
     }
     if (!opening)
-        cross_open = 0;
-    if ((s_intro_skip && (opening || tintro)) || cross_open) {
+        open_skip = 0;
+    if (open_skip) {
         give ^= 1;   /* (START every other read: each a new press) */
         b = give ? (b | 0x0800u) : (b & ~0x0800u);
     }
     return b;
 }
+static uint64_t s_fast_t0;   /* (when the dark start's fast steps began: at most 8 s of them) */
 static void start_fast_step(uint32_t target) {
     if (target == 0x2c5450u || target == 0x2c50f0u) {   /* ("# LOGO #") */
         s_logos_seen = 1;

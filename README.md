@@ -11,7 +11,7 @@ works). It does not include the game: you need your own legally obtained copy.
 Hold SELECT in the game to open the port's settings (Up / Down a row, Left / Right change it, SELECT closes them).
 They are kept in `ux0:data/iw/settings.txt`.
 
-- **Menus**: *Stretched* (the menus across the 16:9 screen, the default), *4:3, border* or *4:3, black bars*.
+- **Menus**: *Stretched* (the menus across the 16:9 screen, the default), *4:3 border* or *4:3 black bars*.
   Fights, Dragon Mission's fields and the films are always 16:9.
 - **Fight HUD**: unstretched at its sides of the screen (the default), unstretched in the middle, or stretched.
 - **Aura Burst glow**: as in the game, or off (only the aura shows, without the dark glow over the fighter).
@@ -30,7 +30,7 @@ turn it off.
 
 ### Your own border
 
-The border of *4:3, border* is the gold border from the PC Tenkaichi3Decomp. To use your own, put a `trim.png`
+The border of *4:3 border* is the gold border from the PC Tenkaichi3Decomp. To use your own, put a `trim.png`
 and / or a `fill.png` in `ux0:data/iw/bars/`:
 
 - `trim.png` is the strip along the picture's edge. It is drawn as high as the screen at its own width-to-height
