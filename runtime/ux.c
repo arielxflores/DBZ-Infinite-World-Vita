@@ -599,7 +599,7 @@ static void ov_render(void) {
     ov_fill(b, 0, 0, 2, OV_H, C_EDGE);
     ov_fill(b, OV_W - 2, 0, 2, OV_H, C_EDGE);
     ov_text(b, 16, 12, "PORT SETTINGS", C_EDGE);
-    static const char *const vm[3] = {"Stretched", "4:3 border", "4:3 black bars"};
+    static const char *const vm[3] = {"Stretched", "4:3 borders", "4:3 black bars"};
     static const char *const vh[3] = {"At the sides", "In the middle", "Stretched"};
     char v[64];
     for (int i = 0; i < OV_VIS && s_ov_top + i < N_LINES; i++) {
@@ -632,7 +632,7 @@ static void ov_render(void) {
     const char *help;
     if (R->kind == L_MENUS)
         help = s_menus == 0 ? "The menus fill the 16:9 screen, as before. Fights and films are always 16:9."
-             : s_menus == 1 ? "The menus in 4:3 in the middle, a gold border at the sides. Your own: trim.png and fill.png in ux0:data/iw/bars. Fights and films stay 16:9."
+             : s_menus == 1 ? "The menus in 4:3 in the middle, gold borders at the sides. Your own: trim.png and fill.png in ux0:data/iw/bars. Fights and films stay 16:9."
                             : "The menus in 4:3 in the middle, black bars at the sides. Fights and films stay 16:9.";
     else if (R->kind == L_PACE)
         help = s_pace ? "An even pace in fights: 60 where the Vita keeps up, else a steady 30. Some find it smoother."
@@ -808,7 +808,7 @@ static const char *vp_section(const char *head) {
          : strstr(head, "PLAYER 1") ? "section:Player 1 (you)" : "section:Player 2";
 }
 static void vp_value(const OvLine *L, char *v, size_t n) {
-    static const char *const vm[3] = {"Stretched", "4:3 border", "4:3 black bars"};
+    static const char *const vm[3] = {"Stretched", "4:3 borders", "4:3 black bars"};
     static const char *const vh[3] = {"At the sides", "In the middle", "Stretched"};
     if (L->kind == L_MENUS) snprintf(v, n, "value:%s", vm[s_menus]);
     else if (L->kind == L_HUD) snprintf(v, n, "value:%s", vh[s_hud]);

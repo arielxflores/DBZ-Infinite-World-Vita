@@ -79,6 +79,8 @@ Updated 2026-12-02, build 227.
   id 5; the preview only once the main page takes buttons (it was drawn over the opening's fade from black), its help
   text 14 steps after (Pan's bubble fading in). Writing the cursor alone (+0x374 = 2) left Save/Load's panel handler
   (+0x368 0x2cc7a0, Menu_RenderScreenHandleInput) setting its help each picture: the help flickered 5 / 0.
+- Build 256 (asked by the user): the Menus value "4:3 borders" (was "4:3 border"), its help "gold borders". The
+  release folder (iw-results/release) moves to 256; 255's rounds r255a-d set aside as .hold, r256a-d the same on 256c.
 
 ## The Vita's uploads (2026-12-03): the client's 20 s reply limit
 

@@ -50,7 +50,7 @@ The same settings are also on a screen you get by holding SELECT anywhere in the
 
 Display:
 
-- **Menus**: *Stretched* (across the 16:9 screen, the default), *4:3 border* or *4:3 black bars*. Fights, Dragon
+- **Menus**: *Stretched* (across the 16:9 screen, the default), *4:3 borders* or *4:3 black bars*. Fights, Dragon
   Mission's fields and the films are always 16:9.
 - **Fight HUD**: *At the sides* (unstretched, each part at its side of the screen; the default), *In the middle*
   (unstretched, as on a 4:3 screen) or *Stretched*.
@@ -78,7 +78,7 @@ turn it off.
 
 ### Your own border
 
-The border of *4:3 border* is z3xox's gold border (see *Credits*). To use your own, put a `trim.png` and / or a
+The border of *4:3 borders* is z3xox's gold border (see *Credits*). To use your own, put a `trim.png` and / or a
 `fill.png` in `ux0:data/iw/bars/`:
 
 - `trim.png` is the strip along the picture's edge. It is drawn as high as the screen at its own width-to-height

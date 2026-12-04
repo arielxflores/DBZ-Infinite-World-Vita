@@ -25,13 +25,13 @@ TITLE = ['Vita Settings']
 SECTIONS = ['Display', 'Extras', 'Player 1 (you)', 'Player 2']
 ROWS = ['Menus', 'Fight HUD', 'Fight frame rate', 'Aura Burst glow', 'Screen', 'Unlock All', 'Destroyed stages',
         'Hidden characters', 'Mission clock', 'Health', 'Ki', 'Fatigue', 'Ultimate Body', 'Speed', 'Fusion, Aura Burst']
-VALUES = ['Stretched', '4:3 border', '4:3 black bars', 'At the sides', 'In the middle', 'Off', 'On',
+VALUES = ['Stretched', '4:3 borders', '4:3 black bars', 'At the sides', 'In the middle', 'Off', 'On',
           'Normal', 'Infinite', 'One hit KOs', 'Up to 7 bars', 'None', 'Never drains', 'Never tired',
           'Tired after a hit', 'Fast', 'Very fast', 'Ultra fast', 'Unlimited', 'On? Press X', 'Off? Press X',
           'Up to 60', 'Even']
 HELP = {
     'menus:0': ['The menus fill the 16:9 screen.', 'Fights and films are always 16:9.'],
-    'menus:1': ['The menus in 4:3 with a gold', 'border at the sides.', 'Your own: ux0:data/iw/bars'],
+    'menus:1': ['The menus in 4:3 with gold', 'borders at the sides.', 'Your own: ux0:data/iw/bars'],
     'menus:2': ['The menus in 4:3 with', 'black bars at the sides.'],
     'hud:0': ['The fight HUD unstretched,', 'each part at its side.'],
     'hud:1': ['The fight HUD unstretched,', 'in the middle, as on 4:3.'],
