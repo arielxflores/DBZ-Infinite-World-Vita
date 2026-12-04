@@ -3,7 +3,7 @@
 # It goes to ux0:data/iw/disc.iso. The transfer can be resumed: if it stops, run the same command again.
 set -u
 ISO="${1:-}"
-[ -f "$ISO" ] || { echo "give the path of the .iso, e.g. bash iwdisc.sh /mnt/c/Users/<user>/Downloads/iw.iso"; exit 1; }
+[ -f "$ISO" ] || { echo "give the path of the .iso, e.g. bash iwdisc.sh /mnt/c/Users/<you>/Downloads/iw.iso"; exit 1; }
 cd ~/vita-agent-use || exit 1
 VA="python3 client/vita_agent.py"
 $VA fs mkdir --yes ux0:data/iw >/dev/null 2>&1

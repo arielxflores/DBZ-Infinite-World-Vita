@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the Infinite World test rounds Claude puts in iw-results/queue, one after another, unattended:
-#     bash "/mnt/c/Users/<user>/Desktop/Dragon Ball Z - Infinite World/iw-results/iw-auto.sh"
+#     bash "/path/to/iw-results/iw-auto.sh"   (it works in the folder it is in: IW_RESULTS= another)
 # Needs `python3 client/vita_agent.py serve` running in another tab (as iwtest.sh does). Stop it with Ctrl+C
 # (or Claude can, by putting a file named "stop" in the queue folder). A round is queue/<name>.req:
 #     build 58          (iw-vita-58.vpk in iw-results)
@@ -10,15 +10,15 @@
 # Results go to iw-results/test-<name> as with iwtest.sh; queue/<name>.done says how it ended, status.txt what
 # the runner is doing. While another project's runner is in the middle of a test (a .running file in
 # bt3-results/queue changed in the last 20 minutes), it waits: one Vita.
-R="/mnt/c/Users/<user>/Desktop/Dragon Ball Z - Infinite World/iw-results"
+R="${IW_RESULTS:-$(cd "$(dirname "$0")" && pwd)}"
 Q="$R/queue"
-B="/mnt/c/Users/<user>/OneDrive/Documents/bt3-results/queue"
+B="${BT3_QUEUE:-}"   # (another project's queue folder sharing the Vita, if any)
 mkdir -p "$Q"
 say() { echo "$(date '+%F %T') $*" | tee "$Q/status.txt"; }
 say "started"
 # (profiling rounds start the psp2-tooling USB link with sudo: the password once, now, kept fresh while this runs)
 # (only for IW_PROF_USB=1: profiles go over Wi-Fi otherwise, psp2prof Wi-Fi, no password or cable needed)
-if [ "${IW_PROF_USB:-0}" = 1 ] && { [ -f /mnt/c/Users/<user>/Documents/vita-agent-use/bt3-prof/psp2-tooling/profile/psp2prof.py ] || [ -f /mnt/c/Users/<user>/OneDrive/Documents/vita-agent-use/bt3-prof/psp2-tooling/profile/psp2prof.py ]; } && [ -t 0 ]; then
+if [ "${IW_PROF_USB:-0}" = 1 ] && [ -f "${PSP2_TOOLING:-$HOME/vita-agent-use/bt3-prof/psp2-tooling}/profile/psp2prof.py" ] && [ -t 0 ]; then
   echo "Your Ubuntu password, for the profiler rounds' USB link (press Enter at each prompt to skip: those rounds then run without a profile):"
   if sudo -v; then ( while sleep 240; do sudo -n -v 2>/dev/null || exit; done ) & fi
 fi
@@ -30,7 +30,7 @@ while true; do
     [ "$last" != idle ] && say "idle: nothing queued"
     last=idle; sleep 15; continue
   fi
-  if [ -d "$B" ] && find "$B" -maxdepth 1 -name '*.running' -mmin -20 2>/dev/null | grep -q .; then
+  if [ -n "$B" ] && [ -d "$B" ] && find "$B" -maxdepth 1 -name '*.running' -mmin -20 2>/dev/null | grep -q .; then
     [ "$last" != busy ] && say "waiting: the Vita is in another project's test"
     last=busy; sleep 30; continue
   fi

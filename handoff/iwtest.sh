@@ -18,7 +18,7 @@ N="${1:-}"
 SECS="${2:-180}"
 LABEL="${3:-$N}"
 ENVF="${4:-}"
-R="/mnt/c/Users/<user>/Desktop/Dragon Ball Z - Infinite World/iw-results"
+R="${IW_RESULTS:-$(cd "$(dirname "$0")" && pwd)}"   # (the folder this script is in: IW_RESULTS= another)
 TID=DBIW00001
 cd ~/vita-agent-use || { echo "no ~/vita-agent-use"; exit 1; }
 VA="python3 client/vita_agent.py"
@@ -50,8 +50,7 @@ step() { echo; echo "== $*"; }
 
 # psp2-tooling (the profiler's link; the same one bt3prof.sh starts, so the two share it)
 # (the project files moved off OneDrive: the local Documents copy first)
-PT=/mnt/c/Users/<user>/Documents/vita-agent-use/bt3-prof/psp2-tooling
-[ -f "$PT/devkit/deci4p_host.py" ] || PT=/mnt/c/Users/<user>/OneDrive/Documents/vita-agent-use/bt3-prof/psp2-tooling
+PT="${PSP2_TOOLING:-$HOME/vita-agent-use/bt3-prof/psp2-tooling}"
 PWORK=$HOME/.bt3prof; PHOST0=$PWORK/host0; PSOCK=$PWORK/deci4p.sock
 link_up() { [ -S "$PSOCK" ] && pgrep -f "deci4p_host.py --usb --host0 $PHOST0 " > /dev/null; }
 
