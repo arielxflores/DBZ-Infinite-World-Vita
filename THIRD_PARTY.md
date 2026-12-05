@@ -26,8 +26,8 @@
 
 | Component | Use | License |
 |---|---|---|
-| [Nunito](https://fonts.google.com/specimen/Nunito) (`tools/replace/fonts`, its license in `Nunito-OFL.txt`) | The lettering of the Vita Settings page (`tools/replace/vspage.py`; the result is in `runtime/vspage_atlas.h`) | SIL Open Font License 1.1 |
-| [Liberation Sans](https://github.com/liberationfonts/liberation-fonts) and [Inter](https://rsms.me/inter/) (the system's copies) | The lettering of the port's own help lines and labels (`tools/replace/controls.py`, `paints.py`; the results are in `runtime/upload_replace_*.h`) | SIL Open Font License 1.1 |
+| [Nunito](https://fonts.google.com/specimen/Nunito) (`tools/replace/fonts`, its license in `Nunito-OFL.txt`) | The lettering of the Vita Settings page and of the Controls page's L2 / R2 label (`tools/replace/vspage.py`; the result is in `runtime/vspage_atlas.h`; the L2 / R2 values in Inter, below) | SIL Open Font License 1.1 |
+| [Liberation Sans](https://github.com/liberationfonts/liberation-fonts) and [Inter](https://rsms.me/inter/) (the system's copies) | The lettering of the port's own help lines and labels (`tools/replace/controls.py`, `paints.py`; the results are in `runtime/upload_replace_*.h`), and the Controls page's *REAR* / *FRONT* (`tools/replace/vspage.py`) | SIL Open Font License 1.1 |
 | `tools/vita/InstrProfilingPlatformVita.c`, from the [LLVM](https://llvm.org/) profile runtime | Profile-guided optimisation builds | Apache-2.0 with LLVM exception |
 | `tools/vita/ldscript-lld.ld`, from GNU binutils' linker scripts | The Vita program's memory layout | The FSF's permissive notice in the file |
 | `tools/prof/qemu/iwcache.c`, from QEMU's cache plugin by Mahmoud Mandour | Cache measurements on the PC (development only) | GPL-2.0-or-later |

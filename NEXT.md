@@ -164,6 +164,11 @@ Updated 2026-12-02, build 227.
   FRONT's letters 84-189, REAR's 96-177) instead of 12 px from the value's edge (FRONT's arrow touched its F on the
   Vita, r259a). The overlay 860 x 200 from y 340. Host check (ctl5, IW_CTL_LOG=1): Pan's pixels (x 242-440, y
   340-544) the same with each of the five highlights (Config., Square Mash ON / OFF, ours REAR / FRONT).
+- Vita rounds of 262c (2026-12-05): r262a the Controls page as on the PC (Config., Square Mash ON / OFF, L2 / R2 REAR
+  / FRONT: nothing over Pan, our arrows apart). r262b (IW_DM_FORCE=36, IW_CHEATS p1 health / ki and p2 ki infinite):
+  Dragon Mission's Goku vs Frieza, Frieza's Death Ball six times or more in 420 s, the fight on the destroyed Namek,
+  no crash, no "not compiled", no FRAME refused, no new render target; drawn 30/s during the Death Ball's struggle
+  (the screen-copy waves), 50-60 between. r262c Dragon Duel: 40-60 drawn, as r259b. Released as 1.1 (262p).
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);
