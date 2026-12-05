@@ -149,6 +149,12 @@ Updated 2026-12-02, build 227.
   Host dmf36n (p2_ki=infinite): four Death Balls, the planet from space, the destroyed Namek after, no miss, no
   garbage, no new target. Not the cause (tested): the second packet buffer (IW_PK_DUAL=0 the same), the program
   upload caches (IW_UPMEMO_CHECK / IW_VU_SIG_CHECK / IW_VU_UPCACHE_CHECK clean), references changed (IW_DMA_CHECK).
+- Build 261 (asked by the user: the L2 / R2 highlight not over Pan): the game's box moved under our row was 192 x 96
+  game pixels round x 115 (screen 35-335), behind Pan from x 246. Its part's corners (+0x30 / +0x38 = -96 / 96; +0x34
+  / +0x3c -48 / 48; texture rectangle +0x40 .. +0x4c = 200,0 - 392,96; z +0x28) now -64 / 64 round x 83 while ours is
+  chosen (screen 35-235, the picture squeezed), the game's put back for Square Mash; our label and value centred at
+  x 142 (from 185 / 174). Screen x = 1.5625 * game x + 5 on the stretched page (host). The game's own Square Mash box
+  still reaches x 335 at y 297-395 (Pan's bandana from y 365): its own design, the rows above moved up 25 px.
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);

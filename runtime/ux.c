@@ -1311,10 +1311,16 @@ void F_002c7550(CPU *restrict c, uint8_t *restrict m);
 #define CTL_IN_CUSTOM 0x2cf960u
 #define CTL_KY (448.0f / 544.0f)   /* the stretched menus' pixels (960 x 544) to the game's (640 x 448) */
 #define CTL_KX (640.0f / 960.0f)
-#define CTL_LX 185                 /* our row: the label's centre (as the game's labels), its y; the value's centre, y */
-#define CTL_LY 414
-#define CTL_VX 174
+#define CTL_LX 142                 /* our row: the label's centre, its y; the value's centre, y (build 260: left of 185, */
+#define CTL_LY 414                 /*  the game's labels' centre, to sit in our narrower box, clear of Pan) */
+#define CTL_VX 142
 #define CTL_VY 460
+/* (build 260, asked by the user: the highlight not over Pan) our row's box: the game's Square Mash box (192 x 96 game
+   pixels round x 115, its corners at the part's +0x30 / +0x38; on the screen x = 1.5625 gx + 5, 35-335) narrowed to
+   128, round x 83: screen x 35-235, Pan's hair, ear and bandana from x 246 at those rows. Its picture squeezed, not
+   cut (the same texture rectangle) */
+#define CTL_BOX_CX 83.0f
+#define CTL_BOX_HW 64.0f
 static volatile uint32_t s_ctl_st;   /* the Options' state while the Controls page's panel is up, else 0 */
 static int s_ctl_row3;               /* our row chosen (the game's cursor held on Square Mash) */
 static int s_ctl_sound;              /* the game's cursor sound to play (ctl_cursor_step) */
@@ -1349,7 +1355,10 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
     uint32_t xv = g_r32(def + 0x20u), yv = g_r32(def + 0x24u), v;
     memcpy(&x, &xv, 4);
     memcpy(&y, &yv, 4);
-    if (kind == 1 && ours) sdy = 68.0f;   /* (the box under ours) */
+    if (kind == 1 && ours) {   /* (the box under ours, narrower) */
+        sdy = 68.0f;
+        sdx = (CTL_BOX_CX - 115.0f) / CTL_KX;
+    }
     if (kind >= 2) {   /* (the arrows: Menu_RenderControllerTabs puts them at the cursor's row, x 80 / 193) */
         if (in != CTL_IN_ROWS || cur < 1u || cur > 2u) return 0;
         y0 = cur == 1u ? 245.0f : 330.0f;
@@ -1373,6 +1382,19 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
         rt_log("ctl: +%x part %06x at %.1f,%.1f moved %.1f,%.1f; colour %.2f %.2f %.2f %.2f; input %06x row %u ours %d",
                k_ctl_nodes[k].off, def, x, y, sdx * CTL_KX, sdy * CTL_KY, col[0], col[1], col[2], col[3], in, cur, ours);
     }
+    static int lbox;
+    if (lg && kind == 1 && lbox < 3) {   /* (build 260: the box's part, its words +0x00 .. +0x5c) */
+        lbox++;
+        char b[900];
+        int o = snprintf(b, sizeof b, "ctl: box part %06x:", def);
+        for (uint32_t i = 0; i < 0x60u && o < 880; i += 4) {
+            v = g_r32(def + i);
+            float fv;
+            memcpy(&fv, &v, 4);
+            o += snprintf(b + o, sizeof b - o, " +%02x %08x(%.2f)", i, v, fv);
+        }
+        rt_log("%s", b);
+    }
 #endif
     float f = x + sdx * CTL_KX;
     memcpy(&v, &f, 4);
@@ -1380,6 +1402,24 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
     f = y + sdy * CTL_KY;
     memcpy(&v, &f, 4);
     g_w32(def + 0x24u, v);
+    if (kind == 1) {   /* (the box's corners: ours narrower, the game's own put back) */
+        static uint32_t keep0, keep1;
+        if (!ours && !keep0) {
+            keep0 = g_r32(def + 0x30u);
+            keep1 = g_r32(def + 0x38u);
+        }
+        if (ours) {
+            f = -CTL_BOX_HW;
+            memcpy(&v, &f, 4);
+            g_w32(def + 0x30u, v);
+            f = CTL_BOX_HW;
+            memcpy(&v, &f, 4);
+            g_w32(def + 0x38u, v);
+        } else {   /* (as first seen; else the game's own, -96 / 96) */
+            g_w32(def + 0x30u, keep0 ? keep0 : 0xc2c00000u);
+            g_w32(def + 0x38u, keep0 ? keep1 : 0x42c00000u);
+        }
+    }
     if (a >= 0.0f) {   /* (the arrows' colour the game set just before: its alpha) */
         memcpy(&v, &a, 4);
         g_w32(def + 0x5cu, v);
