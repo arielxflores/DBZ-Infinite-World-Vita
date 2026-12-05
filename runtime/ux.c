@@ -1311,16 +1311,24 @@ void F_002c7550(CPU *restrict c, uint8_t *restrict m);
 #define CTL_IN_CUSTOM 0x2cf960u
 #define CTL_KY (448.0f / 544.0f)   /* the stretched menus' pixels (960 x 544) to the game's (640 x 448) */
 #define CTL_KX (640.0f / 960.0f)
-#define CTL_LX 142                 /* our row: the label's centre, its y; the value's centre, y (build 260: left of 185, */
-#define CTL_LY 414                 /*  the game's labels' centre, to sit in our narrower box, clear of Pan) */
-#define CTL_VX 142
-#define CTL_VY 460
-/* (build 260, asked by the user: the highlight not over Pan) our row's box: the game's Square Mash box (192 x 96 game
-   pixels round x 115, its corners at the part's +0x30 / +0x38; on the screen x = 1.5625 gx + 5, 35-335) narrowed to
-   128, round x 83: screen x 35-235, Pan's hair, ear and bandana from x 246 at those rows. Its picture squeezed, not
-   cut (the same texture rectangle) */
-#define CTL_BOX_CX 83.0f
-#define CTL_BOX_HW 64.0f
+#define CTL_LX 137                 /* our row: the label's centre, its y; the value's centre, y (build 261: in our narrower */
+#define CTL_LY 370                 /*  box, clear of Pan) */
+#define CTL_VX 137
+#define CTL_VY 400
+#define CTL_AGAP_L 83              /* (build 261) our arrows at fixed places, whatever the value's width, as the game's own */
+#define CTL_AGAP_R 91              /*  stand apart from its values: screen 43-67 and 206-231 (FRONT 84-189, REAR 96-177; the
+                                       left arrow's inner edge 13 right of its place here, the right's 22 left of it) */
+/* (build 261, asked by the user: the highlights and the arrows not over Pan) The rows made shorter, so that Square
+   Mash's box and arrow end above Pan's head (her bandana from y 368 at x 282-345, her hair from x 250 lower down):
+   the two boxes 96 game pixels high squeezed to CTL_BOX_HH * 2 (their corners at the part's +0x34 / +0x3c), each
+   row's label and value 30 apart (the game's: 46). On the screen: Config.'s box 212-278 (label 230, value 260),
+   Square Mash's 282-348 (300, 330, its arrows at 330), ours 352-418 (370, 400). Ours is also narrower: the game's
+   Square Mash box (192 x 96 round x 115, corners +0x30 / +0x38; its visible edge on the screen x = 1.5625 gx + 2) made
+   133 wide round x 85.5 (screen 32-240; Pan from x 252 at those rows) while ours is chosen. The pictures squeezed,
+   not cut (the same texture rectangles) */
+#define CTL_BOX_CX 85.5f
+#define CTL_BOX_HW 66.5f
+#define CTL_BOX_HH 34.0f
 static volatile uint32_t s_ctl_st;   /* the Options' state while the Controls page's panel is up, else 0 */
 static int s_ctl_row3;               /* our row chosen (the game's cursor held on Square Mash) */
 static int s_ctl_sound;              /* the game's cursor sound to play (ctl_cursor_step) */
@@ -1329,12 +1337,12 @@ static int s_ctl_saved = -1;         /* s_touch as the page came up: saved on le
 static int s_ctl_dirty = 1;
 static int s_ctl_vw = 100;           /* our value's width (the arrows beside it) */
 /* the nodes moved: state offset, the game's row (0: the arrows, by the cursor), kind (0 a row's word, 1 Square Mash's
-   box, 2 / 3 the left / right arrow), the game's x and y for it (640 x 448), its move in screen pixels */
+   box, 2 / 3 the left / right arrow, 4 Config.'s box), its move in screen pixels (from the game's place) */
 static const struct { uint16_t off; int8_t row, kind; int16_t dy; } k_ctl_nodes[] = {
-    {0xec, 1, 0, -5}, {0xf0, 2, 0, -21},                      /* the labels: 243 -> 238, 347 -> 326 */
-    {0xf4, 1, 0, -13}, {0xf8, 1, 0, -13}, {0xfc, 1, 0, -13},  /* Config.'s values: 297 -> 284 */
-    {0x100, 2, 0, -29}, {0x104, 2, 0, -29},                   /* Square Mash's: 401 -> 372 */
-    {0x22c, 1, 0, -9}, {0x230, 2, 1, -25},                    /* the boxes (ours: 369 -> 437) */
+    {0xec, 1, 0, -13}, {0xf0, 2, 0, -47},                     /* the labels: 243 -> 230, 347 -> 300 */
+    {0xf4, 1, 0, -37}, {0xf8, 1, 0, -37}, {0xfc, 1, 0, -37},  /* Config.'s values: 297 -> 260 */
+    {0x100, 2, 0, -71}, {0x104, 2, 0, -71},                   /* Square Mash's: 401 -> 330 */
+    {0x22c, 1, 4, -23}, {0x230, 2, 1, -56},                   /* the boxes: centres 268 -> 245, 371 -> 315 (ours 385) */
     {0x244, 0, 2, 0}, {0x248, 0, 3, 0}};                      /* the arrows, left and right */
 static const float k_ctl_y0[] = {201.0f, 286.0f, 245.0f, 245.0f, 245.0f, 330.0f, 330.0f, 219.0f, 306.0f, 0.0f, 0.0f};
 /* Menu_TextureRenderFunc_ (hooked) puts a node's picture part (*(node + 0x30): x +0x20, y +0x24, colour +0x50) on the
@@ -1356,18 +1364,18 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
     memcpy(&x, &xv, 4);
     memcpy(&y, &yv, 4);
     if (kind == 1 && ours) {   /* (the box under ours, narrower) */
-        sdy = 68.0f;
+        sdy = 14.0f;
         sdx = (CTL_BOX_CX - 115.0f) / CTL_KX;
     }
-    if (kind >= 2) {   /* (the arrows: Menu_RenderControllerTabs puts them at the cursor's row, x 80 / 193) */
+    if (kind == 2 || kind == 3) {   /* (the arrows: Menu_RenderControllerTabs puts them at the cursor's row, x 80 / 193) */
         if (in != CTL_IN_ROWS || cur < 1u || cur > 2u) return 0;
         y0 = cur == 1u ? 245.0f : 330.0f;
         x0 = kind == 2 ? 80.0f : 193.0f;
         (void)x0;
-        if (!ours) sdy = cur == 1u ? -13.0f : -29.0f;
-        else {   /* (beside our value; the one toward the other choice shown) */
+        if (!ours) sdy = cur == 1u ? -37.0f : -71.0f;
+        else {   /* (beside our value, apart from it; the one toward the other choice shown) */
             sdy = (float)(CTL_VY - 401);
-            sdx = kind == 2 ? (float)(CTL_VX - s_ctl_vw / 2 - 12 - 121) : (float)(CTL_VX + s_ctl_vw / 2 + 12 - 311);
+            sdx = kind == 2 ? (float)(CTL_VX - CTL_AGAP_L - 121) : (float)(CTL_VX + CTL_AGAP_R - 311);
             a = (kind == 2) == (s_touch == 1) ? 1.0f : 0.0f;
         }
     }
@@ -1375,7 +1383,7 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
 #ifndef PLATFORM_VITA
     static int lg = -1, logged;
     if (lg < 0) lg = getenv("IW_CTL_LOG") ? 1 : 0;
-    if (lg && logged < 400 && (k_ctl_nodes[k].off == 0xf0 || kind >= 2) && !(g_task_steps % 3u)) {
+    if (lg && logged < 400 && (k_ctl_nodes[k].off == 0xf0 || kind == 2 || kind == 3) && !(g_task_steps % 3u)) {
         logged++;
         float col[4];
         for (int i = 0; i < 4; i++) { v = g_r32(def + 0x50u + 4u * (uint32_t)i); memcpy(&col[i], &v, 4); }
@@ -1383,7 +1391,8 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
                k_ctl_nodes[k].off, def, x, y, sdx * CTL_KX, sdy * CTL_KY, col[0], col[1], col[2], col[3], in, cur, ours);
     }
     static int lbox;
-    if (lg && kind == 1 && lbox < 3) {   /* (build 260: the box's part, its words +0x00 .. +0x5c) */
+    static unsigned lboxn;
+    if (lg && (kind == 1 || kind == 4) && (lboxn++ % 60u) == 0 && lbox < 8) {   /* (build 260: the box's part, its words +0x00 .. +0x5c, as found) */
         lbox++;
         char b[900];
         int o = snprintf(b, sizeof b, "ctl: box part %06x:", def);
@@ -1402,7 +1411,15 @@ static int ctl_tex_render(CPU *restrict c, uint8_t *restrict m) {
     f = y + sdy * CTL_KY;
     memcpy(&v, &f, 4);
     g_w32(def + 0x24u, v);
-    if (kind == 1) {   /* (the box's corners: ours narrower, the game's own put back) */
+    if (kind == 1 || kind == 4) {   /* (the boxes' corners: both lower; ours narrower, the game's own width put back) */
+        f = -CTL_BOX_HH;
+        memcpy(&v, &f, 4);
+        g_w32(def + 0x34u, v);
+        f = CTL_BOX_HH;
+        memcpy(&v, &f, 4);
+        g_w32(def + 0x3cu, v);
+    }
+    if (kind == 1) {
         static uint32_t keep0, keep1;
         if (!ours && !keep0) {
             keep0 = g_r32(def + 0x30u);
@@ -1530,9 +1547,9 @@ static void ctl_step(uint32_t st) {
 /* our row's picture: its label and value (lit when chosen, else dull as the game's other rows: half their colour), and
    while it is chosen its help line in Pan's bubble (the Controls page's: lines 33 apart around (683, 472)) */
 #define CTL_OX 60
-#define CTL_OY 380
+#define CTL_OY 340   /* (build 261: our row higher, 370 / 400) */
 #define CTL_W 860
-#define CTL_H 160
+#define CTL_H 200
 static void ctl_compose(void) {
     if (!s_vp_atlas) {
         s_vp_atlas = ux_png_decode(k_vsp_png, (int)sizeof k_vsp_png, &s_vp_aw, &s_vp_ah);

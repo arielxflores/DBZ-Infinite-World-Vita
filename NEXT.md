@@ -155,6 +155,15 @@ Updated 2026-12-02, build 227.
   chosen (screen 35-235, the picture squeezed), the game's put back for Square Mash; our label and value centred at
   x 142 (from 185 / 174). Screen x = 1.5625 * game x + 5 on the stretched page (host). The game's own Square Mash box
   still reaches x 335 at y 297-395 (Pan's bandana from y 365): its own design, the rows above moved up 25 px.
+- Build 262 (asked by the user: Square Mash's highlight and arrows not over Pan either; our arrows shown properly):
+  the rows made shorter. The game recomputes a part's corners each picture (seen: -96 / -48 / 96 / 48 at each draw),
+  so they are set at each draw. Both boxes' +0x34 / +0x3c -34 / 34 (96 -> 68 game pixels high); on the screen:
+  Config.'s box 212-278 (label 230, value 260, arrows 260), Square Mash's 282-348 (300, 330, arrows 330: its right
+  arrow 295-320 at y 320-340, Pan's bandana from y 368), ours 353-421 x 32-240 (corners -66.5 / 66.5 round x 85.5;
+  label 370, value 400). Our arrows at fixed places as the game's own (CTL_AGAP_L / _R: screen 43-67 and 206-231,
+  FRONT's letters 84-189, REAR's 96-177) instead of 12 px from the value's edge (FRONT's arrow touched its F on the
+  Vita, r259a). The overlay 860 x 200 from y 340. Host check (ctl5, IW_CTL_LOG=1): Pan's pixels (x 242-440, y
+  340-544) the same with each of the five highlights (Config., Square Mash ON / OFF, ours REAR / FRONT).
 - Publishing (asked by the user): the history rewritten (git filter-repo) without the user's Windows user name
   (in handoff/ and NEXT.md; the scripts now find their own folder: IW_RESULTS, PSP2_TOOLING, BT3_QUEUE) and without
   re/ (the Ghidra decompiler output used as reference: kept locally, /root/keep/iw-re, and in the old bundles);
